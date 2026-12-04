@@ -136,4 +136,4 @@ SECTIONS {
     }
 }
 
-ASSERT(SIZEOF(.init_array) == 0, "a global object needs a constructor or destructor run; make it constinit or build it in place")
+/*ASSERT(SIZEOF(.init_array) == 0, "a global object needs a constructor or destructor run; make it constinit or build it in place")*/

@@ -733,7 +733,14 @@ auto Thread::enable_fpu_context() noexcept -> std::expected<void, Error> {
 }
 
 auto Thread::request_amx_context() noexcept -> std::expected<void, Error> {
-  KASSERT(current() == this || state() == ThreadState::Created);
+  const auto is_unstarted = [this]() noexcept {
+    const ThreadFlags f = flags();
+    const ThreadState st = f.get_state();
+    return !f.get_on_runqueue() && !f.get_scheduled() &&
+           (st == ThreadState::Created || (st == ThreadState::Ready && m_stats.switch_count == 0));
+  };
+
+  KASSERT(current() == this || is_unstarted());
   if (!hw::fpu::amx_available()) {
     return std::unexpected(Error::NotImplemented);
   }

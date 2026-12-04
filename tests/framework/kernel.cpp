@@ -46,15 +46,15 @@ class Barrier {
 
  public:
   void reset(const std::uint32_t participants) noexcept {
-    utils::NakedGuard guard{m_lock};
+    utils::PreemptGuard guard{m_lock};
     m_active = participants;
     m_arrived = 0;
   }
 
   void arrive() noexcept {
-    std::uint64_t generation = 0;
+    std::uint64_t generation;
     {
-      utils::NakedGuard guard{m_lock};
+      utils::PreemptGuard guard{m_lock};
       generation = m_generation.load(std::memory_order_relaxed);
       if (++m_arrived == m_active) {
         release();
@@ -69,7 +69,7 @@ class Barrier {
 
   // A CPU is done with the test: whoever waits for it no longer has to.
   void leave() noexcept {
-    utils::NakedGuard guard{m_lock};
+    utils::PreemptGuard guard{m_lock};
     --m_active;
     if (m_arrived != 0 && m_arrived == m_active) {
       release();

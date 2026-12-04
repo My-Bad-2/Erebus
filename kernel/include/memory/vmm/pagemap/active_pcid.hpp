@@ -19,8 +19,8 @@ class ActivePcidTracker {
   ActivePcidTracker() noexcept {
     const std::size_t total_cpus = smp::possible_cpus();
     m_blocks = utils::maths::div_round_up(total_cpus, 64u);
-    m_mask.reset(new (std::nothrow) std::atomic<std::uint64_t>[m_blocks] {});
-    m_cpu_pcids.reset(new (std::nothrow) std::atomic<std::uint16_t>[total_cpus] {});
+    m_mask.reset(new std::atomic<std::uint64_t>[m_blocks] {});
+    m_cpu_pcids.reset(new std::atomic<std::uint16_t>[total_cpus] {});
   }
 
   ~ActivePcidTracker() noexcept = default;

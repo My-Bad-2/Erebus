@@ -7,7 +7,7 @@
 namespace kernel::testing {
 namespace {
 constinit utils::RWLock g_rw;
-std::atomic<bool> g_writer_in{false};
+std::atomic g_writer_in{false};
 
 constinit utils::QSpinlock g_outer;
 constinit utils::QSpinlock g_inner;
@@ -56,9 +56,9 @@ KTEST_ALL_CPUS(QSpinlock, keeps_a_counter_exact_under_contention, cpu) {
   sync_cpus();
 
   for (std::uint64_t i = 0; i < LOCK_ROUNDS; ++i) {
-    utils::NakedGuard outer{g_outer};
+    utils::PreemptGuard outer{g_outer};
     if (i & 1) {
-      utils::NakedGuard inner{g_inner};
+      utils::PreemptGuard inner{g_inner};
       g_counter = g_counter + 1;
     } else {
       g_counter = g_counter + 1;

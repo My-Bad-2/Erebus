@@ -19,7 +19,10 @@ class [[nodiscard]] FpuGuard {
       return !amx;
     }
 
-    KASSERT(!m_thread->in_kernel_fpu());
+    if (m_thread->in_kernel_fpu()) {
+      return !amx || m_thread->uses_amx();
+    }
+
     return (amx ? m_thread->request_amx_context() : m_thread->enable_fpu_context()).has_value();
   }
 

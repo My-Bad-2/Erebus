@@ -29,7 +29,7 @@ bool SleepableDomain::initialize() noexcept {
   }
 
   const std::uint32_t cpus = hw::smp::possible_cpus();
-  auto* per_cpu = new (std::nothrow) Counters[cpus];
+  auto* per_cpu = new Counters[cpus];
 
   if (per_cpu == nullptr) [[unlikely]] {
     m_sync.unlock();
