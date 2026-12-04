@@ -120,7 +120,11 @@ std::expected<CSpace::Reservation, Error> CSpace::reserve_locked() noexcept {
   }
 
   return Reservation{
-      .node = &node, .slot = slot, .generation = generation, .index = (n << NODE_BITS) | slot};
+      .node = &node,
+      .slot = slot,
+      .generation = generation,
+      .index = (n << NODE_BITS) | slot,
+  };
 }
 
 void CSpace::unreserve_locked(const Reservation& reservation) noexcept {
@@ -129,9 +133,9 @@ void CSpace::unreserve_locked(const Reservation& reservation) noexcept {
   m_room[n / 64] |= std::uint64_t{1} << (n % 64);
 }
 
-void CSpace::publish_locked(const Reservation& reservation, const CapType type,
-                            const CapRights rights, const CapFlags flags, const std::uint64_t badge,
-                            const std::uint32_t epoch, const CapObject* const object) noexcept {
+void CSpace::publish_locked(const Reservation& reservation, CapType type, CapRights rights,
+                            CapFlags flags, std::uint64_t badge, std::uint64_t epoch,
+                            const CapObject* object) noexcept {
   CapSlot& slot = reservation.node->slots[reservation.slot];
   slot.badge.store(badge, std::memory_order_relaxed);
   reservation.node->epochs[reservation.slot].store(epoch, std::memory_order_relaxed);
@@ -141,19 +145,19 @@ void CSpace::publish_locked(const Reservation& reservation, const CapType type,
   m_active.fetch_add(1, std::memory_order_relaxed);
 }
 
-void CSpace::empty_slot_locked(CapTableNode& node, const std::uint32_t slot) noexcept {
+void CSpace::empty_slot_locked(CapTableNode& node, std::uint32_t slot) noexcept {
   node.slots[slot].header.store(0, std::memory_order_relaxed);
   std::atomic_thread_fence(std::memory_order_release);
   node.slots[slot].badge.store(0, std::memory_order_relaxed);
-  node.generations[slot].store(
-      next_generation(node.generations[slot].load(std::memory_order_relaxed)),
-      std::memory_order_relaxed);
+
+  const std::uint16_t gen = next_generation(node.generations[slot].load(std::memory_order_relaxed));
+  node.generations[slot].store(gen, std::memory_order_relaxed);
 
   node.used[slot / 64] &= ~(std::uint64_t{1} << (slot % 64));
   m_active.fetch_sub(1, std::memory_order_relaxed);
 }
 
-std::expected<CSpace::Taken, Error> CSpace::take_locked(const CapId id) noexcept {
+std::expected<CSpace::Taken, Error> CSpace::take_locked(CapId id, bool allow_revoked) noexcept {
   const std::uint32_t index = id.get_index();
   const std::uint16_t generation = id.get_generation();
   if (index == 0 || index >= MAX_CAPACITY || generation == 0) [[unlikely]] {
@@ -173,20 +177,27 @@ std::expected<CSpace::Taken, Error> CSpace::take_locked(const CapId id) noexcept
     return std::unexpected(Error::NotFound);
   }
 
+  const std::uint64_t epoch = node->epochs[slot].load(std::memory_order_relaxed);
+  if (!allow_revoked && !has_cap_flag(header.get_flags(), CapFlags::Original) &&
+      epoch != header.object()->epoch()) [[unlikely]] {
+    return std::unexpected(Error::NotFound);
+  }
+
   const Taken taken{
       .header = header,
       .badge = node->slots[slot].badge.load(std::memory_order_relaxed),
-      .epoch = node->epochs[slot].load(std::memory_order_relaxed),
+      .epoch = epoch,
   };
+
   empty_slot_locked(*node, slot);
   m_room[n / 64] |= std::uint64_t{1} << (n % 64);
   return taken;
 }
 
-std::expected<CapId, Error> CSpace::insert(CapObject& object, const CapRights rights,
-                                           const CapFlags flags,
-                                           const std::uint64_t badge) noexcept {
-  if (object.cap_type() == CapType::Null || !CapHeader::is_representable(&object)) [[unlikely]] {
+std::expected<CapId, Error> CSpace::insert(CapObject& object, CapRights rights, CapFlags flags,
+                                           std::uint64_t badge) noexcept {
+  if (object.cap_type() == CapType::Null || &object == this ||
+      !CapHeader::is_representable(&object)) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
@@ -204,24 +215,24 @@ std::expected<CapId, Error> CSpace::insert(CapObject& object, const CapRights ri
   return CapId::make(reservation->index, reservation->generation);
 }
 
-std::expected<CapId, Error> CSpace::mint(const CapId src, CSpace& dest, const CapRights rights,
-                                         const std::uint64_t badge,
-                                         const CapFlags extra) const noexcept {
+std::expected<CapId, Error> CSpace::mint_masked(CapId src, CSpace& dest, CapRights rights,
+                                                bool mask_rights, std::uint64_t badge,
+                                                CapFlags extra) const noexcept {
   CapEntry source;
-  std::uint32_t epoch;
+  std::uint64_t epoch;
   {
     const utils::rcu::ReadGuard rcu;
-    const auto entry = lookup(src, rcu);
-    if (!entry) [[unlikely]] {
-      return std::unexpected(entry.error());
+    const auto found = lookup_with_epoch(src, rcu);
+    if (!found) [[unlikely]] {
+      return std::unexpected(found.error());
     }
 
-    source = *entry;
+    source = found->entry;
     if (has_cap_flag(source.flags(), CapFlags::OneShot)) [[unlikely]] {
       return std::unexpected(Error::InvalidArgument);
     }
 
-    if (!has_rights(source.rights(), rights)) [[unlikely]] {
+    if (!mask_rights && !has_rights(source.rights(), rights)) [[unlikely]] {
       return std::unexpected(Error::PrivilegeEscalationDetected);
     }
 
@@ -235,17 +246,28 @@ std::expected<CapId, Error> CSpace::mint(const CapId src, CSpace& dest, const Ca
       }
     }
 
-    // The epoch the source is valid in. A revoke after this makes the new capability dead on
-    // arrival.
-    epoch = source.object()->epoch();
+    // Derived sources inherit their slot epoch so a concurrent revoke still invalidates them.
+    if (has_cap_flag(source.flags(), CapFlags::Original)) {
+      epoch = source.object()->epoch();
+    } else {
+      epoch = found->epoch;
+    }
+
     if (!source.object()->try_add_ref()) [[unlikely]] {
       return std::unexpected(Error::NotFound);
     }
   }
 
   CapObject* object = source.object();
+  if (object == &dest) [[unlikely]] {
+    object->release_ref();
+    return std::unexpected(Error::InvalidArgument);
+  }
+
+  const CapRights final_rights = mask_rights ? (source.rights() & rights) : rights;
   const std::uint64_t final_badge = badge != 0 ? badge : source.badge;
-  CapFlags flags = (source.flags() & ~CapFlags::Original) | (extra & CapFlags::Pinned);
+  CapFlags flags =
+      (source.flags() & ~(CapFlags::Original | CapFlags::Pinned)) | (extra & CapFlags::Pinned);
   if (final_badge != 0) {
     flags = flags | CapFlags::Badged;
   }
@@ -254,7 +276,8 @@ std::expected<CapId, Error> CSpace::mint(const CapId src, CSpace& dest, const Ca
     Guard guard{dest.m_lock};
     if (const auto reservation = dest.reserve_locked()) [[likely]] {
       object->add_cap();
-      dest.publish_locked(*reservation, source.type(), rights, flags, final_badge, epoch, object);
+      dest.publish_locked(*reservation, source.type(), final_rights, flags, final_badge, epoch,
+                          object);
       return CapId::make(reservation->index, reservation->generation);
     } else {
       object->release_ref();
@@ -263,23 +286,39 @@ std::expected<CapId, Error> CSpace::mint(const CapId src, CSpace& dest, const Ca
   }
 }
 
-std::expected<CapId, Error> CSpace::copy(const CapId src, CSpace& dest,
-                                         const CapRights mask) const noexcept {
-  CapRights rights;
-  {
-    const utils::rcu::ReadGuard rcu;
-    const auto entry = lookup(src, rcu);
-    if (!entry) [[unlikely]] {
-      return std::unexpected(entry.error());
-    }
-
-    rights = entry->rights() & mask;
-  }
-
-  return mint(src, dest, rights);
+std::expected<CapId, Error> CSpace::mint(CapId src, CSpace& dest, CapRights rights,
+                                         std::uint64_t badge, CapFlags extra) const noexcept {
+  return mint_masked(src, dest, rights, false, badge, extra);
 }
 
-std::expected<CapId, Error> CSpace::move(const CapId src, CSpace& dest) noexcept {
+std::expected<CapId, Error> CSpace::copy(CapId src, CSpace& dest, CapRights mask) const noexcept {
+  return mint_masked(src, dest, mask, true, 0, CapFlags::None);
+}
+
+std::expected<CapId, Error> CSpace::move(CapId src, CSpace& dest) noexcept {
+  const std::uint32_t index = src.get_index();
+  const std::uint16_t generation = src.get_generation();
+  if (index == 0 || index >= MAX_CAPACITY || generation == 0) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
+  // Validate source slot before allocating anything in dest, taking a ref if self-move races.
+  {
+    const utils::rcu::ReadGuard rcu;
+    const auto found = lookup(src, rcu);
+    if (!found) [[unlikely]] {
+      return std::unexpected(found.error());
+    }
+
+    if (has_cap_flag(found->flags(), CapFlags::Pinned)) [[unlikely]] {
+      return std::unexpected(Error::AccessDenied);
+    }
+
+    if (found->object() == &dest) [[unlikely]] {
+      return std::unexpected(Error::InvalidArgument);
+    }
+  }
+
   Reservation reservation;
   {
     Guard guard{dest.m_lock};
@@ -294,17 +333,17 @@ std::expected<CapId, Error> CSpace::move(const CapId src, CSpace& dest) noexcept
   std::expected<Taken, Error> taken;
   {
     Guard guard{m_lock};
-    const std::uint32_t index = src.get_index();
-    const CapTableNode* node = index != 0 && index < MAX_CAPACITY
-                                   ? m_nodes[index >> NODE_BITS].load_writer_locked()
-                                   : nullptr;
-    const CapHeader header{node != nullptr ? node->slots[index & (SLOTS_PER_NODE - 1)].header.load(
-                                                 std::memory_order_relaxed)
-                                           : 0};
-    if (has_cap_flag(header.get_flags(), CapFlags::Pinned)) [[unlikely]] {
-      taken = std::unexpected(Error::AccessDenied);
+    const CapTableNode* node = m_nodes[index >> NODE_BITS].load_writer_locked();
+    const std::uint32_t slot = index & (SLOTS_PER_NODE - 1);
+    if (node == nullptr || node->generations[slot].load(std::memory_order_relaxed) != generation) {
+      taken = std::unexpected(Error::NotFound);
     } else {
-      taken = take_locked(src);
+      const CapHeader header{node->slots[slot].header.load(std::memory_order_relaxed)};
+      if (!header.is_null() && has_cap_flag(header.get_flags(), CapFlags::Pinned)) [[unlikely]] {
+        taken = std::unexpected(Error::AccessDenied);
+      } else {
+        taken = take_locked(src);
+      }
     }
   }
 
@@ -329,23 +368,29 @@ std::expected<CapId, Error> CSpace::move(const CapId src, CSpace& dest) noexcept
   return std::unexpected(Error::InvalidState);
 }
 
-std::expected<void, Error> CSpace::remove(const CapId id) noexcept {
+std::expected<void, Error> CSpace::remove(CapId id) noexcept {
+  const std::uint32_t index = id.get_index();
+  const std::uint16_t generation = id.get_generation();
+  if (index == 0 || index >= MAX_CAPACITY || generation == 0) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
   std::expected<Taken, Error> taken;
   {
     Guard guard{m_lock};
-    const std::uint32_t index = id.get_index();
-    const CapTableNode* node = index != 0 && index < MAX_CAPACITY
-                                   ? m_nodes[index >> NODE_BITS].load_writer_locked()
-                                   : nullptr;
-    if (node != nullptr &&
-        has_cap_flag(CapHeader{node->slots[index & (SLOTS_PER_NODE - 1)].header.load(
-                                   std::memory_order_relaxed)}
-                         .get_flags(),
-                     CapFlags::Pinned)) [[unlikely]] {
+    const CapTableNode* node = m_nodes[index >> NODE_BITS].load_writer_locked();
+    const std::uint32_t slot = index & (SLOTS_PER_NODE - 1);
+    if (node == nullptr || node->generations[slot].load(std::memory_order_relaxed) != generation)
+        [[unlikely]] {
+      return std::unexpected(Error::NotFound);
+    }
+
+    const CapHeader header{node->slots[slot].header.load(std::memory_order_relaxed)};
+    if (!header.is_null() && has_cap_flag(header.get_flags(), CapFlags::Pinned)) [[unlikely]] {
       return std::unexpected(Error::AccessDenied);
     }
 
-    taken = take_locked(id);
+    taken = take_locked(id, true);
   }
 
   if (!taken) [[unlikely]] {
@@ -358,23 +403,31 @@ std::expected<void, Error> CSpace::remove(const CapId id) noexcept {
   return {};
 }
 
-std::expected<CapEntry, Error> CSpace::take_one_shot(const CapId id, const CapType type,
-                                                     const CapRights required) noexcept {
+std::expected<CapEntry, Error> CSpace::take_one_shot(CapId id, CapType type,
+                                                     CapRights required) noexcept {
+  const std::uint32_t index = id.get_index();
+  const std::uint16_t generation = id.get_generation();
+  if (index == 0 || index >= MAX_CAPACITY || generation == 0) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
   std::expected<Taken, Error> taken;
   {
     Guard guard{m_lock};
-    const std::uint32_t index = id.get_index();
-    const CapTableNode* node = index != 0 && index < MAX_CAPACITY
-                                   ? m_nodes[index >> NODE_BITS].load_writer_locked()
-                                   : nullptr;
+    const CapTableNode* node = m_nodes[index >> NODE_BITS].load_writer_locked();
     const std::uint32_t slot = index & (SLOTS_PER_NODE - 1);
-    if (node == nullptr ||
-        node->generations[slot].load(std::memory_order_relaxed) != id.get_generation()) {
+    if (node == nullptr || node->generations[slot].load(std::memory_order_relaxed) != generation) {
       return std::unexpected(Error::NotFound);
     }
 
     const CapHeader header{node->slots[slot].header.load(std::memory_order_relaxed)};
     if (header.is_null()) [[unlikely]] {
+      return std::unexpected(Error::NotFound);
+    }
+
+    const std::uint64_t epoch = node->epochs[slot].load(std::memory_order_relaxed);
+    if (!has_cap_flag(header.get_flags(), CapFlags::Original) && epoch != header.object()->epoch())
+        [[unlikely]] {
       return std::unexpected(Error::NotFound);
     }
 
@@ -387,7 +440,7 @@ std::expected<CapEntry, Error> CSpace::take_one_shot(const CapId id, const CapTy
       return std::unexpected(Error::AccessDenied);
     }
 
-    taken = take_locked(id);
+    taken = take_locked(id, true);
   }
 
   if (!taken) [[unlikely]] {
@@ -399,7 +452,8 @@ std::expected<CapEntry, Error> CSpace::take_one_shot(const CapId id, const CapTy
 }
 
 std::expected<std::uint32_t, Error> CSpace::revoke(const CapId id) noexcept {
-  CapObject* object;
+  CapRef<CapObject> retained;
+  std::uint64_t new_epoch;
   {
     const utils::rcu::ReadGuard rcu;
     const auto entry = lookup(id, rcu, CapRights::Revoke);
@@ -411,30 +465,47 @@ std::expected<std::uint32_t, Error> CSpace::revoke(const CapId id) noexcept {
       return std::unexpected(Error::AccessDenied);
     }
 
-    object = entry->object();
-    (void)object->bump_epoch();
+    CapObject* raw = entry->object();
+    if (!raw->try_add_ref()) [[unlikely]] {
+      return std::unexpected(Error::NotFound);
+    }
+
+    retained = CapRef<CapObject>::adopt(raw);
+    new_epoch = retained->bump_epoch();
   }
 
-  std::uint32_t removed = 0;
-  Guard guard{m_lock};
-  for (std::uint32_t n = 0; n < m_node_count; ++n) {
-    CapTableNode& node = *m_nodes[n].load_writer_locked();
-    for (std::uint32_t slot = 0; slot < SLOTS_PER_NODE; ++slot) {
-      const CapHeader header{node.slots[slot].header.load(std::memory_order_relaxed)};
-      if (header.is_null() || header.object() != object ||
-          has_cap_flag(header.get_flags(), CapFlags::Original)) {
-        continue;
+  std::uint32_t total_removed = 0;
+  for (std::uint32_t n = 0;; ++n) {
+    std::uint32_t node_removed = 0;
+    {
+      Guard guard{m_lock};
+      if (n >= m_node_count) {
+        break;
       }
 
-      empty_slot_locked(node, slot);
-      m_room[n / 64] |= std::uint64_t{1} << (n % 64);
-      object->drop_cap();
-      object->release_ref();
-      ++removed;
+      CapTableNode& node = *m_nodes[n].load_writer_locked();
+      for (std::uint32_t slot = 0; slot < SLOTS_PER_NODE; ++slot) {
+        const CapHeader header{node.slots[slot].header.load(std::memory_order_relaxed)};
+        if (header.is_null() || header.object() != retained.get() ||
+            has_cap_flag(header.get_flags(), CapFlags::Original) ||
+            node.epochs[slot].load(std::memory_order_relaxed) == new_epoch) {
+          continue;
+        }
+
+        empty_slot_locked(node, slot);
+        m_room[n / 64] |= std::uint64_t{1} << (n % 64);
+        ++node_removed;
+      }
+    }
+
+    total_removed += node_removed;
+    for (std::uint32_t i = 0; i < node_removed; ++i) {
+      retained->drop_cap();
+      retained->release_ref();
     }
   }
 
-  return removed;
+  return total_removed;
 }
 
 void CSpace::clear() noexcept {
@@ -478,7 +549,7 @@ void CSpace::clear() noexcept {
 std::expected<void, Error> CSpace::copy_into(CSpace& dest) const noexcept {
   KASSERT(&dest != this);
 
-  Error error = Error::Success;
+  auto error = Error::Success;
   for (std::uint32_t n = 0; error == Error::Success; ++n) {
     // A node at a time, so that interrupts are not off for the whole of a big table.
     Guard guard{m_lock};
@@ -498,7 +569,7 @@ std::expected<void, Error> CSpace::copy_into(CSpace& dest) const noexcept {
   return {};
 }
 
-Error CSpace::copy_node_locked(const std::uint32_t n, CSpace& dest) const noexcept {
+Error CSpace::copy_node_locked(std::uint32_t n, CSpace& dest) const noexcept {
   if (m_cleared || dest.m_cleared || dest.m_node_count != n) [[unlikely]] {
     return Error::InvalidState;
   }
@@ -523,23 +594,24 @@ Error CSpace::copy_node_locked(const std::uint32_t n, CSpace& dest) const noexce
       continue;
     }
 
-    // Left behind, and a generation on, so that the ID it has here does not come to name whatever
-    // the slot gets there later.
-    if (has_cap_flag(header.get_flags(), CapFlags::OneShot)) {
+    // Skip revoked derived slots and one-shot capabilities; advance generation on skipped slots so
+    // stale IDs remain invalid.
+    const std::uint64_t slot_epoch = node.epochs[i].load(std::memory_order_relaxed);
+    const bool revoked = !has_cap_flag(header.get_flags(), CapFlags::Original) &&
+                         slot_epoch != header.object()->epoch();
+    if (has_cap_flag(header.get_flags(), CapFlags::OneShot) || revoked) {
       copy->generations[i].store(next_generation(generation), std::memory_order_relaxed);
       continue;
     }
 
-    // The slot here holds a reference, and the lock keeps it in the slot, so the object is there
-    // to take another. A derived capability keeps the epoch it was made in, and stays dead if it
-    // is; a copy of an original is one from now.
+    // The slot's reference keeps the object there to take another. A derived capability keeps its
+    // epoch; a copy of an original gets the current one.
     CapObject* object = header.object();
     object->add_ref();
     object->add_cap();
 
-    const std::uint32_t epoch = has_cap_flag(header.get_flags(), CapFlags::Original)
-                                    ? object->epoch()
-                                    : node.epochs[i].load(std::memory_order_relaxed);
+    const std::uint64_t epoch =
+        has_cap_flag(header.get_flags(), CapFlags::Original) ? object->epoch() : slot_epoch;
     copy->generations[i].store(generation, std::memory_order_relaxed);
     copy->epochs[i].store(epoch, std::memory_order_relaxed);
     copy->slots[i].badge.store(node.slots[i].badge.load(std::memory_order_relaxed),

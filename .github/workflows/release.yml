@@ -11,7 +11,6 @@ on:
 permissions:
   contents: read
 
-# One release at a time; a second run waits for the first instead of racing it to the tag.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -90,14 +89,10 @@ jobs:
         uses: ./.github/actions/setup-erebus
 
       - name: Configure
-        run: >-
-          cmake --preset release
-          -DEREBUS_ARCH_LEVEL=${{ matrix.arch }}
-          -DEREBUS_QEMU_ACCEL=${{ steps.setup.outputs.accel }}
-          -DEREBUS_QEMU_STRESS_TIMEOUT=${{ steps.setup.outputs.boot-timeout }}
+        run: cmake --preset release-no-tests -DEREBUS_ARCH_LEVEL=${{ matrix.arch }}
 
       - name: Build
-        run: cmake --build --preset release
+        run: cmake --build --preset release-no-tests
 
       - name: Check whether the runner can boot ${{ matrix.arch }}
         id: host
@@ -132,9 +127,25 @@ jobs:
             echo "status=Not run: $reason" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Configure the tests
+        if: steps.host.outputs.boot == 'true'
+        run: >-
+          cmake --preset release
+          -DEREBUS_ARCH_LEVEL=${{ matrix.arch }}
+          -DEREBUS_QEMU_ACCEL=${{ steps.setup.outputs.accel }}
+          -DEREBUS_QEMU_STRESS_TIMEOUT=${{ steps.setup.outputs.boot-timeout }}
+
       - name: Run the kernel tests
         if: steps.host.outputs.boot == 'true'
-        run: cmake --build --preset release --target check
+        run: cmake --build --preset release --target kernel check
+
+      - name: Check that the tested kernel is the shipped one
+        if: steps.host.outputs.boot == 'true'
+        run: |
+          if ! cmp -s build/kernel/kernel build-release-no-tests/kernel/kernel; then
+            echo "::error::The kernel the tests ran on differs from the one being released."
+            exit 1
+          fi
 
       - name: Package
         env:
@@ -143,8 +154,8 @@ jobs:
           STATUS: ${{ steps.host.outputs.status }}
         run: |
           mkdir -p release/assets release/notes
-          cp build/erebus.iso "release/assets/erebus-$VERSION-$ARCH.iso"
-          cp build/kernel/kernel "release/assets/erebus-$VERSION-$ARCH.elf"
+          cp build-release-no-tests/erebus.iso "release/assets/erebus-$VERSION-$ARCH.iso"
+          cp build-release-no-tests/kernel/kernel "release/assets/erebus-$VERSION-$ARCH.elf"
 
           # This level's row in the release notes.
           echo "| \`$ARCH\` | $STATUS |" > "release/notes/$ARCH.md"
@@ -194,7 +205,8 @@ jobs:
             echo "x86-64 target the build supports. Take the most specific one your CPU can run;"
             echo "\`x86-64-v2\` runs on anything since Intel Nehalem and AMD Bulldozer. Next to each"
             echo "image is its kernel as an ELF with symbols, for debuggers, and SHA256SUMS has the"
-            echo "checksums of every file."
+            echo "checksums of every file. Each image also holds README.md, LICENSE.md and, under"
+            echo "license/, the licenses of the third-party code in it."
             echo
             echo "| Target | Kernel tests |"
             echo "| --- | --- |"

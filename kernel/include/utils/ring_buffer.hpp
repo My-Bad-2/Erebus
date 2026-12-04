@@ -1,8 +1,6 @@
-/// @file ring_buffer.hpp
-/// @brief Fixed-capacity queues: a lock-free MPSC/MPMC ring and a single-threaded deque.
-
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -10,29 +8,28 @@
 #include <expected>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <utility>
 
+#include "hal/hal.hpp"
+#include "utils/assert.hpp"
+
 namespace kernel::utils {
-enum class DequeError : uint8_t { Empty, Full };
+enum class DequeError : std::uint8_t { Empty, Full };
 
 template <typename T>
 concept RingQueable = std::is_nothrow_move_constructible_v<T> && std::is_nothrow_destructible_v<T>;
 
-/// @brief Bounded lock-free queue (Dmitry Vyukov's design) for any number of producers.
-///
-/// Each slot carries a sequence number that says whose turn it is: producers may fill slot `i`
-/// when it equals their ticket, consumers may empty it when it equals ticket + 1. Producers and
-/// consumers only contend on their own index, never on each other's. With `MultiConsumer` false
-/// the consumer side needs no atomic read-modify-write at all.
-///
-/// @tparam PadSlots Give every slot its own cache line, so producers filling neighboring slots
-///                  do not false-share. Costs a cache line per slot.
-template <RingQueable T, size_t Capacity, bool MultiConsumer, bool PadSlots>
+template <RingQueable T, std::size_t Capacity, bool MultiConsumer, bool PadSlots>
 class RingBuffer {
   static_assert(Capacity >= 2 && std::has_single_bit(Capacity),
                 "Capacity must be a power of 2 and >= 2");
+
+  static constexpr std::size_t kSlotAlign =
+      PadSlots ? std::max(std::hardware_destructive_interference_size, alignof(T))
+               : std::max(alignof(std::atomic<std::size_t>), alignof(T));
 
  public:
   static constexpr std::size_t Mask = Capacity - 1;
@@ -40,13 +37,22 @@ class RingBuffer {
   struct WriteTicket {
     T* ptr{nullptr};
     std::size_t head{0};
+
     [[nodiscard]] explicit operator bool() const noexcept { return ptr != nullptr; }
+
+    // Lifetime-safe construction into the reserved uninitialized slot.
+    template <typename... Args>
+      requires std::is_nothrow_constructible_v<T, Args...>
+    T& emplace(Args&&... args) const noexcept {
+      KASSERT(ptr != nullptr);
+      return *std::construct_at(ptr, std::forward<Args>(args)...);
+    }
   };
 
  private:
-  struct alignas(PadSlots ? std::hardware_destructive_interference_size : alignof(T)) Slot {
-    std::atomic<size_t> sequence;
-    // Only holds an object between a push and the pop that takes it out.
+  struct alignas(kSlotAlign) Slot {
+    std::atomic<std::size_t> sequence;
+    // Only holds a live T between a push and the pop that consumes it.
     union {
       T data;
     };
@@ -55,19 +61,18 @@ class RingBuffer {
     constexpr ~Slot() noexcept {}
   };
 
-  alignas(std::hardware_destructive_interference_size) std::atomic<size_t> m_head{0};
-  alignas(std::hardware_destructive_interference_size) std::atomic<size_t> m_tail{0};
+  alignas(std::hardware_destructive_interference_size) std::atomic<std::size_t> m_head{0};
+  alignas(std::hardware_destructive_interference_size) std::atomic<std::size_t> m_tail{0};
   alignas(std::hardware_destructive_interference_size) Slot m_slots[Capacity];
 
  public:
-  constexpr RingBuffer() noexcept {
+  RingBuffer() noexcept {
     for (std::size_t i = 0; i < Capacity; ++i) {
       m_slots[i].sequence.store(i, std::memory_order_relaxed);
     }
   }
 
-  // Whatever is still queued gets destroyed. Nobody may be using the queue any more, so there
-  // are no half-written slots to worry about.
+  // Destroys any remaining queued items. Caller must ensure no concurrent producers/consumers.
   ~RingBuffer() noexcept {
     if constexpr (!std::is_trivially_destructible_v<T>) {
       const std::size_t head = m_head.load(std::memory_order_relaxed);
@@ -80,36 +85,47 @@ class RingBuffer {
     }
   }
 
-  RingBuffer(const RingBuffer&) = delete;
-  RingBuffer& operator=(const RingBuffer&) = delete;
-  RingBuffer(RingBuffer&&) = delete;
-  RingBuffer& operator=(RingBuffer&&) = delete;
+  RingBuffer(const RingBuffer&) = delete ("Lock-free RingBuffer cannot be copied");
+  RingBuffer& operator=(const RingBuffer&) = delete ("Lock-free RingBuffer cannot be copied");
+  RingBuffer(RingBuffer&&) = delete ("Lock-free RingBuffer cannot be moved");
+  RingBuffer& operator=(RingBuffer&&) = delete ("Lock-free RingBuffer cannot be moved");
 
-  template <typename... Args>
-  [[nodiscard]] bool try_emplace(Args&&... args) noexcept {
+  [[nodiscard]] WriteTicket try_reserve() noexcept {
     std::size_t head = m_head.load(std::memory_order_relaxed);
-    Slot* slot = nullptr;
 
-    while (true) {
-      slot = &m_slots[head & Mask];
-      const std::size_t seq = slot->sequence.load(std::memory_order_acquire);
-      const auto diff = static_cast<std::intptr_t>(seq - head);
+    for (;;) {
+      Slot& slot = m_slots[head & Mask];
+      const std::size_t seq = slot.sequence.load(std::memory_order_acquire);
+      const auto diff = static_cast<std::ptrdiff_t>(seq - head);
 
-      // A failed CAS or a slot taken under our feet means another producer moved on: retry at
-      // once, there is nothing to wait for.
       if (diff == 0) {
         if (m_head.compare_exchange_weak(head, head + 1, std::memory_order_relaxed)) {
-          break;
+          return {.ptr = &slot.data, .head = head};
         }
       } else if (diff < 0) {
-        return false;
+        return {.ptr = nullptr, .head = 0};  // Buffer full
       } else {
+        hw::pause();
         head = m_head.load(std::memory_order_relaxed);
       }
     }
+  }
 
-    std::construct_at(&slot->data, std::forward<Args>(args)...);
-    slot->sequence.store(head + 1, std::memory_order_release);
+  void commit(const WriteTicket& ticket) noexcept {
+    KASSERT(ticket.ptr != nullptr);
+    m_slots[ticket.head & Mask].sequence.store(ticket.head + 1, std::memory_order_release);
+  }
+
+  template <typename... Args>
+    requires std::is_nothrow_constructible_v<T, Args...>
+  [[nodiscard]] bool try_emplace(Args&&... args) noexcept {
+    const WriteTicket ticket = try_reserve();
+    if (!ticket) [[unlikely]] {
+      return false;
+    }
+
+    ticket.emplace(std::forward<Args>(args)...);
+    commit(ticket);
     return true;
   }
 
@@ -119,60 +135,29 @@ class RingBuffer {
     return try_emplace(item);
   }
 
-  [[nodiscard]] bool try_enqueue(T&& item) noexcept
-    requires std::is_nothrow_move_constructible_v<T>
-  {
-    return try_emplace(std::move(item));
-  }
+  [[nodiscard]] bool try_enqueue(T&& item) noexcept { return try_emplace(std::move(item)); }
 
-  [[nodiscard]] WriteTicket try_reserve() noexcept {
-    std::size_t head = m_head.load(std::memory_order_relaxed);
-    Slot* slot = nullptr;
-
-    for (;;) {
-      slot = &m_slots[head & Mask];
-      const std::size_t seq = slot->sequence.load(std::memory_order_acquire);
-      const auto diff = static_cast<std::intptr_t>(seq - head);
-
-      if (diff == 0) {
-        if (m_head.compare_exchange_weak(head, head + 1, std::memory_order_relaxed)) {
-          return {.ptr = &slot->data, .head = head};
-        }
-      } else if (diff < 0) {
-        return {.ptr = nullptr, .head = 0};  // Buffer full
-      } else {
-        head = m_head.load(std::memory_order_relaxed);
-      }
-    }
-  }
-
-  /// @brief Publishes a slot taken with try_reserve(). The caller must have constructed a T at
-  ///        `ticket.ptr` (with std::construct_at) before this.
-  void commit(const WriteTicket& ticket) noexcept {
-    Slot* slot = &m_slots[ticket.head & Mask];
-    slot->sequence.store(ticket.head + 1, std::memory_order_release);
-  }
-
-  [[nodiscard]] bool try_dequeue(T& out) noexcept {
+ private:
+  template <typename ConsumeFn>
+  [[nodiscard]] bool try_dequeue_with(ConsumeFn&& consume) noexcept {
     std::size_t tail = m_tail.load(std::memory_order_relaxed);
-    Slot* slot = nullptr;
 
     for (;;) {
-      slot = &m_slots[tail & Mask];
-      const std::size_t seq = slot->sequence.load(std::memory_order_acquire);
-      const auto diff = static_cast<std::intptr_t>(seq - (tail + 1));
+      Slot& slot = m_slots[tail & Mask];
+      const std::size_t seq = slot.sequence.load(std::memory_order_acquire);
+      const auto diff = static_cast<std::ptrdiff_t>(seq - (tail + 1));
 
       if (diff == 0) {
         if constexpr (MultiConsumer) {
           if (!m_tail.compare_exchange_weak(tail, tail + 1, std::memory_order_relaxed)) {
+            hw::pause();
             continue;
           }
         }
 
-        out = std::move(slot->data);
-        std::destroy_at(&slot->data);
-
-        slot->sequence.store(tail + Capacity, std::memory_order_release);
+        consume(slot.data);
+        std::destroy_at(&slot.data);
+        slot.sequence.store(tail + Capacity, std::memory_order_release);
 
         if constexpr (!MultiConsumer) {
           m_tail.store(tail + 1, std::memory_order_relaxed);
@@ -185,12 +170,25 @@ class RingBuffer {
         return false;  // Buffer empty
       }
 
-      // Another consumer took this slot first.
+      hw::pause();
       tail = m_tail.load(std::memory_order_relaxed);
     }
   }
 
-  std::size_t enqueue_bulk(std::span<const T> items) noexcept
+ public:
+  [[nodiscard]] std::optional<T> try_dequeue() noexcept {
+    std::optional<T> out;
+    (void)try_dequeue_with([&out](T& slot_data) noexcept { out.emplace(std::move(slot_data)); });
+    return out;
+  }
+
+  [[nodiscard]] bool try_dequeue(T& out) noexcept
+    requires std::is_nothrow_move_assignable_v<T>
+  {
+    return try_dequeue_with([&out](T& slot_data) noexcept { out = std::move(slot_data); });
+  }
+
+  [[nodiscard]] std::size_t enqueue_bulk(const std::span<const T> items) noexcept
     requires std::is_nothrow_copy_constructible_v<T>
   {
     std::size_t written = 0;
@@ -205,7 +203,9 @@ class RingBuffer {
     return written;
   }
 
-  std::size_t dequeue_bulk(std::span<T> out_items) noexcept {
+  [[nodiscard]] std::size_t dequeue_bulk(const std::span<T> out_items) noexcept
+    requires std::is_nothrow_move_assignable_v<T>
+  {
     std::size_t read = 0;
     for (auto& dest : out_items) {
       if (!try_dequeue(dest)) {
@@ -223,51 +223,56 @@ class RingBuffer {
   [[nodiscard]] std::size_t size_approx() const noexcept {
     const std::size_t head = m_head.load(std::memory_order_relaxed);
     const std::size_t tail = m_tail.load(std::memory_order_relaxed);
-    return (head >= tail) ? (head - tail) : 0;
+    const auto diff = static_cast<std::ptrdiff_t>(head - tail);
+    return diff > 0 ? static_cast<std::size_t>(diff) : 0;
   }
 
   [[nodiscard]] bool empty_approx() const noexcept { return size_approx() == 0; }
   [[nodiscard]] bool full_approx() const noexcept { return size_approx() >= Capacity; }
 };
 
-/// @brief Fixed-capacity double-ended queue with inline storage. Not thread-safe.
-///
-/// The indices run freely and are only masked on access, so `size()` is a subtraction and the
-/// queue can use every slot.
 template <RingQueable T, std::size_t Capacity>
   requires(std::has_single_bit(Capacity) && Capacity >= 2)
 class RingDeque {
  protected:
   static constexpr std::size_t Mask = Capacity - 1;
 
-  // A single thread owns the deque, so there is no point in giving the indices cache lines of
-  // their own.
+  union Slot {
+    T value;
+    constexpr Slot() noexcept {}
+    constexpr ~Slot() noexcept {}
+  };
+
+  // Single-threaded ownership: no cache-line padding needed between indices.
   std::size_t m_head{0};
   std::size_t m_tail{0};
-  alignas(T) std::byte m_storage[Capacity * sizeof(T)];
+  Slot m_slots[Capacity];
 
-  [[nodiscard]] T* ptr(const std::size_t index) noexcept {
-    return std::launder(reinterpret_cast<T*>(&m_storage[(index & Mask) * sizeof(T)]));
+  [[nodiscard]] constexpr T* ptr(const std::size_t index) noexcept {
+    return &m_slots[index & Mask].value;
   }
 
-  [[nodiscard]] const T* ptr(const std::size_t index) const noexcept {
-    return std::launder(reinterpret_cast<const T*>(&m_storage[(index & Mask) * sizeof(T)]));
+  [[nodiscard]] constexpr const T* ptr(const std::size_t index) const noexcept {
+    return &m_slots[index & Mask].value;
   }
 
  public:
   constexpr RingDeque() noexcept = default;
   constexpr ~RingDeque() noexcept { clear(); }
 
-  RingDeque(const RingDeque&) = delete;
-  RingDeque& operator=(const RingDeque&) = delete;
+  RingDeque(const RingDeque&) = delete ("RingDeque cannot be copied implicitly");
+  RingDeque& operator=(const RingDeque&) = delete ("RingDeque cannot be copied implicitly");
+  RingDeque(RingDeque&&) = delete ("RingDeque with inline storage cannot be moved");
+  RingDeque& operator=(RingDeque&&) = delete ("RingDeque with inline storage cannot be moved");
 
   [[nodiscard]] constexpr std::size_t size() const noexcept { return m_tail - m_head; }
-  [[nodiscard]] constexpr std::size_t capacity() const noexcept { return Capacity; }
+  [[nodiscard]] static constexpr std::size_t capacity() noexcept { return Capacity; }
   [[nodiscard]] constexpr bool empty() const noexcept { return m_head == m_tail; }
   [[nodiscard]] constexpr bool full() const noexcept { return size() == Capacity; }
 
   template <typename... Args>
-  constexpr std::expected<void, DequeError> emplace_back(Args&&... args) noexcept {
+    requires std::is_nothrow_constructible_v<T, Args...>
+  [[nodiscard]] constexpr std::expected<void, DequeError> emplace_back(Args&&... args) noexcept {
     if (full()) [[unlikely]] {
       return std::unexpected(DequeError::Full);
     }
@@ -277,7 +282,8 @@ class RingDeque {
   }
 
   template <typename... Args>
-  constexpr std::expected<void, DequeError> emplace_front(Args&&... args) noexcept {
+    requires std::is_nothrow_constructible_v<T, Args...>
+  [[nodiscard]] constexpr std::expected<void, DequeError> emplace_front(Args&&... args) noexcept {
     if (full()) [[unlikely]] {
       return std::unexpected(DequeError::Full);
     }
@@ -288,7 +294,7 @@ class RingDeque {
     return {};
   }
 
-  constexpr std::expected<T, DequeError> pop_back() noexcept {
+  [[nodiscard]] constexpr std::expected<T, DequeError> pop_back() noexcept {
     if (empty()) [[unlikely]] {
       return std::unexpected(DequeError::Empty);
     }
@@ -299,7 +305,7 @@ class RingDeque {
     return val;
   }
 
-  constexpr std::expected<T, DequeError> pop_front() noexcept {
+  [[nodiscard]] constexpr std::expected<T, DequeError> pop_front() noexcept {
     if (empty()) [[unlikely]] {
       return std::unexpected(DequeError::Empty);
     }
@@ -311,16 +317,28 @@ class RingDeque {
     return val;
   }
 
-  [[nodiscard]] T& front() noexcept { return *ptr(m_head); }
-  [[nodiscard]] const T& front() const noexcept { return *ptr(m_head); }
-  [[nodiscard]] T& back() noexcept { return *ptr(m_tail - 1); }
-  [[nodiscard]] const T& back() const noexcept { return *ptr(m_tail - 1); }
+  template <typename Self>
+  [[nodiscard]] constexpr auto& front(this Self& self) noexcept {
+    if !consteval {
+      KASSERT(!self.empty());
+    }
 
-  constexpr std::size_t push_back_bulk(std::span<const T> items) noexcept
+    return *self.ptr(self.m_head);
+  }
+
+  template <typename Self>
+  [[nodiscard]] constexpr auto& back(this Self& self) noexcept {
+    if !consteval {
+      KASSERT(!self.empty());
+    }
+
+    return *self.ptr(self.m_tail - 1);
+  }
+
+  [[nodiscard]] constexpr std::size_t push_back_bulk(const std::span<const T> items) noexcept
     requires std::is_nothrow_copy_constructible_v<T>
   {
-    const std::size_t available = Capacity - size();
-    const std::size_t to_write = (items.size() < available) ? items.size() : available;
+    const std::size_t to_write = std::min(items.size(), Capacity - size());
 
     for (std::size_t i = 0; i < to_write; ++i) {
       std::construct_at(ptr(m_tail++), items[i]);
@@ -329,9 +347,10 @@ class RingDeque {
     return to_write;
   }
 
-  constexpr std::size_t pop_front_bulk(std::span<T> out) noexcept {
-    const std::size_t available = size();
-    const std::size_t to_read = (out.size() < available) ? out.size() : available;
+  [[nodiscard]] constexpr std::size_t pop_front_bulk(const std::span<T> out) noexcept
+    requires std::is_nothrow_move_assignable_v<T>
+  {
+    const std::size_t to_read = std::min(out.size(), size());
 
     for (std::size_t i = 0; i < to_read; ++i) {
       T* p = ptr(m_head);
@@ -354,9 +373,9 @@ class RingDeque {
   }
 };
 
-template <RingQueable T, size_t Capacity, bool PadSlots = true>
+template <RingQueable T, std::size_t Capacity, bool PadSlots = true>
 using MpscRingBuffer = RingBuffer<T, Capacity, false, PadSlots>;
 
-template <RingQueable T, size_t Capacity, bool PadSlots = true>
+template <RingQueable T, std::size_t Capacity, bool PadSlots = true>
 using MpmcRingBuffer = RingBuffer<T, Capacity, true, PadSlots>;
 }  // namespace kernel::utils

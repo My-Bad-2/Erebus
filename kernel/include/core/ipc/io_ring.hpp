@@ -1,13 +1,3 @@
-/// @file io_ring.hpp
-/// @brief A submission queue and a completion queue, with doorbells that only ring for a side
-///        that is asleep.
-///
-/// A client puts requests in the submission queue and a driver answers in the completion queue,
-/// both lock-free, so neither goes through the kernel while the other is busy. A doorbell, a
-/// signal on a notification, only rings for a side that said it is going to sleep. That side says
-/// so, then looks at its queue once more before it waits; the other side looks at the flag after
-/// it put something in. With a full fence on both sides in between, one of them always sees the
-/// other, so nothing is left in a queue with its consumer asleep.
 #pragma once
 
 #include <atomic>
@@ -21,7 +11,11 @@
 #include "utils/ring_buffer.hpp"
 
 namespace kernel::core::ipc {
-template <utils::RingQueable Req, utils::RingQueable Resp, std::size_t Capacity = 64>
+template <typename T>
+concept SharedRingMessage =
+    utils::RingQueable<T> && std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T>;
+
+template <SharedRingMessage Req, SharedRingMessage Resp, std::size_t Capacity = 64>
 struct alignas(std::hardware_destructive_interference_size) SharedIoRing {
   utils::MpscRingBuffer<Req, Capacity, false> sq{};
   utils::MpscRingBuffer<Resp, Capacity, false> cq{};
@@ -29,27 +23,22 @@ struct alignas(std::hardware_destructive_interference_size) SharedIoRing {
   alignas(std::hardware_destructive_interference_size) std::atomic<bool> driver_needs_wakeup{false};
   alignas(std::hardware_destructive_interference_size) std::atomic<bool> client_needs_wakeup{false};
 
-  constexpr SharedIoRing() noexcept = default;
+  SharedIoRing() noexcept = default;
 
-  /// @brief Client: queues @p request, and rings @p doorbell if the driver sleeps.
-  /// @return false if the queue is full.
   [[nodiscard]] bool submit(const Req& request, Notification* const doorbell = nullptr,
                             const std::uint64_t badge = 1) noexcept {
     return put(sq, request, driver_needs_wakeup, doorbell, badge);
   }
 
-  /// @brief Driver: queues @p response, and rings @p doorbell if the client sleeps.
   [[nodiscard]] bool complete(const Resp& response, Notification* const doorbell = nullptr,
                               const std::uint64_t badge = 1) noexcept {
     return put(cq, response, client_needs_wakeup, doorbell, badge);
   }
 
-  /// @brief Driver: the next request, waiting on @p doorbell for one if there is none.
   [[nodiscard]] std::expected<void, Error> next_request(Req& out, Notification& doorbell) noexcept {
     return take(sq, out, driver_needs_wakeup, doorbell);
   }
 
-  /// @brief Client: the next response, waiting on @p doorbell for one if there is none.
   [[nodiscard]] std::expected<void, Error> next_response(Resp& out,
                                                          Notification& doorbell) noexcept {
     return take(cq, out, client_needs_wakeup, doorbell);

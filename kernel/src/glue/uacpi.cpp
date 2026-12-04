@@ -1,6 +1,3 @@
-/// Note: The kernel only uses bare minimum uACPI to provide ACPI table mappings. Rest features will
-/// be implemented in userspace.
-
 #include <uacpi/kernel_api.h>
 
 #include "boot/boot.hpp"

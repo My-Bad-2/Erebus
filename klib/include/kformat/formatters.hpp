@@ -1,17 +1,3 @@
-/// @file formatters.hpp
-/// @brief `klib::formatter<T>` and its specializations for strings, integers, pointers, enums,
-///        byte spans, ranges and the styling wrappers.
-///
-/// Specifiers follow std::format where they overlap:
-/// - fill and align: `<` left, `>` right, `^` centre. Strings default to left, numbers to right.
-/// - sign: `+` always, `-` negatives only (the default), ` ` a space for non-negatives.
-/// - `#` adds the base prefix (`0x`, `0b`, `0`); `0` pads with zeros after sign and prefix.
-/// - negative numbers keep their sign in every base: `{:x}` of -26 is `-1a`.
-///
-/// Integers also take a precision, as the minimum number of digits, as printf does.
-///
-/// A sink needs `push(char)` and `append(std::string_view)`; `append_fill(count, char)` is used
-/// for padding when it has one.
 #pragma once
 
 #include <climits>
@@ -24,19 +10,16 @@
 #include <type_traits>
 
 namespace klib {
-/// @brief One parsed `{:...}` specifier.
 struct FormatSpec {
   int width = 0;
-  /// -1 when absent.
   int precision = -1;
   int base = 10;
   char fill = ' ';
-  /// '\0' when absent, so that each type can pick its own default.
   char align = '\0';
   char sign = '-';
   bool uppercase = false;
   bool alt_form = false;
-  /// Everything between ':' and '}', for formatters with a dialect of their own.
+  bool zero_pad = false;
   std::string_view custom{};
 };
 
@@ -48,7 +31,6 @@ inline constexpr std::string_view DIGIT_PAIRS =
     "6061626364656667686970717273747576777879"
     "8081828384858687888990919293949596979899";
 
-/// @brief Writes `count` copies of `c`, nothing if `count` is not positive.
 template <typename Sink>
 constexpr void write_pad(Sink& sink, const int count, const char c) noexcept {
   if (count <= 0) {
@@ -64,7 +46,6 @@ constexpr void write_pad(Sink& sink, const int count, const char c) noexcept {
   }
 }
 
-/// @brief Left and right padding that bring `len` characters up to `spec.width`.
 struct Padding {
   int left = 0;
   int right = 0;
@@ -84,8 +65,11 @@ struct Padding {
 }
 }  // namespace detail
 
-/// @brief Integer types, including `__int128` and `_BitInt(N)`, which std::is_integral
-///        does not always know about.
+template <typename T>
+concept HasFormatAs = requires(const T& t) {
+  { format_as(t) };
+};
+
 template <typename T>
 concept AnyIntegral = std::is_integral_v<T> || requires(T a, T b) {
   { a + b } -> std::same_as<T>;
@@ -95,9 +79,6 @@ concept AnyIntegral = std::is_integral_v<T> || requires(T a, T b) {
   requires !std::is_floating_point_v<T>;
 };
 
-/// @brief Formats values of type `T`. Specialize it for your own types.
-///
-/// Types without a specialization print `[?unsupported?]`.
 template <typename T>
 struct formatter {
   template <typename Sink>
@@ -108,15 +89,16 @@ struct formatter {
 
 template <>
 struct formatter<std::string_view> {
-  /// A precision truncates the string.
   template <typename Sink>
   static constexpr void format(Sink& buf, std::string_view val, const FormatSpec& spec) noexcept {
     if (spec.precision >= 0 && static_cast<std::size_t>(spec.precision) < val.length()) {
       val = val.substr(0, static_cast<std::size_t>(spec.precision));
     }
 
-    const auto [left, right] = detail::split_padding(static_cast<int>(val.length()), spec.width,
-                                                     spec.align != '\0' ? spec.align : '<');
+    const int len =
+        val.length() > static_cast<std::size_t>(INT_MAX) ? INT_MAX : static_cast<int>(val.length());
+    const auto [left, right] =
+        detail::split_padding(len, spec.width, spec.align != '\0' ? spec.align : '<');
 
     detail::write_pad(buf, left, spec.fill);
     buf.append(val);
@@ -126,7 +108,6 @@ struct formatter<std::string_view> {
 
 template <>
 struct formatter<const char*> {
-  /// A null pointer prints `(null)`.
   template <typename Sink>
   static constexpr void format(Sink& buf, const char* val, const FormatSpec& spec) noexcept {
     formatter<std::string_view>::format(buf, val ? std::string_view(val) : "(null)", spec);
@@ -229,7 +210,7 @@ struct formatter<T> {
     const char align = spec.align != '\0' ? spec.align : '>';
 
     detail::Padding pad{};
-    if (spec.fill == '0' && align == '>') {
+    if (spec.zero_pad) {
       // Zero padding goes between the sign or prefix and the digits.
       zeros += spec.width > payload_len ? spec.width - payload_len : 0;
     } else {
@@ -249,9 +230,8 @@ struct formatter<T> {
 };
 
 template <typename T>
-  requires std::is_enum_v<T>
+  requires std::is_enum_v<T> && (!HasFormatAs<T>)
 struct formatter<T> {
-  /// Prints the underlying value.
   template <typename Sink>
   static constexpr void format(Sink& buf, const T val, const FormatSpec& spec) noexcept {
     formatter<std::underlying_type_t<T>>::format(buf, static_cast<std::underlying_type_t<T>>(val),
@@ -261,10 +241,13 @@ struct formatter<T> {
 
 template <>
 struct formatter<const void*> {
-  /// Hexadecimal with a `0x` prefix; a null pointer prints `(nil)`.
   template <typename Sink>
   static constexpr void format(Sink& buf, const void* ptr, FormatSpec spec) noexcept {
     if (ptr == nullptr) {
+      if (spec.zero_pad) {
+        spec.fill = ' ';
+        spec.zero_pad = false;
+      }
       formatter<std::string_view>::format(buf, "(nil)", spec);
       return;
     }
@@ -288,10 +271,8 @@ inline constexpr bool is_byte_span<std::span<B, Extent>> = true;
 }  // namespace detail
 
 template <typename T>
-  requires detail::is_byte_span<T>
+  requires detail::is_byte_span<T> && (!HasFormatAs<T>)
 struct formatter<T> {
-  /// A hex dump: `[de ad be ef]`, upper case with `X`. Any span of std::byte, whatever its
-  /// extent, so std::as_bytes() of an array works too.
   template <typename Sink>
   static constexpr void format(Sink& buf, const std::span<const std::byte> dump,
                                const FormatSpec& spec) noexcept {
@@ -311,16 +292,15 @@ struct formatter<T> {
   }
 };
 
-/// @brief A value whose field width is only known at run time. See dyn().
 template <typename T>
 struct dynamic_width_wrapper {
   const T& value;
   int width;
 };
 
-/// @brief Formats `val` with field width `width`, overriding any width in the specifier.
 template <typename T>
-constexpr dynamic_width_wrapper<T> dyn(const T& val, const int width) noexcept {
+constexpr dynamic_width_wrapper<T> dyn(const T& val [[clang::lifetimebound]],
+                                       const int width) noexcept {
   return {val, width};
 }
 
@@ -335,7 +315,6 @@ struct formatter<dynamic_width_wrapper<T>> {
 };
 
 namespace color {
-/// @brief ANSI foreground colours (SGR 30-39).
 enum class fg : std::uint8_t {
   none = 0,
   black = 30,
@@ -349,7 +328,6 @@ enum class fg : std::uint8_t {
   reset = 39
 };
 
-/// @brief ANSI background colours (SGR 40-49).
 enum class bg : std::uint8_t {
   none = 0,
   black = 40,
@@ -363,7 +341,6 @@ enum class bg : std::uint8_t {
   reset = 49
 };
 
-/// @brief ANSI text styles (SGR 1-5).
 enum class style : std::uint8_t {
   none = 0,
   bold = 1,
@@ -374,7 +351,6 @@ enum class style : std::uint8_t {
 };
 }  // namespace color
 
-/// @brief A value printed between ANSI escape sequences. See styled().
 template <typename T>
 struct ansi_wrapper {
   const T& value;
@@ -383,10 +359,8 @@ struct ansi_wrapper {
   color::style s;
 };
 
-/// @brief Formats `val` in the given colours and style, then resets all attributes. With
-///        everything at `none` no escape sequence is written at all.
 template <typename T>
-constexpr ansi_wrapper<T> styled(const T& val, const color::fg f,
+constexpr ansi_wrapper<T> styled(const T& val [[clang::lifetimebound]], const color::fg f,
                                  const color::bg b = color::bg::none,
                                  const color::style s = color::style::none) noexcept {
   return {val, f, b, s};
@@ -427,16 +401,14 @@ struct formatter<ansi_wrapper<T>> {
   }
 };
 
-/// @brief Anything iterable that is not a string or a byte span.
 template <typename T>
-concept IterableRange = requires(T t) {
+concept IterableRange = requires(const T& t) {
   std::begin(t);
   std::end(t);
-} && !std::is_convertible_v<T, std::string_view> && !detail::is_byte_span<T>;
+} && !std::is_convertible_v<T, std::string_view> && !detail::is_byte_span<T> && !HasFormatAs<T>;
 
 template <IterableRange R>
 struct formatter<R> {
-  /// `[a, b, c]`, with the specifier applied to each element.
   template <typename Sink>
   static constexpr void format(Sink& buf, const R& range, const FormatSpec& spec) noexcept {
     buf.push('[');
@@ -452,13 +424,6 @@ struct formatter<R> {
 
     buf.push(']');
   }
-};
-
-/// @brief Types with a `format_as(const T&)` found by argument-dependent lookup, which turns
-///        them into something that already has a formatter.
-template <typename T>
-concept HasFormatAs = requires(const T& t) {
-  { format_as(t) };
 };
 
 template <HasFormatAs T>

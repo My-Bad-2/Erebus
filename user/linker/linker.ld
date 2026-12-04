@@ -55,13 +55,13 @@ SECTIONS {
         PROVIDE_HIDDEN(__preinit_array_end = .);
 
         PROVIDE_HIDDEN(__init_array_start = .);
-        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
-        KEEP(*(.init_array .ctors))
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+        KEEP(*(.init_array))
         PROVIDE_HIDDEN(__init_array_end = .);
 
         PROVIDE_HIDDEN(__fini_array_start = .);
-        KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))
-        KEEP(*(.fini_array .dtors))
+        KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
+        KEEP(*(.fini_array))
         PROVIDE_HIDDEN(__fini_array_end = .);
     } :rodata
 
@@ -78,15 +78,13 @@ SECTIONS {
         PROVIDE_HIDDEN(__ktest_cases_end = .);
     } :rodata
 
-    PROVIDE_HIDDEN(__rodata_end = .);
-
-    . = ALIGN(CONSTANT(MAXPAGESIZE));
-
     .tdata : ALIGN(16) {
         PROVIDE_HIDDEN(__tdata_start = .);
         *(.tdata .tdata.* .gnu.linkonce.td.*)
         PROVIDE_HIDDEN(__tdata_end = .);
-    } :data :tls
+    } :rodata :tls
+
+    PROVIDE_HIDDEN(__rodata_end = .);
 
     .tbss (NOLOAD) : ALIGN(16) {
         PROVIDE_HIDDEN(__tbss_start = .);
@@ -98,6 +96,8 @@ SECTIONS {
     /* The PT_TLS segment's alignment, which the runtime needs to lay a thread's copy out the way
      * the linker resolved its offsets (user/src/rt/tls.cpp). A value, not an address. */
     PROVIDE_HIDDEN(__tls_align = MAX(ALIGNOF(.tdata), ALIGNOF(.tbss)));
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
 
     .data : ALIGN(CONSTANT(MAXPAGESIZE)) {
         PROVIDE_HIDDEN(__data_start = .);

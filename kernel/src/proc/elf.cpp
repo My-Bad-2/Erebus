@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <expected>
 
 #include "crypto/random.hpp"
 #include "hal/user.hpp"
@@ -22,8 +24,8 @@ constexpr Elf64_Sxword TAG_RELRENT = 37;
 
 constexpr std::size_t MAX_LOAD_SEGMENTS = 16;
 
-// anywhere 2 MiB aligned in [4 MiB, 4 MiB + 64 GiB). That keeps page zero and what is near it
-// unmapped, and stays well below where the address space hands out heap and mmap ranges.
+// Anywhere 2 MiB aligned in [4 MiB, 4 MiB + 64 GiB), keeping page zero unmapped and staying below
+// default user heap/mmap allocations.
 constexpr std::uintptr_t PIE_LOW = std::uintptr_t{4} << 20;
 constexpr std::uintptr_t PIE_SPAN = std::uintptr_t{64} << 30;
 constexpr std::uintptr_t PIE_ALIGN = std::uintptr_t{2} << 20;
@@ -32,22 +34,28 @@ static_assert(PIE_LOW + PIE_SPAN < USER_SPACE_BASE);
 constexpr AccessFlags LOADING = AccessFlags::User | AccessFlags::Read | AccessFlags::Write;
 
 struct Segment {
-  std::uint64_t vaddr;  // As linked, before the load bias.
+  std::uint64_t vaddr;
   std::uint64_t memsz;
   std::uint64_t offset;
   std::uint64_t filesz;
-  AccessFlags access;  // What it ends up with.
+  AccessFlags access;
 };
 
 struct Plan {
   std::array<Segment, MAX_LOAD_SEGMENTS> segments{};
   std::size_t count{0};
-  std::uint64_t low{~std::uint64_t{0}};  // The lowest page, as linked.
-  std::uint64_t high{0};                 // Past the highest page, as linked.
+  std::uint64_t low{~std::uint64_t{0}};
+  std::uint64_t high{0};
+  std::uint64_t max_align{PAGE_SIZE};
   const Elf64_Phdr* dynamic{nullptr};
   const Elf64_Phdr* tls{nullptr};
   const Elf64_Phdr* relro{nullptr};
   const Elf64_Phdr* phdr{nullptr};
+};
+
+struct ValidatedImage {
+  const Elf64_Ehdr* ehdr;
+  std::span<const Elf64_Phdr> phdrs;
 };
 
 struct Mapped {
@@ -56,15 +64,17 @@ struct Mapped {
   AccessFlags access{};
 };
 
-// @p count Ts at @p offset of @p image, read where they are, which the CPU needs aligned.
 template <typename T>
 [[nodiscard]] auto view(const std::span<const std::byte> image, const std::uint64_t offset,
                         const std::uint64_t count) noexcept
     -> std::expected<std::span<const T>, Error> {
-  std::uint64_t bytes = 0;
-  std::uint64_t end = 0;
-  if (__builtin_mul_overflow(count, sizeof(T), &bytes) ||
-      __builtin_add_overflow(offset, bytes, &end) || end > image.size()) [[unlikely]] {
+  const auto bytes = utils::maths::checked_mul(count, std::uint64_t{sizeof(T)});
+  if (!bytes) [[unlikely]] {
+    return std::unexpected(Error::OutOfBounds);
+  }
+
+  const auto end = utils::maths::checked_add(offset, *bytes);
+  if (!end || *end > image.size()) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
@@ -76,8 +86,7 @@ template <typename T>
   return std::span{reinterpret_cast<const T*>(at), static_cast<std::size_t>(count)};
 }
 
-// PF_R, PF_W and PF_X as access flags, never both writable and executable.
-[[nodiscard]] constexpr auto access_of(const std::uint32_t p_flags) noexcept
+[[nodiscard]] constexpr auto access_of(std::uint32_t p_flags) noexcept
     -> std::expected<AccessFlags, Error> {
   if ((p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
@@ -99,23 +108,43 @@ template <typename T>
   return access;
 }
 
+[[nodiscard]] bool range_in_segment(const Segment& seg, std::uint64_t vaddr, std::uint64_t size,
+                                    bool page_rounded = false) noexcept {
+  std::uint64_t base = page_rounded ? utils::maths::align_down(seg.vaddr, PAGE_SIZE) : seg.vaddr;
+  const std::uint64_t end = page_rounded ? utils::maths::align_up(seg.vaddr + seg.memsz, PAGE_SIZE)
+                                         : (seg.vaddr + seg.memsz);
+  const std::uint64_t limit = end - base;
+  return vaddr >= base && vaddr - base <= limit && size <= limit - (vaddr - base);
+}
+
+[[nodiscard]] bool is_in_image(const Plan& plan, std::uint64_t vaddr, std::uint64_t size,
+                               bool require_writable_only, bool page_rounded = false) noexcept {
+  for (std::size_t i = 0; i < plan.count; ++i) {
+    const Segment& s = plan.segments[i];
+    if (!range_in_segment(s, vaddr, size, page_rounded)) {
+      continue;
+    }
+
+    if (require_writable_only && (!memory::vmm::has_flag(s.access, AccessFlags::Write) ||
+                                  memory::vmm::has_flag(s.access, AccessFlags::Execute))) {
+      return false;
+    }
+
+    return true;
+  }
+
+  return false;
+}
+
 [[nodiscard]] auto add_segment(Plan& plan, const Elf64_Phdr& ph,
-                               const std::span<const std::byte> image) noexcept
+                               std::span<const std::byte> image) noexcept
     -> std::expected<void, Error> {
-  if (plan.count == MAX_LOAD_SEGMENTS) [[unlikely]] {
-    return std::unexpected(Error::NotImplemented);
+  if (ph.p_align > 1 && !std::has_single_bit(ph.p_align)) [[unlikely]] {
+    return std::unexpected(Error::InvalidAlignment);
   }
 
-  std::uint64_t file_end = 0;
-  std::uint64_t vend = 0;
-  if (ph.p_filesz > ph.p_memsz || __builtin_add_overflow(ph.p_vaddr, ph.p_memsz, &vend))
-      [[unlikely]] {
-    return std::unexpected(Error::InvalidArgument);
-  }
-
-  if (__builtin_add_overflow(ph.p_offset, ph.p_filesz, &file_end) || file_end > image.size())
-      [[unlikely]] {
-    return std::unexpected(Error::OutOfBounds);
+  if (ph.p_align > 1 && (ph.p_vaddr % ph.p_align) != (ph.p_offset % ph.p_align)) [[unlikely]] {
+    return std::unexpected(Error::InvalidAlignment);
   }
 
   const auto access = access_of(ph.p_flags);
@@ -123,59 +152,93 @@ template <typename T>
     return std::unexpected(access.error());
   }
 
-  // In order, as the ELF specification has them, and each in pages of its own: two segments in
-  // one page would both need what either asks for, which may well be W and X together.
-  const std::uint64_t first_page = utils::maths::align_down(ph.p_vaddr, PAGE_SIZE);
-  const std::uint64_t end_page = utils::maths::align_up(vend, PAGE_SIZE);
-  if (end_page < vend || (plan.count != 0 && first_page < plan.high)) [[unlikely]] {
+  const auto vend = utils::maths::checked_add(ph.p_vaddr, ph.p_memsz);
+  const auto file_end = utils::maths::checked_add(ph.p_offset, ph.p_filesz);
+  if (ph.p_filesz > ph.p_memsz || !vend) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  plan.segments[plan.count++] = Segment{.vaddr = ph.p_vaddr,
-                                        .memsz = ph.p_memsz,
-                                        .offset = ph.p_offset,
-                                        .filesz = ph.p_filesz,
-                                        .access = *access};
+  if (!file_end || *file_end > image.size()) [[unlikely]] {
+    return std::unexpected(Error::OutOfBounds);
+  }
+
+  if (ph.p_memsz == 0) {
+    return {};
+  }
+
+  if (plan.count == MAX_LOAD_SEGMENTS) [[unlikely]] {
+    return std::unexpected(Error::NotImplemented);
+  }
+
+  const std::uint64_t first_page = utils::maths::align_down(ph.p_vaddr, PAGE_SIZE);
+  const auto end_page = utils::maths::align_up_checked(*vend, PAGE_SIZE);
+  if (!end_page || (plan.count != 0 && first_page < plan.high)) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
+  plan.segments[plan.count++] = Segment{
+      .vaddr = ph.p_vaddr,
+      .memsz = ph.p_memsz,
+      .offset = ph.p_offset,
+      .filesz = ph.p_filesz,
+      .access = *access,
+  };
+
   plan.low = std::min(plan.low, first_page);
-  plan.high = end_page;
+  plan.high = *end_page;
+  plan.max_align = std::max(plan.max_align, ph.p_align);
   return {};
 }
 
-[[nodiscard]] auto make_plan(const std::span<const Elf64_Phdr> phdrs,
-                             const std::span<const std::byte> image) noexcept
+[[nodiscard]] auto make_plan(std::span<const Elf64_Phdr> phdrs,
+                             std::span<const std::byte> image) noexcept
     -> std::expected<Plan, Error> {
   Plan plan;
   for (const Elf64_Phdr& ph : phdrs) {
     switch (ph.p_type) {
       case PT_LOAD:
-        if (ph.p_memsz != 0) {
-          if (const auto added = add_segment(plan, ph, image); !added) [[unlikely]] {
-            return std::unexpected(added.error());
-          }
+        if (const auto added = add_segment(plan, ph, image); !added) [[unlikely]] {
+          return std::unexpected(added.error());
         }
         break;
 
-      case PT_INTERP:  // Needs a dynamic linker, and there is none.
+      case PT_INTERP:
         return std::unexpected(Error::NotImplemented);
 
-      case PT_GNU_STACK:  // Stacks are never executable.
+      case PT_GNU_STACK:
         if ((ph.p_flags & PF_X) != 0) [[unlikely]] {
           return std::unexpected(Error::SecurityViolation);
         }
         break;
 
       case PT_DYNAMIC:
+        if (plan.dynamic != nullptr) [[unlikely]] {
+          return std::unexpected(Error::InvalidArgument);
+        }
         plan.dynamic = &ph;
         break;
+
       case PT_TLS:
+        if (plan.tls != nullptr) [[unlikely]] {
+          return std::unexpected(Error::InvalidArgument);
+        }
         plan.tls = &ph;
         break;
+
       case PT_GNU_RELRO:
+        if (plan.relro != nullptr) [[unlikely]] {
+          return std::unexpected(Error::InvalidArgument);
+        }
         plan.relro = &ph;
         break;
+
       case PT_PHDR:
+        if (plan.phdr != nullptr) [[unlikely]] {
+          return std::unexpected(Error::InvalidArgument);
+        }
         plan.phdr = &ph;
         break;
+
       default:
         break;
     }
@@ -188,25 +251,30 @@ template <typename T>
   return plan;
 }
 
-// The difference between where the image is linked and where it goes.
 [[nodiscard]] auto choose_bias(const Elf64_Ehdr& ehdr, const Plan& plan,
-                               const VirtualAddress pie_base) noexcept
+                               VirtualAddress pie_base) noexcept
     -> std::expected<std::uintptr_t, Error> {
   std::uint64_t base = plan.low;
   if (ehdr.e_type == ET_DYN) {
     if (!pie_base.is_null()) {
-      if (!pie_base.is_aligned(PAGE_SIZE)) [[unlikely]] {
+      const std::uint64_t required = std::max<std::uint64_t>(PAGE_SIZE, plan.max_align);
+      if (!pie_base.is_aligned(required)) [[unlikely]] {
         return std::unexpected(Error::InvalidAlignment);
       }
 
       base = pie_base.value();
     } else {
-      base = PIE_LOW + crypto::random::below(PIE_SPAN / PIE_ALIGN) * PIE_ALIGN;
+      const std::uint64_t align = std::max<std::uint64_t>(PIE_ALIGN, plan.max_align);
+      const std::uint64_t low = utils::maths::align_up(PIE_LOW, align);
+      if (low >= PIE_LOW + PIE_SPAN || align > PIE_SPAN - (low - PIE_LOW)) [[unlikely]] {
+        return std::unexpected(Error::InvalidAlignment);
+      }
+
+      const std::uint64_t slots = (PIE_LOW + PIE_SPAN - low) / align;
+      base = low + crypto::random::below(slots) * align;
     }
   }
 
-  // All of the image, wherever it goes, in user space. Every address the image has is somewhere
-  // in [low, high), so this is the one check its segments need.
   if (!hw::user::is_user_range(VirtualAddress{base}, plan.high - plan.low)) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
@@ -214,9 +282,8 @@ template <typename T>
   return base - plan.low;
 }
 
-// Where the file has the @p size bytes the image has at @p vaddr, as linked.
-[[nodiscard]] auto file_offset_of(const Plan& plan, const std::uint64_t vaddr,
-                                  const std::uint64_t size) noexcept
+[[nodiscard]] auto file_offset_of(const Plan& plan, std::uint64_t vaddr,
+                                  std::uint64_t size) noexcept
     -> std::expected<std::uint64_t, Error> {
   for (std::size_t i = 0; i < plan.count; ++i) {
     const Segment& s = plan.segments[i];
@@ -228,9 +295,7 @@ template <typename T>
   return std::unexpected(Error::OutOfBounds);
 }
 
-// Changes 64-bit words of the image once it is mapped, a page at a time. Relocations come in
-// order of address, so most of them land in the page the one before did, which is read once and
-// written back once rather than once for each.
+// Patches 64-bit words of the mapped image a page at a time.
 class Patcher {
  public:
   explicit Patcher(memory::vmm::AddressSpace& space) noexcept : m_space(space) {}
@@ -241,12 +306,12 @@ class Patcher {
 
   [[nodiscard]] std::expected<void, Error> set(const std::uint64_t address,
                                                const std::uint64_t value) noexcept {
-    return word(address).transform([value](std::uint64_t* word) { *word = value; });
+    return word(address).transform([value](std::uint64_t* slot) { *slot = value; });
   }
 
   [[nodiscard]] std::expected<void, Error> add(const std::uint64_t address,
                                                const std::uint64_t delta) noexcept {
-    return word(address).transform([delta](std::uint64_t* word) { *word += delta; });
+    return word(address).transform([delta](std::uint64_t* slot) { *slot += delta; });
   }
 
   [[nodiscard]] std::expected<void, Error> flush() noexcept {
@@ -260,7 +325,6 @@ class Patcher {
 
  private:
   [[nodiscard]] std::expected<std::uint64_t*, Error> word(const std::uint64_t address) noexcept {
-    // Relocated words are aligned; one that is not could straddle two pages.
     if (address % sizeof(std::uint64_t) != 0) [[unlikely]] {
       return std::unexpected(Error::InvalidAlignment);
     }
@@ -278,7 +342,6 @@ class Patcher {
         }
       }
 
-      // Whatever the address space has there: the image loaded it, and nothing else did.
       if (const auto read = m_space.read_bytes(VirtualAddress{base}, std::span{m_page, PAGE_SIZE});
           !read) [[unlikely]] {
         m_base = ~std::uint64_t{0};
@@ -298,9 +361,6 @@ class Patcher {
   bool m_dirty{false};
 };
 
-// Applies the relocations of a position-independent image: relative ones only, in RELA or RELR
-// form. Anything else needs symbols, or code to run first, and makes the image one this cannot
-// load.
 [[nodiscard]] auto relocate(memory::vmm::AddressSpace& space,
                             const std::span<const std::byte> image, const Plan& plan,
                             const std::uintptr_t bias) noexcept -> std::expected<void, Error> {
@@ -346,8 +406,17 @@ class Patcher {
       case TAG_RELRENT:
         relr_entry = value;
         break;
-      case DT_RELSZ:     // REL, without addends, which x86-64 does not use.
-      case DT_PLTRELSZ:  // PLT relocations, which need symbols or IRELATIVE resolvers.
+      case DT_TEXTREL:
+        return std::unexpected(Error::SecurityViolation);
+      case DT_FLAGS:
+        if ((value & DF_TEXTREL) != 0) [[unlikely]] {
+          return std::unexpected(Error::SecurityViolation);
+        }
+        break;
+      case DT_NEEDED:
+        return std::unexpected(Error::NotImplemented);
+      case DT_RELSZ:
+      case DT_PLTRELSZ:
         if (value != 0) [[unlikely]] {
           return std::unexpected(Error::NotImplemented);
         }
@@ -377,20 +446,31 @@ class Patcher {
       switch (ELF64_R_TYPE(r.r_info)) {
         case R_X86_64_NONE:
           break;
-        case R_X86_64_RELATIVE:
-          if (const auto done = patcher.set(r.r_offset + bias, bias + r.r_addend); !done)
-              [[unlikely]] {
+        case R_X86_64_RELATIVE: {
+          if (ELF64_R_SYM(r.r_info) != 0) [[unlikely]] {
+            return std::unexpected(Error::InvalidArgument);
+          }
+
+          if (!is_in_image(plan, r.r_offset, sizeof(std::uint64_t), true)) [[unlikely]] {
+            return std::unexpected(Error::SecurityViolation);
+          }
+
+          const auto target = utils::maths::checked_add(r.r_offset, std::uint64_t{bias});
+          if (!target) [[unlikely]] {
+            return std::unexpected(Error::OutOfBounds);
+          }
+
+          if (const auto done = patcher.set(*target, bias + r.r_addend); !done) [[unlikely]] {
             return done;
           }
           break;
+        }
         default:
           return std::unexpected(Error::NotImplemented);
       }
     }
   }
 
-  // RELR: an even entry is the address of a word to relocate, and the start of a run. An odd one
-  // is a bitmap of the 63 words after the run so far, bit 1 for the first.
   if (relr_size != 0) {
     const auto at = file_offset_of(plan, relr, relr_size);
     const auto words = at.and_then([&](const std::uint64_t offset) {
@@ -401,28 +481,71 @@ class Patcher {
       return std::unexpected(words.error());
     }
 
-    std::uint64_t where = 0;
+    bool has_base = false;
+    std::uint64_t where_linked = 0;
     for (const Elf64_Xword word : *words) {
       if ((word & 1) == 0) {
-        where = word + bias;
-        if (const auto done = patcher.add(where, bias); !done) [[unlikely]] {
+        if (!is_in_image(plan, word, sizeof(std::uint64_t), true)) [[unlikely]] {
+          return std::unexpected(Error::SecurityViolation);
+        }
+
+        const auto target = utils::maths::checked_add(word, std::uint64_t{bias});
+        if (!target) [[unlikely]] {
+          return std::unexpected(Error::OutOfBounds);
+        }
+
+        if (const auto done = patcher.add(*target, bias); !done) [[unlikely]] {
           return done;
         }
 
-        where += sizeof(std::uint64_t);
+        const auto next = utils::maths::checked_add(word, std::uint64_t{sizeof(std::uint64_t)});
+        if (!next) [[unlikely]] {
+          return std::unexpected(Error::OutOfBounds);
+        }
+
+        where_linked = *next;
+        has_base = true;
         continue;
       }
 
-      for (std::uint64_t bits = word >> 1, at_word = where; bits != 0;
-           bits >>= 1, at_word += sizeof(std::uint64_t)) {
+      if (!has_base) [[unlikely]] {
+        return std::unexpected(Error::InvalidArgument);
+      }
+
+      for (std::uint64_t bits = word >> 1, at_linked = where_linked; bits != 0; bits >>= 1) {
         if ((bits & 1) != 0) {
-          if (const auto done = patcher.add(at_word, bias); !done) [[unlikely]] {
+          if (!is_in_image(plan, at_linked, sizeof(std::uint64_t), true)) [[unlikely]] {
+            return std::unexpected(Error::SecurityViolation);
+          }
+
+          const auto target = utils::maths::checked_add(at_linked, std::uint64_t{bias});
+          if (!target) [[unlikely]] {
+            return std::unexpected(Error::OutOfBounds);
+          }
+
+          if (const auto done = patcher.add(*target, bias); !done) [[unlikely]] {
             return done;
           }
         }
+
+        if (bits > 1) {
+          const auto stepped =
+              utils::maths::checked_add(at_linked, std::uint64_t{sizeof(std::uint64_t)});
+          if (!stepped) [[unlikely]] {
+            return std::unexpected(Error::OutOfBounds);
+          }
+
+          at_linked = *stepped;
+        }
       }
 
-      where += 63 * sizeof(std::uint64_t);
+      const auto next =
+          utils::maths::checked_add(where_linked, std::uint64_t{63 * sizeof(std::uint64_t)});
+      if (!next) [[unlikely]] {
+        return std::unexpected(Error::OutOfBounds);
+      }
+
+      where_linked = *next;
     }
   }
 
@@ -441,6 +564,39 @@ class Patcher {
   return false;
 }
 
+[[nodiscard]] auto validate_internal(const std::span<const std::byte> image) noexcept
+    -> std::expected<ValidatedImage, Error> {
+  const auto header = view<Elf64_Ehdr>(image, 0, 1);
+  if (!header) [[unlikely]] {
+    return std::unexpected(header.error());
+  }
+
+  const Elf64_Ehdr& ehdr = header->front();
+  const bool valid_magic = klib::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0;
+
+  const bool valid_ident = valid_magic && ehdr.e_ident[EI_CLASS] == ELFCLASS64 &&
+                           ehdr.e_ident[EI_DATA] == ELFDATA2LSB &&
+                           ehdr.e_ident[EI_VERSION] == EV_CURRENT;
+
+  const bool valid_arch = ehdr.e_version == EV_CURRENT && ehdr.e_machine == EM_X86_64 &&
+                          (ehdr.e_type == ET_EXEC || ehdr.e_type == ET_DYN);
+
+  const bool valid_layout = ehdr.e_ehsize >= sizeof(Elf64_Ehdr) && ehdr.e_ehsize <= image.size() &&
+                            ehdr.e_phnum > 0 && ehdr.e_phnum != PN_XNUM &&
+                            ehdr.e_phentsize == sizeof(Elf64_Phdr);
+
+  if (!valid_ident || !valid_arch || !valid_layout) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
+  const auto phdrs = view<Elf64_Phdr>(image, ehdr.e_phoff, ehdr.e_phnum);
+  if (!phdrs) [[unlikely]] {
+    return std::unexpected(phdrs.error());
+  }
+
+  return ValidatedImage{.ehdr = &ehdr, .phdrs = *phdrs};
+}
+
 struct ThreadNote {
   Process::ThreadSetup setup;
   void* context;
@@ -456,39 +612,18 @@ std::expected<void, Error> note_thread(sched::Thread& thread, void* const raw) n
 
 auto validate(const std::span<const std::byte> image) noexcept
     -> std::expected<const Elf64_Ehdr*, Error> {
-  const auto header = view<Elf64_Ehdr>(image, 0, 1);
-  if (!header) [[unlikely]] {
-    return std::unexpected(header.error());
-  }
-
-  const Elf64_Ehdr& ehdr = header->front();
-  if (ehdr.e_ident[EI_MAG0] != ELFMAG0 || ehdr.e_ident[EI_MAG1] != ELFMAG1 ||
-      ehdr.e_ident[EI_MAG2] != ELFMAG2 || ehdr.e_ident[EI_MAG3] != ELFMAG3 ||
-      ehdr.e_ident[EI_CLASS] != ELFCLASS64 || ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
-      ehdr.e_ident[EI_VERSION] != EV_CURRENT || ehdr.e_version != EV_CURRENT ||
-      ehdr.e_machine != EM_X86_64 || ehdr.e_ehsize < sizeof(Elf64_Ehdr) ||
-      (ehdr.e_type != ET_EXEC && ehdr.e_type != ET_DYN) || ehdr.e_phnum == 0 ||
-      ehdr.e_phentsize != sizeof(Elf64_Phdr)) [[unlikely]] {
-    return std::unexpected(Error::InvalidArgument);
-  }
-
-  if (const auto phdrs = view<Elf64_Phdr>(image, ehdr.e_phoff, ehdr.e_phnum); !phdrs) [[unlikely]] {
-    return std::unexpected(phdrs.error());
-  }
-
-  return &ehdr;
+  return validate_internal(image).transform([](const ValidatedImage& v) { return v.ehdr; });
 }
 
 auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> image,
           const VirtualAddress pie_base) noexcept -> std::expected<LoadedImage, Error> {
-  const auto header = validate(image);
-  if (!header) [[unlikely]] {
-    return std::unexpected(header.error());
+  const auto validated = validate_internal(image);
+  if (!validated) [[unlikely]] {
+    return std::unexpected(validated.error());
   }
 
-  const Elf64_Ehdr& ehdr = **header;
-  const auto phdrs = view<Elf64_Phdr>(image, ehdr.e_phoff, ehdr.e_phnum);
-  const auto plan = phdrs.and_then([&](const auto& table) { return make_plan(table, image); });
+  const Elf64_Ehdr& ehdr = *validated->ehdr;
+  const auto plan = make_plan(validated->phdrs, image);
   if (!plan) [[unlikely]] {
     return std::unexpected(plan.error());
   }
@@ -503,11 +638,62 @@ auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> ima
   }
 
   const bool is_pie = ehdr.e_type == ET_DYN;
-  if (plan->tls != nullptr && plan->tls->p_filesz > plan->tls->p_memsz) [[unlikely]] {
-    return std::unexpected(Error::InvalidArgument);
+
+  std::uint64_t tls_vaddr = 0;
+  if (plan->tls != nullptr) {
+    const Elf64_Phdr& tls = *plan->tls;
+    if (tls.p_align > 1 && !std::has_single_bit(tls.p_align)) [[unlikely]] {
+      return std::unexpected(Error::InvalidAlignment);
+    }
+
+    const auto tls_mend = utils::maths::checked_add(tls.p_vaddr, tls.p_memsz);
+    const auto tls_fend = utils::maths::checked_add(tls.p_offset, tls.p_filesz);
+    const auto tls_biased = utils::maths::checked_add(tls.p_vaddr, std::uint64_t{*bias});
+    if (tls.p_filesz > tls.p_memsz || !tls_mend || !tls_biased ||
+        !utils::maths::checked_add(*tls_mend, std::uint64_t{*bias})) [[unlikely]] {
+      return std::unexpected(Error::InvalidArgument);
+    }
+
+    if (!tls_fend || *tls_fend > image.size()) [[unlikely]] {
+      return std::unexpected(Error::OutOfBounds);
+    }
+
+    if (tls.p_filesz != 0 && !is_in_image(*plan, tls.p_vaddr, tls.p_filesz, false)) [[unlikely]] {
+      return std::unexpected(Error::OutOfBounds);
+    }
+
+    tls_vaddr = *tls_biased;
   }
 
-  // Everything checked. From here on, a failure takes back what was mapped.
+  std::uint64_t phdr_vaddr = 0;
+  if (plan->phdr != nullptr) {
+    const std::uint64_t phdrs_bytes = static_cast<std::uint64_t>(ehdr.e_phnum) * ehdr.e_phentsize;
+    const auto biased_phdr = utils::maths::checked_add(plan->phdr->p_vaddr, std::uint64_t{*bias});
+    if (!biased_phdr || !is_in_image(*plan, plan->phdr->p_vaddr, phdrs_bytes, false)) [[unlikely]] {
+      return std::unexpected(Error::OutOfBounds);
+    }
+
+    phdr_vaddr = *biased_phdr;
+  }
+
+  std::uint64_t relro_start = 0;
+  std::uint64_t relro_end = 0;
+  if (plan->relro != nullptr) {
+    const auto linked_end = utils::maths::checked_add(plan->relro->p_vaddr, plan->relro->p_memsz);
+    const auto biased_start = utils::maths::checked_add(plan->relro->p_vaddr, std::uint64_t{*bias});
+    const auto biased_end =
+        linked_end ? utils::maths::checked_add(*linked_end, std::uint64_t{*bias}) : std::nullopt;
+    if (!linked_end || !biased_start || !biased_end ||
+        (plan->relro->p_memsz != 0 &&
+         !is_in_image(*plan, plan->relro->p_vaddr, plan->relro->p_memsz, true, true)))
+        [[unlikely]] {
+      return std::unexpected(Error::OutOfBounds);
+    }
+
+    relro_start = utils::maths::align_down(*biased_start, PAGE_SIZE);
+    relro_end = utils::maths::align_down(*biased_end, PAGE_SIZE);
+  }
+
   std::array<Mapped, MAX_LOAD_SEGMENTS> mapped{};
   std::size_t mapped_count = 0;
   const auto fail = [&](const Error error) -> std::expected<LoadedImage, Error> {
@@ -518,8 +704,6 @@ auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> ima
     return std::unexpected(error);
   };
 
-  // Writable to begin with, so that the file can be copied in and relocated; anonymous memory
-  // that nothing touches beyond the file stays zero, which is what .bss wants.
   for (std::size_t i = 0; i < plan->count; ++i) {
     const Segment& s = plan->segments[i];
     const std::uint64_t first_page = utils::maths::align_down(s.vaddr, PAGE_SIZE);
@@ -558,17 +742,11 @@ auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> ima
     }
   }
 
-  // What relocation needed writable and nothing else does, as far as whole pages of it go.
-  if (plan->relro != nullptr) {
-    const std::uint64_t start = utils::maths::align_down(plan->relro->p_vaddr + *bias, PAGE_SIZE);
-    const std::uint64_t end =
-        utils::maths::align_down(plan->relro->p_vaddr + plan->relro->p_memsz + *bias, PAGE_SIZE);
-    if (start < end) {
-      if (const auto done = space.protect(VirtualAddress{start}, end - start,
-                                          AccessFlags::User | AccessFlags::Read);
-          !done) [[unlikely]] {
-        return fail(done.error());
-      }
+  if (plan->relro != nullptr && relro_start < relro_end) {
+    if (const auto done = space.protect(VirtualAddress{relro_start}, relro_end - relro_start,
+                                        AccessFlags::User | AccessFlags::Read);
+        !done) [[unlikely]] {
+      return fail(done.error());
     }
   }
 
@@ -576,15 +754,14 @@ auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> ima
       .entry = VirtualAddress{ehdr.e_entry + *bias},
       .image_base = VirtualAddress{plan->low + *bias},
       .image_end = VirtualAddress{plan->high + *bias},
+      .phdr_vaddr = VirtualAddress{phdr_vaddr},
       .phnum = ehdr.e_phnum,
       .phent_size = ehdr.e_phentsize,
       .load_bias = *bias,
       .is_pie = is_pie,
   };
 
-  if (plan->phdr != nullptr) {
-    result.phdr_vaddr = VirtualAddress{plan->phdr->p_vaddr + *bias};
-  } else {
+  if (plan->phdr == nullptr) {
     for (std::size_t i = 0; i < plan->count; ++i) {
       const Segment& s = plan->segments[i];
       const std::uint64_t table = static_cast<std::uint64_t>(ehdr.e_phnum) * ehdr.e_phentsize;
@@ -598,7 +775,7 @@ auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> ima
 
   if (plan->tls != nullptr) {
     result.tls = TlsTemplate{
-        .address = VirtualAddress{plan->tls->p_vaddr + *bias},
+        .address = VirtualAddress{tls_vaddr},
         .file_size = plan->tls->p_filesz,
         .memory_size = plan->tls->p_memsz,
         .alignment = plan->tls->p_align,
@@ -612,23 +789,17 @@ auto spawn_from_elf(const std::string_view name, const std::span<const std::byte
                     const std::uint64_t arg, const sched::UserThreadCreateOptions& opts,
                     Process* const parent, const Process::ThreadSetup setup,
                     void* const setup_context) noexcept -> std::expected<SpawnedProcess, Error> {
-  Process* const owner = parent != nullptr ? parent : current_process();
   const auto created = Process::create(name, parent);
   if (!created) [[unlikely]] {
     return std::unexpected(created.error());
   }
 
-  // One that never got going is ended and collected again, rather than left as a zombie that
-  // nobody is going to wait for.
   Process* const process = *created;
-  const ProcessId pid = process->pid();
   const auto fail = [&](const Error error) -> std::expected<SpawnedProcess, Error> {
-    process->exit(EXIT_FAULT);
-    (void)owner->wait_child(pid);
+    process->discard();
     return std::unexpected(error);
   };
 
-  // Nothing runs in it yet, so the address space stays while it is filled in.
   memory::vmm::AddressSpace* const space = process->address_space();
   if (space == nullptr) [[unlikely]] {
     return fail(Error::InvalidState);

@@ -1,4 +1,4 @@
-// The system call instruction itself, as misc/syscalls.md describes it: numbers, and which
+// The system call instruction itself, as docs/syscalls.md describes it: numbers, and which
 // registers come back as they went in.
 #include <array>
 #include <cstdint>

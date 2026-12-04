@@ -1,8 +1,11 @@
 #pragma once
 
+#include <algorithm>
+#include <chrono.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -43,8 +46,13 @@ class Frame {
   }
 
   template <std::size_t N>
-  [[nodiscard]] ipc::CapId cap() const noexcept {
-    return ipc::CapId{static_cast<std::uint32_t>(arg<N>())};
+  [[nodiscard]] std::expected<ipc::CapId, Error> cap_arg() const noexcept {
+    const std::uint64_t raw = arg<N>();
+    if (raw > 0xFFFFFFFF) [[unlikely]] {
+      return std::unexpected(Error::InvalidArgument);
+    }
+
+    return ipc::CapId{static_cast<std::uint32_t>(raw)};
   }
 
   template <std::size_t N>
@@ -101,63 +109,43 @@ template <typename T>
   }
 }
 
-/// The error of the first of @p results that failed, in order, or Error::Success: for calls that
-/// look at all their arguments before they do anything.
 template <typename... Results>
 [[nodiscard]] constexpr Error first_error(const Results&... results) noexcept {
-  Error error = Error::Success;
+  auto error = Error::Success;
   ((error = (error == Error::Success && !results.has_value()) ? results.error() : error), ...);
   return error;
 }
 
-/// The calling thread's IPC context, which every call that names a capability needs, as that is
-/// where the thread's CSpace is.
-/// @return InvalidState for a thread without one, or without a CSpace: it has nothing to name.
 [[nodiscard]] std::expected<ipc::ThreadIpcContext*, Error> caller_context() noexcept;
 
-/// The calling thread's CSpace, as caller_context() finds it.
 [[nodiscard]] std::expected<ipc::CSpace*, Error> caller_cspace() noexcept;
 
-/// What objects made for the calling process count against: its tree's quota. Every object a
-/// call makes on its behalf is charged to this, so that no process can have the kernel hold more
-/// for it than that.
 [[nodiscard]] memory::Quota* caller_quota() noexcept;
 
-/// The address space of the calling process. It stays for as long as the calling thread does.
 [[nodiscard]] std::expected<memory::vmm::AddressSpace*, Error> caller_space() noexcept;
 
-/// The CSpace @p id names in @p own, which must have @p required on it, or @p own itself for 0.
 [[nodiscard]] std::expected<ipc::CapRef<ipc::CSpace>, Error> resolve_cspace(
     ipc::CSpace& own, ipc::CapId id, ipc::CapRights required) noexcept;
 
-/// Fills @p out from user memory at @p from, in the calling process.
-/// @return InvalidArgument for a range that is not all user memory, or whatever the address space
-///         says about a page that is not there to read.
 [[nodiscard]] std::expected<void, Error> copy_from_user(memory::VirtualAddress from,
                                                         std::span<std::byte> out) noexcept;
 
-/// Copies @p bytes to user memory at @p to, in the calling process.
 [[nodiscard]] std::expected<void, Error> copy_to_user(memory::VirtualAddress to,
                                                       std::span<const std::byte> bytes) noexcept;
 
 template <typename T>
   requires std::is_trivially_copyable_v<T>
-[[nodiscard]] std::expected<void, Error> copy_to_user(const memory::VirtualAddress to,
+[[nodiscard]] std::expected<void, Error> copy_to_user(memory::VirtualAddress to,
                                                       const T& value) noexcept {
   return copy_to_user(to, std::as_bytes(std::span{&value, 1}));
 }
 
-/// The @p length bytes at user address @p from, as far as @p out has room for them: a name, or a
-/// line to log, which can do without the rest.
 [[nodiscard]] std::expected<std::string_view, Error> copy_string_from_user(
     memory::VirtualAddress from, std::size_t length, std::span<char> out) noexcept;
 
-/// Access flags from user code: only those in @p allowed, plus User, which it always gets.
-/// @return InvalidFlags for anything else.
 [[nodiscard]] std::expected<memory::vmm::AccessFlags, Error> access_arg(
     std::uint64_t raw, memory::vmm::AccessFlags allowed) noexcept;
 
-/// A PageSize, with 0 for 4 KiB pages.
 [[nodiscard]] std::expected<memory::vmm::PageSize, Error> page_size_arg(std::uint64_t raw) noexcept;
 
 [[nodiscard]] std::expected<memory::vmm::CacheMode, Error> cache_mode_arg(
@@ -165,10 +153,37 @@ template <typename T>
 
 [[nodiscard]] std::expected<ipc::CapRights, Error> rights_arg(std::uint64_t raw) noexcept;
 
-/// Where user code wants something mapped: 0 for anywhere, or a user address.
 [[nodiscard]] std::expected<memory::VirtualAddress, Error> hint_arg(std::uint64_t raw) noexcept;
 
-/// A size in bytes of user memory, which is never more than user space has room for. Saves the
-/// address space from rounding something huge up past zero.
+[[nodiscard]] inline klib::Duration nanoseconds(std::uint64_t raw) noexcept {
+  constexpr auto LONGEST = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  return klib::Duration::nanoseconds(static_cast<std::int64_t>(std::min(raw, LONGEST)));
+}
+
+template <typename T>
+[[nodiscard]] std::expected<ipc::Held<T>, Error> acquire_cap(
+    ipc::CapId id, ipc::CapRights required = ipc::CapRights::None) noexcept {
+  return caller_cspace().and_then(
+      [&](const ipc::CSpace* cspace) { return cspace->template acquire<T>(id, required); });
+}
+
+template <typename T>
+[[nodiscard]] std::expected<std::uint64_t, Error> resolve_badge(const ipc::Held<T>& held,
+                                                                std::uint64_t requested) noexcept {
+  if (ipc::has_cap_flag(held.flags, ipc::CapFlags::Badged)) {
+    if (requested != 0 && requested != held.badge) [[unlikely]] {
+      return std::unexpected(Error::SecurityViolation);
+    }
+
+    return held.badge;
+  }
+
+  if (requested != 0 && !ipc::has_rights(held.rights, ipc::CapRights::Mint)) [[unlikely]] {
+    return std::unexpected(Error::AccessDenied);
+  }
+
+  return requested;
+}
+
 [[nodiscard]] std::expected<std::size_t, Error> size_arg(std::uint64_t raw) noexcept;
 }  // namespace kernel::core::syscall

@@ -181,6 +181,22 @@ struct Lockstep {
     }
   }
 };
+
+// A lockstep test runs for LOCKSTEP_RUN, and on, up to LOCKSTEP_LONGEST, until the race has gone
+// the less likely way at least once in more than LOCKSTEP_ROUNDS rounds: only then does what it
+// found say anything. On a loaded host, KVM takes the CPU away from a vCPU that spins on PAUSE, so
+// the side that waits can come late in every round of a short run.
+constexpr Duration LOCKSTEP_RUN = Duration::milliseconds(300);
+constexpr Duration LOCKSTEP_LONGEST = Duration::seconds(10);
+constexpr std::uint64_t LOCKSTEP_ROUNDS = 1000;
+
+// For the writer, before each round.
+[[nodiscard]] bool keep_going(const klib::TimePoint start, const std::uint64_t rounds,
+                              const std::uint64_t less_likely) noexcept {
+  const klib::TimePoint now = drivers::SystemClock::now();
+  const bool enough = rounds > LOCKSTEP_ROUNDS && less_likely > 0;
+  return now < start + LOCKSTEP_RUN || (!enough && now < start + LOCKSTEP_LONGEST);
+}
 }  // namespace
 
 KTEST(Rcu, a_read_section_nests_and_counts_as_one) {
@@ -819,7 +835,6 @@ KTEST_ALL_CPUS(Rcu, a_reader_and_a_writer_never_miss_each_other, cpu) {
     KTEST_SKIP("takes two CPUs");
   }
 
-  constexpr Duration RUN = Duration::milliseconds(300);
   constexpr std::uint32_t READER = 1;
   static Lockstep step;
   static std::atomic<std::uint64_t> flag{0};
@@ -840,8 +855,10 @@ KTEST_ALL_CPUS(Rcu, a_reader_and_a_writer_never_miss_each_other, cpu) {
 
   Rng rng{0x5B + cpu};
   if (cpu == 0) {
-    const klib::TimePoint end = drivers::SystemClock::now() + RUN;
-    for (std::uint64_t round = 1; drivers::SystemClock::now() < end; ++round) {
+    const klib::TimePoint start = drivers::SystemClock::now();
+    for (std::uint64_t round = 1; keep_going(start, rounds.load(std::memory_order_relaxed),
+                                             reader_first.load(std::memory_order_relaxed));
+         ++round) {
       step.wait_for_reader(round);
       step.start(round, rng);
 
@@ -877,7 +894,7 @@ KTEST_ALL_CPUS(Rcu, a_reader_and_a_writer_never_miss_each_other, cpu) {
 
   if (cpu == 0) {
     KEXPECT_EQ(missed.load(), 0u);
-    KEXPECT_GT(rounds.load(), 1000u);
+    KEXPECT_GT(rounds.load(), LOCKSTEP_ROUNDS);
     KEXPECT_GT(reader_first.load(), 0u);
     utils::logger::info("Rcu: {} rounds, the reader first in {}\n", rounds.load(),
                         reader_first.load());
@@ -896,7 +913,6 @@ KTEST_ALL_CPUS(Rcu, a_node_unlinked_with_a_plain_store_is_not_freed_under_a_read
     KTEST_SKIP("takes two CPUs");
   }
 
-  constexpr Duration RUN = Duration::milliseconds(300);
   constexpr std::uint32_t READER = 1;
   static Lockstep step;
   static rcu::Ptr<Node> slot;
@@ -918,8 +934,10 @@ KTEST_ALL_CPUS(Rcu, a_node_unlinked_with_a_plain_store_is_not_freed_under_a_read
 
   Rng rng{0xA7 + cpu};
   if (cpu == 0) {
-    const klib::TimePoint end = drivers::SystemClock::now() + RUN;
-    for (std::uint64_t round = 1; drivers::SystemClock::now() < end; ++round) {
+    const klib::TimePoint start = drivers::SystemClock::now();
+    for (std::uint64_t round = 1; keep_going(start, rounds.load(std::memory_order_relaxed),
+                                             found_old.load(std::memory_order_relaxed));
+         ++round) {
       // Only now: the node the reader looked at last round may be the one this gets back.
       step.wait_for_reader(round);
       Node* fresh = pool.make(round);
@@ -959,7 +977,7 @@ KTEST_ALL_CPUS(Rcu, a_node_unlinked_with_a_plain_store_is_not_freed_under_a_read
     rcu::retire_raw(slot.exchange(nullptr));
     rcu::barrier();
     KEXPECT_EQ(broken.load(), 0u);
-    KEXPECT_GT(rounds.load(), 1000u);
+    KEXPECT_GT(rounds.load(), LOCKSTEP_ROUNDS);
     KEXPECT_GT(found_old.load(), 0u);
     utils::logger::info("Rcu: {} rounds, the old node found in {}\n", rounds.load(),
                         found_old.load());

@@ -19,10 +19,15 @@ enum class EventType : std::uint8_t {
 };
 
 struct CsInfo {
-  uint64_t m_data;
-  BF_RW(uint16_t, cs_selector, 0, 16)
-  BF_RW(uint8_t, sl, 16, 2)  // Stack level
-  BF_BIT_RW(wfe, 18)         // Wait for ENDBR
+ private:
+  std::uint64_t m_data{0};
+
+ public:
+  [[nodiscard]] constexpr std::uint64_t raw() const noexcept { return m_data; }
+
+  BF_RW(std::uint16_t, cs_selector, 0, 16)
+  BF_RW(std::uint8_t, sl, 16, 2)  // Stack level
+  BF_BIT_RW(wfe, 18)              // Wait for ENDBR
 };
 
 struct EventInfo {
@@ -30,24 +35,21 @@ struct EventInfo {
   std::uint64_t m_data{0};
 
  public:
-  BF_RO(std::uint16_t, ss, 0, 16);
-  BF_BIT_RO(stb, 16);  // STI Blocking
-  BF_BIT_RO(sys,
-            17);       // software interrupt triggered by syscall, sysenter, or INT n
-  BF_BIT_RO(nmi, 18);  // NMI delivered
+  [[nodiscard]] constexpr std::uint64_t raw() const noexcept { return m_data; }
 
-  // For exernal interrupt, the vector is provided by the LAPIC.
-  // For a NMI, the vector is 2.
-  // For a hw interrupt, vector is determined by the exception
-  // INT n provides `n` as the vector.
-  // INT1 -> 1 ; INT3 -> 3; INTO -> 4
-  // SYSCALL -> 1 ; SYSENTER -> 2
-  BF_RO(std::uint8_t, vector, 32, 8);
-  BF_RO(EventType, type, 48, 4);
-  BF_BIT_RO(enclave, 56);                 // enclave / SGX context
-  BF_BIT_RO(long_mode, 57);               // 1 -> Event happened in x64 mode
-  BF_BIT_RO(nst, 58);                     // Nested context
-  BF_RO(std::uint8_t, instr_len, 60, 4);  // only for sw (sys) interrupts
+  BF_RO(std::uint16_t, ss, 0, 16)
+  BF_BIT_RO(stb, 16)  // STI Blocking
+  BF_BIT_RO(sys, 17)  // software interrupt triggered by syscall, sysenter, or INT n
+  BF_BIT_RO(nmi, 18)  // NMI delivered
+
+  // The local APIC's vector for an external interrupt, 2 for an NMI, the exception number for a
+  // fault, n for INT n. For SYSCALL it is 1, for SYSENTER 2.
+  BF_RO(std::uint8_t, vector, 32, 8)
+  BF_RO(EventType, type, 48, 4)
+  BF_BIT_RO(enclave, 56)                 // enclave / SGX context
+  BF_BIT_RO(long_mode, 57)               // 1 -> Event happened in x64 mode
+  BF_BIT_RO(nst, 58)                     // Nested context
+  BF_RO(std::uint8_t, instr_len, 60, 4)  // only for sw (sys) interrupts
 };
 }  // namespace fred
 
@@ -74,9 +76,11 @@ struct FredFrame {
   fred::EventInfo event_info;
   std::uint64_t event_data, reserved;
 };
+static_assert(offsetof(FredFrame, rip) - offsetof(FredFrame, error_code) == 8);
+static_assert(offsetof(FredFrame, cs_info) - offsetof(FredFrame, rip) == 8);
 
 void dispatch_legacy(LegacyFrame* frame) noexcept;
-void dispatch_legacy_nmi(LegacyFrame* frame) noexcept;
+void dispatch_legacy_ist(LegacyFrame* frame) noexcept;
 void dispatch_fred(FredFrame* frame) noexcept;
 
 enum class EventClass : std::uint8_t {
@@ -96,7 +100,7 @@ struct Event {
   EventClass category;
   std::uint8_t vector;
   EventCpl cpl;
-  std::uint16_t error_code;
+  std::uint32_t error_code;
 
   std::uint64_t payload;
   std::uint64_t rip, rsp, rflags;
@@ -131,12 +135,12 @@ enum class InterruptVector : std::uint8_t {
 
   ExternalInterruptStart = 32,
 
-  // Vectors 0xF0-0xFF are reserved for the kernel's own interrupts. Their priority class is the
-  // highest, so device interrupts never hold them up.
+  // Vectors 0xF0-0xFF are reserved for the kernel's own interrupts.
   LocalApicSpurious = 255,  // Must not be acknowledged with an EOI
   LocalApicTimer = 254,
   IpiSchedule = 253,
-  IpiCall = 252,  // Cross-CPU function calls (hal/smp/ipi.hpp)
+  IpiCall = 252,     // Cross-CPU function calls (hal/smp/ipi.hpp)
+  IommuFault = 240,  // An IOMMU recorded a fault (hal/iommu/iommu.hpp)
 };
 
 [[nodiscard]] consteval bool has_error_code(InterruptVector vector) noexcept {
@@ -153,12 +157,7 @@ using StubPtr = void (*)();
 constexpr std::size_t IDT_SIZE = 256;
 extern std::array<StubPtr, IDT_SIZE> legacy_idt_stubs;
 
-/// @brief FRED event entry. User events enter at this address, kernel events 256 bytes in.
 [[gnu::naked]] void fred_entrypoint() noexcept;
-
-/// @brief Installs this CPU's event delivery: FRED if the CPU has it, the IDT otherwise.
-/// @param ring0_stack    Stack for events that arrive from user mode.
-/// @param critical_stack Stack for NMI, #DF and #MC under FRED. The IDT path takes these from
-///                       the TSS's IST slots instead (see gdt::NMI_IST and friends).
-void initialize(memory::VirtualAddress ring0_stack, memory::VirtualAddress critical_stack) noexcept;
+void initialize(memory::VirtualAddress ring0_stack, memory::VirtualAddress nmi_stack,
+                memory::VirtualAddress mc_stack, memory::VirtualAddress df_stack) noexcept;
 }  // namespace kernel::hw::interrupts

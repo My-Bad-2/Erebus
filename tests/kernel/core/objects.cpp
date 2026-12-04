@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono.hpp>
 #include <cstdint>
+#include <optional>
 
 #include "../sched/support.hpp"
 #include "core/cspace.hpp"
@@ -11,9 +12,14 @@
 #include "core/ipc/endpoint.hpp"
 #include "core/ipc/notification.hpp"
 #include "core/ipc/object_cap.hpp"
+#include "drivers/pci.hpp"
+#include "hal/apic/apic.hpp"
 #include "hal/apic/lapic.hpp"
 #include "hal/hal.hpp"
+#include "hal/iommu/iommu.hpp"
+#include "hal/smp/ipi.hpp"
 #include "hal/smp/percpu.hpp"
+#include "hal/smp/smp.hpp"
 #include "ktest.hpp"
 #include "memory/heap.hpp"
 #include "memory/memory.hpp"
@@ -48,7 +54,8 @@ template <typename T>
   return result ? std::move(*result) : CapRef<T>{};
 }
 
-// Everything let go of so far is destroyed by the time this returns.
+// Everything let go of so far is destroyed by the time this returns, unless the reclaim worker
+// took it first and is still at it: what has to see a destructor done waits for what it does.
 void settle() noexcept {
   utils::rcu::barrier();
   ipc::reclaim_now();
@@ -137,6 +144,254 @@ KTEST(MmioRegion, maps_registers_and_never_ram) {
   KEXPECT(found && found->phys_address == lapic);
   KEXPECT(found && !memory::vmm::has_flag(found->flags, AccessFlags::Write));
   delete space;
+}
+
+// An MSI gets a vector of its own on its CPU, which nobody may name as a fixed one, and gives it
+// back when it goes. Without interrupt remapping, its message names the CPU and the vector
+// outright.
+KTEST(IrqHandler, an_msi_has_a_vector_of_its_own) {
+  using hw::interrupts::InterruptManager;
+  const hw::iommu::Source host_bridge{};
+  const std::uint32_t cpu = hw::percpu::id();
+
+  KEXPECT(ipc::IrqHandler::create_msi(host_bridge, hw::smp::possible_cpus()).error() ==
+          Error::InvalidArgument);
+
+  auto notification = made(ipc::Notification::create());
+  auto first = made(ipc::IrqHandler::create_msi(host_bridge, cpu));
+  auto second = made(ipc::IrqHandler::create_msi(host_bridge, cpu));
+  KREQUIRE(notification && first && second);
+
+  const std::uint8_t vector = first->vector();
+  KEXPECT(InterruptManager::is_dynamic_vector(vector));
+  KEXPECT(InterruptManager::is_dynamic_vector(second->vector()));
+  KEXPECT_NE(vector, second->vector());
+  KEXPECT(first->cpu() == std::optional<std::uint32_t>{cpu});
+  KEXPECT_EQ(first->vector_count(), 1u);
+  KEXPECT(!first->gsi().has_value());
+  KEXPECT(ipc::IrqHandler::create_vector(vector).error() == Error::InvalidArgument);
+
+  const auto message = first->msi_message();
+  KEXPECT_EQ(message.address & 0xFFF00000u, 0xFEE00000u);
+  if (!hw::iommu::status().interrupt_remapping) {
+    KEXPECT_EQ(message.address, hw::apic::msi_address(hw::smp::entry(cpu).apic_id));
+    KEXPECT_EQ(message.data, std::uint32_t{vector});
+  }
+
+  // Delivered as any handler's: an IPI to the vector stands in for the device.
+  KEXPECT(first->set_notification(CapRights::Manage, *notification, 4).has_value());
+  hw::percpu::lapic().send_self_ipi(vector);
+  const auto bits = notification->wait_for(Duration::seconds(2));
+  KEXPECT(bits && *bits == 4);
+  KEXPECT(first->acknowledge(CapRights::Manage).has_value());
+
+  // Gone, it gives the vector back: the lowest free one again, so the next to ask gets it. The
+  // reclaim worker may be the one destroying it, and taking a remapping entry away waits for the
+  // IOMMU, so the vector may take a moment.
+  first.reset();
+  settle();
+  KEXPECT(wait_for(
+      [vector, cpu] {
+        const auto again = InterruptManager::allocate_vectors(cpu);
+        if (again) {
+          InterruptManager::free_vectors(cpu, *again);
+        }
+
+        return again.has_value() && *again <= vector;
+      },
+      Duration::seconds(2)));
+}
+
+// A multi-message MSI has a block of vectors in a row, aligned to its size, as the function puts
+// its message number in the low bits of the data. Each message signals its own bit of the badge,
+// which therefore has one for each, in a row.
+KTEST(IrqHandler, each_message_of_a_multi_message_msi_signals_its_own_bit) {
+  const hw::iommu::Source host_bridge{};
+  const std::uint32_t cpu = hw::percpu::id();
+
+  KEXPECT(ipc::IrqHandler::create_msi(host_bridge, cpu, 0).error() == Error::InvalidArgument);
+  KEXPECT(ipc::IrqHandler::create_msi(host_bridge, cpu, 3).error() == Error::InvalidArgument);
+  KEXPECT(ipc::IrqHandler::create_msi(host_bridge, cpu, 64).error() == Error::InvalidArgument);
+
+  constexpr std::uint32_t MESSAGES = 4;
+  auto notification = made(ipc::Notification::create());
+  auto block = made(ipc::IrqHandler::create_msi(host_bridge, cpu, MESSAGES));
+  KREQUIRE(notification && block);
+  KEXPECT_EQ(block->vector_count(), MESSAGES);
+  KEXPECT_EQ(block->vector() % MESSAGES, 0u);
+  KEXPECT_EQ(block->default_badge(), 0xFu);
+  if (!hw::iommu::status().interrupt_remapping) {
+    KEXPECT_EQ(block->msi_message().data, std::uint32_t{block->vector()});
+  }
+
+  // As many bits as messages, in a row, and nothing else.
+  for (const std::uint64_t badge : {0x1ul, 0x7ul, 0x1Ful, 0x55ul, 0x0F0Ful}) {
+    KEXPECT(block->set_notification(CapRights::Manage, *notification, badge).error() ==
+            Error::InvalidArgument);
+  }
+
+  KEXPECT(block->set_notification(CapRights::Manage, *notification, 0xF0).has_value());
+  for (std::uint32_t i = 0; i < MESSAGES; ++i) {
+    hw::percpu::lapic().send_self_ipi(static_cast<std::uint8_t>(block->vector() + i));
+    const auto bits = notification->wait_for(Duration::seconds(2));
+    KEXPECT(bits && *bits == (std::uint64_t{0x10} << i));
+  }
+
+  KEXPECT_EQ(block->irq_count(), MESSAGES);
+}
+
+// An MSI handler moves to another CPU with its interrupts, onto vectors of that CPU's own, and
+// gives the old ones back once nothing can wait on them. With interrupt remapping the message
+// stays and the move is done at once; without, the handler takes interrupts on both blocks until
+// the driver says the function has the new message. IPIs stand in for the device.
+KTEST(IrqHandler, an_msi_moves_to_another_cpu) {
+  using hw::interrupts::InterruptManager;
+  const std::uint32_t self = hw::percpu::id();
+  const std::uint32_t other = support::last_cpu();
+  if (other == self) {
+    KTEST_SKIP("needs a second CPU");
+  }
+
+  const hw::iommu::Source host_bridge{};
+  constexpr std::uint32_t MESSAGES = 4;
+  auto notification = made(ipc::Notification::create());
+  auto block = made(ipc::IrqHandler::create_msi(host_bridge, self, MESSAGES));
+  auto fixed = made(ipc::IrqHandler::create_vector(IRQ_TEST_VECTOR));
+  KREQUIRE(notification && block && fixed);
+
+  KEXPECT(fixed->move_to(CapRights::Manage, other).error() == Error::NotImplemented);
+  fixed.reset();
+  KEXPECT(block->move_to(CapRights::Read, other).error() == Error::AccessDenied);
+  KEXPECT(block->move_to(CapRights::Manage, hw::smp::possible_cpus()).error() ==
+          Error::InvalidArgument);
+  KREQUIRE(block->set_notification(CapRights::Manage, *notification, 0xF0).has_value());
+
+  // Staying where it is moves nothing.
+  const std::uint8_t old_vector = block->vector();
+  const auto before = block->msi_message();
+  const auto stay = block->move_to(CapRights::Manage, self);
+  KEXPECT(stay && stay->address == before.address && stay->data == before.data);
+  KEXPECT_EQ(block->vector(), old_vector);
+
+  const auto moved = block->move_to(CapRights::Manage, other);
+  KREQUIRE(moved.has_value());
+  KEXPECT(block->cpu() == std::optional<std::uint32_t>{other});
+  KEXPECT_EQ(block->vector() % MESSAGES, 0u);
+  KEXPECT_EQ(block->vector_count(), MESSAGES);
+
+  if (hw::iommu::status().interrupt_remapping) {
+    KEXPECT(moved->address == before.address && moved->data == before.data);
+    KEXPECT(!block->is_moving());
+  } else {
+    KEXPECT_EQ(moved->address, hw::apic::msi_address(hw::smp::entry(other).apic_id));
+    KEXPECT_EQ(moved->data, std::uint32_t{block->vector()});
+    KEXPECT(block->is_moving());
+    KEXPECT(block->move_to(CapRights::Manage, self).error() == Error::InvalidState);
+
+    // The old block still listens, for a function that sends the old message yet.
+    hw::percpu::lapic().send_self_ipi(static_cast<std::uint8_t>(old_vector + 1));
+    const auto bits = notification->wait_for(Duration::seconds(2));
+    KEXPECT(bits && *bits == 0x20);
+    KEXPECT(block->finish_move(CapRights::Manage).has_value());
+    KEXPECT(!block->is_moving());
+  }
+
+  // The old block is free again here: it, or a lower one, is the lowest free block of four.
+  const auto again = InterruptManager::allocate_vectors(self, MESSAGES);
+  KEXPECT(again.has_value() && *again <= old_vector);
+  if (again) {
+    InterruptManager::free_vectors(self, *again, MESSAGES);
+  }
+
+  // The new block, on the other CPU, each vector with its bit.
+  for (std::uint32_t i = 0; i < MESSAGES; ++i) {
+    hw::percpu::lapic().send_ipi(hw::smp::entry(other).apic_id,
+                                 static_cast<std::uint8_t>(block->vector() + i));
+    const auto bits = notification->wait_for(Duration::seconds(2));
+    KEXPECT(bits && *bits == (std::uint64_t{0x10} << i));
+  }
+
+  KEXPECT(block->finish_move(CapRights::Manage).has_value());
+
+  // And back again.
+  KEXPECT(block->move_to(CapRights::Manage, self).has_value());
+  KEXPECT(block->finish_move(CapRights::Manage).has_value());
+  KEXPECT(block->cpu() == std::optional<std::uint32_t>{self});
+}
+
+namespace {
+// Keeps the CPU it runs on busy with interrupts off for a while, as an IPI call does.
+void keep_busy(void*) noexcept { support::spin_for(Duration::milliseconds(50)); }
+}  // namespace
+
+// An interrupt that came in on the old vectors before a move, and waits at the old CPU because
+// that CPU has interrupts off, is still taken, and signals, before the vectors are given back:
+// the move waits for it. Given back first, it would find nothing on the vector, or whoever has it
+// next.
+KTEST(IrqHandler, a_move_waits_for_what_is_pending_at_the_old_cpu) {
+  const std::uint32_t self = hw::percpu::id();
+  const std::uint32_t other = support::last_cpu();
+  if (other == self) {
+    KTEST_SKIP("needs a second CPU");
+  }
+
+  const hw::iommu::Source host_bridge{};
+  auto notification = made(ipc::Notification::create());
+  auto handler = made(ipc::IrqHandler::create_msi(host_bridge, other));
+  KREQUIRE(notification && handler);
+  KREQUIRE(handler->set_notification(CapRights::Manage, *notification, 2).has_value());
+  const std::uint8_t vector = handler->vector();
+
+  // The other CPU busy with interrupts off, and an interrupt waiting there for it.
+  KREQUIRE(hw::ipi::call(other, &keep_busy, nullptr, hw::ipi::Wait::No).has_value());
+  support::spin_for(Duration::milliseconds(5));
+  hw::percpu::lapic().send_ipi(hw::smp::entry(other).apic_id, vector);
+
+  KREQUIRE(handler->move_to(CapRights::Manage, self).has_value());
+  KEXPECT(handler->finish_move(CapRights::Manage).has_value());
+  KEXPECT_EQ(notification->poll(), 2u);
+  KEXPECT_EQ(handler->irq_count(), 1u);
+}
+
+// DeviceMemory hands out registers, but not memory, not the interrupt range, not the registers
+// the kernel drives (the local APIC, the ECAM windows), and not what the CPU cannot address.
+KTEST(DeviceMemory, keeps_ram_and_the_kernels_registers_out) {
+  auto device = made(ipc::DeviceMemory::create());
+  KREQUIRE(device);
+  const auto create = [&](const PhysicalAddress base, const std::size_t size,
+                          const CapRights rights = CapRights::Manage) {
+    return device->create_region(rights, base, size, memory::vmm::CacheMode::Uncacheable, nullptr);
+  };
+
+  void* ram = memory::heap::kmalloc(PAGE_SIZE, PAGE_SIZE);
+  KREQUIRE(ram != nullptr);
+  const auto ram_phys =
+      memory::DirectMap::virt_to_phys(VirtualAddress{reinterpret_cast<std::uintptr_t>(ram)});
+  KREQUIRE(ram_phys.has_value());
+  KEXPECT(create(*ram_phys, PAGE_SIZE).error() == Error::SecurityViolation);
+  memory::heap::kfree(ram);
+
+  KEXPECT(memory::vmm::is_kernel_device(lapic_base(), 1));
+  KEXPECT(create(lapic_base(), PAGE_SIZE).error() == Error::SecurityViolation);
+  KEXPECT(create(PhysicalAddress{0xFEEFF000}, PAGE_SIZE).error() == Error::SecurityViolation);
+
+  std::array<drivers::pci::ConfigPiece, 4> pieces{};
+  if (drivers::pci::user_config(pieces) != 0) {
+    KEXPECT(memory::vmm::is_kernel_device(pieces[0].base, PAGE_SIZE));
+    KEXPECT(create(pieces[0].base, PAGE_SIZE).error() == Error::SecurityViolation);
+  }
+
+  KEXPECT(create(PhysicalAddress{0xFEB00000}, PAGE_SIZE, CapRights::Read).error() ==
+          Error::AccessDenied);
+  KEXPECT(create(PhysicalAddress{0xFEB00010}, PAGE_SIZE).error() == Error::InvalidAlignment);
+  KEXPECT(create(PhysicalAddress{std::uint64_t{1} << 52}, PAGE_SIZE).error() == Error::OutOfBounds);
+  KEXPECT(create(PhysicalAddress{~std::uint64_t{0xFFF}}, 2 * PAGE_SIZE).error() ==
+          Error::OutOfBounds);
+
+  // Registers nobody has: a region like any other.
+  KEXPECT(!memory::vmm::is_kernel_device(PhysicalAddress{0xFEB00000}, PAGE_SIZE));
+  auto region = made(create(PhysicalAddress{0xFEB00000}, PAGE_SIZE));
+  KEXPECT(region && region->base() == PhysicalAddress{0xFEB00000} && region->size() == PAGE_SIZE);
 }
 
 // Shared memory: two mappings of one object see the same bytes; a part of it sees only its part,

@@ -11,23 +11,34 @@ namespace {
 [[noreturn]] void thread_main(const std::uint64_t raw) noexcept {
   auto* const tcb = reinterpret_cast<tls::Tcb*>(raw);
 
-  const auto ready = tls::install(tcb).and_then(
+  const auto installed = tls::install(tcb);
+  const auto buf_ready = installed.and_then(
       [] { return sys::ipc::init_default_buffer().transform([](sys::IpcBuffer*) {}); });
-  if (ready) [[likely]] {
+
+  if (buf_ready) [[likely]] {
     tcb->entry(tcb->context);
   } else {
-    tcb->failure = ready.error();
+    tcb->failure = buf_ready.error();
   }
 
   const sys::CapId done = tcb->done;
+  if (buf_ready) {
+    (void)sys::ipc::set_buffer(nullptr);
+  }
+
+  if (installed) {
+    (void)sys::arch::set_fs_base(nullptr);
+  }
+
   (void)sys::ipc::signal(done);
-  (void)sys::thread::exit();
-  std::unreachable();
+  for (;;) {
+    (void)sys::thread::exit();
+    __builtin_trap();
+  }
 }
 }  // namespace
 
 Thread::Thread(Thread&& other) noexcept : m_tcb(std::exchange(other.m_tcb, nullptr)) {}
-
 Thread& Thread::operator=(Thread&& other) noexcept {
   if (this != &other) {
     if (joinable()) {
@@ -48,6 +59,10 @@ Thread::~Thread() noexcept {
 
 sys::Result<Thread> Thread::spawn(const std::string_view name, const Entry entry,
                                   void* const context) noexcept {
+  if (entry == nullptr) [[unlikely]] {
+    return std::unexpected(sys::Error::InvalidArgument);
+  }
+
   const auto tcb = tls::create();
   if (!tcb) [[unlikely]] {
     return std::unexpected(tcb.error());
@@ -79,6 +94,12 @@ sys::CapId Thread::cap() const noexcept { return m_tcb != nullptr ? m_tcb->threa
 sys::Result<void> Thread::join() noexcept {
   if (m_tcb == nullptr) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidState);
+  }
+
+  void* self = nullptr;
+  asm volatile("movq %%fs:0, %0" : "=r"(self));
+  if (self == m_tcb) [[unlikely]] {
+    return std::unexpected(sys::Error::DeadlockDetected);
   }
 
   const auto signalled = sys::ipc::wait(m_tcb->done);

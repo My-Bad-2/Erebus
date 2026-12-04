@@ -1,19 +1,62 @@
 #include "memory/memory.hpp"
 #include "memory/pmm.hpp"
 #include "memory/vmm/pagemap/pagemap.hpp"
+#include "patch/static_call.hpp"
 
 namespace kernel::memory::vmm {
 namespace {
-[[nodiscard]] bool user_in_kernel_half(const VirtualAddress virt,
-                                       const AccessFlags flags) noexcept {
+using VoidResult = std::expected<void, Error>;
+
+[[nodiscard]] bool user_in_kernel_half(VirtualAddress virt, AccessFlags flags) noexcept {
   return virt.is_upper_half() && has_flag(flags, AccessFlags::User);
 }
 }  // namespace
 
-std::expected<void, Error> PageMap::map_1gb_as_2mb(const VirtualAddress virt,
-                                                   const PhysicalAddress phys,
-                                                   const AccessFlags flags, const CacheMode cache,
-                                                   const std::uint8_t pkey) noexcept {
+namespace detail {
+struct PageMap1G {
+  static VoidResult map_emulated(PageMap& map, VirtualAddress virt, PhysicalAddress phys,
+                                 AccessFlags flags, CacheMode cache, std::uint8_t pkey) noexcept {
+    return map.map_1gb_as_2mb(virt, phys, flags, cache, pkey);
+  }
+
+  static VoidResult map_hw(PageMap& map, VirtualAddress virt, PhysicalAddress phys,
+                           AccessFlags flags, CacheMode cache, std::uint8_t pkey) noexcept {
+    return map.map_1gb_native(virt, phys, flags, cache, pkey);
+  }
+};
+
+DECLARE_STATIC_CALL(VoidResult, map_1gb_sc, PageMap&, VirtualAddress, PhysicalAddress, AccessFlags,
+                    CacheMode, std::uint8_t);
+DEFINE_STATIC_CALL(map_1gb_sc, PageMap1G::map_emulated);
+REGISTER_STATIC_CALL_ALT(map_1gb_sc, PageMap1G::map_hw, hw::Feature::GIB);
+}  // namespace detail
+
+std::expected<void, Error> PageMap::map_1gb_native(VirtualAddress virt, PhysicalAddress phys,
+                                                   AccessFlags flags, CacheMode cache,
+                                                   std::uint8_t pkey) noexcept {
+  auto pte_res = walk(virt, true, PageSize::Size1G);
+  if (!pte_res) [[unlikely]] {
+    return std::unexpected(pte_res.error());
+  }
+
+  PageTableEntry* pte = *pte_res;
+  const PTEntry desired =
+      PageTableEntry::build_schema(phys, leaf_flags(virt, flags), cache, PageSize::Size1G, pkey);
+
+  PTEntry expected = pte->load(std::memory_order_acquire);
+  while (!expected.get_present()) {
+    if (pte->cas(expected, desired, std::memory_order_release, std::memory_order_acquire))
+        [[likely]] {
+      return {};
+    }
+  }
+
+  return std::unexpected(Error::AlreadyMapped);
+}
+
+std::expected<void, Error> PageMap::map_1gb_as_2mb(VirtualAddress virt, PhysicalAddress phys,
+                                                   AccessFlags flags, CacheMode cache,
+                                                   std::uint8_t pkey) noexcept {
   if (!virt.is_aligned(PAGE_SIZE_1GB) || !phys.is_aligned(PAGE_SIZE_1GB)) [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }
@@ -64,7 +107,7 @@ std::expected<void, Error> PageMap::map_1gb_as_2mb(const VirtualAddress virt,
 
     // A directory already exists: fill all 512 slots, or none.
     PageTableEntry* pd_table =
-        DirectMap::phys_to_virt(PhysicalAddress{pdpte_entry.get_pfn_4k() << PAGE_SHIFT_4KB})
+        DirectMap::phys_to_virt(PhysicalAddress::from_pfn(pdpte_entry.get_pfn_4k()))
             .as<PageTableEntry>();
 
     for (std::uint32_t i = 0; i < MAX_PAGE_ENTRIES; ++i) {
@@ -80,9 +123,8 @@ std::expected<void, Error> PageMap::map_1gb_as_2mb(const VirtualAddress virt,
       }
 
       if (!installed) [[unlikely]] {
-        for (std::uint32_t j = 0; j < i; ++j) {
-          auto _ = unmap(virt + static_cast<VirtualAddress::OffsetType>(j * PAGE_SIZE_2MB),
-                         PageSize::Size2M);
+        if (i > 0) {
+          [[maybe_unused]] auto _ = unmap_range(virt, static_cast<std::size_t>(i) * PAGE_SIZE_2MB);
         }
 
         return std::unexpected(Error::AlreadyMapped);
@@ -93,20 +135,24 @@ std::expected<void, Error> PageMap::map_1gb_as_2mb(const VirtualAddress virt,
   }
 }
 
-std::expected<void, Error> PageMap::map(const VirtualAddress virt, const PhysicalAddress phys,
-                                        const AccessFlags flags, const CacheMode cache,
-                                        const std::uint8_t pkey, const PageSize size) noexcept {
+std::expected<void, Error> PageMap::map(VirtualAddress virt, PhysicalAddress phys,
+                                        AccessFlags flags, CacheMode cache, std::uint8_t pkey,
+                                        PageSize size) noexcept {
+  const std::size_t page_size_bytes = get_page_bytes(size);
+  if (!is_valid_range(virt, page_size_bytes)) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
   if (user_in_kernel_half(virt, flags)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
 
-  const std::size_t page_size_bytes = size_to_bytes(size);
   if (!virt.is_aligned(page_size_bytes) || !phys.is_aligned(page_size_bytes)) [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }
 
-  if (size == PageSize::Size1G && !g_paging_features.huge_1g) [[unlikely]] {
-    return map_1gb_as_2mb(virt, phys, flags, cache, pkey);
+  if (size == PageSize::Size1G) [[unlikely]] {
+    return detail::map_1gb_sc(*this, virt, phys, flags, cache, pkey);
   }
 
   auto pte_res = walk(virt, true, size);
@@ -129,11 +175,13 @@ std::expected<void, Error> PageMap::map(const VirtualAddress virt, const Physica
   return std::unexpected(Error::AlreadyMapped);
 }
 
-std::expected<void, Error> PageMap::map_range(const VirtualAddress start_virt,
-                                              const PhysicalAddress start_phys,
-                                              const std::size_t size_bytes, const AccessFlags flags,
-                                              const CacheMode cache,
-                                              const std::uint8_t pkey) noexcept {
+std::expected<void, Error> PageMap::map_range(VirtualAddress start_virt, PhysicalAddress start_phys,
+                                              std::size_t size_bytes, AccessFlags flags,
+                                              CacheMode cache, std::uint8_t pkey) noexcept {
+  if (!is_valid_range(start_virt, size_bytes)) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
   if (user_in_kernel_half(start_virt, flags)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
@@ -149,12 +197,12 @@ std::expected<void, Error> PageMap::map_range(const VirtualAddress start_virt,
   PhysicalAddress curr_phys = start_phys;
   std::size_t remaining = size_bytes;
 
-  const auto fail = [&](const Error err) -> std::expected<void, Error> {
+  const auto fail = [&](Error err) -> std::expected<void, Error> {
     [[maybe_unused]] auto _ = unmap_range(start_virt, size_bytes - remaining);
     return std::unexpected(err);
   };
 
-  const auto advance = [&](const std::size_t bytes) {
+  const auto advance = [&](std::size_t bytes) {
     curr_virt += static_cast<VirtualAddress::OffsetType>(bytes);
     curr_phys += static_cast<PhysicalAddress::OffsetType>(bytes);
     remaining -= bytes;
@@ -163,7 +211,7 @@ std::expected<void, Error> PageMap::map_range(const VirtualAddress start_virt,
   // The biggest page that both addresses are aligned for and that still fits.
   const auto best_size = [&]() {
     for (const PageSize size : {PageSize::Size1G, PageSize::Size2M}) {
-      const std::size_t bytes = size_to_bytes(size);
+      const std::size_t bytes = get_page_bytes(size);
       if (remaining >= bytes && curr_virt.is_aligned(bytes) && curr_phys.is_aligned(bytes)) {
         return size;
       }
@@ -178,7 +226,7 @@ std::expected<void, Error> PageMap::map_range(const VirtualAddress start_virt,
         return fail(res.error());
       }
 
-      advance(size_to_bytes(huge));
+      advance(get_page_bytes(huge));
       continue;
     }
 

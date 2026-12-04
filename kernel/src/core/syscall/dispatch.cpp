@@ -34,7 +34,10 @@ consteval Handler as_handler() {
 
 template <Syscall Call, auto Fn>
 consteval Route route() {
-  return {.call = Call, .handler = as_handler<Fn>()};
+  return {
+      .call = Call,
+      .handler = as_handler<Fn>(),
+  };
 }
 
 // Routes syscall to its handler.
@@ -74,6 +77,17 @@ constexpr Route ROUTES[] = {
     route<Syscall::DevMmioDerive, &handlers::dev_mmio_derive>(),
     route<Syscall::DevDmaAlloc, &handlers::dev_dma_alloc>(),
     route<Syscall::DevDmaFree, &handlers::dev_dma_free>(),
+    route<Syscall::DevDomainCreate, &handlers::dev_domain_create>(),
+    route<Syscall::DevDomainAttach, &handlers::dev_domain_attach>(),
+    route<Syscall::DevDomainDetach, &handlers::dev_domain_detach>(),
+    route<Syscall::DevDomainMap, &handlers::dev_domain_map>(),
+    route<Syscall::DevDomainUnmap, &handlers::dev_domain_unmap>(),
+    route<Syscall::DevIrqCreateMsi, &handlers::dev_irq_create_msi>(),
+    route<Syscall::DevMemoryCreate, &handlers::dev_memory_create>(),
+    route<Syscall::DevIrqMove, &handlers::dev_irq_move>(),
+    route<Syscall::DevIrqMoveDone, &handlers::dev_irq_move_done>(),
+    route<Syscall::DevIrqCreateGsi, &handlers::dev_irq_create_gsi>(),
+    route<Syscall::DevDomainFlush, &handlers::dev_domain_flush>(),
 
     route<Syscall::ProcCreate, &handlers::proc_create>(),
     route<Syscall::ProcFork, &handlers::proc_fork>(),
@@ -90,6 +104,7 @@ constexpr Route ROUTES[] = {
     route<Syscall::ThreadSetPriority, &handlers::not_implemented>(),
     route<Syscall::ThreadId, &handlers::thread_id>(),
     route<Syscall::ThreadStats, &handlers::thread_stats>(),
+    route<Syscall::ThreadCpus, &handlers::thread_cpus>(),
 
     route<Syscall::TimeNow, &handlers::time_now>(),
     route<Syscall::TimeSleep, &handlers::time_sleep>(),
@@ -136,6 +151,12 @@ consteval std::array<Span, FAMILY_COUNT> build_spans() {
 constexpr std::array<Span, FAMILY_COUNT> SPANS = build_spans();
 constexpr std::size_t HANDLER_COUNT = SPANS.back().first + SPANS.back().count;
 
+consteval bool spans_are_non_empty() {
+  return std::ranges::all_of(SPANS, [](const Span& span) { return span.count > 0; });
+}
+
+static_assert(spans_are_non_empty(), "every syscall family must contain at least one slot");
+
 [[nodiscard]] consteval std::size_t index_of(const Syscall call) {
   return SPANS[std::to_underlying(family_of(call))].first + function_of(call);
 }
@@ -166,15 +187,14 @@ consteval std::array<Handler, HANDLER_COUNT> build_handlers() {
 
 constexpr std::array<Handler, HANDLER_COUNT> HANDLERS = build_handlers();
 
-// @p index if it is below @p size, and 0 if not, worked out with arithmetic rather than a branch.
-// The bounds checks below branch, and a CPU that guesses one wrong would otherwise load a handler
-// from wherever a number from user code points, and jump to it, if only speculatively.
+// index if below size, else 0, without a branch: a mispredicted bounds check could otherwise
+// speculatively jump through a handler slot that user code picked.
 [[nodiscard, gnu::always_inline]] std::size_t clamp_index(std::size_t index,
                                                           std::size_t size) noexcept {
   std::size_t mask;
   asm("cmpq %[size], %[index]\n\t"
       "sbbq %[mask], %[mask]"
-      : [mask] "=r"(mask)
+      : [mask] "=&r"(mask)
       : [index] "r"(index), [size] "re"(size)
       : "cc");
   return index & mask;

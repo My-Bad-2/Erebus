@@ -9,9 +9,7 @@ char* strncpy(char* __restrict dest, const char* __restrict src, std::size_t cou
   }
 
   const std::size_t len = strnlen(src, count);
-
   memcpy(dest, src, len);
-
   if (len < count) {
     memset(dest + len, 0, count - len);
   }
@@ -21,7 +19,6 @@ char* strncpy(char* __restrict dest, const char* __restrict src, std::size_t cou
 
 char* strcpy(char* __restrict dest, const char* __restrict src) noexcept {
   const std::size_t len = strlen(src);
-
   memcpy(dest, src, len + 1);
   return dest;
 }

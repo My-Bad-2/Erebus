@@ -1,23 +1,3 @@
-/// @file static_call.hpp
-/// @brief Calls through a patchable trampoline, pointed once at boot at the best implementation
-///        the CPU supports.
-///
-/// A static call looks like an ordinary function to its callers. Behind it sits an 8-byte
-/// trampoline, `jmp rel32` to the default implementation followed by `int3` padding.
-/// StaticCallPatcher::apply_patches() rewrites that jump to the alternative with the highest
-/// priority whose feature requirements the boot CPU meets, or to a plain `ret`. Every call stays
-/// a direct call plus a direct jump, so there is no indirect branch to mispredict.
-///
-/// @code
-/// // In a header:
-/// DECLARE_STATIC_CALL(void, cpu_relax_impl, std::uint32_t, std::uint64_t);
-///
-/// // In exactly one source file:
-/// DEFINE_STATIC_CALL(cpu_relax_impl, pause);
-/// REGISTER_STATIC_CALL_ALT(cpu_relax_impl, tpause, Feature::WAITPKG);
-/// @endcode
-///
-/// Until the patcher has run, every static call reaches its default.
 #pragma once
 
 #include <array>
@@ -25,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <span>
+#include <type_traits>
 
 #include "core/errors.hpp"
 #include "hal/smp/cpu_info.hpp"
@@ -32,13 +14,10 @@
 #define SC_CONCAT_INNER(a, b) a##b
 #define SC_CONCAT(a, b) SC_CONCAT_INNER(a, b)
 
-/// @brief Assembler name of the trampoline behind static call `name`.
 #define SC_TRAMPOLINE(name) "__static_call_tramp_" #name
 
-// Each trampoline is rewritten with one aligned 8-byte store, so it must not cross an 8-byte
-// boundary; 16-byte alignment also gives it a fetch block of its own. The section is named like
-// a C identifier because lld never folds such sections, and --icf would otherwise merge two
-// trampolines that happen to jump to the same function.
+// One aligned 8-byte store rewrites a trampoline, so it must not cross 8 bytes. The section is
+// named like a C identifier because lld never folds those, and --icf would merge trampolines.
 // clang-format off
 #define SC_TRAMPOLINE_BEGIN(name)                                               \
   ".pushsection static_call_tramps, \"ax\", @progbits\n\t"                      \
@@ -57,16 +36,9 @@
 #define SC_RETURN_BYTES ".byte 0xc3, 0x0f, 0x1f, 0x40, 0x00, 0xcc, 0xcc, 0xcc\n\t"
 // clang-format on
 
-/// @brief Declares static call `name`, called like `ret_type name(...)`.
 #define DECLARE_STATIC_CALL(ret_type, name, ...) \
   [[gnu::visibility("hidden")]] ret_type name(__VA_ARGS__) noexcept __asm__(SC_TRAMPOLINE(name))
 
-/// @brief Emits the trampoline of `name`, jumping to `default_fn` until patched.
-///
-/// The jump is spelled out byte by byte so that it is always the 5-byte `E9 rel32` form the
-/// patcher knows how to rewrite. The asm needs the address of `default_fn` as an operand, and
-/// operands are only allowed inside a function: the function itself is empty, and the linker
-/// script discards its section.
 #define DEFINE_STATIC_CALL(name, default_fn)                                                      \
   static_assert(std::same_as<decltype(&name), decltype(&default_fn)>,                             \
                 "DEFINE_STATIC_CALL: " #default_fn " does not match the signature of " #name);    \
@@ -74,12 +46,12 @@
   static void SC_CONCAT(__sc_def_, __COUNTER__)() noexcept {                                      \
     asm volatile(SC_TRAMPOLINE_BEGIN(name) SC_JUMP_BYTES SC_TRAMPOLINE_END(name)                  \
                  :                                                                                \
-                 : "X"(&default_fn));                                                             \
+                 : "s"(&default_fn));                                                             \
   }
 
-/// @brief Emits the trampoline of `name` as a bare `ret`, for a call that does nothing unless an
-///        alternative applies. Only for calls returning `void`.
-#define DEFINE_STATIC_CALL_NOP(name) \
+#define DEFINE_STATIC_CALL_NOP(name)                                   \
+  static_assert(::kernel::patch::is_void_fn_ptr_v<decltype(&name)>,    \
+                "DEFINE_STATIC_CALL_NOP: " #name " must return void"); \
   asm(SC_TRAMPOLINE_BEGIN(name) SC_RETURN_BYTES SC_TRAMPOLINE_END(name))
 
 // The entries live in a section named like a C identifier for the same reason as the
@@ -88,37 +60,36 @@
   [[gnu::used, gnu::section("static_call_table")]] static constinit const auto SC_CONCAT( \
       kind, __COUNTER__)
 
-/// @brief Registers `alt_fn` as an implementation of `name` for CPUs that meet every listed
-///        requirement. Up to three, each a `hw::Feature` the CPU must have or a `!hw::Feature`
-///        it must lack.
-///
-/// Among the alternatives the boot CPU qualifies for, the highest `prio` wins; on a tie, the one
-/// the linker placed last.
 #define REGISTER_STATIC_CALL_ALT_PRIO(name, alt_fn, prio, ...)                                   \
   static_assert(std::same_as<decltype(&name), decltype(&alt_fn)>,                                \
                 "REGISTER_STATIC_CALL_ALT: " #alt_fn " does not match the signature of " #name); \
   SC_TABLE_ENTRY(__sc_alt_) = ::kernel::patch::make_static_call_entry(                           \
       &name, &alt_fn, prio, ::kernel::patch::make_feature_pack(__VA_ARGS__))
 
-/// @brief REGISTER_STATIC_CALL_ALT_PRIO() at the default priority, 100.
 #define REGISTER_STATIC_CALL_ALT(name, alt_fn, ...) \
   REGISTER_STATIC_CALL_ALT_PRIO(name, alt_fn, 100, __VA_ARGS__)
 
-/// @brief Turns `name` into an immediate return on CPUs that meet the listed requirements. Only
-///        for calls returning `void`. Competes with the alternatives by priority.
 #define DISABLE_STATIC_CALL_ON_FEATURE_PRIO(name, prio, ...)                            \
+  static_assert(::kernel::patch::is_void_fn_ptr_v<decltype(&name)>,                     \
+                "DISABLE_STATIC_CALL_ON_FEATURE: " #name " must return void");          \
   SC_TABLE_ENTRY(__sc_dis_) = ::kernel::patch::make_static_call_entry<decltype(&name)>( \
       &name, nullptr, prio, ::kernel::patch::make_feature_pack(__VA_ARGS__))
 
-/// @brief DISABLE_STATIC_CALL_ON_FEATURE_PRIO() at the default priority, 100.
 #define DISABLE_STATIC_CALL_ON_FEATURE(name, ...) \
   DISABLE_STATIC_CALL_ON_FEATURE_PRIO(name, 100, __VA_ARGS__)
 
 namespace kernel::patch {
-/// @brief How many feature requirements one alternative may list.
-inline constexpr std::size_t MAX_FEATURE_REQUIREMENTS = 3;
+template <typename>
+inline constexpr bool is_void_fn_ptr_v = false;
 
-/// @brief One feature an alternative needs present, or, negated, absent.
+template <typename... Args>
+inline constexpr bool is_void_fn_ptr_v<void (*)(Args...)> = true;
+
+template <typename... Args>
+inline constexpr bool is_void_fn_ptr_v<void (*)(Args...) noexcept> = true;
+
+inline constexpr std::size_t MAX_FEATURE_REQUIREMENTS = 4;
+
 struct FeatureReq {
   hw::Feature feature = hw::Feature::ALWAYS;
   bool negated = false;
@@ -128,14 +99,11 @@ struct FeatureReq {
   consteval FeatureReq(const hw::Feature f, const bool neg) noexcept : feature{f}, negated{neg} {}
 };
 
-/// @brief The requirements of one alternative, as stored in its table entry.
 struct FeaturePack {
   std::array<hw::Feature, MAX_FEATURE_REQUIREMENTS> list{};
   std::uint8_t count = 0;
-  /// Bit `i` set means `list[i]` must be absent.
   std::uint8_t negate_mask = 0;
 
-  /// @brief Whether `info` meets every requirement. hw::Feature::ALWAYS always holds.
   [[nodiscard]] constexpr bool is_met_by(const hw::CpuInfo& info) const noexcept {
     for (std::uint8_t i = 0; i < count; ++i) {
       const bool present = list[i] == hw::Feature::ALWAYS || info.has(list[i]);
@@ -167,8 +135,6 @@ template <std::convertible_to<FeatureReq>... Reqs>
   return pack;
 }
 
-/// @brief A table entry with typed function pointers, which is what a constant initializer can
-///        store. The patcher reads it back as a StaticCallEntry.
 template <typename FnPtr>
 struct TypedStaticCallEntry {
   FnPtr site;
@@ -177,8 +143,6 @@ struct TypedStaticCallEntry {
   std::uint16_t priority;
 };
 
-/// @brief One entry of the static call table: when `requirements` hold, point the trampoline at
-///        `site` to `target`, or make it return straight away if `target` is null.
 struct StaticCallEntry {
   std::uintptr_t site;
   std::uintptr_t target;
@@ -197,21 +161,45 @@ template <typename FnPtr>
   return {.site = site, .target = target, .requirements = requirements, .priority = priority};
 }
 
-/// @brief Applies the static call table to the trampolines.
+struct PatchOp {
+  std::uintptr_t site;
+  std::uintptr_t target;
+};
+
+template <typename FnPtr>
+[[nodiscard]] constexpr PatchOp make_patch_op(const FnPtr site, const FnPtr target) noexcept {
+  static_assert(std::is_pointer_v<FnPtr> && std::is_function_v<std::remove_pointer_t<FnPtr>>);
+  return {.site = reinterpret_cast<std::uintptr_t>(site),
+          .target = reinterpret_cast<std::uintptr_t>(target)};
+}
+
+template <typename VoidFnPtr>
+  requires is_void_fn_ptr_v<VoidFnPtr>
+[[nodiscard]] constexpr PatchOp make_nop_op(const VoidFnPtr site) noexcept {
+  return {.site = reinterpret_cast<std::uintptr_t>(site), .target = 0};
+}
+
 class StaticCallPatcher {
  public:
-  /// @brief Points every trampoline at its best alternative for the boot CPU.
-  ///
-  /// Runs once, on the BSP, before the APs are started. Each trampoline is rewritten with a
-  /// single 8-byte store, so one that is in use, by an interrupt handler say, jumps either to its
-  /// old target or to its new one. Fails, leaving the remaining trampolines as they were, if an
-  /// entry points outside the trampolines or a trampoline does not hold what the macros emit.
   static std::expected<void, Error> apply_patches() noexcept;
+  static std::expected<void, Error> patch(std::span<const PatchOp> ops) noexcept;
+
+  template <typename FnPtr>
+  static std::expected<void, Error> update(const FnPtr site, const FnPtr target) noexcept {
+    const std::array ops{make_patch_op(site, target)};
+    return patch(ops);
+  }
+
+  template <typename VoidFnPtr>
+    requires is_void_fn_ptr_v<VoidFnPtr>
+  static std::expected<void, Error> disable(const VoidFnPtr site) noexcept {
+    const std::array ops{make_nop_op(site)};
+    return patch(ops);
+  }
 };
 }  // namespace kernel::patch
 
 namespace kernel::hw {
-/// @brief Negates a requirement: `!Feature::HYPERVISOR` means "not under a hypervisor".
 [[nodiscard]] consteval patch::FeatureReq operator!(const Feature f) noexcept {
   return patch::FeatureReq{f, true};
 }

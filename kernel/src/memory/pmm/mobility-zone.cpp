@@ -1,5 +1,8 @@
 #include "memory/pmm/mobility-zone.hpp"
 
+#include <algorithm>
+#include <atomic>
+
 #include "memory/pmm.hpp"
 #include "memory/pmm/daemon.hpp"
 #include "memory/pmm/numa-node.hpp"
@@ -7,14 +10,13 @@
 namespace kernel::memory::pmm {
 namespace {
 // Descriptors inside a block we own are always in range, so skip pfn_to_page()'s bounds check.
-[[gnu::always_inline]] Page* page_at(const std::uint64_t pfn) noexcept {
+[[gnu::always_inline]] Page* page_at(std::uint64_t pfn) noexcept {
   return detail::g_vmemmap_base + pfn;
 }
 }  // namespace
 
-void MobilityZone::evaluate_watermarks(const std::uint64_t curr_free,
-                                       const std::uint8_t requested_order,
-                                       const bool alloc_failed) const noexcept {
+void MobilityZone::evaluate_watermarks(std::uint64_t curr_free, std::uint8_t requested_order,
+                                       bool alloc_failed) const noexcept {
   if (!g_daemons_active.load(std::memory_order_relaxed)) {
     return;
   }
@@ -22,7 +24,7 @@ void MobilityZone::evaluate_watermarks(const std::uint64_t curr_free,
   if (alloc_failed) {
     // Enough memory but no block big enough means fragmentation, not pressure.
     if (curr_free >= (1ul << requested_order)) {
-      wake_compaction_daemon(m_parent_node->get_id());
+      wake_compaction_daemon(m_parent_node->get_id(), requested_order);
     } else {
       wake_reclaim_daemon(m_parent_node->get_id());
     }
@@ -59,9 +61,8 @@ void MobilityZone::buddy_merge_internal(Page* page, std::uint8_t order) noexcept
       break;
     }
 
-    // A buddy that is free with the same order is linked into the free list of some zone.
-    // Mobility and node tell us whether it is ours; if it is not, unlinking it from our list
-    // would corrupt both.
+    // A free buddy of the same order may be in another zone's list. Mobility and node say whether
+    // it's ours; unlinking someone else's would corrupt both lists.
     Page* buddy = page_at(buddy_pfn);
     const Flags buddy_flags{buddy->flags.load(std::memory_order_acquire)};
     if (buddy_flags.get_state() != PageState::Free || buddy_flags.get_order() != order ||
@@ -91,8 +92,9 @@ void MobilityZone::buddy_merge_internal(Page* page, std::uint8_t order) noexcept
   set_order_active(order);
 }
 
-Page* MobilityZone::extract_block_internal(const std::uint8_t requested_order) noexcept {
-  const std::uint32_t available = m_active_orders_bitmap & ~((1u << requested_order) - 1);
+Page* MobilityZone::extract_block_internal(std::uint8_t requested_order) noexcept {
+  const std::uint32_t order = m_active_orders_bitmap.load(std::memory_order_relaxed);
+  const std::uint32_t available = utils::maths::align_down(order, (1u << requested_order));
   if (available == 0) {
     return nullptr;
   }
@@ -135,57 +137,116 @@ std::uint32_t MobilityZone::calculate_fragmentation_index() const noexcept {
   return static_cast<std::uint32_t>(100 - ((superpage_pages * 100) / free));
 }
 
+bool MobilityZone::has_free_block(std::uint8_t order) const noexcept {
+  // A relaxed look: the bitmap only changes under the lock, and a stale answer costs a retry.
+  return order <= MAX_ORDER &&
+         (m_active_orders_bitmap.load(std::memory_order_relaxed) >> order) != 0;
+}
+
+std::size_t MobilityZone::compaction_candidates(std::uint8_t order,
+                                                std::span<std::uint64_t> out) const noexcept {
+  if (order == 0 || order > MAX_ORDER || out.empty()) {
+    return 0;
+  }
+
+  const std::uint64_t mask = ~((std::uint64_t{1} << order) - 1);
+  std::size_t found = 0;
+
+  // Interrupts off, as everywhere this lock is taken. The walk stops once `out` is full.
+  utils::IrqSaveGuard guard{m_lock};
+  for (std::uint8_t k = order; k-- > 0 && found < out.size();) {
+    m_areas[k].for_each([&](const Page* block) {
+      const std::uint64_t parent = page_to_pfn(block) & mask;
+      if (std::find(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(found), parent) ==
+          out.begin() + static_cast<std::ptrdiff_t>(found)) {
+        out[found++] = parent;
+      }
+
+      return found < out.size();
+    });
+  }
+
+  return found;
+}
+
+bool MobilityZone::isolate(Page* head, std::uint8_t order) noexcept {
+  utils::IrqSaveGuard guard{m_lock};
+
+  // Free heads only come and go under this lock, so what the descriptor says now is true.
+  const Flags flags{head->flags.load(std::memory_order_acquire)};
+  if (flags.get_state() != PageState::Free || flags.get_order() != order ||
+      flags.get_mobility() != m_mobility || head->get_numa_node() != m_parent_node->get_id()) {
+    return false;
+  }
+
+  m_areas[order].remove(head);
+  if (m_areas[order].is_empty()) {
+    clear_order_active(order);
+  }
+
+  head->set_state(PageState::Isolated);
+  sub_free_pages(1ul << order);
+  return true;
+}
+
+void MobilityZone::release_isolated(Page* head, std::uint8_t order) noexcept {
+  utils::IrqSaveGuard guard{m_lock};
+  head->set_state(PageState::Active);
+  free_page_locked(head, order);
+}
+
 Page* MobilityZone::alloc_pages_locked(const std::uint8_t requested_order) noexcept {
   flush_deferred_frees_internal();
 
   if (Page* page = extract_block_internal(requested_order)) [[likely]] {
     const std::uint64_t allocated = 1ul << requested_order;
-    const std::uint64_t remaining_free =
-        m_total_free_pages.fetch_sub(allocated, std::memory_order_relaxed) - allocated;
-    evaluate_watermarks(remaining_free, requested_order, false);
+    m_total_free_pages.fetch_sub(allocated, std::memory_order_relaxed);
     return page;
   }
 
-  evaluate_watermarks(get_free_pages(), requested_order, true);
   return nullptr;
 }
 
-void MobilityZone::free_page_locked(Page* page, const std::uint8_t order) noexcept {
+void MobilityZone::free_page_locked(Page* page, std::uint8_t order) noexcept {
   flush_deferred_frees_internal();
   buddy_merge_internal(page, order);
   add_free_pages(1ul << order);
 }
 
-bool MobilityZone::batch_refill_pcp(PcpList& list, const std::uint8_t order) noexcept {
-  utils::NakedGuard guard{m_lock};
-  flush_deferred_frees_internal();
-
-  // Only called on an empty list, and batch <= high <= capacity, so this cannot overflow it.
-  const std::uint16_t batch = list.batch_size();
+bool MobilityZone::batch_refill_pcp(PcpList& list, std::uint8_t order) noexcept {
   std::uint32_t refilled = 0;
-  while (refilled < batch) {
-    Page* p = extract_block_internal(order);
-    if (!p) {
-      break;
+  std::uint64_t free_after;
+
+  {
+    utils::NakedGuard guard{m_lock};
+    flush_deferred_frees_internal();
+
+    // Only called on an empty list, and batch <= high <= capacity, so this cannot overflow it.
+    const std::uint16_t batch = list.batch_size();
+    while (refilled < batch) {
+      Page* p = extract_block_internal(order);
+      if (!p) {
+        break;
+      }
+
+      list.push_hot(p);
+      ++refilled;
     }
 
-    list.push_hot(p);
-    ++refilled;
+    if (refilled > 0) [[likely]] {
+      const std::uint64_t pages_allocated = static_cast<std::uint64_t>(refilled) << order;
+      free_after = m_total_free_pages.fetch_sub(pages_allocated, std::memory_order_relaxed) -
+                   pages_allocated;
+    } else {
+      free_after = get_free_pages();
+    }
   }
 
-  if (refilled > 0) [[likely]] {
-    const std::uint64_t pages_allocated = static_cast<std::uint64_t>(refilled) << order;
-    const std::uint64_t remaining_free =
-        m_total_free_pages.fetch_sub(pages_allocated, std::memory_order_relaxed) - pages_allocated;
-    evaluate_watermarks(remaining_free, order, false);
-    return true;
-  }
-
-  evaluate_watermarks(get_free_pages(), order, true);
-  return false;
+  evaluate_watermarks(free_after, order, refilled == 0);
+  return refilled > 0;
 }
 
-void MobilityZone::batch_drain_pcp(PcpList& list, const std::uint8_t order) noexcept {
+void MobilityZone::batch_drain_pcp(PcpList& list, std::uint8_t order) noexcept {
   utils::NakedGuard guard{m_lock};
   flush_deferred_frees_internal();
 
@@ -219,10 +280,18 @@ std::uint64_t MobilityZone::drain_pcp_local() noexcept {
   return pages;
 }
 
-Page* MobilityZone::alloc_pages(const std::uint8_t requested_order) noexcept {
+Page* MobilityZone::alloc_pages(std::uint8_t requested_order) noexcept {
   if (requested_order > PCP_MAX_ORDER || m_pcp_cache == nullptr) [[unlikely]] {
-    utils::IrqSaveGuard guard{m_lock};
-    return alloc_pages_locked(requested_order);
+    Page* page;
+    std::uint64_t free_after;
+    {
+      utils::IrqSaveGuard guard{m_lock};
+      page = alloc_pages_locked(requested_order);
+      free_after = get_free_pages();
+    }
+
+    evaluate_watermarks(free_after, requested_order, page == nullptr);
+    return page;
   }
 
   utils::IrqDisableGuard irq_guard;
@@ -235,7 +304,7 @@ Page* MobilityZone::alloc_pages(const std::uint8_t requested_order) noexcept {
   return list.pop_hot();
 }
 
-void MobilityZone::free_page(Page* page, const std::uint8_t order) noexcept {
+void MobilityZone::free_page(Page* page, std::uint8_t order) noexcept {
   if (hw::percpu::numa_node_id() != m_parent_node->get_id()) [[unlikely]] {
     // The deferred ring only carries the descriptor, so the order has to travel inside it.
     page->set_order(order);
@@ -264,11 +333,12 @@ void MobilityZone::free_page(Page* page, const std::uint8_t order) noexcept {
   list.push_hot(page);
 }
 
-Page* MobilityZone::extract_largest_block_for_steal(const std::uint8_t min_order) noexcept {
+Page* MobilityZone::extract_largest_block_for_steal(std::uint8_t min_order) noexcept {
   utils::IrqSaveGuard guard{m_lock};
   flush_deferred_frees_internal();
 
-  const std::uint32_t available = m_active_orders_bitmap & ~((1u << min_order) - 1);
+  const std::uint32_t available =
+      m_active_orders_bitmap.load(std::memory_order_relaxed) & ~((1u << min_order) - 1);
   if (available == 0) {
     return nullptr;
   }
@@ -289,8 +359,8 @@ Page* MobilityZone::extract_largest_block_for_steal(const std::uint8_t min_order
   return page;
 }
 
-Page* MobilityZone::adopt_stolen_block(Page* block, const std::uint8_t block_order,
-                                       const std::uint8_t requested_order) noexcept {
+Page* MobilityZone::adopt_stolen_block(Page* block, std::uint8_t block_order,
+                                       std::uint8_t requested_order) noexcept {
   utils::IrqSaveGuard guard{m_lock};
 
   const std::uint32_t node_id = m_parent_node->get_id();

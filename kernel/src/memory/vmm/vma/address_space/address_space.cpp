@@ -1,6 +1,7 @@
 #include "crypto/random.hpp"
 #include "hal/smp/percpu.hpp"
 #include "hal/user.hpp"
+#include "memory/vmm/vma/vm_object.hpp"
 #include "memory/vmm/vma/vma.hpp"
 #include "utils/assert.hpp"
 #include "utils/rcu/rcu.hpp"
@@ -44,7 +45,7 @@ VMArea* AddressSpace::allocate_vma() noexcept {
 
 void AddressSpace::release_vma(VMArea* vma) noexcept { s_vma_cache->free(vma); }
 
-VMArea* AddressSpace::find_vma(const VirtualAddress addr) const noexcept {
+VMArea* AddressSpace::find_vma(VirtualAddress addr) const noexcept {
   std::uint64_t key;
   VMArea* vma = nullptr;
   if (m_vma_tree.get_floor(addr.value(), key, vma) && vma->contains(addr)) {
@@ -54,8 +55,7 @@ VMArea* AddressSpace::find_vma(const VirtualAddress addr) const noexcept {
   return nullptr;
 }
 
-bool AddressSpace::range_is_free(const VirtualAddress start,
-                                 const VirtualAddress end) const noexcept {
+bool AddressSpace::range_is_free(VirtualAddress start, VirtualAddress end) const noexcept {
   if (end <= start) {
     return false;
   }
@@ -75,14 +75,18 @@ bool AddressSpace::range_is_free(const VirtualAddress start,
   return !m_vma_tree.get_floor(end.value() - 1, key, vma) || vma->end <= start;
 }
 
-VirtualAddress AddressSpace::first_fit(const VirtualAddress from, const VirtualAddress limit,
-                                       const std::size_t size_bytes,
-                                       const std::size_t alignment) const noexcept {
-  VirtualAddress candidate = from.align_up(alignment);
+VirtualAddress AddressSpace::first_fit(VirtualAddress from, VirtualAddress limit,
+                                       std::size_t size_bytes,
+                                       std::size_t alignment) const noexcept {
+  const auto start_opt = from.align_up_checked(alignment);
+  if (!start_opt) [[unlikely]] {
+    return VirtualAddress{};
+  }
 
+  VirtualAddress candidate = *start_opt;
   while (true) {
-    const VirtualAddress end = candidate + static_cast<VirtualAddress::OffsetType>(size_bytes);
-    if (end <= candidate || end > limit) {
+    const auto end_opt = candidate.checked_add(size_bytes);
+    if (!end_opt || *end_opt <= candidate || *end_opt > limit) {
       return VirtualAddress{};
     }
 
@@ -90,18 +94,22 @@ VirtualAddress AddressSpace::first_fit(const VirtualAddress from, const VirtualA
     // is too small by construction, so skip past it, keeping an unmapped guard gap.
     std::uint64_t key;
     VMArea* blocker = nullptr;
-    if (!m_vma_tree.get_floor(end.value() - 1, key, blocker) || blocker->end <= candidate) {
+    if (!m_vma_tree.get_floor(end_opt->value() - 1, key, blocker) || blocker->end <= candidate) {
       return candidate;
     }
 
-    candidate =
-        (blocker->end + static_cast<VirtualAddress::OffsetType>(alignment)).align_up(alignment);
+    const auto next_raw = blocker->end.checked_add(alignment);
+    const auto next_aligned = next_raw ? next_raw->align_up_checked(alignment) : std::nullopt;
+    if (!next_aligned) [[unlikely]] {
+      return VirtualAddress{};
+    }
+
+    candidate = *next_aligned;
   }
 }
 
-VirtualAddress AddressSpace::find_free_gap(const std::size_t size_bytes,
-                                           const std::size_t alignment,
-                                           const bool is_heap) noexcept {
+VirtualAddress AddressSpace::find_free_gap(std::size_t size_bytes, std::size_t alignment,
+                                           bool is_heap) noexcept {
   Region& region = is_heap ? m_heap_region : m_mmap_region;
 
   // Fresh addresses first, then wrap around and reuse the first hole that fits.
@@ -115,9 +123,10 @@ VirtualAddress AddressSpace::find_free_gap(const std::size_t size_bytes,
 
   // Leave an unmapped guard gap after the range, plus a little randomness for the next one.
   const std::size_t entropy = enable_aslr ? crypto::random::below(16) * alignment : 0;
-  const VirtualAddress next =
-      found + static_cast<VirtualAddress::OffsetType>(size_bytes + alignment + entropy);
-  region.bump = (next > found && next < region.limit) ? next : region.limit;
+  const auto next1 = found.checked_add(size_bytes);
+  const auto next2 = next1 ? next1->checked_add(alignment) : std::nullopt;
+  const auto next3 = next2 ? next2->checked_add(entropy) : std::nullopt;
+  region.bump = (next3 && *next3 < region.limit) ? *next3 : region.limit;
   return found;
 }
 
@@ -172,7 +181,7 @@ void AddressSpace::unlink_vma(VMArea* vma) noexcept {
 }
 
 std::expected<VMArea*, Error> AddressSpace::split_vma(VMArea* vma,
-                                                      const VirtualAddress split_point) noexcept {
+                                                      VirtualAddress split_point) noexcept {
   if (split_point <= vma->start || split_point >= vma->end) {
     return vma;
   }
@@ -185,16 +194,20 @@ std::expected<VMArea*, Error> AddressSpace::split_vma(VMArea* vma,
   *upper = *vma;
   upper->start = split_point;
   upper->object_offset += (split_point - vma->start) / vma->page_bytes();
-  vma->end = split_point;
+  upper->next_mapping = upper->prev_mapping = nullptr;
 
+  // Only the writer looks at the tree, so it may hold the two overlapping for a moment.
   if (!m_vma_tree.insert(upper->start.value(), upper)) [[unlikely]] {
-    vma->end = upper->end;
     release_vma(upper);
     return std::unexpected(Error::OutOfMemory);
   }
 
+  // A walker sees the range whole either way: in one VMA, or in the two halves.
   if (upper->vm_object) {
     upper->vm_object->add_ref();
+    upper->vm_object->split_mapping(vma, upper, split_point);
+  } else {
+    vma->end = split_point;
   }
 
   upper->prev_vma = vma;
@@ -209,8 +222,12 @@ std::expected<VMArea*, Error> AddressSpace::split_vma(VMArea* vma,
   return upper;
 }
 
-std::expected<VMArea*, Error> AddressSpace::isolate_range(const VirtualAddress start,
-                                                          const VirtualAddress end) noexcept {
+std::expected<VMArea*, Error> AddressSpace::isolate_range(VirtualAddress start,
+                                                          VirtualAddress end) noexcept {
+  if (end <= start) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
   VMArea* first = find_vma(start);
   if (!first) {
     return std::unexpected(Error::NotMapped);
@@ -265,19 +282,20 @@ bool AddressSpace::can_merge(const VMArea* left, const VMArea* right) noexcept {
 
 void AddressSpace::absorb_next(VMArea* left) noexcept {
   VMArea* right = left->next_vma;
-  left->end = right->end;
+
+  // Both have the same object (can_merge()). Left grows over right before right goes, so a walker
+  // finds the range covered all along, twice for a moment, which only costs it a second look.
+  left->vm_object->move_mapping(left, left->start, right->end, left->object_offset);
+  left->vm_object->detach(right);
 
   unlink_vma(right);
-  m_vma_tree.erase(right->start.value());
+  [[maybe_unused]] const bool erased = m_vma_tree.erase(right->start.value());
 
-  if (right->vm_object) {
-    right->vm_object->drop_ref();
-  }
-
+  right->vm_object->drop_ref();
   release_vma(right);
 }
 
-void AddressSpace::coalesce_range(VMArea* last, const VirtualAddress start) noexcept {
+void AddressSpace::coalesce_range(VMArea* last, VirtualAddress start) noexcept {
   if (!last) {
     return;
   }
@@ -308,18 +326,21 @@ void AddressSpace::initialize() noexcept {
   VMObject::initialize_cache();
 }
 
-AddressSpace::AddressSpace(const VirtualAddress base_addr) noexcept {
+AddressSpace::AddressSpace(VirtualAddress base_addr) noexcept {
   // A random number of pages, below `limit`, to slide a region by.
-  const auto get_entropy = [](const std::uint64_t limit) -> std::uint64_t {
+  const auto get_entropy = [](std::uint64_t limit) -> std::uint64_t {
     return enable_aslr ? crypto::random::below(limit) * PAGE_SIZE : 0;
   };
 
   constexpr std::size_t REGION_BYTES = 32ul * 1024 * PAGE_SIZE_1GB;  // 32 TiB each
+  constexpr VirtualAddress KERNEL_UPPER_LIMIT{0xFFFFFFFF00000000ul};
+  const VirtualAddress max_limit =
+      base_addr.is_upper_half() ? KERNEL_UPPER_LIMIT : VirtualAddress{hw::user::user_space_end()};
 
-  // Saturate instead of wrapping if the caller put the base near the top of the address space.
-  const auto offset = [base_addr](const std::size_t bytes) {
-    const VirtualAddress addr = base_addr + static_cast<VirtualAddress::OffsetType>(bytes);
-    return addr < base_addr ? VirtualAddress{~std::uintptr_t{0}} : addr;
+  // Cap strictly within this half so kernel VMAs never collide with the kernel image or wrap.
+  const auto offset = [base_addr, max_limit](std::size_t bytes) {
+    const auto addr = base_addr.checked_add(bytes);
+    return (addr && *addr <= max_limit) ? *addr : max_limit;
   };
 
   const VirtualAddress heap_start = offset(get_entropy(1024));
@@ -329,14 +350,43 @@ AddressSpace::AddressSpace(const VirtualAddress base_addr) noexcept {
   m_mmap_region = {.start = mmap_start, .limit = offset(2 * REGION_BYTES), .bump = mmap_start};
 }
 
+std::expected<AddressSpace*, Error> AddressSpace::create(VirtualAddress base_addr) noexcept {
+  void* memory = heap::kmalloc(sizeof(AddressSpace), alignof(AddressSpace));
+  if (memory == nullptr) [[unlikely]] {
+    return std::unexpected(Error::OutOfMemory);
+  }
+
+  AddressSpace* space = std::construct_at(static_cast<AddressSpace*>(memory), base_addr);
+  if (!space->m_pagemap.has_root()) [[unlikely]] {
+    destroy(space);
+    return std::unexpected(Error::OutOfMemory);
+  }
+
+  return space;
+}
+
+void AddressSpace::destroy(AddressSpace* space) noexcept {
+  if (space != nullptr) {
+    std::destroy_at(space);
+    heap::kfree(space);
+  }
+}
+
 AddressSpace::~AddressSpace() noexcept {
+  // Switch every CPU off this page map once so per-VMA unmaps below do not shoot down remotely.
+  if (!m_pagemap.is_kernel() && m_pagemap.has_root()) {
+    tlb::ShootdownCoordinator::retire(&m_pagemap);
+  }
+
   VMArea* curr = m_vma_list_head;
   while (curr) {
     VMArea* next = curr->next_vma;
 
-    // Unmap first: dropping the object may free its pages, and nothing may still map them.
+    // Unmap first, since dropping the object may free its pages. The VMA leaves the object's list
+    // before the page tables go, so a walker never meets a half torn-down space.
     [[maybe_unused]] auto _ = m_pagemap.unmap_range(curr->start, curr->size_bytes());
     if (curr->vm_object) {
+      curr->vm_object->detach(curr);
       curr->vm_object->drop_ref();
     }
 
@@ -346,6 +396,10 @@ AddressSpace::~AddressSpace() noexcept {
 }
 
 std::expected<void, Error> AddressSpace::clone_into(AddressSpace& child) noexcept {
+  if (&child == this) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
   // It is new, so nothing can be faulting in it, and its guard waits for no one. The parent's grace
   // period then holds up no one who wants the child.
   WriteGuard child_guard{child};
@@ -373,8 +427,9 @@ std::expected<void, Error> AddressSpace::clone_into(AddressSpace& child) noexcep
     for (VMArea* c = child.m_vma_list_head; c;) {
       VMArea* next = c->next_vma;
       [[maybe_unused]] auto _ = child.m_pagemap.unmap_range(c->start, c->size_bytes());
-      child.m_vma_tree.erase(c->start.value());
+      [[maybe_unused]] const bool erased = child.m_vma_tree.erase(c->start.value());
       if (c->vm_object) {
+        c->vm_object->detach(c);
         c->vm_object->drop_ref();
       }
 
@@ -403,6 +458,8 @@ std::expected<void, Error> AddressSpace::clone_into(AddressSpace& child) noexcep
 
     *child_vma = *curr;
     child_vma->vm_object = nullptr;  // set below, together with the reference it needs
+    child_vma->space = &child;
+    child_vma->next_mapping = child_vma->prev_mapping = nullptr;
     child_vma->fault_count = 0;
 
     if (!child.m_vma_tree.insert(child_vma->start.value(), child_vma)) [[unlikely]] {
@@ -412,9 +469,7 @@ std::expected<void, Error> AddressSpace::clone_into(AddressSpace& child) noexcep
 
     child.link_vma(child_vma);
 
-    // Wired VMAs (MMIO, aliases) have no object to fault from, so the child gets the same
-    // translations right now. They point at the same frames, which is what sharing a device
-    // mapping means.
+    // Wired VMAs have no object to fault from, so the child gets the same translations now.
     if (!curr->vm_object) {
       const std::size_t bpp = curr->page_bytes();
       for (VirtualAddress page = curr->start; page < curr->end;
@@ -437,12 +492,11 @@ std::expected<void, Error> AddressSpace::clone_into(AddressSpace& child) noexcep
     if (has_flag(access, AccessFlags::Shared) || has_flag(access, AccessFlags::Mmio)) {
       curr->vm_object->add_ref();
       child_vma->vm_object = curr->vm_object;
+      child_vma->vm_object->attach(child_vma);
       continue;
     }
 
-    // Either side may come to copy every page of the range, so each shadow counts all of it,
-    // against its own side's quota. The original keeps what it counted: its pages stay for as
-    // long as either shadow does.
+    // Either side may come to copy every page, so each shadow charges all of it to its own quota.
     auto child_commit = QuotaCharge::take(child.m_quota.get(), curr->size_bytes());
     auto parent_commit = QuotaCharge::take(m_quota.get(), curr->size_bytes());
     if (!child_commit || !parent_commit) [[unlikely]] {
@@ -456,6 +510,7 @@ std::expected<void, Error> AddressSpace::clone_into(AddressSpace& child) noexcep
 
     child_shadow->adopt_commit(std::move(*child_commit));
     child_vma->vm_object = child_shadow;
+    child_shadow->attach(child_vma);
     child_vma->flags.set_access(access | AccessFlags::CopyOnWrite);
 
     parent_shadows[idx] = curr->vm_object->create_shadow_clone();
@@ -477,9 +532,10 @@ std::expected<void, Error> AddressSpace::clone_into(AddressSpace& child) noexcep
 
     m_pagemap.write_protect_range(curr->start, curr->size_bytes());
 
-    // The VMA's reference to the original is handed over to the shadow, which took its own.
+    // The VMA's reference to the original is handed over to the shadow, which took its own. Its
+    // translations of the original's frames stay, read-only, and are the shadow's to find now.
     VMObject* original = curr->vm_object;
-    curr->vm_object = parent_shadow;
+    original->hand_mapping_to_shadow(curr, parent_shadow);
     curr->flags.set_access(curr->flags.get_access() | AccessFlags::CopyOnWrite);
     original->drop_ref();
   }

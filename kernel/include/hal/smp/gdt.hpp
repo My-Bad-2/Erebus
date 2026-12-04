@@ -57,16 +57,15 @@ enum class IstIndex : uint8_t {
   Ist7 = 7
 };
 
-/// IST slots of the events that cannot trust the stack they arrive on. Each gets its own stack,
-/// so that an NMI hitting a #MC handler, say, does not overwrite the #MC frame.
 inline constexpr IstIndex DOUBLE_FAULT_IST = IstIndex::Ist1;
 inline constexpr IstIndex NMI_IST = IstIndex::Ist2;
 inline constexpr IstIndex MACHINE_CHECK_IST = IstIndex::Ist3;
+inline constexpr IstIndex DEBUG_IST = IstIndex::Ist4;
 
-/// Bytes kept free above the frame on the NMI stack. The first word holds the CPU's own PerCpu,
-/// which is how the NMI entry finds the right GS base whatever it interrupted (see stubs.cpp).
-/// Sixteen keep the frame aligned the way the CPU wants it.
-inline constexpr std::size_t NMI_STACK_RESERVE = 16;
+// Kept free at the top of each IST stack. The first word holds the CPU's own PerCpu: NMI, #MC and
+// #DF can arrive between SWAPGS and the return to ring 3, so their entry finds the right GS base
+// there. Sixteen keep the frame aligned.
+inline constexpr std::size_t IST_STACK_RESERVE = 16;
 
 struct [[gnu::packed]] TaskStateSegment {
   std::uint32_t reserved0{0};
@@ -74,8 +73,6 @@ struct [[gnu::packed]] TaskStateSegment {
   std::uint64_t rsp1{0};
   std::uint64_t rsp2{0};
   std::uint64_t reserved1{0};
-  // A plain array: the packed layout leaves it 4-byte aligned, and calling std::array's
-  // operator[] on a misaligned object would be undefined behaviour.
   std::uint64_t ist[7]{};  // Interrupt Stack Tables
   std::uint64_t reserved2{0};
   std::uint16_t reserved3{0};

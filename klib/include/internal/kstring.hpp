@@ -1,15 +1,12 @@
-/// @file kstring.hpp
-/// @brief A string literal usable as a template argument.
 #pragma once
 
 #include <cstddef>
 #include <string_view>
 
 namespace klib::internal {
-/// @brief Holds a string literal by value, so that `template <kstring S>` can take one:
-///        `foo<"name">()`. `N` counts the terminator.
 template <std::size_t N>
 struct kstring {
+  static_assert(N > 0, "kstring size must be > 0");
   char chars[N]{};
 
   consteval kstring(const char (&str)[N]) {

@@ -30,9 +30,7 @@ static_assert((hw::XCR0::STANDARD_MASK & hw::XCR0::XTILECFG) != 0);
 
 [[nodiscard]] const CpuInfo& cpu_info() noexcept { return *hw::percpu::self()->info; }
 
-[[nodiscard]] bool uses_compacted_format() noexcept {
-  return cpu_info().has<Feature::XSS>() || cpu_info().has<Feature::XSAVEC>();
-}
+[[nodiscard]] bool uses_compacted_format() noexcept { return cpu_info().has<Feature::XSAVEC>(); }
 
 // A zeroed, initialized save area with a marked tail, on the heap.
 class TestArea {

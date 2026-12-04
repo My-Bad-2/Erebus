@@ -1,28 +1,49 @@
+#include <bitfield.hpp>
+
 #include "utils/locks/locks.hpp"
 
 namespace kernel::utils {
 namespace {
-constexpr std::uint32_t WRITER_LOCKED = 1 << 0;
-constexpr std::uint32_t WRITER_WAITING = 1 << 1;
-constexpr std::uint32_t WRITER_MASK = WRITER_LOCKED | WRITER_WAITING;
-constexpr std::uint32_t READER_INC = 1 << 8;
+// RW state word: writer_locked (bit 0), writer_waiting (bit 1), reader count (bits 8-31).
+struct RWStateWord {
+  std::uint32_t m_data{0};
+
+  constexpr RWStateWord() noexcept = default;
+  explicit constexpr RWStateWord(const std::uint32_t raw) noexcept : m_data(raw) {}
+
+  BF_BIT_RW(writer_locked, 0)
+  BF_BIT_RW(writer_waiting, 1)
+  BF_RW(std::uint32_t, readers, 8, 24)
+
+  [[nodiscard]] constexpr std::uint32_t raw() const noexcept { return m_data; }
+  [[nodiscard]] constexpr bool has_writer() const noexcept {
+    return get_writer_locked() || get_writer_waiting();
+  }
+};
+
+constexpr std::uint32_t WRITER_LOCKED = RWStateWord{}.with_writer_locked().raw();
+constexpr std::uint32_t WRITER_WAITING = RWStateWord{}.with_writer_waiting().raw();
+constexpr std::uint32_t READER_INC = RWStateWord{}.with_readers(1).raw();
 }  // namespace
 
 void RWLock::read_lock() noexcept {
   while (true) {
-    std::uint32_t state = m_rw_state.fetch_add(READER_INC, std::memory_order_acquire);
-
-    // No writer inside or waiting: we are in.
-    if ((state & WRITER_MASK) == 0) [[likely]] {
-      return;
-    }
-
-    // A writer holds or waits for the lock. Undo and wait for it to finish.
-    state = m_rw_state.fetch_sub(READER_INC, std::memory_order_relaxed) - READER_INC;
-    while (state & WRITER_MASK) {
+    // Wait without dirtying the cache line if a writer is already active or queued.
+    std::uint32_t state = m_rw_state.load(std::memory_order_relaxed);
+    while (RWStateWord{state}.has_writer()) {
       detail::wait_monitor(&m_rw_state, state);
       state = m_rw_state.load(std::memory_order_relaxed);
     }
+
+    state = m_rw_state.fetch_add(READER_INC, std::memory_order_acquire);
+
+    // No writer inside or waiting: we are in.
+    if (!RWStateWord{state}.has_writer()) [[likely]] {
+      return;
+    }
+
+    // A writer raced in before our increment. Undo and loop back to wait.
+    m_rw_state.fetch_sub(READER_INC, std::memory_order_relaxed);
   }
 }
 

@@ -54,7 +54,7 @@ target_compile_options(erebus_freestanding INTERFACE
     -ftemplate-backtrace-limit=0
 
     $<$<COMPILE_LANGUAGE:C>:-std=gnu23>
-    $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++2d>
+    $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++26>
     $<$<COMPILE_LANGUAGE:CXX>:-nostdlibinc>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>

@@ -13,6 +13,10 @@ using Compare = int (*)(const void*, const void*);
 constexpr std::size_t INSERTION_THRESHOLD = 16;
 
 [[gnu::always_inline]] inline void swap_bytes(void* a, void* b, std::size_t size) noexcept {
+  if (a == b) {
+    return;
+  }
+
   using string::unaligned_load;
   using string::unaligned_store;
 
@@ -121,9 +125,8 @@ class Sorter {
   Sorter(void* base, const std::size_t size, const Compare compare) noexcept
       : m_base(static_cast<char*>(base)), m_size(size), m_compare(compare) {}
 
-  // Quicksort down to short partitions, falling back to heap sort once the recursion runs
-  // deeper than it should, which bounds the worst case at O(n log n). Recursing into the
-  // smaller side keeps the stack at O(log n).
+  // Quicksort, falling back to heap sort when recursion gets too deep (O(n log n) worst case).
+  // Recursing into the smaller side keeps the stack at O(log n).
   void introsort(std::size_t first, std::size_t count, std::size_t depth_limit) const noexcept {
     while (count > INSERTION_THRESHOLD) {
       if (depth_limit-- == 0) [[unlikely]] {

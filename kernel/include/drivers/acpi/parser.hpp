@@ -8,21 +8,33 @@
 namespace kernel::drivers::acpi {
 using Status = uacpi_status;
 
-/// @brief Something that can be overlaid on raw table bytes.
 template <typename T>
-concept AcpiStruct = std::is_standard_layout_v<T> && std::is_trivially_copyable_v<T>;
+concept AcpiStruct = std::is_class_v<T> && std::same_as<T, std::remove_cv_t<T>> &&
+                     std::is_standard_layout_v<T> && std::is_trivially_copyable_v<T>;
 
-/// @brief A four-character table signature, checked at compile time.
-template <std::size_t N>
+namespace detail {
+[[noreturn]] void invalid_acpi_signature() noexcept;
+}
+
 struct Signature {
   char data[5]{};
 
-  consteval Signature(const char (&s)[N]) noexcept {
-    static_assert(N == 5, "ACPI Signature must be exactly 4 characters.");
+  consteval Signature(const char (&s)[5]) noexcept {
+    for (std::size_t i = 0; i < 4; ++i) {
+      if (s[i] == '\0') {
+        detail::invalid_acpi_signature();
+      }
 
-    for (int i = 0; i < 4; ++i) {
       data[i] = s[i];
     }
+
+    data[4] = '\0';
   }
+
+  template <std::size_t N>
+  consteval Signature(const char (&)[N]) = delete ("ACPI signature must be exactly 4 characters");
+
+  [[nodiscard]] constexpr const char* c_str() const noexcept { return data; }
+  [[nodiscard]] constexpr bool operator==(const Signature&) const noexcept = default;
 };
 }  // namespace kernel::drivers::acpi

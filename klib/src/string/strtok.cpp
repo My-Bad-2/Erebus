@@ -1,5 +1,4 @@
 #include <cstddef>
-#include <cstdint>
 
 #include "string.h"
 
@@ -35,7 +34,11 @@ char* strtok_r(char* __restrict str, const char* __restrict delim,
 }
 
 char* strtok(char* __restrict str, const char* __restrict delim) noexcept {
+#ifdef KLIB_THREAD_LOCAL_STRTOK
+  constinit thread_local char* saved_ptr = nullptr;
+#else
   static char* saved_ptr = nullptr;
+#endif
   return strtok_r(str, delim, &saved_ptr);
 }
 }  // namespace klib

@@ -1,5 +1,3 @@
-/// @file compiler.h
-/// @brief Macros that let the klib C headers compile as C and as C++.
 #pragma once
 
 #ifdef __cplusplus
@@ -11,14 +9,14 @@
   }                    \
   }
 
-/// @brief Marks a header-defined function constexpr in C++, static inline in C.
 #define KLIB_INLINE constexpr
+#define KLIB_NOEXCEPT noexcept
 
 #else
 
 #define KLIB_BEGIN_DECLS
 #define KLIB_END_DECLS
 #define KLIB_INLINE static inline
-#define noexcept
+#define KLIB_NOEXCEPT
 
 #endif

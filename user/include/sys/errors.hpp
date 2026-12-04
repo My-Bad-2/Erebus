@@ -1,8 +1,3 @@
-/// @file errors.hpp
-/// @brief What a failed system call says, and the Result every wrapper in sys/ returns.
-///
-/// The codes are the kernel's own (kernel/include/core/errors.hpp), so that a value in RAX means
-/// the same on both sides. tests/kernel/core/user_abi.cpp fails the build if the two lists drift.
 #pragma once
 
 #include <cstdint>
@@ -71,10 +66,10 @@ using Result = std::expected<T, Error>;
 }
 
 [[nodiscard]] constexpr Error decode_error(const std::int64_t rax) noexcept {
-  return rax < 0 ? static_cast<Error>(-rax) : Error::Success;
+  return rax < 0 ? static_cast<Error>(std::uint64_t{0} - static_cast<std::uint64_t>(rax))
+                 : Error::Success;
 }
 
-/// @brief The name of @p error, for messages; "?" for a value that is none of them.
 [[nodiscard]] constexpr std::string_view to_string(const Error error) noexcept {
   switch (error) {
     case Error::Success:

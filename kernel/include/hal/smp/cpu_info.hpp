@@ -86,7 +86,7 @@ struct CacheInfo {
   std::uint32_t ways;
   std::uint32_t line_size;
   std::uint32_t sets;
-  std::uint32_t threads_sharing;  ///< Room for this many SMT threads, not what is really there.
+  std::uint32_t threads_sharing;  // Room for this many SMT threads, not what is really there.
 };
 
 struct TlbInfo {
@@ -117,6 +117,8 @@ constexpr std::uint32_t map_leaf_to_index(const std::uint32_t leaf, const std::u
   if (leaf == 0x80000001 && subleaf == 0) return 3;
   if (leaf == 0x80000008 && subleaf == 0) return 4;
   if (leaf == 0xD && subleaf == 1) return 5;
+  if (leaf == 5 && subleaf == 0) return 6;
+  if (leaf == 0x80000007 && subleaf == 0) return 7;
   return 0xFFFFFFFF;  // Leaf is not pre-cached
 }
 
@@ -148,10 +150,12 @@ enum class Feature : std::uint32_t {
   PSE = make_feat(1, 0, Reg::EDX, 3),
   TSC = make_feat(1, 0, Reg::EDX, 4),
   MSR = make_feat(1, 0, Reg::EDX, 5),
+  SCE_RSVD_PLACEHOLDER = 0,  // unused
   MCE = make_feat(1, 0, Reg::EDX, 7),
   APIC = make_feat(1, 0, Reg::EDX, 9),
   SEP = make_feat(1, 0, Reg::EDX, 11),
   PGE = make_feat(1, 0, Reg::EDX, 13),
+  MCA = make_feat(1, 0, Reg::EDX, 14),
   CMOV = make_feat(1, 0, Reg::EDX, 15),
   PAT = make_feat(1, 0, Reg::EDX, 16),
   CLFLUSH = make_feat(1, 0, Reg::EDX, 19),
@@ -161,6 +165,7 @@ enum class Feature : std::uint32_t {
   HTT = make_feat(1, 0, Reg::EDX, 28),
 
   // MONITOR/MWAIT Features: Leaf 5, Subleaf 0
+  MWAIT_EXT = make_feat(5, 0, Reg::ECX, 0),
   IBE = make_feat(5, 0, Reg::ECX, 1),
 
   // Extended Features: Leaf 7, Subleaf 0
@@ -176,6 +181,7 @@ enum class Feature : std::uint32_t {
   RDSEED = make_feat(7, 0, Reg::EBX, 18),
   SMAP = make_feat(7, 0, Reg::EBX, 20),
   CLFLUSHOPT = make_feat(7, 0, Reg::EBX, 23),
+  CLWB = make_feat(7, 0, Reg::EBX, 24),
   SHA = make_feat(7, 0, Reg::EBX, 29),
   AVX512BW = make_feat(7, 0, Reg::EBX, 30),
 
@@ -183,9 +189,10 @@ enum class Feature : std::uint32_t {
   PKU = make_feat(7, 0, Reg::ECX, 3),
   WAITPKG = make_feat(7, 0, Reg::ECX, 5),
   CET_SHSTK = make_feat(7, 0, Reg::ECX, 7),
-  GNFI = make_feat(7, 0, Reg::ECX, 8),
+  GFNI = make_feat(7, 0, Reg::ECX, 8),
   VAES = make_feat(7, 0, Reg::ECX, 9),
   AVX512_VNNI = make_feat(7, 0, Reg::ECX, 11),
+  LA57 = make_feat(7, 0, Reg::ECX, 16),
 
   SERIALIZE = make_feat(7, 0, Reg::EDX, 14),
   HYBRID = make_feat(7, 0, Reg::EDX, 15),
@@ -197,7 +204,7 @@ enum class Feature : std::uint32_t {
   // Extended Features: Leaf 7, Subleaf 1
   FRED = make_feat(7, 1, Reg::EAX, 17),
   AVX10 = make_feat(7, 1, Reg::EDX, 19),
-  AMX_F = make_feat(7, 1, Reg::EDX, 21),
+  APX_F = make_feat(7, 1, Reg::EDX, 21),
   LAM = make_feat(7, 1, Reg::EAX, 26),
 
   // XSAVE features: Leaf 0xD, Subleaf 1
@@ -220,8 +227,9 @@ enum class Feature : std::uint32_t {
   LM = make_feat(0x80000001, 0, Reg::EDX, 29),
 
   // Leaf 0x80000007
-  AMD_CPB = make_feat(0x80000007, 0, Reg::EDX, 7),
-  INVARIANT_TSC = make_feat(0x80000007, 0, hw::Reg::EDX, 8),
+  AMD_HWPSTATE = make_feat(0x80000007, 0, Reg::EDX, 7),
+  INVARIANT_TSC = make_feat(0x80000007, 0, Reg::EDX, 8),
+  AMD_CPB = make_feat(0x80000007, 0, Reg::EDX, 9),
 
   // Leaf 0x80000008
   INVLPGB = make_feat(0x80000008, 0, Reg::EBX, 3),
@@ -230,7 +238,7 @@ enum class Feature : std::uint32_t {
 class alignas(std::hardware_destructive_interference_size) CpuInfo {
   friend class CpuProfileManager;
 
-  alignas(64) std::array<std::array<std::uint32_t, 4>, 6> m_leaves{};
+  alignas(64) std::array<std::array<std::uint32_t, 4>, 8> m_leaves{};
 
   Vendor m_vendor = Vendor::Unknown;
   Hypervisor m_hypervisor = Hypervisor::None;
@@ -295,23 +303,17 @@ class alignas(std::hardware_destructive_interference_size) CpuInfo {
   [[nodiscard]] Hypervisor hypervisor() const noexcept { return m_hypervisor; }
   [[nodiscard]] UArch microarchitecture() const noexcept { return m_uarch; }
   [[nodiscard]] std::string_view vendor_string() const noexcept { return {m_vendor_string.data()}; }
-
   [[nodiscard]] std::string_view brand_string() const noexcept { return {m_brand_string.data()}; }
-
   [[nodiscard]] bool is_virtualized() const noexcept { return m_is_virtualized; }
 
   [[nodiscard]] std::uint32_t clflush_size() const noexcept { return m_clflush_size; }
-
   [[nodiscard]] std::uint32_t phys_addr_bits() const noexcept { return m_phys_addr_bits; }
-
   [[nodiscard]] std::uint32_t virt_addr_bits() const noexcept { return m_virt_addr_bits; }
 
   [[nodiscard]] std::uint32_t family() const noexcept { return m_family; }
   [[nodiscard]] std::uint32_t model() const noexcept { return m_model; }
   [[nodiscard]] std::uint32_t stepping() const noexcept { return m_stepping; }
   [[nodiscard]] std::uint32_t processor_type() const noexcept { return m_processor_type; }
-
-  /// @brief Which kind of core this is, on a hybrid machine. Unknown everywhere else.
   [[nodiscard]] CoreType core_type() const noexcept { return m_core_type; }
 
   [[nodiscard]] std::uint32_t base_mhz() const noexcept { return m_base_mhz; }
@@ -332,50 +334,63 @@ class alignas(std::hardware_destructive_interference_size) CpuInfo {
 
   [[nodiscard]] std::uint32_t max_leaf() const noexcept { return m_max_leaf; }
   [[nodiscard]] std::uint32_t max_ext_leaf() const noexcept { return m_max_ext_leaf; }
-
   [[nodiscard]] std::uint8_t apic_id_core_id_size() const noexcept {
     return m_apic_id_core_id_size;
   }
 
   template <Feature F>
   [[nodiscard]] constexpr bool has() const noexcept {
-    constexpr auto val = static_cast<std::uint32_t>(F);
-    constexpr std::uint32_t leaf_base = (val >> 15) & 0xFF;
-    constexpr std::uint32_t is_ext = (val >> 23) & 0x1;
-    constexpr std::uint32_t leaf = is_ext ? leaf_base | 0x80000000 : leaf_base;
-    constexpr std::uint32_t subleaf = (val >> 7) & 0xFF;
-
-    constexpr std::uint32_t bit = val & 0x1F;
-    constexpr std::uint32_t reg = (val >> 5) & 0x3;
-    constexpr std::uint32_t cache_idx = map_leaf_to_index(leaf, subleaf);
-
-    if constexpr (cache_idx != 0xFFFFFFFF) {
-      return (m_leaves[cache_idx][reg] & (1u << bit)) != 0;
+    if constexpr (F == Feature::ALWAYS) {
+      return true;
+    } else if constexpr (F == Feature::NONE) {
+      return false;
     } else {
-      if (is_ext) {
-        if (leaf > m_max_ext_leaf) {
-          return false;
-        }
-      } else {
-        if (leaf > m_max_leaf) {
-          return false;
-        }
-      }
+      constexpr auto val = static_cast<std::uint32_t>(F);
+      constexpr std::uint32_t leaf_base = (val >> 15) & 0xFF;
+      constexpr std::uint32_t is_ext = (val >> 23) & 0x1;
+      constexpr std::uint32_t leaf = is_ext ? leaf_base | 0x80000000 : leaf_base;
+      constexpr std::uint32_t subleaf = (val >> 7) & 0xFF;
 
-      const auto [eax, ebx, ecx, edx] = query(leaf, subleaf);
-      if constexpr (reg == static_cast<std::uint32_t>(Reg::EAX)) {
-        return (eax & (1u << bit)) != 0;
-      } else if constexpr (reg == static_cast<std::uint32_t>(Reg::EBX)) {
-        return (ebx & (1u << bit)) != 0;
-      } else if constexpr (reg == static_cast<std::uint32_t>(Reg::ECX)) {
-        return (ecx & (1u << bit)) != 0;
+      constexpr std::uint32_t bit = val & 0x1F;
+      constexpr std::uint32_t reg = (val >> 5) & 0x3;
+      constexpr std::uint32_t cache_idx = map_leaf_to_index(leaf, subleaf);
+
+      if constexpr (cache_idx != 0xFFFFFFFF) {
+        return (m_leaves[cache_idx][reg] & (1u << bit)) != 0;
       } else {
-        return (edx & (1u << bit)) != 0;
+        if (is_ext) {
+          if (leaf > m_max_ext_leaf) {
+            return false;
+          }
+        } else {
+          if (leaf > m_max_leaf) {
+            return false;
+          }
+        }
+
+        const auto [eax, ebx, ecx, edx] = query(leaf, subleaf);
+        if constexpr (reg == static_cast<std::uint32_t>(Reg::EAX)) {
+          return (eax & (1u << bit)) != 0;
+        } else if constexpr (reg == static_cast<std::uint32_t>(Reg::EBX)) {
+          return (ebx & (1u << bit)) != 0;
+        } else if constexpr (reg == static_cast<std::uint32_t>(Reg::ECX)) {
+          return (ecx & (1u << bit)) != 0;
+        } else {
+          return (edx & (1u << bit)) != 0;
+        }
       }
     }
   }
 
   [[nodiscard]] constexpr bool has(Feature feat) const noexcept {
+    if (feat == Feature::ALWAYS) {
+      return true;
+    }
+
+    if (feat == Feature::NONE) {
+      return false;
+    }
+
     const auto val = static_cast<std::uint32_t>(feat);
     const std::uint32_t leaf_base = (val >> 15) & 0xFF;
     const std::uint32_t is_ext = (val >> 23) & 0x1;
@@ -420,20 +435,14 @@ class alignas(std::hardware_destructive_interference_size) CpuInfo {
   void initialize() noexcept;
 };
 
-/// @brief CPUID data, shared between CPUs of the same kind.
-///
-/// Reading CPUID is slow (it always traps to the hypervisor in a VM), and every core of a model
-/// answers the same, so the full decode is done once per kind of core: one profile on ordinary
-/// machines, two on hybrid ones. Profiles hold nothing that differs between cores of the same
-/// kind, which is why they have no APIC ID; the SMP registry has those.
 class CpuProfileManager {
   struct ProfileEntry {
     std::atomic<std::uint64_t> fingerprint{0};
     CpuInfo info;
   };
 
-  // Hybrid systems have 2 architectures (P- and E- cores)
-  static constexpr std::size_t MAX_ARCH_PROFILES = 2;
+  // Hybrid/stepping systems: room for up to 8 distinct CPU profiles.
+  static constexpr std::size_t MAX_ARCH_PROFILES = 8;
 
   std::array<ProfileEntry, MAX_ARCH_PROFILES> m_profiles;
   std::atomic<std::size_t> m_active_profiles{0};
@@ -442,12 +451,7 @@ class CpuProfileManager {
   [[nodiscard]] const CpuInfo* find(std::uint64_t fingerprint, std::size_t active) const noexcept;
 
  public:
-  /// @brief Returns the calling CPU's profile, decoding CPUID first if it is the first of its kind.
   const CpuInfo* register_cpu() noexcept;
-
-  /// @brief The calling CPU's profile, or null if it has not been registered.
-  ///
-  /// Costs a few CPUID instructions; code that runs often should use PerCpu::info instead.
   [[nodiscard]] const CpuInfo* get_current() const noexcept;
 };
 

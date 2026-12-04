@@ -10,120 +10,147 @@
 namespace kernel::core::syscall::handlers {
 namespace {
 using memory::vmm::AccessFlags;
+using memory::vmm::has_flag;
 
 constexpr AccessFlags PROTECTION = AccessFlags::Read | AccessFlags::Write | AccessFlags::Execute;
 
-[[nodiscard]] std::expected<ipc::Held<ipc::ProcessCap>, Error> other_process(
-    const ipc::CapId id) noexcept {
-  return caller_cspace().and_then(
-      [id](const ipc::CSpace* cspace) { return cspace->acquire<ipc::ProcessCap>(id); });
-}
-
-[[nodiscard]] std::expected<ipc::Held<ipc::SharedVmObject>, Error> shared_object(
-    const ipc::CapId id) noexcept {
-  return caller_cspace().and_then(
-      [id](const ipc::CSpace* cspace) { return cspace->acquire<ipc::SharedVmObject>(id); });
+[[nodiscard]] constexpr bool violates_wx(AccessFlags access) noexcept {
+  return has_flag(access, AccessFlags::Write | AccessFlags::Execute) ||
+         has_flag(access, AccessFlags::Stack | AccessFlags::Execute);
 }
 }  // namespace
 
-std::int64_t mem_allocate(Frame& frame) noexcept {
+std::int64_t mem_allocate(const Frame& frame) noexcept {
+  const auto proc_id = frame.cap_arg<0>();
   const auto size = size_arg(frame.arg<1>());
   const auto access =
       access_arg(frame.arg<2>(), PROTECTION | AccessFlags::Populate | AccessFlags::Stack);
   const auto page_size = page_size_arg(frame.arg<3>());
   const auto hint = hint_arg(frame.arg<4>());
-  if (const Error error = first_error(size, access, page_size, hint); error != Error::Success)
-      [[unlikely]] {
+
+  const Error error = first_error(proc_id, size, access, page_size, hint);
+  if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
 
-  if (frame.cap<0>().is_null()) [[likely]] {
+  if (violates_wx(*access)) [[unlikely]] {
+    return encode_error(Error::SecurityViolation);
+  }
+
+  if (has_flag(*access, AccessFlags::Stack) && *page_size == memory::vmm::PageSize::Size1G)
+      [[unlikely]] {
+    return encode_error(Error::InvalidArgument);
+  }
+
+  if (proc_id->is_null()) [[likely]] {
     return to_rax(caller_space().and_then([&](memory::vmm::AddressSpace* space) {
       return space->alloc(*size, *access, memory::vmm::CacheMode::WriteBack, *page_size,
                           memory::vmm::VMAType::Anonymous, 0, *hint);
     }));
   }
 
-  return to_rax(other_process(frame.cap<0>()).and_then([&](const auto& process) {
+  return to_rax(acquire_cap<ipc::ProcessCap>(*proc_id).and_then([&](const auto& process) {
     return process.object->allocate(process.rights, *size, *access, *page_size, *hint);
   }));
 }
 
 std::int64_t mem_protect(Frame& frame) noexcept {
+  const auto proc_id = frame.cap_arg<0>();
   const memory::VirtualAddress address = frame.address<1>();
   const auto size = size_arg(frame.arg<2>());
   const auto access = access_arg(frame.arg<3>(), PROTECTION);
-  if (const Error error = first_error(size, access); error != Error::Success) [[unlikely]] {
+
+  const Error error = first_error(proc_id, size, access);
+  if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
 
-  if (!hw::user::is_user_range(address, *size)) [[unlikely]] {
+  if (violates_wx(*access)) [[unlikely]] {
+    return encode_error(Error::SecurityViolation);
+  }
+
+  if (!hw::user::is_user_address(address) || !hw::user::is_user_range(address, *size))
+      [[unlikely]] {
     return encode_error(Error::InvalidArgument);
   }
 
-  if (frame.cap<0>().is_null()) [[likely]] {
+  if (proc_id->is_null()) [[likely]] {
     return to_rax(caller_space().and_then(
         [&](memory::vmm::AddressSpace* space) { return space->protect(address, *size, *access); }));
   }
 
-  return to_rax(other_process(frame.cap<0>()).and_then([&](const auto& process) {
+  return to_rax(acquire_cap<ipc::ProcessCap>(*proc_id).and_then([&](const auto& process) {
     return process.object->protect(process.rights, address, *size, *access);
   }));
 }
 
-std::int64_t mem_unmap(Frame& frame) noexcept {
+std::int64_t mem_unmap(const Frame& frame) noexcept {
+  const auto proc_id = frame.cap_arg<0>();
+  if (!proc_id) [[unlikely]] {
+    return encode_error(proc_id.error());
+  }
+
   const memory::VirtualAddress address = frame.address<1>();
   if (!hw::user::is_user_address(address)) [[unlikely]] {
     return encode_error(Error::InvalidArgument);
   }
 
-  if (frame.cap<0>().is_null()) [[likely]] {
+  if (proc_id->is_null()) [[likely]] {
     return to_rax(caller_space().and_then(
         [&](memory::vmm::AddressSpace* space) { return space->free(address); }));
   }
 
-  return to_rax(other_process(frame.cap<0>()).and_then([&](const auto& process) {
-    return process.object->unmap(process.rights, address);
-  }));
+  return to_rax(acquire_cap<ipc::ProcessCap>(*proc_id).and_then(
+      [&](const auto& process) { return process.object->unmap(process.rights, address); }));
 }
 
-std::int64_t mem_map_object(Frame& frame) noexcept {
-  const auto access = access_arg(frame.arg<2>(), PROTECTION | AccessFlags::Populate);
+std::int64_t mem_map_object(const Frame& frame) noexcept {
+  const auto proc_id = frame.cap_arg<0>();
+  const auto object = frame.cap_arg<1>();
+  const auto access = access_arg(frame.arg<2>(), PROTECTION);
   const auto hint = hint_arg(frame.arg<5>());
-  if (const Error error = first_error(access, hint); error != Error::Success) [[unlikely]] {
+
+  const Error error = first_error(proc_id, object, access, hint);
+  if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
 
-  const ipc::CapId object = frame.cap<1>();
+  if (violates_wx(*access)) [[unlikely]] {
+    return encode_error(Error::SecurityViolation);
+  }
+
   const std::size_t first_page = frame.arg<3>();
   const std::size_t pages = frame.arg<4>();
 
-  if (frame.cap<0>().is_null()) [[likely]] {
+  const auto cspace = caller_cspace();
+  if (!cspace) [[unlikely]] {
+    return encode_error(cspace.error());
+  }
+
+  if (proc_id->is_null()) [[likely]] {
     const auto space = caller_space();
     if (!space) [[unlikely]] {
       return encode_error(space.error());
     }
 
-    return to_rax(shared_object(object).and_then([&](const auto& held) {
+    return to_rax((*cspace)->acquire<ipc::SharedVmObject>(*object).and_then([&](const auto& held) {
       return held.object->map_into(**space, held.rights, *access, first_page, pages, *hint);
     }));
   }
 
-  const auto cspace = caller_cspace();
-  if (!cspace) [[unlikely]] {
-    return encode_error(cspace.error());
-  }
-
-  return to_rax(other_process(frame.cap<0>()).and_then([&](const auto& process) {
-    return process.object->map_shared(process.rights, **cspace, object, *access, first_page, pages,
+  return to_rax((*cspace)->acquire<ipc::ProcessCap>(*proc_id).and_then([&](const auto& process) {
+    return process.object->map_shared(process.rights, **cspace, *object, *access, first_page, pages,
                                       *hint);
   }));
 }
 
-std::int64_t mem_derive_object(Frame& frame) noexcept {
+std::int64_t mem_derive_object(const Frame& frame) noexcept {
+  const auto obj_id = frame.cap_arg<0>();
   const auto rights = rights_arg(frame.arg<3>());
-  if (!rights) [[unlikely]] {
-    return encode_error(rights.error());
+
+  const Error error = first_error(obj_id, rights);
+  if (error != Error::Success) [[unlikely]] {
+    return encode_error(error);
   }
 
   const auto cspace = caller_cspace();
@@ -131,7 +158,7 @@ std::int64_t mem_derive_object(Frame& frame) noexcept {
     return encode_error(cspace.error());
   }
 
-  const auto held = (*cspace)->acquire<ipc::SharedVmObject>(frame.cap<0>());
+  const auto held = (*cspace)->acquire<ipc::SharedVmObject>(*obj_id);
   if (!held) [[unlikely]] {
     return encode_error(held.error());
   }
@@ -148,18 +175,26 @@ std::int64_t mem_derive_object(Frame& frame) noexcept {
 }
 
 std::int64_t mem_resize_object(Frame& frame) noexcept {
-  return to_rax(shared_object(frame.cap<0>()).and_then([&](const auto& held) {
-    return held.object->resize(held.rights, frame.arg<1>());
-  }));
+  const auto obj_id = frame.cap_arg<0>();
+  if (!obj_id) [[unlikely]] {
+    return encode_error(obj_id.error());
+  }
+
+  return to_rax(acquire_cap<ipc::SharedVmObject>(*obj_id).and_then(
+      [&](const auto& held) { return held.object->resize(held.rights, frame.arg<1>()); }));
 }
 
 std::int64_t mem_translate_object(Frame& frame) noexcept {
-  return to_rax(shared_object(frame.cap<0>()).and_then([&](const auto& held) {
-    return held.object->translate(held.rights, frame.arg<1>());
-  }));
+  const auto obj_id = frame.cap_arg<0>();
+  if (!obj_id) [[unlikely]] {
+    return encode_error(obj_id.error());
+  }
+
+  return to_rax(acquire_cap<ipc::SharedVmObject>(*obj_id).and_then(
+      [&](const auto& held) { return held.object->translate(held.rights, frame.arg<1>()); }));
 }
 
-std::int64_t mem_info(const Frame& frame) noexcept {
+std::int64_t mem_info(Frame& frame) noexcept {
   const memory::pmm::MemoryInfo machine = memory::pmm::memory_info();
   MemoryInfo info{
       .total_bytes = machine.total_bytes(),
@@ -173,6 +208,7 @@ std::int64_t mem_info(const Frame& frame) noexcept {
     info.quota_used = quota->used();
     info.quota_limit = quota->limit();
     info.quota_available = ~std::uint64_t{0};
+
     for (const memory::Quota* level = quota; level != nullptr; level = level->parent()) {
       const std::size_t used = level->used();
       info.quota_available =

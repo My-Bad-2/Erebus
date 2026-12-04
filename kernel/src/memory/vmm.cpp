@@ -1,7 +1,11 @@
 #include "memory/vmm.hpp"
 
+#include <array>
+#include <atomic>
+
 #include "hal/interrupts/interrupt_manager.hpp"
 #include "hal/smp/percpu.hpp"
+#include "memory/vmm/rmap.hpp"
 #include "memory/vmm/vma/vma.hpp"
 
 extern "C" {
@@ -21,7 +25,20 @@ namespace kernel::memory::vmm {
 namespace {
 AddressSpace* g_kernel_space{nullptr};
 constexpr std::uintptr_t KERNEL_VMA_HEAP_ADDR{0xFFFFC00000000000};
-constinit std::atomic<UserSpaceLookup> g_user_space_lookup{nullptr};
+std::atomic<UserSpaceLookup> g_user_space_lookup{nullptr};
+
+// Register blocks the kernel claimed for good. Lookups take no lock: a block is written before
+// the count covering it goes up, and none is removed. The lock orders claims.
+struct DeviceBlock {
+  std::uint64_t start;
+  std::uint64_t end;
+};
+
+// IOAPICs, IOMMU units, ECAM windows, the HPET and the local APIC, with room to spare.
+constexpr std::size_t MAX_DEVICE_BLOCKS = 64;
+std::array<DeviceBlock, MAX_DEVICE_BLOCKS> g_device_blocks{};
+std::atomic<std::size_t> g_device_block_count{0};
+utils::TicketSpinlock g_device_blocks_lock{};
 
 [[nodiscard]] constexpr CacheMode determine_cache_mode(const std::uint64_t limine_type) noexcept {
   switch (limine_type) {
@@ -73,9 +90,8 @@ class PageFaultDispatcher {
     const auto fault_addr = VirtualAddress{event.payload};
     const PageFaultErrorCode error_code{event.error_code};
 
-    // A reserved-bit violation means corrupted page tables, not something to page in. A
-    // protection key or a shadow stack said no to a page that is there, and asking again gets
-    // the same answer: the resolver below would take it for a stale TLB entry and retry forever.
+    // Reserved bits mean corrupt page tables, and a protection key or shadow stack refusal would
+    // repeat forever if retried like a stale TLB entry.
     if (error_code.get_reserved_violation() || error_code.get_protection_key() ||
         error_code.get_shadow_stack()) [[unlikely]] {
       return InterruptStatus::Unhandled;
@@ -105,9 +121,8 @@ class PageFaultDispatcher {
       fault_type |= AccessFlags::Execute;
     }
 
-    // The fault arrives with interrupts off. Resolving it can mean waiting for the address
-    // space lock, and whoever holds that may be waiting for this CPU to answer a TLB
-    // shootdown, so give the faulting context its interrupts back while we work.
+    // The address space lock may be held by a CPU waiting for our answer to a TLB shootdown, so
+    // give the faulting context its interrupts back while we work.
     const bool reenable = hw::RFlags{event.rflags}.get_interrupt_flag();
     if (reenable) {
       hw::irq::enable();
@@ -131,7 +146,7 @@ class PageFaultDispatcher {
   }
 };
 
-constinit PageFaultDispatcher pf_dispatcher;
+PageFaultDispatcher pf_dispatcher;
 
 void map_or_die(PageMap& pagemap, const VirtualAddress virt, const PhysicalAddress phys,
                 const std::size_t size, const AccessFlags flags, const CacheMode cache) noexcept {
@@ -156,11 +171,47 @@ std::expected<VirtualAddress, Error> map_device_registers(const PhysicalAddress 
 
   const PhysicalAddress base = phys.align_down(PAGE_SIZE);
   const std::size_t offset = phys.value() - base.value();
-  const std::size_t span = utils::maths::align_up(offset + size, PAGE_SIZE);
+  const auto unaligned_span = utils::maths::checked_add(offset, size);
+  const auto span =
+      unaligned_span ? utils::maths::align_up_checked(*unaligned_span, PAGE_SIZE) : std::nullopt;
+  if (!span) [[unlikely]] {
+    return std::unexpected(Error::OutOfBounds);
+  }
 
-  return g_kernel_space->map_mmio(base, span).transform([offset](const VirtualAddress va) {
+  const auto end = base.checked_add(*span);
+  if (!end) [[unlikely]] {
+    return std::unexpected(Error::OutOfBounds);
+  }
+
+  // Claim before mapping, so no capability to the registers can be made once the kernel can touch
+  // them. A block that can't be claimed isn't mapped; one that can't be mapped stays claimed.
+  {
+    const utils::IrqSaveGuard guard{g_device_blocks_lock};
+    const std::size_t count = g_device_block_count.load(std::memory_order_relaxed);
+    if (count == MAX_DEVICE_BLOCKS) [[unlikely]] {
+      return std::unexpected(Error::OutOfMemory);
+    }
+
+    g_device_blocks[count] = DeviceBlock{.start = base.value(), .end = end->value()};
+    g_device_block_count.store(count + 1, std::memory_order_release);
+  }
+
+  return g_kernel_space->map_mmio(base, *span).transform([offset](const VirtualAddress va) {
     return va + static_cast<VirtualAddress::OffsetType>(offset);
   });
+}
+
+bool is_kernel_device(const PhysicalAddress phys, const std::size_t size) noexcept {
+  const std::uint64_t start = phys.value();
+  const std::uint64_t end = size > ~start ? ~std::uint64_t{0} : start + size;
+  const std::size_t count = g_device_block_count.load(std::memory_order_acquire);
+  for (std::size_t i = 0; i < count; ++i) {
+    if (start < g_device_blocks[i].end && g_device_blocks[i].start < end) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 void initialize(const std::span<limine_memmap_entry*> memmap) noexcept {
@@ -168,6 +219,10 @@ void initialize(const std::span<limine_memmap_entry*> memmap) noexcept {
   AddressSpace::initialize();
 
   g_kernel_space = new AddressSpace(VirtualAddress{KERNEL_VMA_HEAP_ADDR});
+  if (!g_kernel_space->pagemap().has_root()) {
+    utils::logger::fatal("vmm: no memory for the kernel's page tables\n");
+  }
+
   PageMap& kernel_pagemap = g_kernel_space->pagemap();
 
   // Direct map of everything the firmware told us about. Entries are sorted and do not overlap,
@@ -193,6 +248,8 @@ void initialize(const std::span<limine_memmap_entry*> memmap) noexcept {
                determine_cache_mode(entry->type));
     mapped_until = phys_end;
   }
+
+  DirectMap::initialize(DirectMap::base(), mapped_until.value());
 
   const std::uint64_t kernel_phys_base = boot::executable_address_request.response->physical_base;
   const std::uint64_t kernel_virt_base = boot::executable_address_request.response->virtual_base;
@@ -220,5 +277,6 @@ void initialize(const std::span<limine_memmap_entry*> memmap) noexcept {
 
   hw::percpu::pcid_manager().load(&kernel_pagemap);
   pf_dispatcher.install();
+  rmap::initialize();
 }
 }  // namespace kernel::memory::vmm

@@ -83,6 +83,17 @@ SAME_CALL(DevMmioMap)
 SAME_CALL(DevMmioDerive)
 SAME_CALL(DevDmaAlloc)
 SAME_CALL(DevDmaFree)
+SAME_CALL(DevDomainCreate)
+SAME_CALL(DevDomainAttach)
+SAME_CALL(DevDomainDetach)
+SAME_CALL(DevDomainMap)
+SAME_CALL(DevDomainUnmap)
+SAME_CALL(DevIrqCreateMsi)
+SAME_CALL(DevMemoryCreate)
+SAME_CALL(DevIrqMove)
+SAME_CALL(DevIrqMoveDone)
+SAME_CALL(DevIrqCreateGsi)
+SAME_CALL(DevDomainFlush)
 SAME_CALL(ProcCreate)
 SAME_CALL(ProcFork)
 SAME_CALL(ProcExit)
@@ -97,6 +108,7 @@ SAME_CALL(ThreadYield)
 SAME_CALL(ThreadSetPriority)
 SAME_CALL(ThreadId)
 SAME_CALL(ThreadStats)
+SAME_CALL(ThreadCpus)
 SAME_CALL(TimeNow)
 SAME_CALL(TimeSleep)
 SAME_CALL(ArchSetFsBase)
@@ -169,6 +181,10 @@ SAME_CAP_TYPE(DmaPool)
 SAME_CAP_TYPE(CSpace)
 SAME_CAP_TYPE(Thread)
 SAME_CAP_TYPE(Process)
+SAME_CAP_TYPE(DmaDomain)
+SAME_CAP_TYPE(Iommu)
+SAME_CAP_TYPE(IrqControl)
+SAME_CAP_TYPE(DeviceMemory)
 #undef SAME_CAP_TYPE
 
 #define SAME_RIGHT(name) static_assert(same(kipc::CapRights::name, usys::CapRights::name), #name);
@@ -275,6 +291,39 @@ static_assert(offsetof(ksys::MemoryInfo, quota_used) == offsetof(usys::MemoryInf
 static_assert(offsetof(ksys::MemoryInfo, quota_limit) == offsetof(usys::MemoryInfo, quota_limit));
 static_assert(offsetof(ksys::MemoryInfo, quota_available) ==
               offsetof(usys::MemoryInfo, quota_available));
+
+// The root task's boot information page.
+static_assert(ksys::BootInfo::MAGIC == usys::BootInfo::MAGIC);
+static_assert(ksys::BootInfo::VERSION == usys::BootInfo::VERSION);
+static_assert(sizeof(ksys::BootInfo) == sizeof(usys::BootInfo));
+static_assert(alignof(ksys::BootInfo) == alignof(usys::BootInfo));
+#define SAME_BOOT_FIELD(name) \
+  static_assert(offsetof(ksys::BootInfo, name) == offsetof(usys::BootInfo, name), #name);
+SAME_BOOT_FIELD(magic)
+SAME_BOOT_FIELD(version)
+SAME_BOOT_FIELD(size)
+SAME_BOOT_FIELD(iommu)
+SAME_BOOT_FIELD(irq_control)
+SAME_BOOT_FIELD(device_memory)
+SAME_BOOT_FIELD(cpu_count)
+SAME_BOOT_FIELD(pci_config_count)
+SAME_BOOT_FIELD(pci_config_offset)
+#undef SAME_BOOT_FIELD
+
+static_assert(sizeof(usys::CapId) == sizeof(std::uint32_t), "a raw CapId in the kernel's");
+static_assert(sizeof(ksys::BootInfo::PciConfig) == sizeof(usys::BootInfo::PciConfig));
+static_assert(alignof(ksys::BootInfo::PciConfig) == alignof(usys::BootInfo::PciConfig));
+#define SAME_PCI_FIELD(name)                                                                  \
+  static_assert(                                                                              \
+      offsetof(ksys::BootInfo::PciConfig, name) == offsetof(usys::BootInfo::PciConfig, name), \
+      #name);
+SAME_PCI_FIELD(mmio)
+SAME_PCI_FIELD(segment)
+SAME_PCI_FIELD(start_bus)
+SAME_PCI_FIELD(end_bus)
+SAME_PCI_FIELD(offset)
+SAME_PCI_FIELD(bytes)
+#undef SAME_PCI_FIELD
 
 static_assert(sizeof(kernel::sched::ThreadStats) == sizeof(usys::ThreadStats));
 static_assert(offsetof(kernel::sched::ThreadStats, switch_count) ==

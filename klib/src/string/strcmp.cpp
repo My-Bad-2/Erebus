@@ -57,10 +57,7 @@ int strncmp(const char* s1, const char* s2, std::size_t count) noexcept {
       return 0;
     }
 
-    const int byte1 = static_cast<std::uint8_t>((v1 >> diff_shift) & 0xFF);
-    const int byte2 = static_cast<std::uint8_t>((v2 >> diff_shift) & 0xFF);
-
-    return byte1 - byte2;
+    return string::diff_bytes(v1, v2);
   }
 
   while (count > 0) {

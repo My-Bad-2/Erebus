@@ -6,7 +6,7 @@
 
 namespace user::sys {
 namespace {
-// The kernel knows an IPC buffer per thread (see the file comment of syscalls.hpp), so these are
+// The kernel knows an IPC buffer per thread (see docs/user-runtime.md), so these are
 // per thread too. A buffer every thread has for nothing, and the one the kernel was told about.
 constinit thread_local IpcBuffer t_default_ipc_buffer{};
 constinit thread_local IpcBuffer* t_ipc_buffer = nullptr;
@@ -237,9 +237,9 @@ Result<CapId> mmio_derive(const CapId region, const std::size_t offset, const st
 }
 
 Result<DmaAllocation> dma_alloc(const CapId pool, const std::size_t size, const CacheMode cache,
-                                const std::span<DmaSegment> segments) noexcept {
+                                const std::span<DmaSegment> segments, const CapId domain) noexcept {
   return SyscallInvoker::invoke_dual(Syscall::DevDmaAlloc, pool, size, cache, segments.data(),
-                                     segments.size())
+                                     segments.size(), domain)
       .transform([](const DualReturn& r) {
         return DmaAllocation{
             .virt_addr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(r.rax)),
@@ -250,6 +250,83 @@ Result<DmaAllocation> dma_alloc(const CapId pool, const std::size_t size, const 
 
 Result<void> dma_free(const CapId pool, void* const buffer) noexcept {
   return SyscallInvoker::invoke_as<void>(Syscall::DevDmaFree, pool, buffer);
+}
+
+Result<CapId> domain_create(const CapId iommu, const bool first_stage) noexcept {
+  return SyscallInvoker::invoke_as<CapId>(Syscall::DevDomainCreate, iommu,
+                                          first_stage ? 1u << 0 : 0);
+}
+
+Result<void> domain_attach(const CapId domain, const CapId iommu, const std::uint64_t function,
+                           const AttachOptions& options) noexcept {
+  if (options.queue_depth > 0x1Fu || options.gcr3_levels > 0x3u) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
+  const bool tagged = options.pasid != NO_PASID;
+  const std::uint64_t flags =
+      (options.device_iotlb ? 1u << 0 : 0) | (tagged ? 1u << 1 : 0) |
+      (options.nested ? 1u << 2 : 0) | (std::uint64_t{options.queue_depth} << 8) |
+      (std::uint64_t{options.gcr3_levels} << 16) | (options.untagged_first_stage ? 1u << 18 : 0);
+  return SyscallInvoker::invoke_as<void>(Syscall::DevDomainAttach, domain, iommu, function, flags,
+                                         tagged ? options.pasid : 0, options.first_stage_root);
+}
+
+Result<void> domain_detach(const CapId domain, const CapId iommu, const std::uint64_t function,
+                           const std::uint32_t pasid) noexcept {
+  const bool tagged = pasid != NO_PASID;
+  return SyscallInvoker::invoke_as<void>(Syscall::DevDomainDetach, domain, iommu, function,
+                                         tagged ? 1u << 1 : 0, tagged ? pasid : 0);
+}
+
+Result<void> domain_flush(const CapId domain) noexcept {
+  return SyscallInvoker::invoke_as<void>(Syscall::DevDomainFlush, domain);
+}
+
+Result<void> domain_map(const CapId domain, const CapId object, const std::size_t first_page,
+                        const std::size_t pages, const std::uint64_t iova,
+                        const bool writable) noexcept {
+  return SyscallInvoker::invoke_as<void>(Syscall::DevDomainMap, domain, object, first_page, pages,
+                                         iova, std::uint64_t{writable ? 1u : 0u});
+}
+
+Result<void> domain_unmap(const CapId domain, const std::uint64_t iova) noexcept {
+  return SyscallInvoker::invoke_as<void>(Syscall::DevDomainUnmap, domain, iova);
+}
+
+Result<Msi> irq_create_msi(const CapId irq_control, const std::uint64_t function,
+                           const std::uint32_t cpu, const std::uint32_t count) noexcept {
+  return SyscallInvoker::invoke_dual(Syscall::DevIrqCreateMsi, irq_control, function, cpu, count)
+      .transform([](const DualReturn& r) {
+        return Msi{.irq = CapId{static_cast<std::uint32_t>(r.rax)},
+                   .address = r.rdi & 0xFFFFFFFF,
+                   .data = static_cast<std::uint32_t>(r.rdi >> 32)};
+      });
+}
+
+Result<Msi> irq_move(const CapId irq, const std::uint32_t cpu) noexcept {
+  return SyscallInvoker::invoke_dual(Syscall::DevIrqMove, irq, cpu)
+      .transform([irq](const DualReturn& r) {
+        return Msi{.irq = irq,
+                   .address = r.rdi & 0xFFFFFFFF,
+                   .data = static_cast<std::uint32_t>(r.rdi >> 32)};
+      });
+}
+
+Result<void> irq_move_done(const CapId irq) noexcept {
+  return SyscallInvoker::invoke_as<void>(Syscall::DevIrqMoveDone, irq);
+}
+
+Result<CapId> irq_create_gsi(const CapId irq_control, const std::uint32_t gsi,
+                             const std::uint32_t cpu, const GsiFlags flags) noexcept {
+  return SyscallInvoker::invoke_as<CapId>(Syscall::DevIrqCreateGsi, irq_control, gsi, cpu,
+                                          std::to_underlying(flags));
+}
+
+Result<CapId> memory_create(const CapId device_memory, const std::uint64_t base,
+                            const std::size_t size, const CacheMode cache) noexcept {
+  return SyscallInvoker::invoke_as<CapId>(Syscall::DevMemoryCreate, device_memory, base, size,
+                                          cache);
 }
 }  // namespace dev
 
@@ -318,6 +395,10 @@ ThreadId id() noexcept {
   return static_cast<ThreadId>(SyscallInvoker::invoke_raw(Syscall::ThreadId));
 }
 
+std::uint32_t cpu_count() noexcept {
+  return static_cast<std::uint32_t>(SyscallInvoker::invoke_raw(Syscall::ThreadCpus));
+}
+
 Result<ThreadStats> stats(const CapId thread) noexcept {
   ThreadStats out{};
   return SyscallInvoker::invoke_as<void>(Syscall::ThreadStats, thread, &out).transform([&] {
@@ -351,7 +432,9 @@ Result<void> set_fs_base(void* const base) noexcept {
 }
 
 Result<void*> get_fs_base() noexcept {
-  return SyscallInvoker::invoke_as<void*>(Syscall::ArchGetFsBase);
+  return SyscallInvoker::invoke_dual(Syscall::ArchGetFsBase).transform([](const DualReturn& r) {
+    return reinterpret_cast<void*>(static_cast<std::uintptr_t>(r.rdi));
+  });
 }
 
 Result<void> set_gs_base(void* const base) noexcept {
@@ -359,7 +442,9 @@ Result<void> set_gs_base(void* const base) noexcept {
 }
 
 Result<void*> get_gs_base() noexcept {
-  return SyscallInvoker::invoke_as<void*>(Syscall::ArchGetGsBase);
+  return SyscallInvoker::invoke_dual(Syscall::ArchGetGsBase).transform([](const DualReturn& r) {
+    return reinterpret_cast<void*>(static_cast<std::uintptr_t>(r.rdi));
+  });
 }
 
 Result<void> enable_amx() noexcept {

@@ -433,11 +433,12 @@ KTEST(RunQueue, the_slice_timer_is_only_for_taking_turns) {
   fixture.queue.enqueue_locked(*second);
   KEXPECT(fixture.queue.wants_timer_locked());
 
-  // Real-time threads do not take turns, so nothing has to interrupt them.
+  // Real-time threads do not take turns. With fair threads waiting, the one timer left is for
+  // RealTime's budget (docs/scheduler.md): 950 ms, none of it used yet.
   fixture.queue.enqueue_locked(*realtime);
   KEXPECT(fixture.run_next(*first) == realtime);
   fixture.queue.enqueue_locked(*waiting);
-  KEXPECT(!fixture.queue.wants_timer_locked());
+  KEXPECT(fixture.queue.timer_delay_locked() == 950'000'000u);
 }
 
 KTEST(RunQueue, thieves_leave_pinned_threads_alone) {

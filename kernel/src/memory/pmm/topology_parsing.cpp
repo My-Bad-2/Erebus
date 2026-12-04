@@ -1,5 +1,6 @@
-#include <string.h>
 #include <uacpi/acpi.h>
+
+#include <limits>
 
 #include "drivers/acpi.hpp"
 #include "hal/smp/smp.hpp"
@@ -15,20 +16,39 @@ template <typename T>
   return value;
 }
 
-[[nodiscard]] bool is_latency(const std::uint8_t data_type) noexcept {
+[[nodiscard]] bool is_latency(std::uint8_t data_type) noexcept {
   return data_type == ACPI_HMAT_LOCALITY_DATA_TYPE_ACCESS_LATENCY ||
          data_type == ACPI_HMAT_LOCALITY_DATA_TYPE_READ_LATENCY ||
          data_type == ACPI_HMAT_LOCALITY_DATA_TYPE_WRITE_LATENCY;
 }
 
-[[nodiscard]] bool is_bandwidth(const std::uint8_t data_type) noexcept {
+[[nodiscard]] bool is_bandwidth(std::uint8_t data_type) noexcept {
   return data_type == ACPI_HMAT_LOCALITY_DATA_TYPE_ACCESS_BANDWIDTH ||
          data_type == ACPI_HMAT_LOCALITY_DATA_TYPE_READ_BANDWIDTH ||
          data_type == ACPI_HMAT_LOCALITY_DATA_TYPE_WRITE_BANDWIDTH;
 }
+
+[[nodiscard]] const acpi_srat_memory_affinity* enabled_srat_memory(
+    const acpi_entry_hdr* hdr) noexcept {
+  if (hdr->type != ACPI_SRAT_ENTRY_TYPE_MEMORY_AFFINITY) {
+    return nullptr;
+  }
+
+  const auto* mem = drivers::acpi::entry_as<acpi_srat_memory_affinity>(hdr);
+  if (!mem || !(mem->flags & ACPI_SRAT_MEMORY_ENABLED)) {
+    return nullptr;
+  }
+
+  std::uint64_t end = 0;
+  if (__builtin_add_overflow(mem->address, mem->length, &end)) [[unlikely]] {
+    return nullptr;
+  }
+
+  return mem;
+}
 }  // namespace
 
-void TopologyParser::parse_srat(const EarlyAllocFn alloc) noexcept {
+void TopologyParser::parse_srat(EarlyAllocFn alloc) noexcept {
   using namespace drivers::acpi;
   auto srat_res = Table::find<"SRAT">();
   if (!srat_res.has_value()) {
@@ -41,17 +61,8 @@ void TopologyParser::parse_srat(const EarlyAllocFn alloc) noexcept {
     return;
   }
 
-  const auto enabled_memory = [](const acpi_entry_hdr* hdr) -> const acpi_srat_memory_affinity* {
-    if (hdr->type != ACPI_SRAT_ENTRY_TYPE_MEMORY_AFFINITY) {
-      return nullptr;
-    }
-
-    const auto* mem = entry_as<acpi_srat_memory_affinity>(hdr);
-    return (mem && (mem->flags & ACPI_SRAT_MEMORY_ENABLED)) ? mem : nullptr;
-  };
-
   for (const acpi_entry_hdr* hdr : *payload_res) {
-    if (enabled_memory(hdr)) {
+    if (enabled_srat_memory(hdr)) {
       m_domain_count++;
     }
   }
@@ -67,7 +78,7 @@ void TopologyParser::parse_srat(const EarlyAllocFn alloc) noexcept {
 
   std::size_t map_idx = 0;
   for (const acpi_entry_hdr* hdr : *payload_res) {
-    if (const auto* mem = enabled_memory(hdr)) {
+    if (const auto* mem = enabled_srat_memory(hdr)) {
       acpi_domains[map_idx++] = mem->proximity_domain;
     }
   }
@@ -96,7 +107,7 @@ void TopologyParser::parse_srat(const EarlyAllocFn alloc) noexcept {
 
   std::size_t domain_idx = 0;
   for (const acpi_entry_hdr* hdr : *payload_res) {
-    if (const auto* mem = enabled_memory(hdr)) {
+    if (const auto* mem = enabled_srat_memory(hdr)) {
       m_domains[domain_idx++] = {PhysicalAddress{mem->address},
                                  PhysicalAddress{mem->address + mem->length},
                                  get_internal_node_id(mem->proximity_domain)};
@@ -104,7 +115,7 @@ void TopologyParser::parse_srat(const EarlyAllocFn alloc) noexcept {
   }
 }
 
-void TopologyParser::parse_slit(const EarlyAllocFn alloc) noexcept {
+void TopologyParser::parse_slit(EarlyAllocFn alloc) noexcept {
   using namespace drivers::acpi;
   auto slit_res = Table::find<"SLIT">();
   if (!slit_res.has_value()) {
@@ -154,9 +165,18 @@ void TopologyParser::parse_slit(const EarlyAllocFn alloc) noexcept {
 
     for (std::uint32_t tgt_acpi = 0; tgt_acpi < count; ++tgt_acpi) {
       const std::uint32_t tgt_internal = get_internal_node_id(tgt_acpi);
-      if (tgt_internal != INVALID_NODE) {
+      if (tgt_internal == INVALID_NODE) {
+        continue;
+      }
+
+      const std::uint8_t raw_dist = raw_matrix[src_acpi * count + tgt_acpi];
+      if (raw_dist == 0xFF) {
         m_latencies[src_internal * m_active_nodes + tgt_internal] =
-            raw_matrix[src_acpi * count + tgt_acpi];
+            std::numeric_limits<std::uint32_t>::max();
+      } else if (raw_dist >= 10) {
+        // ACPI SLIT distance is normalized to local = 10 (~80 ns baseline here -> 8 ns per unit).
+        m_latencies[src_internal * m_active_nodes + tgt_internal] =
+            static_cast<std::uint32_t>(raw_dist) * 8u;
       }
     }
   }
@@ -164,6 +184,11 @@ void TopologyParser::parse_slit(const EarlyAllocFn alloc) noexcept {
 
 void TopologyParser::process_hmat_locality(const void* slb) const noexcept {
   const auto* loc = static_cast<const acpi_hmat_locality*>(slb);
+  if ((loc->flags & ACPI_HMAT_LOCALITY_MEM_HIERARCHY_MASK) !=
+      ACPI_HMAT_LOCALITY_MEM_HIERARCHY_MEMORY) {
+    return;
+  }
+
   const auto* base = static_cast<const std::uint8_t*>(slb);
 
   const std::uint64_t num_init = loc->num_initiator_proximity_domains;
@@ -174,8 +199,12 @@ void TopologyParser::process_hmat_locality(const void* slb) const noexcept {
   constexpr std::uint64_t initiators_off = sizeof(acpi_hmat_locality);
   const std::uint64_t targets_off = initiators_off + num_init * sizeof(std::uint32_t);
   const std::uint64_t matrix_off = targets_off + num_tgt * sizeof(std::uint32_t);
-  const std::uint64_t needed = matrix_off + num_init * num_tgt * sizeof(std::uint16_t);
-  if (num_init > 0xFFFF || num_tgt > 0xFFFF || needed > loc->hdr.length) {
+  std::uint64_t cells = 0;
+  std::uint64_t matrix_bytes = 0;
+  std::uint64_t needed = 0;
+  if (num_init > 0xFFFF || num_tgt > 0xFFFF || __builtin_mul_overflow(num_init, num_tgt, &cells) ||
+      __builtin_mul_overflow(cells, sizeof(std::uint16_t), &matrix_bytes) ||
+      __builtin_add_overflow(matrix_off, matrix_bytes, &needed) || needed > loc->hdr.length) {
     utils::logger::warn("HMAT locality structure is truncated. Ignoring it.\n");
     return;
   }
@@ -186,15 +215,15 @@ void TopologyParser::process_hmat_locality(const void* slb) const noexcept {
     return;
   }
 
-  const auto initiator = [&](const std::uint64_t i) {
+  const auto initiator = [&](std::uint64_t i) {
     return load_unaligned<std::uint32_t>(base + initiators_off + i * sizeof(std::uint32_t));
   };
 
-  const auto target = [&](const std::uint64_t t) {
+  const auto target = [&](std::uint64_t t) {
     return load_unaligned<std::uint32_t>(base + targets_off + t * sizeof(std::uint32_t));
   };
 
-  const auto entry = [&](const std::uint64_t i, const std::uint64_t t) {
+  const auto entry = [&](std::uint64_t i, std::uint64_t t) {
     return load_unaligned<std::uint16_t>(base + matrix_off +
                                          (i * num_tgt + t) * sizeof(std::uint16_t));
   };
@@ -217,12 +246,20 @@ void TopologyParser::process_hmat_locality(const void* slb) const noexcept {
         continue;
       }
 
-      const std::uint64_t scaled_val = raw_val * loc->entry_base_unit;
+      std::uint64_t scaled_val = 0;
+      if (__builtin_mul_overflow(raw_val, loc->entry_base_unit, &scaled_val)) {
+        scaled_val = std::numeric_limits<std::uint64_t>::max();
+      }
+
       NodeMetrics& metrics = m_node_metrics[target_internal];
 
       if (latency) {
         // Latencies are reported in picoseconds.
-        const auto lat_ns = std::max(1u, static_cast<std::uint32_t>(scaled_val / 1000));
+        const std::uint64_t ns64 = scaled_val / 1000u;
+        const std::uint32_t lat_ns =
+            ns64 > std::numeric_limits<std::uint32_t>::max()
+                ? std::numeric_limits<std::uint32_t>::max()
+                : std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(ns64));
         metrics.base_latency_ns = lat_ns;
 
         if (lat_ns < 60) {
@@ -234,7 +271,9 @@ void TopologyParser::process_hmat_locality(const void* slb) const noexcept {
         }
       } else {
         // Bandwidths are reported in MB/s.
-        metrics.bandwidth_mbps = static_cast<std::uint32_t>(scaled_val);
+        metrics.bandwidth_mbps = scaled_val > std::numeric_limits<std::uint32_t>::max()
+                                     ? std::numeric_limits<std::uint32_t>::max()
+                                     : static_cast<std::uint32_t>(scaled_val);
       }
     }
   }
@@ -257,9 +296,10 @@ void TopologyParser::parse_hmat() const noexcept {
   auto current = reinterpret_cast<const std::uint8_t*>(hmat_ptr->entries);
   const auto end = reinterpret_cast<const std::uint8_t*>(hmat_ptr) + hmat_ptr->hdr.length;
 
-  while (current + sizeof(acpi_hmat_entry_hdr) <= end) {
+  while (current <= end && static_cast<std::size_t>(end - current) >= sizeof(acpi_hmat_entry_hdr)) {
     const auto* hdr = reinterpret_cast<const acpi_hmat_entry_hdr*>(current);
-    if (hdr->length < sizeof(acpi_hmat_entry_hdr) || current + hdr->length > end) [[unlikely]] {
+    if (hdr->length < sizeof(acpi_hmat_entry_hdr) ||
+        hdr->length > static_cast<std::size_t>(end - current)) [[unlikely]] {
       break;
     }
 
@@ -269,6 +309,29 @@ void TopologyParser::parse_hmat() const noexcept {
 
     current += hdr->length;
   }
+}
+
+std::uint32_t TopologyParser::estimate_max_nodes() noexcept {
+  using namespace drivers::acpi;
+  auto srat_res = Table::find<"SRAT">();
+  if (!srat_res.has_value()) {
+    return 1u;
+  }
+
+  const Table srat = std::move(*srat_res);
+  const auto payload_res = srat.payload<acpi_srat>();
+  if (!payload_res.has_value()) {
+    return 1u;
+  }
+
+  std::uint32_t count = 0;
+  for (const acpi_entry_hdr* hdr : *payload_res) {
+    if (enabled_srat_memory(hdr)) {
+      ++count;
+    }
+  }
+
+  return count == 0 ? 1u : std::min(count, hw::smp::MAX_NUMA_NODES);
 }
 
 void TopologyParser::parse(const EarlyAllocFn alloc) noexcept {

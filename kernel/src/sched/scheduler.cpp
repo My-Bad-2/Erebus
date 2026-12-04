@@ -21,7 +21,7 @@ namespace {
 namespace smp = hw::smp;
 
 constexpr std::uint64_t MIN_SLICE_TIMER_NS = 20'000;
-constinit std::atomic g_initialized{false};
+std::atomic g_initialized{false};
 
 [[nodiscard]] std::uint64_t now_ns() noexcept { return drivers::SystemClock::now().raw_ns(); }
 
@@ -33,23 +33,22 @@ hw::timer::TimerAction on_slice_timer(hw::timer::Timer&, void*) noexcept {
 // Keeps the slice timer ahead of the running thread. If it goes off earlier than it has to, it
 // finds out what is left of the slice then, and that beats starting a timer on every switch.
 void arm_slice_timer(RunQueue& rq, const std::uint64_t now) noexcept {
-  if (!rq.wants_timer_locked()) {
+  const std::optional<std::uint64_t> delay = rq.timer_delay_locked();
+  if (!delay) {
     return;
   }
 
   hw::timer::Timer& timer = rq.slice_timer();
-  const klib::TimePoint expiry{now + std::max(rq.slice_left_ns_locked(), MIN_SLICE_TIMER_NS)};
+  const klib::TimePoint expiry{now + std::max(*delay, MIN_SLICE_TIMER_NS)};
 
   if (!timer.is_pending() || expiry < timer.deadline()) {
     (void)timer.start_at(expiry);
   }
 }
 
-/// Puts a thread nobody else is touching on the queue of @p target, and gets that CPU's attention
-/// if it needs it.
-///
-/// @pre The thread's cpu_id() is @p target already, which was set where the old one allowed it.
-void place(Thread* thread, const std::uint32_t target) noexcept {
+// Requires: the thread's cpu_id() is target already, which was set where the old one allowed it.
+// next: run it next on this CPU, if fairness allows (RunQueue::hint_next_locked()).
+void place(Thread* thread, const std::uint32_t target, const bool next = false) noexcept {
   utils::IrqDisableGuard irq_guard;
 
   RunQueue& rq = Scheduler::cpu_runqueue(target);
@@ -61,6 +60,10 @@ void place(Thread* thread, const std::uint32_t target) noexcept {
   rq.update_clock_locked(now);
   const bool preempts = rq.enqueue_locked(*thread);
 
+  if (local && next) {
+    rq.hint_next_locked(*thread);
+  }
+
   if (local) {
     if (preempts) {
       hw::percpu::request_reschedule();
@@ -68,8 +71,8 @@ void place(Thread* thread, const std::uint32_t target) noexcept {
 
     arm_slice_timer(rq, now);
   } else {
-    // The first thread to wait also means that the CPU has to start its slice timer.
-    wants_attention = preempts || rq.waiting() == 1;
+    wants_attention = preempts || rq.waiting() == 1 ||
+                      (!rq.slice_timer().is_pending() && rq.wants_timer_locked());
   }
 
   const bool target_busy = rq.current() != rq.idle_thread();
@@ -109,7 +112,7 @@ void WakeList::add(Thread& thread) noexcept {
   m_last = &thread;
 }
 
-void WakeList::wake_all() noexcept {
+void WakeList::wake_all(const bool sync) noexcept {
   Thread* thread = m_first;
   m_first = nullptr;
   m_last = nullptr;
@@ -119,7 +122,7 @@ void WakeList::wake_all() noexcept {
 
     // Off the list first: whoever add() turns away from now on is not covered by this wakeup.
     thread->m_wake_next.store(nullptr, std::memory_order_release);
-    (void)Scheduler::wake(thread);
+    (void)Scheduler::wake(thread, sync);
     thread->release();
 
     thread = next != WAKE_LIST_END ? next : nullptr;
@@ -163,6 +166,18 @@ std::uint32_t Scheduler::select_target_cpu(const Thread* thread) noexcept {
   return balance::select_cpu(*thread);
 }
 
+std::uint32_t Scheduler::sync_target_cpu(const Thread* thread) noexcept {
+  // The waker blocks right away, so its CPU is about to be free, and what it just wrote is in its
+  // cache. Unless the thread can't run here, or wants another node.
+  const std::uint32_t here = hw::percpu::id();
+  if (thread->is_pinned() || (thread->preferred_numa_node() < smp::node_count() &&
+                              thread->preferred_numa_node() != hw::percpu::numa_node_id())) {
+    return select_target_cpu(thread);
+  }
+
+  return here;
+}
+
 auto Scheduler::enqueue(Thread* thread) noexcept -> std::expected<void, Error> {
   if (thread == nullptr || thread->is_idle()) {
     return std::unexpected(Error::InvalidArgument);
@@ -190,7 +205,7 @@ auto Scheduler::enqueue(Thread* thread) noexcept -> std::expected<void, Error> {
   return {};
 }
 
-bool Scheduler::wake(Thread* thread) noexcept {
+bool Scheduler::wake(Thread* thread, const bool sync) noexcept {
   utils::IrqDisableGuard irq_guard;
 
   // It is what runs when nothing else does, so it never leaves. While the system boots it waits
@@ -222,10 +237,9 @@ bool Scheduler::wake(Thread* thread) noexcept {
       return false;
     }
 
-    // Where it goes next is decided here, with the lock still held. Anyone who locks this queue
-    // and finds the thread's cpu_id still pointing at it can then be sure it is still here, in
-    // whatever state; see Thread::set_cpu_id().
-    const std::uint32_t target = select_target_cpu(thread);
+    // Decided with the lock held, so whoever locks this queue and sees cpu_id still pointing
+    // here knows the thread is here (see Thread::set_cpu_id()).
+    const std::uint32_t target = sync ? sync_target_cpu(thread) : select_target_cpu(thread);
     if (!smp::is_online(target)) {
       // Pinned to a CPU that went away. Nothing does that yet; when something does, the thread
       // needs a new home here.
@@ -238,7 +252,7 @@ bool Scheduler::wake(Thread* thread) noexcept {
   }
 
   // Other wakers go away now that it is Ready, and nothing else knows about it yet.
-  place(thread, target_cpu);
+  place(thread, target_cpu, sync && target_cpu == hw::percpu::id());
   return true;
 }
 
@@ -289,7 +303,6 @@ void Scheduler::apply_priority(Thread& thread, const Priority priority) noexcept
 }
 
 void Scheduler::prepare_to_block() noexcept { current()->set_state(ThreadState::Blocked); }
-
 void Scheduler::cancel_block() noexcept { current()->set_state(ThreadState::Running); }
 
 void Scheduler::switch_away(const PickMode mode) noexcept {
@@ -310,7 +323,6 @@ void Scheduler::switch_away(const PickMode mode) noexcept {
 
   if (next == prev) {
     rq.unlock();
-    hw::percpu::preempt_enable();
   } else {
     rq.hand_over_lock();
     switch_to(prev, next,
@@ -321,9 +333,10 @@ void Scheduler::switch_away(const PickMode mode) noexcept {
   }
 
   hw::irq::restore(flags);
+  hw::percpu::preempt_enable();
 }
 
-void Scheduler::finish_switch() noexcept {
+bool Scheduler::finish_switch() noexcept {
   RunQueue& rq = hw::percpu::runqueue();
   if (rq.take_lock_handover()) {
     // The lock was held all the way through the switch, so a thread that died on its way here has
@@ -332,23 +345,71 @@ void Scheduler::finish_switch() noexcept {
     rq.unlock();
 
     reaper::enqueue_dead(dead);
-    hw::percpu::preempt_enable();
 
     // The thread that just lost this CPU may have gone back on the queue.
     balance::offer_spare_work(rq);
+    return true;
   }
+
+  return false;
 }
 
 void Scheduler::schedule() noexcept { switch_away(PickMode::Voluntary); }
 
+bool Scheduler::hand_over_to(Thread& next) noexcept {
+  const hw::RFlags flags = hw::irq::save();
+  hw::percpu::preempt_disable();
+
+  RunQueue& rq = hw::percpu::runqueue();
+  Thread* const prev = current();
+  rq.lock();
+
+  // Under this lock next's cpu_id can't change, and as it isn't running here, it's fully off the
+  // CPU. Unblocked here, it's this caller's to place.
+  if (next.cpu_id() != rq.cpu_id() || &next == prev || next.is_idle() || prev->is_idle() ||
+      prev->state() != ThreadState::Blocked || !next.try_unblock(ThreadState::Ready)) {
+    rq.unlock();
+    hw::irq::restore(flags);
+    hw::percpu::preempt_enable();
+    return false;
+  }
+
+  hw::percpu::clear_reschedule();
+  const std::uint64_t now = now_ns();
+  rq.update_clock_locked(now);
+  Thread* const chosen = rq.hand_over_locked(*prev, next);
+  arm_slice_timer(rq, now);
+
+  // Placed, and with this lock held nobody can run it, let alone reap it, before the switch.
+  next.release();
+
+  if (chosen == prev) {
+    rq.unlock();
+  } else {
+    rq.hand_over_lock();
+    switch_to(prev, chosen, SwitchReason::Voluntary);
+    finish_switch();
+  }
+
+  hw::irq::restore(flags);
+  hw::percpu::preempt_enable();
+  return true;
+}
+
 void Scheduler::yield() noexcept { switch_away(PickMode::Yield); }
 
 void Scheduler::preempt() noexcept {
+  // Idle threads are never preempted, so the request is dropped. Left up, it would bring every
+  // preemption point and interrupt back here for nothing until the idle loop came round.
+  const Thread* self = current();
+  if (self == nullptr || self->is_idle()) {
+    hw::percpu::clear_reschedule();
+    return;
+  }
+
   // Threads run by hand are none of our business, and neither is one on its way out: it is about
   // to leave anyway, and putting it back on a queue would take away the fact that it is dead.
-  const Thread* self = current();
-  if (self == nullptr || self->is_idle() || self != hw::percpu::runqueue().current() ||
-      self->state() == ThreadState::Dead) {
+  if (self != hw::percpu::runqueue().current() || self->state() == ThreadState::Dead) {
     return;
   }
 
@@ -424,9 +485,27 @@ void Scheduler::return_to_user() noexcept {
   }
 }
 
+KillableWait::KillableWait(const bool allowed) noexcept
+    : m_self(current()), m_killable(allowed && !m_self->is_kthread()) {
+  if (m_killable) {
+    m_self->set_killable(true);
+  }
+}
+
+KillableWait::~KillableWait() noexcept {
+  if (m_killable) {
+    m_self->set_killable(false);
+  }
+}
+
+bool KillableWait::killed() const noexcept { return m_killable && m_self->exit_requested(); }
+
 void Scheduler::request_exit(Thread& thread) noexcept {
   hw::percpu::preempt_disable();
-  thread.request_exit();
+  if (thread.request_exit()) {
+    // Blocked in a wait it gives up for this (core/ipc/endpoint.cpp), or about to be.
+    (void)wake(&thread);
+  }
 
   const std::uint32_t cpu = thread.cpu_id();
   if (thread.state() == ThreadState::Running && cpu != hw::percpu::id()) {

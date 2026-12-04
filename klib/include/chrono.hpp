@@ -1,15 +1,13 @@
-/// @file chrono.hpp
-/// @brief Nanosecond durations and time points, for a kernel that counts time from boot.
 #pragma once
 
+#include <algorithm>
 #include <compare>
 #include <concepts>
 #include <cstdint>
+#include <limits>
+#include <type_traits>
 
 namespace klib {
-/// @brief A signed span of time in nanoseconds; about ±292 years.
-///
-/// Arithmetic does not check for overflow, which no realistic timeout comes near.
 class Duration {
   std::int64_t m_ns{0};
 
@@ -36,7 +34,6 @@ class Duration {
   [[nodiscard]] constexpr std::int64_t count() const noexcept { return m_ns; }
   [[nodiscard]] constexpr std::int64_t to_ns() const noexcept { return m_ns; }
 
-  /// @brief Whole microseconds, truncated towards zero; likewise to_ms() and to_secs().
   [[nodiscard]] constexpr std::int64_t to_us() const noexcept { return m_ns / 1'000LL; }
   [[nodiscard]] constexpr std::int64_t to_ms() const noexcept { return m_ns / 1'000'000LL; }
   [[nodiscard]] constexpr std::int64_t to_secs() const noexcept { return m_ns / 1'000'000'000LL; }
@@ -48,11 +45,13 @@ class Duration {
   constexpr Duration operator-(Duration rhs) const noexcept { return Duration{m_ns - rhs.m_ns}; }
 
   template <std::integral Rep>
+    requires(!std::same_as<Rep, bool>)
   constexpr Duration operator*(Rep factor) const noexcept {
     return Duration{m_ns * static_cast<std::int64_t>(factor)};
   }
 
   template <std::integral Rep>
+    requires(!std::same_as<Rep, bool>)
   constexpr Duration operator/(Rep divisor) const noexcept {
     return Duration{m_ns / static_cast<std::int64_t>(divisor)};
   }
@@ -70,23 +69,30 @@ class Duration {
   constexpr auto operator<=>(const Duration&) const noexcept = default;
 };
 
-/// @brief A moment, in nanoseconds since boot.
-///
-/// The difference of two time points is computed modulo 2^64 and then read as signed, so it
-/// stays right across a wrap of the counter, as long as the two are within 292 years.
 class TimePoint {
   std::uint64_t m_ns_since_boot{0};
 
  public:
-  constexpr TimePoint() = default;
+  constexpr TimePoint() noexcept = default;
   constexpr explicit TimePoint(std::uint64_t ns_since_boot) noexcept
       : m_ns_since_boot(ns_since_boot) {}
 
   [[nodiscard]] constexpr std::uint64_t raw_ns() const noexcept { return m_ns_since_boot; }
 
-  /// @brief Time since boot.
   [[nodiscard]] constexpr Duration time_since_epoch() const noexcept {
     return Duration{static_cast<std::int64_t>(m_ns_since_boot)};
+  }
+
+  [[nodiscard]] constexpr TimePoint saturating_add(Duration d) const noexcept {
+    const std::int64_t ns = d.to_ns();
+    if (ns <= 0) {
+      const std::uint64_t sub = static_cast<std::uint64_t>(0) - static_cast<std::uint64_t>(ns);
+      return TimePoint{m_ns_since_boot > sub ? m_ns_since_boot - sub : 0};
+    }
+
+    const std::uint64_t add = static_cast<std::uint64_t>(ns);
+    constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+    return TimePoint{add > kMax - m_ns_since_boot ? kMax : m_ns_since_boot + add};
   }
 
   constexpr TimePoint operator+(Duration d) const noexcept {
@@ -114,7 +120,6 @@ class TimePoint {
   constexpr auto operator<=>(const TimePoint&) const noexcept = default;
 };
 
-/// @brief `5_ms` and friends. Bring them in with `using namespace klib::literals;`.
 namespace literals {
 [[nodiscard]] constexpr Duration operator""_ns(const unsigned long long n) noexcept {
   return Duration::nanoseconds(static_cast<std::int64_t>(n));

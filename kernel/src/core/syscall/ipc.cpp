@@ -11,25 +11,23 @@ namespace {
 using ipc::IpcBuffer;
 using ipc::MsgTag;
 
-[[nodiscard]] std::size_t overflow_words(const MsgTag tag) noexcept {
+[[nodiscard]] std::size_t overflow_words(MsgTag tag) noexcept {
   const std::size_t length = std::min(tag.get_length(), MsgTag::MAX_TOTAL_WORDS);
   return length > MsgTag::MAX_INLINE_WORDS ? length - MsgTag::MAX_INLINE_WORDS : 0;
 }
 
-[[nodiscard]] std::size_t extra_caps(const MsgTag tag) noexcept {
+[[nodiscard]] std::size_t extra_caps(MsgTag tag) noexcept {
   return std::min(tag.get_extra_caps(), MsgTag::MAX_EXTRA_CAPS);
 }
 
-[[nodiscard]] memory::VirtualAddress field(const memory::VirtualAddress buffer,
-                                           const std::size_t offset) noexcept {
+[[nodiscard]] memory::VirtualAddress field(memory::VirtualAddress buffer,
+                                           std::size_t offset) noexcept {
   return buffer + static_cast<memory::VirtualAddress::OffsetType>(offset);
 }
 
-// Copies the words and capability descriptors a message with @p tag carries from the user's
-// buffer to the kernel's, for IPC to take from there.
-// @return InvalidState if the thread named no buffer to take them from.
+// Copies a message's extra words and capability descriptors from the user's buffer to ours.
 [[nodiscard]] std::expected<void, Error> stage(const ipc::ThreadIpcContext& ctx,
-                                               const MsgTag tag) noexcept {
+                                               MsgTag tag) noexcept {
   const std::size_t words = overflow_words(tag);
   const std::size_t caps = extra_caps(tag);
   if (words == 0 && caps == 0) [[likely]] {
@@ -50,21 +48,31 @@ using ipc::MsgTag;
       });
 }
 
-// The other way: what came with a received message goes from the kernel's buffer to the user's.
-// IPC already cut the message down for a thread with no buffer. The message is the thread's by
-// now, so a copy that fails cannot give it back; the tag says what happened, as it does for what
-// went wrong on the way. Capabilities that came along are in the CSpace either way.
+// The other way, after a "receive". The message is the thread's by now, so a failed copy can't
+// give it back: the tag says what happened. Capabilities are in the CSpace either way.
 void publish(const ipc::ThreadIpcContext& ctx, ipc::Message& message) noexcept {
   const std::size_t words = overflow_words(message.tag);
   const std::size_t caps = extra_caps(message.tag);
   const IpcBuffer* const buffer = ctx.buffer();
-  if ((words == 0 && caps == 0) || buffer == nullptr) [[likely]] {
+  if (buffer == nullptr || ctx.user_buffer().is_null()) [[likely]] {
     return;
   }
 
   const memory::VirtualAddress user = ctx.user_buffer();
-  auto copied = copy_to_user(field(user, offsetof(IpcBuffer, overflow_words)),
-                             std::as_bytes(std::span{buffer->overflow_words}.first(words)));
+  if (words == 0 && caps == 0) [[likely]] {
+    if (ipc::has_msg_flag(message.tag.get_flags(), ipc::MsgFlags::KernelError)) [[unlikely]] {
+      (void)copy_to_user(field(user, offsetof(IpcBuffer, received_cap_count)), 0);
+    }
+
+    return;
+  }
+
+  std::expected<void, Error> copied{};
+  if (words != 0) {
+    copied = copy_to_user(field(user, offsetof(IpcBuffer, overflow_words)),
+                          std::as_bytes(std::span{buffer->overflow_words}.first(words)));
+  }
+
   if (copied && caps != 0) {
     copied = copy_to_user(field(user, offsetof(IpcBuffer, recv_caps)),
                           std::as_bytes(std::span{buffer->recv_caps}.first(caps)))
@@ -72,23 +80,34 @@ void publish(const ipc::ThreadIpcContext& ctx, ipc::Message& message) noexcept {
                    return copy_to_user(field(user, offsetof(IpcBuffer, received_cap_count)),
                                        buffer->received_cap_count);
                  });
+  } else if (copied) {
+    copied = copy_to_user(field(user, offsetof(IpcBuffer, received_cap_count)),
+                          buffer->received_cap_count);
   }
 
   if (!copied) [[unlikely]] {
+    if (caps != 0 && ctx.cspace() != nullptr) {
+      for (std::size_t i = 0; i < caps; ++i) {
+        if (!buffer->recv_caps[i].is_null()) {
+          (void)ctx.cspace()->remove(buffer->recv_caps[i]);
+        }
+      }
+    }
+
     message.tag.fail(copied.error());
   }
 }
 
 // What every message call starts with: the caller's context, and what it sends staged.
-[[nodiscard]] std::expected<ipc::ThreadIpcContext*, Error> sender(const MsgTag tag) noexcept {
+[[nodiscard]] std::expected<ipc::ThreadIpcContext*, Error> sender(MsgTag tag) noexcept {
   return caller_context().and_then(
       [tag](ipc::ThreadIpcContext* ctx) -> std::expected<ipc::ThreadIpcContext*, Error> {
         return stage(*ctx, tag).transform([ctx] { return ctx; });
       });
 }
 
-// Hands a received message back to user code. @return What RAX gets for @p result.
-std::int64_t deliver(Frame& frame, const ipc::ThreadIpcContext& ctx, ipc::Message& message,
+// Hands a received message back to user code. Returns what RAX gets for result.
+std::int64_t deliver(const Frame& frame, const ipc::ThreadIpcContext& ctx, ipc::Message& message,
                      const std::expected<void, Error>& result) noexcept {
   if (!result) [[unlikely]] {
     return encode_error(result.error());
@@ -104,32 +123,43 @@ using SendFn = std::expected<void, Error> (*)(ipc::ThreadIpcContext&, ipc::CapId
 using RecvFn = std::expected<void, Error> (*)(ipc::ThreadIpcContext&, ipc::CapId,
                                               ipc::Message&) noexcept;
 
-std::int64_t send_with(Frame& frame, const SendFn send) noexcept {
+std::int64_t send_with(const Frame& frame, SendFn send) noexcept {
+  const auto id = frame.cap_arg<0>();
+  if (!id) [[unlikely]] {
+    return encode_error(id.error());
+  }
+
   const ipc::Message message = frame.message();
   const auto ctx = sender(message.tag);
   if (!ctx) [[unlikely]] {
     return encode_error(ctx.error());
   }
 
-  return to_rax(send(**ctx, frame.cap<0>(), message));
+  return to_rax(send(**ctx, *id, message));
 }
 
-std::int64_t recv_with(Frame& frame, const RecvFn recv) noexcept {
+std::int64_t recv_with(const Frame& frame, RecvFn recv) noexcept {
+  const auto id = frame.cap_arg<0>();
   const auto ctx = caller_context();
-  if (!ctx) [[unlikely]] {
-    return encode_error(ctx.error());
+  if (const Error err = first_error(id, ctx); err != Error::Success) [[unlikely]] {
+    return encode_error(err);
   }
 
   ipc::Message message{};
-  return deliver(frame, **ctx, message, recv(**ctx, frame.cap<0>(), message));
+  return deliver(frame, **ctx, message, recv(**ctx, *id, message));
 }
 
 using WaitFn = std::expected<std::uint64_t, Error> (*)(const ipc::ThreadIpcContext&,
                                                        ipc::CapId) noexcept;
 
-std::int64_t wait_with(Frame& frame, const WaitFn wait) noexcept {
-  const auto bits = caller_context().and_then(
-      [&](const ipc::ThreadIpcContext* ctx) { return wait(*ctx, frame.cap<0>()); });
+std::int64_t wait_with(const Frame& frame, WaitFn wait) noexcept {
+  const auto id = frame.cap_arg<0>();
+  if (!id) [[unlikely]] {
+    return encode_error(id.error());
+  }
+
+  const auto bits =
+      caller_context().and_then([&](const ipc::ThreadIpcContext* ctx) { return wait(*ctx, *id); });
   if (!bits) [[unlikely]] {
     return encode_error(bits.error());
   }
@@ -139,7 +169,12 @@ std::int64_t wait_with(Frame& frame, const WaitFn wait) noexcept {
 }
 }  // namespace
 
-std::int64_t ipc_call(Frame& frame) noexcept {
+std::int64_t ipc_call(const Frame& frame) noexcept {
+  const auto id = frame.cap_arg<0>();
+  if (!id) [[unlikely]] {
+    return encode_error(id.error());
+  }
+
   const ipc::Message request = frame.message();
   const auto ctx = sender(request.tag);
   if (!ctx) [[unlikely]] {
@@ -147,10 +182,15 @@ std::int64_t ipc_call(Frame& frame) noexcept {
   }
 
   ipc::Message reply{};
-  return deliver(frame, **ctx, reply, ipc::call(**ctx, frame.cap<0>(), request, reply));
+  return deliver(frame, **ctx, reply, ipc::call(**ctx, *id, request, reply));
 }
 
-std::int64_t ipc_reply_recv(Frame& frame) noexcept {
+std::int64_t ipc_reply_recv(const Frame& frame) noexcept {
+  const auto id = frame.cap_arg<0>();
+  if (!id) [[unlikely]] {
+    return encode_error(id.error());
+  }
+
   const ipc::Message reply = frame.message();
   const auto ctx = sender(reply.tag);
   if (!ctx) [[unlikely]] {
@@ -158,27 +198,27 @@ std::int64_t ipc_reply_recv(Frame& frame) noexcept {
   }
 
   ipc::Message next{};
-  return deliver(frame, **ctx, next, ipc::reply_recv(**ctx, frame.cap<0>(), reply, next));
+  return deliver(frame, **ctx, next, ipc::reply_recv(**ctx, *id, reply, next));
 }
 
-std::int64_t ipc_send(Frame& frame) noexcept { return send_with(frame, &ipc::send); }
+std::int64_t ipc_send(const Frame& frame) noexcept { return send_with(frame, &ipc::send); }
+std::int64_t ipc_try_send(const Frame& frame) noexcept { return send_with(frame, &ipc::try_send); }
+std::int64_t ipc_recv(const Frame& frame) noexcept { return recv_with(frame, &ipc::recv); }
+std::int64_t ipc_try_recv(const Frame& frame) noexcept { return recv_with(frame, &ipc::try_recv); }
+std::int64_t ipc_reply(const Frame& frame) noexcept {
+  const auto saved = frame.cap_arg<0>();
+  if (!saved) [[unlikely]] {
+    return encode_error(saved.error());
+  }
 
-std::int64_t ipc_try_send(Frame& frame) noexcept { return send_with(frame, &ipc::try_send); }
-
-std::int64_t ipc_recv(Frame& frame) noexcept { return recv_with(frame, &ipc::recv); }
-
-std::int64_t ipc_try_recv(Frame& frame) noexcept { return recv_with(frame, &ipc::try_recv); }
-
-std::int64_t ipc_reply(Frame& frame) noexcept {
   const ipc::Message message = frame.message();
   const auto ctx = sender(message.tag);
   if (!ctx) [[unlikely]] {
     return encode_error(ctx.error());
   }
 
-  const ipc::CapId saved = frame.cap<0>();
-  return to_rax(saved.is_null() ? ipc::reply(**ctx, message)
-                                : ipc::reply_with(**ctx, saved, message));
+  return to_rax(saved->is_null() ? ipc::reply(**ctx, message)
+                                 : ipc::reply_with(**ctx, *saved, message));
 }
 
 std::int64_t ipc_save_reply(Frame&) noexcept {
@@ -186,16 +226,20 @@ std::int64_t ipc_save_reply(Frame&) noexcept {
       caller_context().and_then([](ipc::ThreadIpcContext* ctx) { return ipc::save_reply(*ctx); }));
 }
 
-std::int64_t ipc_signal(Frame& frame) noexcept {
+std::int64_t ipc_signal(const Frame& frame) noexcept {
+  const auto id = frame.cap_arg<0>();
+  if (!id) [[unlikely]] {
+    return encode_error(id.error());
+  }
+
   return to_rax(caller_context().and_then(
-      [&](const ipc::ThreadIpcContext* ctx) { return ipc::signal(*ctx, frame.cap<0>()); }));
+      [&](const ipc::ThreadIpcContext* ctx) { return ipc::signal(*ctx, *id); }));
 }
 
-std::int64_t ipc_wait(Frame& frame) noexcept { return wait_with(frame, &ipc::wait); }
+std::int64_t ipc_wait(const Frame& frame) noexcept { return wait_with(frame, &ipc::wait); }
+std::int64_t ipc_poll(const Frame& frame) noexcept { return wait_with(frame, &ipc::poll); }
 
-std::int64_t ipc_poll(Frame& frame) noexcept { return wait_with(frame, &ipc::poll); }
-
-std::int64_t ipc_set_buffer(Frame& frame) noexcept {
+std::int64_t ipc_set_buffer(const Frame& frame) noexcept {
   const auto ctx = caller_context();
   if (!ctx) [[unlikely]] {
     return encode_error(ctx.error());

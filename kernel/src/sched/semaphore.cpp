@@ -1,5 +1,7 @@
 #include "sched/semaphore.hpp"
 
+#include <algorithm>
+
 #include "utils/assert.hpp"
 
 namespace kernel::sched {
@@ -16,9 +18,8 @@ bool Semaphore::try_acquire() noexcept {
   return false;
 }
 
-// A wake goes to one thread, which may already be leaving with another token, or with none because
-// it timed out. Tokens would then sit here with someone asleep next to them, so whoever
-// gets out of line looks around first.
+// A woken thread may leave with another token or time out, leaving tokens next to sleepers, so
+// whoever leaves the line looks around first.
 void Semaphore::pass_on() noexcept {
   if (m_count.load(std::memory_order_acquire) > 0) {
     (void)m_waiters.wake_one();
@@ -48,6 +49,7 @@ void Semaphore::release(const std::ptrdiff_t count) noexcept {
   KASSERT(count > 0);
 
   m_count.fetch_add(count, std::memory_order_release);
-  (void)m_waiters.wake(static_cast<std::uint32_t>(count));
+  const auto wakes = static_cast<std::uint32_t>(std::min<std::ptrdiff_t>(count, WaitQueue::ALL));
+  (void)m_waiters.wake(wakes);
 }
 }  // namespace kernel::sched

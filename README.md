@@ -14,27 +14,30 @@
 
 Erebus is a hobby kernel for x86-64 PCs, written in C++.
 
-What was built (till now):
+What it has so far:
 
 - A buddy allocator for physical memory, split per NUMA node and per mobility class, with
   per-CPU page caches in front of it. Blocks go from 4 KiB all the way up to 1 GiB.
-- SLUB-style slab caches and a kernel heap on top of that. Very similar to Linux's SLUB.
+- SLUB-style slab caches and a kernel heap on top of that.
 - Address spaces built on VMAs: 4- or 5-level paging, PCID, memory filled in on the first
   fault, stacks that grow by themselves, and copy-on-write (🐄).
-- Every CPU is online, on x2APIC or xAPIC, with an I/O APIC for device interrupts and cross-CPU calls (IPIs).
+- Every CPU brought up, on x2APIC or xAPIC, with an I/O APIC for device interrupts and cross-CPU calls (IPIs).
 - A preemptive tickless scheduler: EEVDF for ordinary threads, FIFO for real-time ones, one run queue per CPU, and work
   stealing.
-- Blocking Synchronization primitives: mutexes, semaphores, condition variables, completions and sleeps.
+- Blocking primitives: mutexes, semaphores, condition variables, completions and sleeps.
 - Per-CPU timers with nanosecond deadlines, on the TSC-deadline timer or the APIC countdown,
   whichever the CPU has.
-- Deferred calls for the slow half of an interrupt handler, which can't fail or overflow, and work queues for work that
+- Deferred calls for the slow half of an interrupt handler (they can't fail or overflow), and work queues for work that
   needs to sleep, with a pool of kernel threads on every NUMA node.
-- Kernel daemons: Thread reaper (which preserves thread stacks for later on), and per-node reclaim and compaction
-  threads that empty slab caches and per-CPU page caches when a node runs low.
+- Kernel daemons: a thread reaper that keeps stacks around for reuse, and per-node reclaim and compaction threads that
+  empty slab caches and per-CPU page caches when a node runs low.
 - Processes with their own address spaces, user threads, and fork() with copy-on-write. Kernel threads borrow whatever
   page tables were loaded last instead of switching.
-- A monotonic clock on the invariant TSC, measured against the HPET or the ACPI PM timer as fallback.
-- A Basic Ring 3 Root Task.
+- A monotonic clock on the invariant TSC, calibrated against the HPET, or the ACPI PM timer as a fallback.
+- IOMMU (Both Intel-VTD and AMD-Vi).
+- A basic root task running in ring 3.
+
+How each part works, and why it's built that way, is explained in [docs/](docs/README.md).
 
 ## Building
 
@@ -55,7 +58,14 @@ cmake --build --preset debug
 
 That leaves you with `build-debug/erebus.iso`, the kernel, and `build-debug/erebus-test.iso`,
 the same kernel with its tests built in. The `release` preset does the same thing in `build/`,
-with -O3 and ThinLTO.
+with -O3 and ThinLTO. If you only want the kernel, `release-no-tests` builds the same Release
+`erebus.iso` in `build-release-no-tests/` and skips the test images, along with the targets that
+boot them (`check`, `qemu_stress`, `qemu_iommu`). Any build can do that with
+`-DEREBUS_BUILD_TESTS=OFF`.
+
+`erebus.iso` also carries this README, `LICENSE.md`, and the licenses of the third-party code in
+it under `license/` (Limine, uACPI, Zydis and Zycore, freestanding-lgrt, and GCC's freestanding
+C++ headers).
 
 If the LLVM you want isn't the one on your `PATH`:
 
@@ -74,7 +84,7 @@ cmake --build --preset debug --target qemu_debug      # For debugging (duh!)
 For `qemu_debug`, attach with `gdb build-debug/kernel/kernel -ex 'target remote :1234'`. KASLR is on, by default, in
 `misc/limine.conf`.
 
-The guest gets 2 GiB of memory, 4 CPUs, `-cpu max` and KVM when the host has it. All of that can be modified as:
+The guest gets 2 GiB of memory, 4 CPUs, `-cpu max`, and KVM when the host has it. To change that:
 
 ```sh
 cmake --preset debug -DEREBUS_QEMU_SMP=16 -DEREBUS_QEMU_MEMORY=8G
@@ -89,9 +99,9 @@ Other parameters are `EREBUS_QEMU_CPU`, `EREBUS_QEMU_ACCEL` (`auto`, `kvm`, `hvf
 
 ## Testing
 
-The tests are built to run in the kernel environment itself. A second image, `kernel_test`, is linked from the same
-objects as the real kernel plus everything under `tests/`. It boots in QEMU, runs every test and reports on the serial
-console, and QEMU's exit status tells the final result: 1 if everything passed, 3 if something failed.
+The tests run inside the kernel. A second image, `kernel_test`, is linked from the same objects as the real kernel plus
+everything under `tests/`. It boots in QEMU, runs every test, reports on the serial console, and exits QEMU with status 1
+if everything passed or 3 if something failed.
 
 ```sh
 cmake --build --preset debug --target check    # one boot, console on screen
@@ -99,20 +109,20 @@ ctest --preset kernel                          # the same boot through CTest, af
 cmake --workflow --preset check                # configure, build and test in one go
 ```
 
-A run looks like this:
+A run should look like this:
 
 ```text
-ktest: running 665 tests on 4 CPUs
-ktest: pass Maths.alignment (0 ms)
+ktest: running 704 tests on 4 CPUs
+ktest: pass CSpace.a_capability_is_found_until_it_is_removed_and_never_again (2 ms)
 ...
-ktest: 658 passed, 0 failed, 7 skipped
+ktest: 686 passed, 0 failed, 18 skipped
 ktest: ALL PASSED
 ```
 
-Then there is the stress test, which boots the test kernel over: 1, 2, 4 and 8 CPUs, plus 8 CPUs laid out as two sockets
-of two hyperthreaded cores, so the load balancer has more than one cache to think about. 512 MiB and 2 GiB, one NUMA
-node or two, and CPU models with x2APIC, the TSC-deadline timer, PCID/INVPCID/FSGSBASE, the hardware RNG, compacted
-XSAVE or XSAVE altogether taken away.
+The stress test boots the test kernel on a whole matrix of machines: 1, 2, 4 and 8 CPUs, plus 8 CPUs laid out as two
+sockets of two hyperthreaded cores, so the load balancer has more than one cache to think about; 512 MiB and 2 GiB;
+one NUMA node or two; and CPU models with x2APIC, the TSC-deadline timer, PCID/INVPCID/FSGSBASE, the hardware RNG,
+compacted XSAVE, or XSAVE itself taken away.
 
 ```sh
 cmake --preset release
@@ -160,20 +170,21 @@ docs, `cmake --preset lint` before the lint build.
 
 | Command                                              | What you get                                                                           |
 |------------------------------------------------------|----------------------------------------------------------------------------------------|
-| `cmake --build --preset docs`                        | Doxygen HTML in `build/docs/html/`, and the whole API as JSON in `build/docs/api.json` |
+| `cmake --build --preset docs`                        | The `docs/` pages and the API as HTML in `build/docs/html/`, and the API as JSON in `build/docs/api.json` |
 | `cmake --build --preset lint`                        | A Debug build in `build-lint/`, with clang-tidy going over the code                    |
 | `cmake --build --preset debug --target format`       | Everything run through clang-format                                                    |
 | `cmake --build --preset debug --target format_check` | The same check, without touching any file                                              |
 
-And two options worth knowing: `-DEREBUS_UBSAN=ON` makes undefined behaviour trap, and
-`-DEREBUS_WERROR=ON` turns every warning into an error. By default, only the warnings that are almost always bugs stop
-the build.
+Two more options: `-DEREBUS_UBSAN=ON` makes undefined behaviour trap, and `-DEREBUS_WERROR=ON` turns every warning
+into an error. By default only the warnings that are almost always bugs stop the build.
 
-## Project Structure
+## Project structure
 
 ```text
 kernel/        the kernel: boot, hal, memory, sched, proc, drivers, crypto, patch, utils
 klib/          the freestanding C library and kformat
+user/          the ring-3 root task and its runtime
+docs/          how each part works and why, and the system call reference
 tests/         the in-kernel test framework, and the tests
 cmake/         build modules, the QEMU test runner, Doxygen templates
 third_party/   submodules, and the recipes for the Limine and OVMF downloads

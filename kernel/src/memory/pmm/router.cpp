@@ -3,8 +3,8 @@
 #include <algorithm>
 
 namespace kernel::memory::pmm {
-void Router::initialize(const std::uint32_t active_nodes, NumaNode** nodes_array,
-                        const std::uint32_t* slit_latencies, const EarlyAllocFn alloc) noexcept {
+void Router::initialize(std::uint32_t active_nodes, NumaNode** nodes_array,
+                        const std::uint32_t* slit_latencies, EarlyAllocFn alloc) noexcept {
   m_num_active_nodes = active_nodes;
 
   m_routing_table = alloc(sizeof(RoutingTableEntry) * active_nodes, alignof(RoutingTableEntry))
@@ -79,8 +79,8 @@ void Router::initialize(const std::uint32_t active_nodes, NumaNode** nodes_array
   }
 }
 
-Page* Router::try_node(const std::uint32_t node_id, const PageMobility mobility,
-                       const std::uint8_t order) const noexcept {
+Page* Router::try_node(std::uint32_t node_id, PageMobility mobility,
+                       std::uint8_t order) const noexcept {
   if (Page* page = m_routing_table[node_id].node->alloc_pages(mobility, order)) [[likely]] {
     return page;
   }
@@ -94,8 +94,8 @@ Page* Router::try_node(const std::uint32_t node_id, const PageMobility mobility,
   return nullptr;
 }
 
-Page* Router::alloc_single(std::uint32_t preferred_node, const PageMobility mobility,
-                           const std::uint8_t order) const noexcept {
+Page* Router::alloc_single(std::uint32_t preferred_node, PageMobility mobility,
+                           std::uint8_t order) const noexcept {
   if (preferred_node >= m_num_active_nodes) [[unlikely]] {
     preferred_node = 0;
   }
@@ -124,9 +124,8 @@ Page* Router::alloc_single(std::uint32_t preferred_node, const PageMobility mobi
   return nullptr;
 }
 
-std::size_t Router::fill_from_node(const std::uint32_t node_id, const PageMobility mobility,
-                                   const std::uint8_t order,
-                                   const std::span<Page*> out) const noexcept {
+std::size_t Router::fill_from_node(std::uint32_t node_id, PageMobility mobility, std::uint8_t order,
+                                   std::span<Page*> out) const noexcept {
   std::size_t filled = 0;
 
   // Fast path: grab as much as the zone has under a single lock acquisition.
@@ -158,9 +157,8 @@ std::size_t Router::fill_from_node(const std::uint32_t node_id, const PageMobili
   return filled;
 }
 
-std::size_t Router::alloc_bulk(const std::uint32_t preferred_node, const PageMobility mobility,
-                               const std::uint8_t order,
-                               const std::span<Page*> out_span) const noexcept {
+std::size_t Router::alloc_bulk(std::uint32_t preferred_node, PageMobility mobility,
+                               std::uint8_t order, std::span<Page*> out_span) const noexcept {
   if (out_span.empty()) {
     return 0;
   }
@@ -181,13 +179,13 @@ std::size_t Router::alloc_bulk(const std::uint32_t preferred_node, const PageMob
   return allocated;
 }
 
-void Router::free_single(Page* page, const std::uint8_t order) const noexcept {
+void Router::free_single(Page* page, std::uint8_t order) const noexcept {
   const std::uint32_t node_id = page->get_numa_node();
+
+  m_routing_table[node_id].node->get_zone(page->get_mobility()).free_page(page, order);
 
   if (is_node_starved(node_id)) {
     clear_node_starved(node_id);
   }
-
-  m_routing_table[node_id].node->get_zone(page->get_mobility()).free_page(page, order);
 }
 }  // namespace kernel::memory::pmm

@@ -9,7 +9,7 @@ namespace {
 template <typename T>
   requires std::is_integral_v<T> && std::is_signed_v<T>
 [[gnu::always_inline]] constexpr T atoX(const char* str) noexcept {
-  while (isspace(*str)) {
+  while (isspace(static_cast<unsigned char>(*str))) {
     ++str;
   }
 
@@ -24,10 +24,10 @@ template <typename T>
   using U = std::make_unsigned_t<T>;
   U res = 0;
 
-  std::uint8_t c = static_cast<uint8_t>(*str - '0');
+  std::uint8_t c = static_cast<std::uint8_t>(*str - '0');
   while (c < 10) {
     res = res * 10 + c;
-    c = static_cast<uint8_t>(*(++str) - '0');
+    c = static_cast<std::uint8_t>(*(++str) - '0');
   }
 
   return static_cast<T>(neg ? -res : res);

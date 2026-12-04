@@ -14,8 +14,8 @@
 namespace kernel::sched {
 // A worker's own state, on its stack for as long as it lives.
 struct WorkerPool::Worker {
-  WorkItem* current{nullptr};      ///< What it runs right now.
-  WorkItem* handed_head{nullptr};  ///< Items that were found running here, to run next.
+  WorkItem* current{nullptr};      // What it runs right now.
+  WorkItem* handed_head{nullptr};  // Items that were found running here, to run next.
   WorkItem* handed_tail{nullptr};
   Worker* next_busy{nullptr};
 };
@@ -33,13 +33,17 @@ void WorkerPool::start(const std::uint32_t node_id, const std::uint32_t max_work
 }
 
 bool WorkerPool::queue(WorkItem& item) noexcept {
-  WorkerPool* expected = nullptr;
-  if (!item.m_pool.compare_exchange_strong(expected, this, std::memory_order_acq_rel)) {
+  if (item.m_pool.load(std::memory_order_acquire) != nullptr) {
     return false;
   }
 
   {
     utils::IrqSaveGuard guard{m_lock};
+    WorkerPool* expected = nullptr;
+    if (!item.m_pool.compare_exchange_strong(expected, this, std::memory_order_acq_rel)) {
+      return false;
+    }
+
     item.m_next = nullptr;
     if (m_tail != nullptr) {
       m_tail->m_next = &item;
@@ -56,41 +60,52 @@ bool WorkerPool::queue(WorkItem& item) noexcept {
 }
 
 bool WorkerPool::cancel(WorkItem& item) noexcept {
-  utils::IrqSaveGuard guard{m_lock};
-  if (item.m_pool.load(std::memory_order_relaxed) != this) {
-    return false;
-  }
+  bool cancelled = false;
+  {
+    utils::IrqSaveGuard guard{m_lock};
+    if (item.m_pool.load(std::memory_order_relaxed) != this) {
+      return false;
+    }
 
-  // In the queue, or handed to whoever runs it right now. Either way the link is unique.
-  const auto unlink = [&](WorkItem*& head, WorkItem*& tail) {
-    WorkItem* prev = nullptr;
-    for (WorkItem* it = head; it != nullptr; prev = it, it = it->m_next) {
-      if (it == &item) {
-        (prev != nullptr ? prev->m_next : head) = it->m_next;
-        if (tail == it) {
-          tail = prev;
+    const auto unlink = [&](WorkItem*& head, WorkItem*& tail) {
+      WorkItem* prev = nullptr;
+      for (WorkItem* it = head; it != nullptr; prev = it, it = it->m_next) {
+        if (it == &item) {
+          (prev != nullptr ? prev->m_next : head) = it->m_next;
+          if (tail == it) {
+            tail = prev;
+          }
+
+          return true;
         }
+      }
 
-        return true;
+      return false;
+    };
+
+    if (unlink(m_head, m_tail)) {
+      m_queued.store(m_queued.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
+      cancelled = true;
+    } else {
+      for (Worker* w = m_busy; w != nullptr; w = w->next_busy) {
+        if (unlink(w->handed_head, w->handed_tail)) {
+          cancelled = true;
+          break;
+        }
       }
     }
 
-    return false;
-  };
-
-  if (unlink(m_head, m_tail)) {
-    m_queued.store(m_queued.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
-  } else {
-    for (Worker* w = m_busy; w != nullptr; w = w->next_busy) {
-      if (unlink(w->handed_head, w->handed_tail)) {
-        break;
-      }
+    if (cancelled) {
+      item.m_next = nullptr;
+      item.m_pool.store(nullptr, std::memory_order_release);
     }
   }
 
-  item.m_next = nullptr;
-  item.m_pool.store(nullptr, std::memory_order_release);
-  return true;
+  if (cancelled) {
+    (void)m_flush_wq.wake_all();
+  }
+
+  return cancelled;
 }
 
 void WorkerPool::flush(WorkItem& item) noexcept {
@@ -203,9 +218,15 @@ void WorkerPool::spawn_worker() noexcept {
     return;
   }
 
-  // Counted before it was made, so that two workers do not start one each for the same reason.
-  utils::IrqSaveGuard guard{m_lock};
-  --m_workers;
+  if (thread) {
+    (void)Thread::destroy(*thread);
+  }
+
+  {
+    utils::IrqSaveGuard guard{m_lock};
+    --m_workers;
+  }
+
   utils::logger::warn("workqueue: cannot start a worker for node {}\n", m_node);
 }
 

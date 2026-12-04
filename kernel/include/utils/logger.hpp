@@ -5,7 +5,7 @@
 #include <utility>
 
 #include "hal/hal.hpp"
-#include "lock.hpp"
+#include "utils/locks/locks.hpp"
 
 namespace kernel::drivers::uart {
 class SerialPort;
@@ -13,81 +13,45 @@ class SerialPort;
 
 namespace kernel::utils::logger {
 enum class Level { Trace, Debug, Info, Warn, Error, Fatal };
-
 constexpr auto ACTIVE_LOG_LEVEL = Level::Trace;
 
-/// @brief Compound structure binding a compile-time format string to its
-///        invocation site.
-///
-/// @tparam Args The types of the arguments to format.
-template <typename... Args>
-struct log_loc_str {
-  klib::format_string<Args...> fmt;
-  std::source_location loc;
-
-  template <std::size_t N>
-  consteval log_loc_str(const char (&s)[N],
-                        const std::source_location l = std::source_location::current()) noexcept
-      : fmt(s), loc(l) {}
-};
-
 namespace detail {
+inline constexpr std::size_t LINE_BUFFER_SIZE = 512;
+
+// Where a line comes from takes this much room, whatever it is, so that messages line up: the
+// file name in 14 columns, a colon, and the line in 4.
+inline constexpr int FILE_WIDTH = 14;
+inline constexpr int LINE_WIDTH = 4;
+inline constexpr int ORIGIN_WIDTH = FILE_WIDTH + 1 + LINE_WIDTH;
+
 struct LogStyle {
   klib::color::fg f;
   klib::color::bg b;
   klib::color::style s;
 };
 
-constexpr LogStyle get_level_style(Level lvl) noexcept {
+[[nodiscard]] constexpr LogStyle get_level_style(const Level lvl) noexcept {
   using namespace klib;
 
   switch (lvl) {
     case Level::Trace:
-      return {
-          .f = color::fg::white,
-          .b = color::bg::reset,
-          .s = color::style::dim,
-      };
+      return {.f = color::fg::white, .b = color::bg::reset, .s = color::style::dim};
     case Level::Debug:
-      return {
-          .f = color::fg::cyan,
-          .b = color::bg::reset,
-          .s = color::style::none,
-      };
+      return {.f = color::fg::cyan, .b = color::bg::reset, .s = color::style::none};
     case Level::Info:
-      return {
-          .f = color::fg::green,
-          .b = color::bg::reset,
-          .s = color::style::none,
-      };
+      return {.f = color::fg::green, .b = color::bg::reset, .s = color::style::none};
     case Level::Warn:
-      return {
-          .f = color::fg::yellow,
-          .b = color::bg::reset,
-          .s = color::style::bold,
-      };
+      return {.f = color::fg::yellow, .b = color::bg::reset, .s = color::style::bold};
     case Level::Error:
-      return {
-          .f = color::fg::red,
-          .b = color::bg::reset,
-          .s = color::style::bold,
-      };
+      return {.f = color::fg::red, .b = color::bg::reset, .s = color::style::bold};
     case Level::Fatal:
-      return {
-          .f = color::fg::white,
-          .b = color::bg::red,
-          .s = color::style::bold,
-      };
+      return {.f = color::fg::white, .b = color::bg::red, .s = color::style::bold};
     default:
-      return {
-          .f = color::fg::reset,
-          .b = color::bg::reset,
-          .s = color::style::none,
-      };
+      return {.f = color::fg::reset, .b = color::bg::reset, .s = color::style::none};
   }
 }
 
-constexpr const char* level_name(Level lvl) noexcept {
+[[nodiscard]] constexpr std::string_view level_name(const Level lvl) noexcept {
   switch (lvl) {
     case Level::Trace:
       return "TRC";
@@ -106,37 +70,47 @@ constexpr const char* level_name(Level lvl) noexcept {
   }
 }
 
-constexpr std::string_view basename(std::string_view path) noexcept {
+[[nodiscard]] constexpr std::string_view basename(const std::string_view path) noexcept {
   const auto idx = path.find_last_of("/\\");
   return (idx == std::string_view::npos) ? path : path.substr(idx + 1);
 }
 }  // namespace detail
 
-/// @brief Moves console output to @p port, which must be initialised already.
+template <typename... Args>
+struct log_loc_str {
+  klib::format_string<Args...> fmt;
+  std::string_view file;
+  std::uint_least32_t line;
+
+  template <std::size_t N>
+  consteval log_loc_str(const char (&s)[N],
+                        const std::source_location l = std::source_location::current()) noexcept
+      : fmt(s), file(detail::basename(l.file_name())), line(l.line()) {}
+};
+
 void initialize(const drivers::uart::SerialPort& port) noexcept;
 
-/// @brief Writes @p msg to the console as one piece. Safe from interrupt context.
-void write_console(std::string_view msg) noexcept;
+void write_console(std::string_view msg, bool urgent = false) noexcept;
 
 namespace detail {
-// Where a line comes from takes this much room, whatever it is, so that messages line up: the
-// file name in 14 columns, a colon, and the line in 4.
-inline constexpr int FILE_WIDTH = 14;
-inline constexpr int LINE_WIDTH = 4;
-inline constexpr int ORIGIN_WIDTH = FILE_WIDTH + 1 + LINE_WIDTH;
-
 // Every line starts with its level.
 template <Level Lvl>
 constexpr void begin_line(klib::StringBuffer& buf) noexcept {
-  const auto [f, b, s] = get_level_style(Lvl);
-  klib::format_to(buf, "[{}] ", klib::styled(level_name(Lvl), f, b, s));
+  constexpr LogStyle style = get_level_style(Lvl);
+  constexpr std::string_view name = level_name(Lvl);
+  klib::format_to(buf, "[{}] ", klib::styled(name, style.f, style.b, style.s));
 }
 
 // Every line ends in a newline, one that was cut short included: its last character gives way,
 // or the next line would carry on from it on the console. Then it goes out in one piece.
+template <Level Lvl = Level::Info>
 inline void end_line(klib::StringBuffer& buf) noexcept {
   const std::span<char> active_span = buf.active_span();
-  if (!active_span.empty() && active_span.back() != '\n') {
+  if (active_span.empty()) [[unlikely]] {
+    return;
+  }
+
+  if (active_span.back() != '\n') {
     if (const std::span<char> slot = buf.advance(1); !slot.empty()) {
       slot.front() = '\n';
     } else {
@@ -144,86 +118,75 @@ inline void end_line(klib::StringBuffer& buf) noexcept {
     }
   }
 
-  write_console(buf.view());
+  write_console(buf.view(), Lvl == Level::Fatal);
 }
 }  // namespace detail
 
 template <Level Lvl, typename... Args>
-constexpr void log(log_loc_str<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
-  if constexpr (Lvl < ACTIVE_LOG_LEVEL) {
-    return;
+void log(const log_loc_str<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+  if constexpr (Lvl >= ACTIVE_LOG_LEVEL) {
+    char local_buffer[detail::LINE_BUFFER_SIZE];
+    klib::StringBuffer buf(local_buffer);
+
+    detail::begin_line<Lvl>(buf);
+    klib::format_to(buf, "{}:{} | ", klib::dyn(fmt.file, detail::FILE_WIDTH),
+                    klib::dyn(fmt.line, detail::LINE_WIDTH));
+    klib::format_to(buf, fmt.fmt, std::forward<Args>(args)...);
+    detail::end_line<Lvl>(buf);
   }
-
-  // Phase 1: Lock-free, concurrent, thread-local formatting.
-  char local_buffer[512];
-  klib::StringBuffer buf(local_buffer);
-
-  detail::begin_line<Lvl>(buf);
-  klib::format_to(buf, "{}:{} | ",
-                  klib::dyn(detail::basename(fmt.loc.file_name()), detail::FILE_WIDTH),
-                  klib::dyn(fmt.loc.line(), detail::LINE_WIDTH));
-  klib::format_to(buf, fmt.fmt, std::forward<Args>(args)...);
-  detail::end_line(buf);
 }
 
-/// @brief log(), with @p origin where the file and line would be, in the same width.
-///
-/// For a line that says what something other than kernel code has to say, user code through
-/// DebugLog for one: the file and line of the kernel code that passes it on would only mislabel
-/// it.
 template <Level Lvl, typename... Args>
-constexpr void log_from(const std::string_view origin,
-                        klib::format_string<std::type_identity_t<Args>...> fmt,
-                        Args&&... args) noexcept {
-  if constexpr (Lvl < ACTIVE_LOG_LEVEL) {
-    return;
+void log_from(const std::string_view origin,
+              const klib::format_string<std::type_identity_t<Args>...> fmt,
+              Args&&... args) noexcept {
+  if constexpr (Lvl >= ACTIVE_LOG_LEVEL) {
+    char local_buffer[detail::LINE_BUFFER_SIZE];
+    klib::StringBuffer buf(local_buffer);
+
+    detail::begin_line<Lvl>(buf);
+    klib::format_to(buf, "{} | ", klib::dyn(origin, detail::ORIGIN_WIDTH));
+    klib::format_to(buf, fmt, std::forward<Args>(args)...);
+    detail::end_line<Lvl>(buf);
   }
-
-  char local_buffer[512];
-  klib::StringBuffer buf(local_buffer);
-
-  detail::begin_line<Lvl>(buf);
-  klib::format_to(buf, "{} | ", klib::dyn(origin, detail::ORIGIN_WIDTH));
-  klib::format_to(buf, fmt, std::forward<Args>(args)...);
-  detail::end_line(buf);
 }
 
 template <typename... Args>
-constexpr void info_from(const std::string_view origin,
-                         klib::format_string<std::type_identity_t<Args>...> fmt,
-                         Args&&... args) noexcept {
+void info_from(const std::string_view origin,
+               const klib::format_string<std::type_identity_t<Args>...> fmt,
+               Args&&... args) noexcept {
   log_from<Level::Info>(origin, fmt, std::forward<Args>(args)...);
 }
 
 template <typename... Args>
-constexpr void trace(log_loc_str<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+void trace(const log_loc_str<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
   log<Level::Trace>(fmt, std::forward<Args>(args)...);
 }
 
 template <typename... Args>
-constexpr void debug(log_loc_str<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+void debug(const log_loc_str<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
   log<Level::Debug>(fmt, std::forward<Args>(args)...);
 }
 
 template <typename... Args>
-constexpr void info(log_loc_str<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+void info(const log_loc_str<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
   log<Level::Info>(fmt, std::forward<Args>(args)...);
 }
 
 template <typename... Args>
-constexpr void warn(log_loc_str<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+void warn(const log_loc_str<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
   log<Level::Warn>(fmt, std::forward<Args>(args)...);
 }
 
 template <typename... Args>
-constexpr void error(log_loc_str<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+[[gnu::cold]] void error(const log_loc_str<std::type_identity_t<Args>...> fmt,
+                         Args&&... args) noexcept {
   log<Level::Error>(fmt, std::forward<Args>(args)...);
 }
 
-/// @brief Logs the message and halts the machine: every other CPU is stopped, then this one.
 template <typename... Args>
-[[noreturn]] constexpr void fatal(log_loc_str<std::type_identity_t<Args>...> fmt,
-                                  Args&&... args) noexcept {
+[[noreturn, gnu::cold]] void fatal(const log_loc_str<std::type_identity_t<Args>...> fmt,
+                                   Args&&... args) noexcept {
   log<Level::Fatal>(fmt, std::forward<Args>(args)...);
   hw::panic_halt();
 }

@@ -18,7 +18,7 @@ hw::timer::TimerAction Alarm::ring(hw::timer::Timer&, void* alarm) noexcept {
   return hw::timer::TimerAction::Done;
 }
 
-void Alarm::set(const klib::TimePoint deadline, const klib::Duration slack) noexcept {
+void Alarm::set(klib::TimePoint deadline, klib::Duration slack) noexcept {
   m_thread = current();
 
   if (deadline <= drivers::SystemClock::now()) {
@@ -30,11 +30,12 @@ void Alarm::set(const klib::TimePoint deadline, const klib::Duration slack) noex
   (void)m_timer.start_at(deadline, slack);
 }
 
-bool sleep_until(const klib::TimePoint deadline, const klib::Duration slack) noexcept {
+bool sleep_until(klib::TimePoint deadline, klib::Duration slack, SleepMode mode) noexcept {
   KASSERT(hw::percpu::can_sleep() && hw::irq::is_enabled());
 
   Thread* self = current();
   const Alarm alarm{deadline, slack};
+  const KillableWait exit_ends{mode == SleepMode::Killable};
   bool cancelled = false;
 
   // Sleeping first, then looking: whatever happens after the look finds the thread asleep, and
@@ -42,7 +43,7 @@ bool sleep_until(const klib::TimePoint deadline, const klib::Duration slack) noe
   while (true) {
     self->set_state(ThreadState::Sleeping);
 
-    cancelled = self->take_sleep_cancel();
+    cancelled = self->take_sleep_cancel() || exit_ends.killed();
     if (cancelled || alarm.rang()) {
       break;
     }
@@ -54,8 +55,8 @@ bool sleep_until(const klib::TimePoint deadline, const klib::Duration slack) noe
   return !cancelled;
 }
 
-bool sleep_for(const klib::Duration duration, const klib::Duration slack) noexcept {
-  return sleep_until(drivers::SystemClock::now() + duration, slack);
+bool sleep_for(klib::Duration duration, klib::Duration slack, SleepMode mode) noexcept {
+  return sleep_until(drivers::SystemClock::now().saturating_add(duration), slack, mode);
 }
 
 void cancel_sleep(Thread* thread) noexcept {

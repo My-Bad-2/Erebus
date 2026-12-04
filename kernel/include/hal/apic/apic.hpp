@@ -43,6 +43,15 @@ enum class DestinationShorthand : std::uint8_t {
   AllExcludingSelf = 3,
 };
 
+// The highest APIC ID an interrupt the IOMMU doesn't remap can name: 255, or 32767 where the
+// hypervisor reads seven more destination bits (KVM's extended destination ID). Those go in bits
+// 49-55 of an IOAPIC entry and bits 5-11 of an MSI address. See docs/cpus-and-interrupts.md.
+[[nodiscard]] std::uint32_t max_direct_destination() noexcept;
+
+// The address of an MSI to apic_id: fixed delivery, physical destination, no remapping.
+// Requires: apic_id <= max_direct_destination().
+[[nodiscard]] std::uint32_t msi_address(std::uint32_t apic_id) noexcept;
+
 enum class TimerDivide : std::uint8_t {
   Div2 = 0b0000,
   Div4 = 0b0001,

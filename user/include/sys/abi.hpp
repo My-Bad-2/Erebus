@@ -1,17 +1,10 @@
-/// @file abi.hpp
-/// @brief The system call ABI as user code sees it: numbers, the types that cross into the kernel,
-///        and their layouts.
-///
-/// misc/syscalls.md says what each call does and which register takes what. Everything here has
-/// to match the kernel's side (kernel/include/core/syscall/abi.hpp, core/cap.hpp,
-/// core/ipc/message.hpp and friends) bit for bit. tests/kernel/core/user_abi.cpp compares the two
-/// at compile time, so a change on one side alone fails the build.
 #pragma once
 
 #include <array>
 #include <bitfield.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <utility>
 
 #include "sys/errors.hpp"
@@ -24,15 +17,15 @@ inline constexpr unsigned FAMILY_BITS = 4;
 inline constexpr std::uint64_t FUNCTION_MASK = (1u << FUNCTION_BITS) - 1;
 
 enum class Family : std::uint8_t {
-  Ipc = 0x0,      ///< Endpoints, notifications, and the thread's IPC buffer.
-  Cap = 0x1,      ///< Capabilities and the CSpaces they are in.
-  Memory = 0x2,   ///< Address spaces, and shared memory objects.
-  Device = 0x3,   ///< Interrupts, MMIO, DMA for userspace drivers.
-  Process = 0x4,  ///< Processes.
-  Thread = 0x5,   ///< Threads, and their part in scheduling.
-  Time = 0x6,     ///< The clock, and sleeping.
-  Arch = 0x7,     ///< x86-64 state of the calling thread.
-  Debug = 0x8,    ///< Help while there is nothing better.
+  Ipc = 0x0,     // Endpoints, notifications, and the thread's IPC buffer.
+  Cap = 0x1,     // Capabilities and the CSpaces they are in.
+  Memory = 0x2,  // Address spaces, and shared memory objects.
+  Device = 0x3,  // Interrupts, MMIO, DMA for userspace drivers.
+  Process = 0x4,
+  Thread = 0x5,  // Threads, and their part in scheduling.
+  Time = 0x6,    // The clock, and sleeping.
+  Arch = 0x7,    // x86-64 state of the calling thread.
+  Debug = 0x8,   // Help while there is nothing better.
 };
 
 inline constexpr std::size_t FAMILY_COUNT = 9;
@@ -79,6 +72,17 @@ enum class Syscall : std::uint32_t {
   DevMmioDerive = make_number(Family::Device, 0x03),
   DevDmaAlloc = make_number(Family::Device, 0x04),
   DevDmaFree = make_number(Family::Device, 0x05),
+  DevDomainCreate = make_number(Family::Device, 0x06),
+  DevDomainAttach = make_number(Family::Device, 0x07),
+  DevDomainDetach = make_number(Family::Device, 0x08),
+  DevDomainMap = make_number(Family::Device, 0x09),
+  DevDomainUnmap = make_number(Family::Device, 0x0A),
+  DevIrqCreateMsi = make_number(Family::Device, 0x0B),
+  DevMemoryCreate = make_number(Family::Device, 0x0C),
+  DevIrqMove = make_number(Family::Device, 0x0D),
+  DevIrqMoveDone = make_number(Family::Device, 0x0E),
+  DevIrqCreateGsi = make_number(Family::Device, 0x0F),
+  DevDomainFlush = make_number(Family::Device, 0x10),
 
   ProcCreate = make_number(Family::Process, 0x00),
   ProcFork = make_number(Family::Process, 0x01),
@@ -95,6 +99,7 @@ enum class Syscall : std::uint32_t {
   ThreadSetPriority = make_number(Family::Thread, 0x04),
   ThreadId = make_number(Family::Thread, 0x05),
   ThreadStats = make_number(Family::Thread, 0x06),
+  ThreadCpus = make_number(Family::Thread, 0x07),
 
   TimeNow = make_number(Family::Time, 0x00),
   TimeSleep = make_number(Family::Time, 0x01),
@@ -161,18 +166,22 @@ enum class CapType : std::uint8_t {
   CSpace = 8,
   Thread = 9,
   Process = 10,
+  DmaDomain = 11,
+  Iommu = 12,
+  IrqControl = 13,
+  DeviceMemory = 14,
 };
 
 enum class CapRights : std::uint8_t {
   None = 0,
-  Read = 1 << 0,        ///< Receive on endpoint, wait on notification, map read-only.
-  Write = 1 << 1,       ///< Send/call on endpoint, signal notification, map writable.
-  Grant = 1 << 2,       ///< Transfer capabilities in IPC messages or `proc_grant`.
-  GrantReply = 1 << 3,  ///< Allow call reply to carry capabilities back.
-  Mint = 1 << 4,        ///< Badge a copy or derive a sub-object.
-  Revoke = 1 << 5,      ///< Revoke derived capabilities from an original.
-  Manage = 1 << 6,      ///< Configure object (bind, ack, spawn, terminate, physical address).
-  Execute = 1 << 7,     ///< Map executable.
+  Read = 1 << 0,        // Receive on endpoint, wait on notification, map read-only.
+  Write = 1 << 1,       // Send/call on endpoint, signal notification, map writable.
+  Grant = 1 << 2,       // Transfer capabilities in IPC messages or `proc_grant`.
+  GrantReply = 1 << 3,  // Allow call reply to carry capabilities back.
+  Mint = 1 << 4,        // Badge a copy or derive a sub-object.
+  Revoke = 1 << 5,      // Revoke derived capabilities from an original.
+  Manage = 1 << 6,      // Configure object (bind, ack, spawn, terminate, physical address).
+  Execute = 1 << 7,     // Map executable.
 
   All = 0xFF,
   ReadWrite = Read | Write,
@@ -214,8 +223,8 @@ enum class AccessFlags : std::uint16_t {
   Read = 0x0001,
   Write = 0x0002,
   Execute = 0x0004,
-  Stack = 0x0800,     ///< Grows downward on page fault.
-  Populate = 0x1000,  ///< Fault in backing pages immediately.
+  Stack = 0x0800,     // Grows downward on page fault.
+  Populate = 0x1000,  // Fault in backing pages immediately.
 
   ReadWrite = Read | Write,
   ReadExecute = Read | Execute,
@@ -229,7 +238,7 @@ enum class AccessFlags : std::uint16_t {
 }
 
 enum class PageSize : std::uint8_t {
-  Default = 0,  ///< Treated as 4 KiB by the kernel.
+  Default = 0,  // Treated as 4 KiB by the kernel.
   Size4K = 1,
   Size2M = 2,
   Size1G = 3,
@@ -243,6 +252,23 @@ enum class CacheMode : std::uint8_t {
   WriteCombining = 4,
   WriteProtected = 5,
 };
+
+// How an IOAPIC pin signals, for dev::irq_create_gsi(): what ACPI's _PRT says of the line. PCI
+// INTx lines are level-triggered.
+enum class GsiFlags : std::uint64_t {
+  EdgeActiveHigh = 0,
+  Level = 1 << 0,
+  ActiveLow = 1 << 1,
+  LevelActiveLow = Level | ActiveLow,
+};
+
+[[nodiscard]] constexpr GsiFlags operator|(const GsiFlags a, const GsiFlags b) noexcept {
+  return static_cast<GsiFlags>(std::to_underlying(a) | std::to_underlying(b));
+}
+
+[[nodiscard]] constexpr GsiFlags operator&(const GsiFlags a, const GsiFlags b) noexcept {
+  return static_cast<GsiFlags>(std::to_underlying(a) & std::to_underlying(b));
+}
 
 enum class SleepFlags : std::uint64_t {
   Relative = 0,
@@ -376,8 +402,8 @@ struct DmaAllocation {
 };
 
 struct ForkResult {
-  CapId child_process{NULL_CAP};  ///< Non-null in parent; `NULL_CAP` (0) in child.
-  ProcessId child_pid{0};         ///< Child's PID in parent; 0 in child.
+  CapId child_process{NULL_CAP};  // Non-null in parent; `NULL_CAP` (0) in child.
+  ProcessId child_pid{0};         // Child's PID in parent; 0 in child.
 
   [[nodiscard]] constexpr bool is_child() const noexcept { return child_process.is_null(); }
   [[nodiscard]] constexpr bool is_parent() const noexcept { return !child_process.is_null(); }
@@ -402,10 +428,41 @@ struct MemoryInfo {
 };
 static_assert(sizeof(MemoryInfo) == 40);
 
-/// @brief Labels delivered to a user-space fault handler endpoint (`ThreadConfigure`).
+struct BootInfo {
+  static constexpr std::uint64_t MAGIC = 0x4F464E49544F4F42;  // "BOOTINFO", as bytes.
+  static constexpr std::uint32_t VERSION = 2;
+
+  struct PciConfig {
+    CapId mmio;  // To the piece, uncached.
+    std::uint16_t segment;
+    std::uint8_t start_bus;  // The window's first bus.
+    std::uint8_t end_bus;    // The window's last bus.
+    std::uint64_t offset;    // Where in the window the piece starts.
+    std::uint64_t bytes;
+  };
+
+  std::uint64_t magic;
+  std::uint32_t version;
+  std::uint32_t size;       // Of all of it, the pieces included.
+  CapId iommu;              // IOMMU (dev::domain_create()), null without one that translates DMA.
+  CapId irq_control;        // MSIs (dev::irq_create_msi()).
+  CapId device_memory;      // Device registers (dev::memory_create()).
+  std::uint32_t cpu_count;  // CPUs are 0 to this, for dev::irq_create_msi().
+  std::uint32_t pci_config_count;
+  std::uint32_t pci_config_offset;  // From the start of this: where the pieces are, in a row.
+
+  [[nodiscard]] std::span<const PciConfig> pci_config() const noexcept {
+    return {reinterpret_cast<const PciConfig*>(reinterpret_cast<const std::byte*>(this) +
+                                               pci_config_offset),
+            pci_config_count};
+  }
+};
+static_assert(sizeof(BootInfo) == 40);
+static_assert(sizeof(BootInfo::PciConfig) == 24);
+
 enum class FaultLabel : std::uint32_t {
-  PageFault = 0xFA01u,      ///< words: [0]=fault_addr, [1]=access_flags, [2]=rip, [3]=tid
-  UserException = 0xFA02u,  ///< words: [0]=vector, [1]=error_code, [2]=rip, [3]=tid
-  CapFault = 0xFA03u,       ///< words: [0]=cap_id, [1]=error_code, [2]=rip, [3]=tid
+  PageFault = 0xFA01u,      // words: [0]=fault_addr, [1]=access_flags, [2]=rip, [3]=tid
+  UserException = 0xFA02u,  // words: [0]=vector, [1]=error_code, [2]=rip, [3]=tid
+  CapFault = 0xFA03u,       // words: [0]=cap_id, [1]=error_code, [2]=rip, [3]=tid
 };
 }  // namespace user::sys

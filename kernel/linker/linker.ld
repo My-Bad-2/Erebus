@@ -40,9 +40,10 @@ SECTIONS {
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
-    /* Cold code first and hot code next to each other, as GNU ld lays them out. */
+    /* Cold code first and hot code next to each other. */
     .text : {
         PROVIDE_HIDDEN(__text_start = .);
+        *(.text.fred)
         *(.text.unlikely .text.unlikely.*)
         *(.text.hot .text.hot.*)
         *(.text .text.*)
@@ -62,13 +63,12 @@ SECTIONS {
         *(SORT_BY_ALIGNMENT(.rodata .rodata.*))
     } :rodata
 
-    /* Pointers and vtables. Limine relocates them before the kernel runs; read-only after. */
     .data.rel.ro : {
         *(.data.rel.ro .data.rel.ro.*)
         *(.got .got.plt)
     } :rodata
 
-    /* The test kernel's registered tests (tests/framework/ktest.hpp); empty in the real one. */
+    /* The test kernel's registered tests (tests/framework/ktest.hpp); empty in the release build. */
     .ktest : {
         . = ALIGN(8);
         PROVIDE_HIDDEN(__ktest_cases_start = .);
@@ -76,7 +76,6 @@ SECTIONS {
         PROVIDE_HIDDEN(__ktest_cases_end = .);
     } :rodata
 
-    /* The relocations and the dynamic section Limine reads them through. */
     .dynamic   : { *(.dynamic) } :rodata :dynamic
     .rela.dyn  : { *(.rela.dyn) } :rodata
     .dynsym    : { *(.dynsym) } :rodata
@@ -116,7 +115,7 @@ SECTIONS {
     .init.rodata : {
         PROVIDE_HIDDEN(__init_start = .);
 
-        /* What StaticCallPatcher picks the trampoline targets from. */
+        /* StaticCallPatcher picks the trampoline targets from here. */
         . = ALIGN(8);
         PROVIDE_HIDDEN(__static_call_table_start = .);
         KEEP(*(static_call_table))
@@ -129,9 +128,7 @@ SECTIONS {
     PROVIDE_HIDDEN(__image_end = .);
 
     /DISCARD/ : {
-        /* Includes the empty functions that carry the static call trampolines. */
         *(.discard .discard.*)
-        /* Built without exceptions, and the kernel has nothing that unwinds. */
         *(.eh_frame .eh_frame_hdr)
         *(.note .note.*)
         *(.comment)

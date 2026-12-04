@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono.hpp>
 #include <kformat.hpp>
 #include <memory>
@@ -20,7 +21,9 @@
 
 namespace kernel::memory::pmm {
 namespace {
-constexpr std::uint32_t COMPACTION_FRAG_THRESHOLD = 85;
+// Above this order, compaction only drains the CPU caches. Moving pages is worth it to make room
+// for 2 MiB pages; a gigabyte in one piece would mean moving a quarter of a million of them.
+constexpr std::uint8_t MAX_COMPACTION_ORDER = 9;
 constexpr std::array RECLAIMABLE_ZONES = {
     PageMobility::Unmovable,
     PageMobility::Movable,
@@ -33,6 +36,7 @@ constexpr klib::Duration MAX_BACKOFF = klib::Duration::seconds(1);
 struct alignas(std::hardware_destructive_interference_size) DaemonControlBlock {
   std::atomic<bool> reclaim_pending{false};
   std::atomic<bool> compact_pending{false};
+  std::atomic<std::uint32_t> compact_orders{0};  // Bit n: an allocation of order n failed.
   sched::WaitQueue reclaim_wq{};
   sched::WaitQueue compact_wq{};
   sched::Thread* reclaim_thread{nullptr};
@@ -54,7 +58,7 @@ std::uint32_t g_dcb_count = 0;
   });
 }
 
-[[nodiscard]] klib::Duration longer(const klib::Duration backoff) noexcept {
+[[nodiscard]] klib::Duration longer(klib::Duration backoff) noexcept {
   return std::min(backoff * 2, MAX_BACKOFF);
 }
 
@@ -104,30 +108,40 @@ void reclaim_worker_loop(DaemonControlBlock* block) noexcept {
 
 void compaction_worker_loop(DaemonControlBlock* block) noexcept {
   DaemonControlBlock& dcb = *block;
-  NumaNode& node = g_router.get_node(dcb.node_id);
+  klib::Duration backoff = MIN_BACKOFF;
 
   while (true) {
     dcb.compact_pending.exchange(false, std::memory_order_acquire);
-    const MobilityZone& zone = node.get_zone(PageMobility::Movable);
+    std::uint32_t orders = dcb.compact_orders.exchange(0, std::memory_order_acquire);
 
-    const std::uint32_t before = zone.calculate_fragmentation_index();
-    if (before > COMPACTION_FRAG_THRESHOLD) {
+    bool helped = true;
+    if (orders != 0) {
       dcb.compaction_passes.fetch_add(1, std::memory_order_relaxed);
 
-      // What the CPUs keep is what stands between a lot of free blocks and their buddies. Moving
-      // pages that are in use would be the next step, and needs reverse mappings (see daemon.hpp).
+      // What the CPUs keep is what stands between a lot of free blocks and their buddies, and
+      // often all that does: cheap, so first.
       dcb.pages_reclaimed.fetch_add(drain_cpu_caches(dcb.node_id), std::memory_order_relaxed);
 
-      const std::uint32_t after = zone.calculate_fragmentation_index();
-      if (after > COMPACTION_FRAG_THRESHOLD && after < before) {
-        // Better, if not good enough yet. Others go first, then another look.
-        dcb.compact_pending.store(true, std::memory_order_release);
-        sched::Scheduler::yield();
-        continue;
+      // Smallest first, as those are the likeliest to work out. A single page needs no moves.
+      for (orders &= ~1u; orders != 0; orders &= orders - 1) {
+        const auto order = static_cast<std::uint8_t>(std::countr_zero(orders));
+        if (order > MAX_COMPACTION_ORDER) {
+          break;
+        }
+
+        helped = compact(dcb.node_id, order) && helped;
       }
     }
 
-    // Either nothing to do, or nothing more this daemon knows how to do until memory changes.
+    if (helped) {
+      backoff = MIN_BACKOFF;
+    } else {
+      // Nothing to move, or nowhere to move it to. The next failed allocation asks again, and
+      // right away it would get the same answer.
+      (void)sched::sleep_for(backoff);
+      backoff = longer(backoff);
+    }
+
     dcb.compact_wq.wait([&] { return dcb.compact_pending.load(std::memory_order_acquire); });
   }
 }
@@ -151,7 +165,7 @@ void compaction_worker_loop(DaemonControlBlock* block) noexcept {
   return *thread;
 }
 
-[[nodiscard]] DaemonControlBlock* block_of(const std::uint32_t node_id) noexcept {
+[[nodiscard]] DaemonControlBlock* block_of(std::uint32_t node_id) noexcept {
   DaemonControlBlock* dcbs = g_dcbs.load(std::memory_order_acquire);
   return dcbs != nullptr && node_id < g_dcb_count ? &dcbs[node_id] : nullptr;
 }
@@ -182,21 +196,26 @@ void initialize_daemons() noexcept {
   g_daemons_active.store(true, std::memory_order_release);
 }
 
-void wake_reclaim_daemon(const std::uint32_t node_id) noexcept {
+void wake_reclaim_daemon(std::uint32_t node_id) noexcept {
   DaemonControlBlock* dcb = block_of(node_id);
   if (dcb != nullptr && !dcb->reclaim_pending.exchange(true, std::memory_order_release)) {
     (void)dcb->reclaim_wq.wake_one();
   }
 }
 
-void wake_compaction_daemon(const std::uint32_t node_id) noexcept {
+void wake_compaction_daemon(std::uint32_t node_id, std::uint8_t order) noexcept {
   DaemonControlBlock* dcb = block_of(node_id);
-  if (dcb != nullptr && !dcb->compact_pending.exchange(true, std::memory_order_release)) {
+  if (dcb == nullptr || order > MAX_ORDER) {
+    return;
+  }
+
+  dcb->compact_orders.fetch_or(1u << order, std::memory_order_relaxed);
+  if (!dcb->compact_pending.exchange(true, std::memory_order_release)) {
     (void)dcb->compact_wq.wake_one();
   }
 }
 
-DaemonStats daemon_stats(const std::uint32_t node_id) noexcept {
+DaemonStats daemon_stats(std::uint32_t node_id) noexcept {
   const DaemonControlBlock* dcb = block_of(node_id);
   if (dcb == nullptr) {
     return {};

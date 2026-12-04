@@ -1,4 +1,6 @@
 #include "hal/smp/percpu.hpp"
+#include "memory/pmm.hpp"
+#include "memory/vmm/vma/vm_object.hpp"
 #include "memory/vmm/vma/vma.hpp"
 #include "utils/rcu/rcu.hpp"
 
@@ -26,7 +28,7 @@ auto AddressSpace::expand_stack_locked(VirtualAddress fault_addr) noexcept
   const bool found = m_vma_tree.get_floor(fault_addr.value(), floor_key, floor_vma);
 
   VMArea* stack = found ? floor_vma->next_vma : m_vma_list_head;
-  if (!stack || !has_flag(stack->flags.get_access(), AccessFlags::Stack)) {
+  if (m_pagemap.is_kernel() || !stack || !has_flag(stack->flags.get_access(), AccessFlags::Stack)) {
     return std::unexpected(Error::NotMapped);
   }
 
@@ -54,14 +56,17 @@ auto AddressSpace::expand_stack_locked(VirtualAddress fault_addr) noexcept
     return std::unexpected(Error::OutOfMemory);
   }
 
-  m_vma_tree.erase(stack->start.value());
-  stack->start = new_start;
-  stack->object_offset -= growth_pages;
+  [[maybe_unused]] const bool erased = m_vma_tree.erase(stack->start.value());
+  stack->vm_object->move_mapping(stack, new_start, stack->end, stack->object_offset - growth_pages);
   return stack;
 }
 
-std::expected<void, Error> AddressSpace::resolve_vma_fault_locked(
-    VMArea* vma, const VirtualAddress fault_addr, const AccessFlags fault_type) noexcept {
+std::expected<void, Error> AddressSpace::resolve_vma_fault_locked(VMArea* vma,
+                                                                  VirtualAddress fault_addr,
+                                                                  AccessFlags fault_type) noexcept {
+  // Finding the page and mapping it are one read section, so a page being moved waits for this
+  // and can't be mapped again after its unmap (docs/memory.md).
+  const utils::rcu::ReadGuard rcu;
   const AccessFlags vma_access = vma->flags.get_access();
   const PageSize page_size = vma->flags.get_page_size();
   const CacheMode cache = vma->flags.get_cache();
@@ -71,6 +76,7 @@ std::expected<void, Error> AddressSpace::resolve_vma_fault_locked(
 
   if ((has_flag(fault_type, AccessFlags::User) && !has_flag(vma_access, AccessFlags::User)) ||
       (has_flag(fault_type, AccessFlags::Execute) && !has_flag(vma_access, AccessFlags::Execute)) ||
+      (has_flag(fault_type, AccessFlags::Read) && !has_flag(vma_access, AccessFlags::Read)) ||
       (is_write && !has_flag(vma_access, AccessFlags::Write))) {
     return std::unexpected(Error::SecurityViolation);
   }
@@ -87,7 +93,7 @@ std::expected<void, Error> AddressSpace::resolve_vma_fault_locked(
   const bool is_cow = has_flag(vma_access, AccessFlags::CopyOnWrite);
   const auto present = m_pagemap.translate(page_addr);
 
-  auto _ = std::atomic_ref{vma->fault_count}.fetch_add(1, std::memory_order_relaxed);
+  (void)std::atomic_ref{vma->fault_count}.fetch_add(1, std::memory_order_relaxed);
 
   if (is_write && is_cow && (!present || !has_flag(present->flags, AccessFlags::Write))) {
     const auto private_page = obj->resolve_cow_fault(page_idx);
@@ -101,13 +107,17 @@ std::expected<void, Error> AddressSpace::resolve_vma_fault_locked(
       return m_pagemap.remap(page_addr, *private_page, flags, cache, pkey, page_size);
     }
 
-    return tolerate_race(m_pagemap.map(page_addr, *private_page, flags, cache, pkey, page_size));
+    const auto mapped = m_pagemap.map(page_addr, *private_page, flags, cache, pkey, page_size);
+    if (!mapped && mapped.error() == Error::AlreadyMapped) {
+      return m_pagemap.remap(page_addr, *private_page, flags, cache, pkey, page_size);
+    }
+
+    return mapped;
   }
 
   if (present) {
-    // Either another CPU resolved this fault first, or our TLB held an outdated entry for a
-    // translation that has since been upgraded. If the access is allowed now, drop the stale
-    // entry and retry the instruction.
+    // Another CPU got here first, or the TLB held a stale entry. If the access is allowed now, drop
+    // the entry and retry.
     if (is_write && !has_flag(present->flags, AccessFlags::Write)) [[unlikely]] {
       return std::unexpected(Error::MemoryProtectionFault);
     }
@@ -126,8 +136,60 @@ std::expected<void, Error> AddressSpace::resolve_vma_fault_locked(
   return tolerate_race(m_pagemap.map(page_addr, *page, vma_access, cache, pkey, page_size));
 }
 
-std::expected<void, Error> AddressSpace::handle_page_fault(const VirtualAddress fault_addr,
-                                                           const AccessFlags fault_type) noexcept {
+std::expected<void, Error> AddressSpace::resolve_vma_fault_waiting(
+    VMArea* vma, VirtualAddress fault_addr, AccessFlags fault_type) noexcept {
+  KASSERT(!hw::percpu::in_rcu_read());
+  while (true) {
+    const auto resolved = resolve_vma_fault_locked(vma, fault_addr, fault_type);
+    if (resolved || resolved.error() != Error::WouldBlock) {
+      return resolved;
+    }
+
+    hw::pause();
+  }
+}
+
+bool AddressSpace::compact_for(VirtualAddress fault_addr) const noexcept {
+  // Kernel memory does not move, so moving pages makes no room for it; and compaction sleeps.
+  if (object_mobility() != pmm::PageMobility::Movable || !hw::percpu::can_sleep() ||
+      hw::percpu::in_rcu_read()) {
+    return false;
+  }
+
+  std::uint8_t order = 0;
+  {
+    utils::SharedPreemptGuard shared_guard(m_as_lock);
+    if (const VMArea* vma = find_vma(fault_addr)) {
+      order = get_page_order(vma->flags.get_page_size());
+    }
+  }
+
+  // Not for 1 GiB pages: see pmm::compact().
+  return order != 0 && order <= get_page_order(PageSize::Size2M) &&
+         pmm::compact(hw::percpu::numa_node_id(), order);
+}
+
+std::expected<void, Error> AddressSpace::handle_page_fault(VirtualAddress fault_addr,
+                                                           AccessFlags fault_type) noexcept {
+  auto resolved = handle_page_fault_once(fault_addr, fault_type);
+
+  // A huge page with no free block its size, though there may be plenty of free memory in smaller
+  // pieces: moving some of them aside is worth one more try.
+  if (!resolved && resolved.error() == Error::OutOfMemory && compact_for(fault_addr)) {
+    resolved = handle_page_fault_once(fault_addr, fault_type);
+  }
+
+  // A page that is moving to another frame is there again in a moment: running the instruction
+  // again faults again, and finds it then.
+  if (!resolved && resolved.error() == Error::WouldBlock) {
+    return {};
+  }
+
+  return resolved;
+}
+
+std::expected<void, Error> AddressSpace::handle_page_fault_once(VirtualAddress fault_addr,
+                                                                AccessFlags fault_type) noexcept {
   // The fast path, without a lock. A writer waits for every fault that found it open before it
   // changes anything, so the tree, the VMA and its flags stay as they are until this is over.
   {
@@ -154,14 +216,14 @@ std::expected<void, Error> AddressSpace::handle_page_fault(const VirtualAddress 
     const bool found = m_vma_tree.get_floor(fault_addr.value(), floor_key, floor_vma);
     const VMArea* next_vma = found ? floor_vma->next_vma : m_vma_list_head;
 
-    if (!next_vma || !has_flag(next_vma->flags.get_access(), AccessFlags::Stack)) {
+    if (m_pagemap.is_kernel() || !next_vma ||
+        !has_flag(next_vma->flags.get_access(), AccessFlags::Stack)) {
       return std::unexpected(Error::NotMapped);
     }
   }
 
-  // Growing changes the VMA, which takes a writer, and a writer waits out the read sections there
-  // are. In one, it would be waiting for itself. The stacks that grow are user stacks, whose faults
-  // come from user code, which is never in one.
+  // Growing takes a writer, which waits out read sections, so inside one it would wait for itself.
+  // User stack faults never come from a read section.
   if (hw::percpu::in_rcu_read()) [[unlikely]] {
     return std::unexpected(Error::DeadlockDetected);
   }

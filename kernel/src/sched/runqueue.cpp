@@ -21,17 +21,25 @@ void RunQueue::initialize(const std::uint32_t cpu_id, NumaDomain* domain, const 
   m_current.store(idle_thread, std::memory_order_release);
 
   // Any odd multiple of the golden ratio will do, as long as CPUs do not all start out the same.
-  m_rng_state = (std::uint64_t{cpu_id} + 1) * 0x9E37'79B9'7F4A'7C15ull;
+  m_rng_state.store((std::uint64_t{cpu_id} + 1) * 0x9E37'79B9'7F4A'7C15ull,
+                    std::memory_order_relaxed);
+  m_charged_until_ns = 0;
 }
 
-std::uint32_t RunQueue::highest_rt_level() const noexcept {
-  for (std::uint32_t level = 0; level < RT_LEVELS; ++level) {
+std::uint32_t RunQueue::highest_rt_level(const std::uint32_t limit) const noexcept {
+  for (std::uint32_t level = 0; level < limit; ++level) {
     if (!m_realtime[level].list.empty()) {
       return level;
     }
   }
 
   return RT_LEVELS;
+}
+
+std::uint32_t RunQueue::rt_limit_locked() const noexcept {
+  return m_rt_used_ns >= RT_RUNTIME_NS && (m_fair.queued() != 0 || m_fair.current() != nullptr)
+             ? BUDGETED_RT_LEVEL
+             : RT_LEVELS;
 }
 
 void RunQueue::account_added(const Thread& thread) noexcept {
@@ -111,10 +119,31 @@ bool RunQueue::remove_realtime(Thread& thread) noexcept {
 }
 
 void RunQueue::update_clock_locked(const std::uint64_t now_ns) noexcept {
-  // TSCs are only close to each other, and a queue is also updated by other CPUs.
-  if (now_ns > m_charged_until_ns) {
-    (void)m_fair.charge(now_ns - m_charged_until_ns);
+  if (m_charged_until_ns != 0 && now_ns > m_charged_until_ns) {
+    const std::uint64_t elapsed = now_ns - m_charged_until_ns;
+    (void)m_fair.charge(elapsed);
+
+    const Thread* running = current();
+    if (running != nullptr && rt_level(*running) == BUDGETED_RT_LEVEL) {
+      if (m_rt_period_end_ns != 0 && now_ns >= m_rt_period_end_ns) {
+        const std::uint64_t overshoot = now_ns - m_rt_period_end_ns;
+        m_rt_used_ns = overshoot < RT_PERIOD_NS ? overshoot : elapsed;
+        m_rt_period_end_ns = now_ns + RT_PERIOD_NS;
+        m_charged_until_ns = now_ns;
+        return;
+      }
+
+      m_rt_used_ns += elapsed;
+    }
+
     m_charged_until_ns = now_ns;
+  } else if (m_charged_until_ns == 0) {
+    m_charged_until_ns = now_ns;
+  }
+
+  if (now_ns >= m_rt_period_end_ns) {
+    m_rt_used_ns = 0;
+    m_rt_period_end_ns = now_ns + RT_PERIOD_NS;
   }
 }
 
@@ -139,13 +168,29 @@ bool RunQueue::enqueue_locked(Thread& thread) noexcept {
 
   const std::uint32_t running_level = rt_level(*running);
   if (level < RT_LEVELS || running_level < RT_LEVELS) {
-    return level < running_level;
+    // RealTime held back by its budget ranks below fair threads.
+    const std::uint32_t limit = rt_limit_locked();
+    const auto rank = [limit](const std::uint32_t l) {
+      return l < limit ? l : (l < RT_LEVELS ? RT_LEVELS + 1 : RT_LEVELS);
+    };
+
+    return rank(level) < rank(running_level);
   }
 
   return m_fair.preempts_current(thread);
 }
 
+void RunQueue::hint_next_locked(Thread& thread) noexcept {
+  if (rt_level(thread) >= RT_LEVELS && thread.is_queued()) {
+    m_next_hint = &thread;
+  }
+}
+
 bool RunQueue::remove_locked(Thread& thread) noexcept {
+  if (m_next_hint == &thread) {
+    m_next_hint = nullptr;
+  }
+
   if (!thread.on_runqueue()) {
     return false;
   }
@@ -238,6 +283,7 @@ Thread* RunQueue::switch_in(Thread& next, const Thread& prev) noexcept {
 }
 
 Thread* RunQueue::pick_next_locked(Thread& prev, const PickMode mode) noexcept {
+  Thread* const hint = std::exchange(m_next_hint, nullptr);
   const bool preempted = mode == PickMode::Preempted;
   const bool runnable = !prev.is_idle() && (preempted || prev.state() == ThreadState::Running);
   const bool prev_fair = m_fair.current() == &prev;
@@ -251,14 +297,19 @@ Thread* RunQueue::pick_next_locked(Thread& prev, const PickMode mode) noexcept {
 
     if (prev.state() == ThreadState::Dead) {
       m_dead.push_front(prev);
+      m_dead_count.fetch_add(1, std::memory_order_release);
     }
   } else if (prev_fair && mode == PickMode::Yield) {
     m_fair.yield_current();
   }
 
-  if (const std::uint32_t top = highest_rt_level(); top < RT_LEVELS) {
+  // RealTime that used up its budget waits behind fair threads, if there are any.
+  const std::uint32_t limit = rt_limit_locked();
+  const bool prev_keeps_rank = prev_rt && prev_level < limit;
+
+  if (const std::uint32_t top = highest_rt_level(limit); top < RT_LEVELS) {
     const bool outranked = top < prev_level || (top == prev_level && mode == PickMode::Yield);
-    if (prev_rt && !outranked) {
+    if (prev_keeps_rank && !outranked) {
       return &prev;
     }
 
@@ -274,11 +325,24 @@ Thread* RunQueue::pick_next_locked(Thread& prev, const PickMode mode) noexcept {
     return switch_in(*next, prev);
   }
 
-  if (prev_rt) {
+  if (prev_keeps_rank) {
     return &prev;
   }
 
-  Entity* chosen = m_fair.pick();
+  if (prev_rt) {
+    // Held back: a fair thread is about to take over.
+    requeue_realtime(prev, preempted);
+  }
+
+  // The thread its waker blocks on, as long as that is fair to everyone else here.
+  Entity* chosen = nullptr;
+  if (hint != nullptr && !runnable && m_fair.current() == nullptr && hint->is_queued() &&
+      rt_level(*hint) >= RT_LEVELS && m_fair.is_eligible(*hint)) {
+    chosen = hint;
+  } else {
+    chosen = m_fair.pick();
+  }
+
   if (chosen == nullptr) {
     return &prev == m_idle_thread ? &prev : switch_in(*m_idle_thread, prev);
   }
@@ -297,22 +361,71 @@ Thread* RunQueue::pick_next_locked(Thread& prev, const PickMode mode) noexcept {
   return switch_in(next, prev);
 }
 
-bool RunQueue::should_switch_locked() const noexcept {
+Thread* RunQueue::hand_over_locked(Thread& prev, Thread& next) noexcept {
+  KASSERT(!next.is_idle() && prev.state() == ThreadState::Blocked);
+
+  // Only fair to fair, and only when no RealTime thread is due: anything else is the usual
+  // wakeup and pick.
+  if (m_fair.current() != &prev || rt_level(next) < RT_LEVELS ||
+      highest_rt_level(rt_limit_locked()) < RT_LEVELS) {
+    (void)enqueue_locked(next);
+    return pick_next_locked(prev, PickMode::Voluntary);
+  }
+
+  m_next_hint = nullptr;
+  m_fair.retire_current();
+  next.mark_queued();
+  if (!m_fair.enqueue_as_current(next)) {
+    account_added(next);  // It waits in line, like anyone woken here.
+    return pick_next_locked(prev, PickMode::Voluntary);
+  }
+
+  return switch_in(next, prev);
+}
+
+bool RunQueue::should_switch_locked() noexcept {
   const Thread* running = current();
   if (running == m_idle_thread) {
     return waiting() != 0;
   }
 
+  const std::uint32_t limit = rt_limit_locked();
   const std::uint32_t running_level = rt_level(*running);
-  if (const std::uint32_t top = highest_rt_level(); top < RT_LEVELS) {
+  if (running_level < RT_LEVELS && running_level >= limit) {
+    return true;  // its budget is spent, and fair threads wait
+  }
+
+  if (const std::uint32_t top = highest_rt_level(limit); top < RT_LEVELS) {
     return top < running_level;
   }
 
   return running_level >= RT_LEVELS && m_fair.pick() != m_fair.current();
 }
 
-bool RunQueue::wants_timer_locked() const noexcept {
-  return m_fair.current() != nullptr && waiting() != 0;
+std::optional<std::uint64_t> RunQueue::timer_delay_locked() const noexcept {
+  std::optional<std::uint64_t> delay;
+  const auto consider = [&delay](const std::uint64_t ns) {
+    if (!delay || ns < *delay) {
+      delay = ns;
+    }
+  };
+
+  if (m_fair.current() != nullptr && waiting() != 0) {
+    consider(m_fair.slice_left_ns());
+  }
+
+  const Thread* running = current();
+  const bool spent = m_rt_used_ns >= RT_RUNTIME_NS;
+  if (!spent && running != nullptr && rt_level(*running) == BUDGETED_RT_LEVEL &&
+      (m_fair.queued() != 0 || m_fair.current() != nullptr)) {
+    consider(RT_RUNTIME_NS - m_rt_used_ns);
+  }
+
+  if (spent && !m_realtime[BUDGETED_RT_LEVEL].list.empty()) {
+    consider(m_rt_period_end_ns > m_charged_until_ns ? m_rt_period_end_ns - m_charged_until_ns : 0);
+  }
+
+  return delay;
 }
 
 // Waiting real-time threads first, as they are the ones who lose the most by waiting. Of the fair
@@ -332,8 +445,12 @@ Thread* RunQueue::find_stealable() noexcept {
     }
   }
 
+  // Not the hinted one: it's about to run here, where its waker's data is.
+  const Thread* const hint = m_next_hint;
   return static_cast<Thread*>(m_fair.find_latest(
-      [](const Entity& entity) { return !static_cast<const Thread&>(entity).is_pinned(); },
+      [hint](const Entity& entity) {
+        return &entity != hint && !static_cast<const Thread&>(entity).is_pinned();
+      },
       budget));
 }
 
@@ -357,14 +474,14 @@ Thread* RunQueue::try_steal(const std::uint32_t enough, const std::uint32_t thie
 }
 
 std::size_t RunQueue::drain_dead() noexcept {
-  if (m_dead.empty()) {
+  if (!has_dead_threads()) {
     return 0;
   }
 
   utils::SList<Thread, ReapQueueTag> dead;
   {
     utils::IrqSaveGuard guard{*this};
-    dead = std::move(m_dead);
+    dead = take_dead_locked();
   }
 
   std::size_t reaped = 0;
@@ -382,9 +499,15 @@ void RunQueue::publish_idle() const noexcept {
 }
 
 std::uint64_t RunQueue::next_random() noexcept {
-  m_rng_state ^= m_rng_state << 13;
-  m_rng_state ^= m_rng_state >> 7;
-  m_rng_state ^= m_rng_state << 17;
-  return m_rng_state;
+  std::uint64_t x = m_rng_state.load(std::memory_order_relaxed);
+  if (x == 0) [[unlikely]] {
+    x = 0x9E37'79B9'7F4A'7C15ul;
+  }
+
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  m_rng_state.store(x, std::memory_order_relaxed);
+  return x;
 }
 }  // namespace kernel::sched

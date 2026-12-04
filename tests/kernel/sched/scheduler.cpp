@@ -285,6 +285,35 @@ KTEST_ALL_CPUS(Scheduler, every_cpu_has_its_queue_in_its_own_area, cpu) {
   KEXPECT(rq.idle_thread()->is_idle());
 }
 
+// A test body runs on its CPU's idle thread, which nothing preempts: a thread made runnable on the
+// same CPU waits until the body gives the CPU up. Making it runnable asks for a reschedule all the
+// same, which has nothing to act on there, and must not stay up: it did once, and then every
+// preemption point and interrupt after it took the slow path for nothing, and tests that looked
+// for pending work found it.
+KTEST(Scheduler, the_idle_thread_drops_a_reschedule_request_it_cannot_act_on) {
+  if (!sched::current()->is_idle()) {
+    KTEST_SKIP("the test body does not run on the idle thread");
+  }
+
+  Counter counter;
+  const auto created =
+      Thread::spawn_kernel("waits", &count_once, &counter, pinned_to(hw::percpu::id()));
+  KREQUIRE(created.has_value());
+
+  // With preemption off, the request stays up for a look; preempt_enable() is where it is acted
+  // on, or not.
+  hw::percpu::preempt_disable();
+  KREQUIRE(Scheduler::enqueue(*created).has_value());
+  KEXPECT((hw::percpu::ast_flags() & hw::percpu::AST_NEED_RESCHED) != 0);
+  hw::percpu::preempt_enable();
+
+  KEXPECT_EQ(counter.done.load(), 0u);
+  KEXPECT((hw::percpu::ast_flags() & hw::percpu::AST_NEED_RESCHED) == 0);
+
+  // Given the CPU, it runs.
+  KEXPECT(wait_for([&] { return counter.done.load() == 1; }));
+}
+
 KTEST(Scheduler, every_cpu_is_in_exactly_one_domain) {
   std::uint32_t total = 0;
   for (std::uint32_t node = 0; node < smp::node_count(); ++node) {

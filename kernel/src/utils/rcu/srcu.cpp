@@ -11,9 +11,8 @@
 
 namespace kernel::utils::rcu {
 namespace {
-// How long a writer sleeps between looks at a generation that has not drained, at first and at
-// most. Readers that do not sleep are usually gone after the first; those that do are worth
-// sleeping for longer.
+// Writer backoff between looks at an undrained generation: short at first for readers that don't
+// sleep, longer for those that do.
 constexpr klib::Duration FIRST_BACKOFF = klib::Duration::microseconds(20);
 constexpr klib::Duration MAX_BACKOFF = klib::Duration::milliseconds(10);
 }  // namespace
@@ -23,21 +22,31 @@ bool SleepableDomain::initialize() noexcept {
     return true;
   }
 
+  m_sync.lock();
+  if (m_per_cpu.load(std::memory_order_relaxed) != nullptr) {
+    m_sync.unlock();
+    return true;
+  }
+
   const std::uint32_t cpus = hw::smp::possible_cpus();
-  auto* per_cpu =
-      static_cast<Counters*>(memory::heap::kmalloc(sizeof(Counters) * cpus, alignof(Counters)));
-  if (per_cpu == nullptr) {
+  auto* per_cpu = new (std::nothrow) Counters[cpus];
+
+  if (per_cpu == nullptr) [[unlikely]] {
+    m_sync.unlock();
     return false;
   }
 
-  std::uninitialized_default_construct_n(per_cpu, cpus);
   m_cpu_count = cpus;
   m_per_cpu.store(per_cpu, std::memory_order_release);
+  m_sync.unlock();
   return true;
 }
 
 void SleepableDomain::destroy() noexcept {
-  memory::heap::kfree(m_per_cpu.exchange(nullptr, std::memory_order_acq_rel));
+  if (const Counters* per_cpu = m_per_cpu.exchange(nullptr, std::memory_order_acq_rel)) {
+    delete[] per_cpu;
+  }
+
   m_cpu_count = 0;
 }
 
@@ -46,7 +55,7 @@ bool SleepableDomain::has_readers(const std::uint32_t generation) const noexcept
   const Counters* per_cpu = m_per_cpu.load(std::memory_order_acquire);
   const std::uint32_t cpus = per_cpu != nullptr ? m_cpu_count : 0;
 
-  // Every unlock before any lock, with a full fence in between. See the file comment.
+  // Every unlock before any lock, with a full fence in between. See docs/synchronization.md.
   std::uint64_t unlocks = m_shared.unlocks[g].load(std::memory_order_acquire);
   for (std::uint32_t cpu = 0; cpu < cpus; ++cpu) {
     unlocks += per_cpu[cpu].unlocks[g].load(std::memory_order_acquire);

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Boots the test kernel in QEMU, once or across a matrix of machine configurations.
 
-Every combination of accelerator, CPU model, CPU count, memory size and NUMA node count is
+Every combination of accelerator, CPU model, CPU count, memory size, NUMA node count and IOMMU is
 booted --iterations times. A boot passes once every --expect pattern has shown up on the serial
 console, and fails as soon as a --fail pattern does, if QEMU exits first, or if it times out.
 Serial logs of every boot are kept in --log-dir; --echo also copies the console to the terminal
@@ -39,18 +39,21 @@ class Config:
     numa_nodes: int
     iteration: int
     topology: str = ""  # What goes after the CPU count in -smp, like sockets=2,cores=2.
+    iommu: str = "none"  # A key of IOMMU_ARGUMENTS.
 
     @property
     def name(self) -> str:
         cpu = re.sub(r"[^A-Za-z0-9]+", "_", self.cpu).strip("_")
         shape = re.sub(r"[^A-Za-z0-9]+", "_", self.topology)
+        iommu = "" if self.iommu == "none" else f"-{self.iommu}"
         return (f"{self.accel}-{cpu}-smp{self.smp}{shape}-{self.memory_mib}M"
-                f"-numa{self.numa_nodes}-run{self.iteration}")
+                f"-numa{self.numa_nodes}{iommu}-run{self.iteration}")
 
     @property
     def summary(self) -> str:
+        iommu = "" if self.iommu == "none" else f" iommu={self.iommu}"
         return (f"{self.accel:<4} {self.cpu:<45} smp={self.smp_argument:<3} mem={self.memory_mib}M "
-                f"numa={self.numa_nodes} #{self.iteration}")
+                f"numa={self.numa_nodes}{iommu} #{self.iteration}")
 
 
     @property
@@ -74,6 +77,20 @@ def parse_memory(text: str) -> int:
         raise argparse.ArgumentTypeError(f"not a memory size: {text!r}")
     value = int(match.group(1))
     return value * 1024 if match.group(2).lower() == "g" else value
+
+
+# An IOMMU in front of the devices, or none, and QEMU's edu device behind it for the tests to drive
+# from ring 3 as a user-space driver would. The IOMMU has to come before the devices it translates
+# for, and interrupt remapping needs the I/O APIC in QEMU rather than in KVM (a split irqchip;
+# -machine options add up, so this sits fine next to -M q35). AMD-Vi translates DMA only with
+# dma-remap=on.
+IOMMU_ARGUMENTS = {
+    "none": ["-device", "edu"],
+    "intel": ["-machine", "kernel-irqchip=split",
+              "-device", "intel-iommu,intremap=on,eim=on", "-device", "edu"],
+    "amd": ["-machine", "kernel-irqchip=split",
+            "-device", "amd-iommu,intremap=on,xtsup=on,dma-remap=on", "-device", "edu"],
+}
 
 
 def kvm_usable() -> bool:
@@ -115,6 +132,7 @@ def qemu_command(args: argparse.Namespace, config: Config, log: Path, vars_file:
         "-serial", f"file:{log}",
         "-no-reboot",
         "-no-shutdown",
+        *IOMMU_ARGUMENTS[config.iommu],
         *args.extra_arg,
     ]
 
@@ -184,13 +202,13 @@ def build_matrix(args: argparse.Namespace) -> tuple[list[Config], list[str]]:
         accels.remove("kvm")
         skipped.append("kvm: /dev/kvm is not usable by this user")
 
-    for accel, cpu, machine, memory, nodes in itertools.product(
-            accels, args.cpu, args.smp, args.memory, args.numa):
+    for accel, cpu, machine, memory, nodes, iommu in itertools.product(
+            accels, args.cpu, args.smp, args.memory, args.numa, args.iommu):
         smp, _, topology = machine.partition(",")
         if nodes > int(smp):
             continue  # A node without CPUs is legal, but not what anyone means by this.
         for iteration in range(1, args.iterations + 1):
-            configs.append(Config(accel, cpu, int(smp), memory, nodes, iteration, topology))
+            configs.append(Config(accel, cpu, int(smp), memory, nodes, iteration, topology, iommu))
     return configs, skipped
 
 
@@ -211,6 +229,9 @@ def main() -> int:
     parser.add_argument("--memory", action="append", type=parse_memory,
                         help="memory size such as 512M or 2G (default: 2G)")
     parser.add_argument("--numa", action="append", type=int, help="NUMA node count (default: 1)")
+    parser.add_argument("--iommu", action="append", choices=sorted(IOMMU_ARGUMENTS),
+                        help="IOMMU in front of the devices, which include an edu device "
+                             "either way: none, intel or amd (default: none)")
     parser.add_argument("--iterations", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds per boot")
     parser.add_argument("--jobs", type=int, default=1, help="boots to run at the same time")
@@ -228,6 +249,7 @@ def main() -> int:
     args.smp = args.smp or ["1", "2", "4"]
     args.memory = args.memory or [2048]
     args.numa = args.numa or [1]
+    args.iommu = args.iommu or ["none"]
 
     if not args.expect:
         parser.error("give at least one --expect pattern, or no boot can ever pass")

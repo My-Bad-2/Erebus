@@ -54,7 +54,7 @@ void empty(EevdfQueue& queue, std::array<Entity, N>& entities) noexcept {
 }  // namespace
 
 KTEST(Eevdf, an_empty_queue_has_nothing_to_pick) {
-  const EevdfQueue queue;
+  EevdfQueue queue;
 
   KEXPECT(queue.pick() == nullptr);
   KEXPECT(queue.current() == nullptr);

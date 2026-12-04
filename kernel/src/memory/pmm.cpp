@@ -14,7 +14,7 @@ struct EarlyBumpAllocator {
   PhysicalAddress top{};
   PhysicalAddress curr{};
 
-  [[nodiscard]] VirtualAddress alloc(const std::size_t size, const std::size_t alignment) noexcept {
+  [[nodiscard]] VirtualAddress alloc(std::size_t size, std::size_t alignment) noexcept {
     if (size > static_cast<std::size_t>(curr - bottom)) [[unlikely]] {
       utils::logger::fatal("Early allocator ran out of memory!\n");
     }
@@ -34,19 +34,22 @@ struct EarlyBumpAllocator {
 EarlyBumpAllocator s_early_alloc;
 
 // Sum of what the nodes manage. Set at the end of initialize() and never again.
-constinit std::uint64_t g_total_pages = 0;
+std::uint64_t g_total_pages = 0;
 
-VirtualAddress early_alloc(const std::size_t size, const std::size_t align) noexcept {
+VirtualAddress early_alloc(std::size_t size, std::size_t align) noexcept {
   return s_early_alloc.alloc(size, align);
 }
 
 template <typename T>
-[[nodiscard]] T* early_array(const std::size_t count) noexcept {
+[[nodiscard]] T* early_array(std::size_t count) noexcept {
   return early_alloc(sizeof(T) * count, alignof(T)).as<T>();
 }
 
-constexpr std::array ALL_MOBILITIES = {PageMobility::Unmovable, PageMobility::Movable,
-                                       PageMobility::Reclaimable};
+constexpr std::array ALL_MOBILITIES = {
+    PageMobility::Unmovable,
+    PageMobility::Movable,
+    PageMobility::Reclaimable,
+};
 
 // Unmovable memory is fenced off at boot: 5% of each node, but never less than this.
 constexpr std::uint64_t MIN_UNMOVABLE_BYTES = 64ul << 20;
@@ -57,7 +60,7 @@ struct NodeQuota {
   std::uint64_t unmovable_injected;
 };
 
-constexpr const char* tier_to_string(const MemoryTier tier) noexcept {
+constexpr const char* tier_to_string(MemoryTier tier) noexcept {
   switch (tier) {
     case MemoryTier::HBM:
       return "HBM";
@@ -72,7 +75,7 @@ constexpr const char* tier_to_string(const MemoryTier tier) noexcept {
   }
 }
 
-constexpr const char* mobility_to_string(const PageMobility mobility) noexcept {
+constexpr const char* mobility_to_string(PageMobility mobility) noexcept {
   switch (mobility) {
     case PageMobility::Unmovable:
       return "Unmovable  ";
@@ -85,7 +88,7 @@ constexpr const char* mobility_to_string(const PageMobility mobility) noexcept {
   }
 }
 
-[[nodiscard]] bool is_tracked_type(const std::uint64_t type) noexcept {
+[[nodiscard]] bool is_tracked_type(std::uint64_t type) noexcept {
   return type == LIMINE_MEMMAP_USABLE || type == LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE ||
          type == LIMINE_MEMMAP_ACPI_RECLAIMABLE || type == LIMINE_MEMMAP_ACPI_NVS ||
          type == LIMINE_MEMMAP_BAD_MEMORY || type == LIMINE_MEMMAP_EXECUTABLE_AND_MODULES;
@@ -96,9 +99,8 @@ constexpr const char* mobility_to_string(const PageMobility mobility) noexcept {
   return page;
 }
 
-void mark_region(const PhysicalAddress start, const PhysicalAddress end,
-                 const std::uint32_t node_id, const PageMobility mobility,
-                 const PageState state) noexcept {
+void mark_region(PhysicalAddress start, PhysicalAddress end, std::uint32_t node_id,
+                 PageMobility mobility, PageState state) noexcept {
   for (PhysicalAddress c = start.align_down(PAGE_SIZE); c < end.align_up(PAGE_SIZE);
        c += PAGE_SIZE) {
     phys_to_page(c)->setup_buddy_metadata(state, mobility, 0, node_id);
@@ -106,7 +108,7 @@ void mark_region(const PhysicalAddress start, const PhysicalAddress end,
 }
 
 // The vmemmap has to cover every frame we might ever hand out or get asked about.
-[[nodiscard]] std::uint64_t find_max_phys(const std::span<limine_memmap_entry*> memmap) noexcept {
+[[nodiscard]] std::uint64_t find_max_phys(std::span<limine_memmap_entry*> memmap) noexcept {
   std::uint64_t max_phys_addr = 0;
   for (const auto* entry : memmap) {
     if (is_tracked_type(entry->type)) {
@@ -118,16 +120,21 @@ void mark_region(const PhysicalAddress start, const PhysicalAddress end,
 }
 
 // Picks the highest usable region that can hold the boot metadata.
-void setup_early_allocator(const std::span<limine_memmap_entry*> memmap,
-                           const std::size_t required_bytes) noexcept {
+void setup_early_allocator(std::span<limine_memmap_entry*> memmap,
+                           std::size_t required_bytes) noexcept {
   for (auto it = memmap.rbegin(); it != memmap.rend(); ++it) {
     const auto* entry = *it;
 
-    if (entry->type == LIMINE_MEMMAP_USABLE && entry->length >= required_bytes) {
-      s_early_alloc.bottom = PhysicalAddress{utils::maths::align_up(entry->base, PAGE_SIZE)};
-      s_early_alloc.top =
-          PhysicalAddress{utils::maths::align_down(entry->base + entry->length, PAGE_SIZE)};
-      s_early_alloc.curr = s_early_alloc.top;
+    if (entry->type != LIMINE_MEMMAP_USABLE || entry->length < required_bytes) {
+      continue;
+    }
+
+    const PhysicalAddress bottom{utils::maths::align_up(entry->base, PAGE_SIZE)};
+    const PhysicalAddress top{utils::maths::align_down(entry->base + entry->length, PAGE_SIZE)};
+    if (bottom < top && static_cast<std::size_t>(top - bottom) >= required_bytes) {
+      s_early_alloc.bottom = bottom;
+      s_early_alloc.top = top;
+      s_early_alloc.curr = top;
       return;
     }
   }
@@ -135,7 +142,7 @@ void setup_early_allocator(const std::span<limine_memmap_entry*> memmap,
   utils::logger::fatal("PMM: no usable region is large enough for the boot metadata!\n");
 }
 
-[[nodiscard]] NumaNode** create_nodes(const std::uint32_t total_cpus) noexcept {
+[[nodiscard]] NumaNode** create_nodes(std::uint32_t total_cpus) noexcept {
   const std::uint32_t active_nodes = g_topology.active_nodes();
   auto** nodes = early_array<NumaNode*>(active_nodes);
 
@@ -163,7 +170,7 @@ void setup_early_allocator(const std::span<limine_memmap_entry*> memmap,
 // Where does the chunk starting at `phys` end, and which node owns it? Memory outside every
 // SRAT domain is attributed to node 0.
 [[nodiscard]] std::pair<PhysicalAddress, std::uint32_t> chunk_bound(
-    const PhysicalAddress phys, const PhysicalAddress max_end) noexcept {
+    PhysicalAddress phys, PhysicalAddress max_end) noexcept {
   for (const auto& [base, end, node_id] : g_topology.domains()) {
     if (phys >= base && phys < end) {
       return {std::min(max_end, end), node_id};
@@ -177,17 +184,21 @@ void setup_early_allocator(const std::span<limine_memmap_entry*> memmap,
   return {max_end, 0};
 }
 
-// Calls `fn(entry, start, end, node_id, is_boot_metadata)` for every piece of the memory map
-// below `max_phys`, with pieces split at NUMA domain boundaries and around the region the early
-// allocator used.
+// Calls fn(entry, start, end, node_id, is_boot_metadata) for each piece of the memory map below
+// max_phys, split at NUMA boundaries and around the early allocator's region.
 template <typename Fn>
-void for_each_chunk(const std::span<limine_memmap_entry*> memmap, const PhysicalAddress max_phys,
+void for_each_chunk(std::span<limine_memmap_entry*> memmap, PhysicalAddress max_phys,
                     Fn&& fn) noexcept {
   for (const auto* entry : memmap) {
-    PhysicalAddress curr{utils::maths::align_up(entry->base, PAGE_SIZE)};
-    const PhysicalAddress end =
-        std::min(PhysicalAddress{utils::maths::align_down(entry->base + entry->length, PAGE_SIZE)},
-                 max_phys);
+    const bool trim_inward = entry->type == LIMINE_MEMMAP_USABLE ||
+                             entry->type == LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE ||
+                             entry->type == LIMINE_MEMMAP_ACPI_RECLAIMABLE;
+    PhysicalAddress curr{trim_inward ? utils::maths::align_up(entry->base, PAGE_SIZE)
+                                     : utils::maths::align_down(entry->base, PAGE_SIZE)};
+    const PhysicalAddress raw_end{
+        trim_inward ? utils::maths::align_down(entry->base + entry->length, PAGE_SIZE)
+                    : utils::maths::align_up(entry->base + entry->length, PAGE_SIZE)};
+    const PhysicalAddress end = std::min(raw_end, max_phys);
 
     while (curr < end) {
       auto [chunk_end, node_id] = chunk_bound(curr, end);
@@ -208,8 +219,17 @@ void for_each_chunk(const std::span<limine_memmap_entry*> memmap, const Physical
 
 // Splits [start, end) into the largest naturally aligned blocks and hands them to the zones.
 // The first `unmovable_quota` bytes of each node go to the unmovable zone, the rest is movable.
-void inject_free_range(PhysicalAddress curr, const PhysicalAddress end, const std::uint32_t node_id,
+void inject_free_range(PhysicalAddress curr, PhysicalAddress end, std::uint32_t node_id,
                        NumaNode* node, NodeQuota& quota) noexcept {
+  if (curr.is_null() && curr < end) {
+    pfn_to_page(0)->setup_buddy_metadata(PageState::Active, PageMobility::Unmovable, 0, node_id);
+    curr += PAGE_SIZE;
+  }
+
+  for (PhysicalAddress c = curr; c < end; c += PAGE_SIZE) {
+    pfn_to_page(c.pfn())->set_numa_node(node_id);
+  }
+
   while (curr < end) {
     const std::uint64_t pfn = curr.value() / PAGE_SIZE;
     const std::uint64_t remaining_pages = (end.value() - curr.value()) / PAGE_SIZE;
@@ -247,7 +267,7 @@ Page* g_vmemmap_base{nullptr};
 std::uint64_t g_max_pfn{0};
 }  // namespace detail
 
-AllocResult alloc_pages(const PageMobility mobility, const std::uint8_t order) noexcept {
+AllocResult alloc_pages(PageMobility mobility, std::uint8_t order) noexcept {
   if (order > MAX_ORDER) [[unlikely]] {
     return std::nullopt;
   }
@@ -259,7 +279,7 @@ AllocResult alloc_pages(const PageMobility mobility, const std::uint8_t order) n
   return std::nullopt;
 }
 
-AllocResult alloc_pages_zeroed(const PageMobility mobility, const std::uint8_t order) noexcept {
+AllocResult alloc_pages_zeroed(PageMobility mobility, std::uint8_t order) noexcept {
   if (const auto res = alloc_pages(mobility, order)) [[likely]] {
     klib::memset(DirectMap::phys_to_virt(*res).as<void>(), 0, PAGE_SIZE << order);
     return res;
@@ -268,8 +288,8 @@ AllocResult alloc_pages_zeroed(const PageMobility mobility, const std::uint8_t o
   return std::nullopt;
 }
 
-AllocResult alloc_pages_on_node(const std::uint32_t target_node, const PageMobility mobility,
-                                const std::uint8_t order) noexcept {
+AllocResult alloc_pages_on_node(std::uint32_t target_node, PageMobility mobility,
+                                std::uint8_t order) noexcept {
   if (order > MAX_ORDER) [[unlikely]] {
     return std::nullopt;
   }
@@ -281,8 +301,8 @@ AllocResult alloc_pages_on_node(const std::uint32_t target_node, const PageMobil
   return std::nullopt;
 }
 
-std::size_t alloc_pages_bulk(const PageMobility mobility, const std::uint8_t order,
-                             const std::span<PhysicalAddress> out_buffer) noexcept {
+std::size_t alloc_pages_bulk(PageMobility mobility, std::uint8_t order,
+                             std::span<PhysicalAddress> out_buffer) noexcept {
   if (out_buffer.empty() || order > MAX_ORDER) [[unlikely]] {
     return 0;
   }
@@ -311,7 +331,7 @@ std::size_t alloc_pages_bulk(const PageMobility mobility, const std::uint8_t ord
   return total_allocated;
 }
 
-void free_pages(const PhysicalAddress phys, const std::uint8_t order) noexcept {
+void free_pages(PhysicalAddress phys, std::uint8_t order) noexcept {
   if (order > MAX_ORDER || !phys.is_aligned(PAGE_SIZE << order)) [[unlikely]] {
     utils::logger::fatal("PMM: free of {} with order {} is misaligned!\n", phys, order);
   }
@@ -326,8 +346,7 @@ void free_pages(const PhysicalAddress phys, const std::uint8_t order) noexcept {
   }
 }
 
-void free_pages_bulk(const std::span<const PhysicalAddress> addresses,
-                     const std::uint8_t order) noexcept {
+void free_pages_bulk(std::span<const PhysicalAddress> addresses, std::uint8_t order) noexcept {
   for (const auto& phys : addresses) {
     if (phys.value() != 0) [[likely]] {
       free_pages(phys, order);
@@ -335,7 +354,7 @@ void free_pages_bulk(const std::span<const PhysicalAddress> addresses,
   }
 }
 
-std::size_t drain_cpu_caches(const std::uint32_t node_id) noexcept {
+std::size_t drain_cpu_caches(std::uint32_t node_id) noexcept {
   if (node_id >= g_router.get_active_nodes()) [[unlikely]] {
     return 0;
   }
@@ -362,6 +381,7 @@ std::size_t drain_cpu_caches(const std::uint32_t node_id) noexcept {
     utils::IrqDisableGuard irq_guard;
     drain_here(&drain);
   }
+
   hw::percpu::preempt_enable();
 
   return drain.pages.load(std::memory_order_relaxed);
@@ -380,17 +400,20 @@ MemoryInfo memory_info() noexcept {
   return info;
 }
 
-MemoryInfo node_memory_info(const std::uint32_t node_id) noexcept {
+MemoryInfo node_memory_info(std::uint32_t node_id) noexcept {
   if (node_id >= g_router.get_active_nodes()) [[unlikely]] {
     return {};
   }
 
   const NumaNode& node = g_router.get_node(node_id);
-  return {.total_pages = node.managed_pages(), .free_pages = node.free_pages()};
+  return {
+      .total_pages = node.managed_pages(),
+      .free_pages = node.free_pages(),
+  };
 }
 
 void print_stats() noexcept {
-  auto to_units = [](const std::uint64_t pages) -> std::pair<std::uint64_t, const char*> {
+  auto to_units = [](std::uint64_t pages) -> std::pair<std::uint64_t, const char*> {
     const std::uint64_t bytes = pages * PAGE_SIZE;
     if (bytes >= (1ul << 30)) {
       return {bytes >> 30, "GB"};
@@ -464,15 +487,20 @@ void print_stats() noexcept {
                       total_unit);
 }
 
-void initialize(const std::span<limine_memmap_entry*> memmap,
-                const std::uint32_t total_cpus) noexcept {
+void initialize(std::span<limine_memmap_entry*> memmap, std::uint32_t total_cpus) noexcept {
   const std::uint64_t max_phys_addr = find_max_phys(memmap);
   const std::uint64_t total_pages = max_phys_addr / PAGE_SIZE;
   detail::g_max_pfn = total_pages;
 
-  // The vmemmap plus 16 MiB of headroom for the topology tables, nodes and per-CPU caches.
+  // Size early-allocator headroom dynamically from CPU & SRAT node count.
   const std::size_t vmemmap_size = total_pages * sizeof(Page);
-  setup_early_allocator(memmap, vmemmap_size + (8 * PAGE_SIZE_2MB));
+  const std::size_t est_nodes = TopologyParser::estimate_max_nodes();
+  const std::size_t per_node = static_cast<std::size_t>(total_cpus) * sizeof(PcpCache) * 3 +
+                               sizeof(NumaNode) + sizeof(NodeQuota) + sizeof(NumaNode*);
+  const std::size_t matrix_bytes = est_nodes * est_nodes * sizeof(std::uint32_t) * 2;
+  const std::size_t topology_headroom = utils::maths::align_up(
+      per_node * est_nodes + matrix_bytes + (4 * PAGE_SIZE_2MB), PAGE_SIZE_2MB);
+  setup_early_allocator(memmap, vmemmap_size + std::max(topology_headroom, 8 * PAGE_SIZE_2MB));
 
   // Zeroed, so every frame starts out Active with no references.
   detail::g_vmemmap_base = s_early_alloc.alloc(vmemmap_size, PAGE_SIZE).as<Page>();
@@ -483,11 +511,12 @@ void initialize(const std::span<limine_memmap_entry*> memmap,
 
   // First pass: how much usable RAM does each node have? That sizes the unmovable quota.
   auto* quotas = early_array<NodeQuota>(active_nodes);
+  s_early_alloc.curr = s_early_alloc.curr.align_down(PAGE_SIZE);
   const PhysicalAddress max_phys{max_phys_addr};
 
   for_each_chunk(memmap, max_phys,
-                 [&](const limine_memmap_entry& entry, const PhysicalAddress start,
-                     const PhysicalAddress end, const std::uint32_t node_id, const bool boot) {
+                 [&](const limine_memmap_entry& entry, PhysicalAddress start, PhysicalAddress end,
+                     std::uint32_t node_id, bool boot) {
                    if (entry.type == LIMINE_MEMMAP_USABLE && !boot) {
                      quotas[node_id].usable_bytes += end - start;
                    }
@@ -500,8 +529,8 @@ void initialize(const std::span<limine_memmap_entry*> memmap,
   // From here on the early allocator must not be used: its region is about to be marked as
   // permanently allocated and everything below it handed to the zones.
   for_each_chunk(memmap, max_phys,
-                 [&](const limine_memmap_entry& entry, const PhysicalAddress start,
-                     const PhysicalAddress end, const std::uint32_t node_id, const bool boot) {
+                 [&](const limine_memmap_entry& entry, PhysicalAddress start, PhysicalAddress end,
+                     std::uint32_t node_id, bool boot) {
                    if (boot) {
                      mark_region(start, end, node_id, PageMobility::Unmovable, PageState::Active);
                      return;

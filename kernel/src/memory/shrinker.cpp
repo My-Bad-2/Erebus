@@ -7,24 +7,29 @@
 namespace kernel::memory {
 namespace {
 // Keeps register_shrinker() and unregister_shrinker() out of each other's way. Walks never take it.
-constinit utils::QSpinlock g_lock{};
-constinit utils::rcu::Ptr<Shrinker> g_shrinkers{};
+utils::QSpinlock g_lock{};
+utils::rcu::Ptr<Shrinker> g_shrinkers{};
 
-// Walks are read sections of this domain. It stays on the counters it starts with, shared by every
-// CPU, and is never initialize()d: its readers are the reclaim daemons, one per node and rarely
-// more than one at a time, which counters of their own would not make any faster.
-constinit utils::rcu::SleepableDomain g_walks{};
+// Never initialize()d: its readers, the reclaim daemons, rarely overlap, so shared counters do.
+utils::rcu::SleepableDomain g_walks{};
 }  // namespace
 
 void register_shrinker(Shrinker& shrinker) noexcept {
   utils::IrqSaveGuard guard{g_lock};
+
+  for (const Shrinker* at = g_shrinkers.load_writer_locked(); at != nullptr;
+       at = at->m_next.load_writer_locked()) {
+    if (at == &shrinker) [[unlikely]] {
+      return;
+    }
+  }
 
   // Linked in before it is published, with a release, so a walk that finds it finds all of it.
   shrinker.m_next.store(g_shrinkers.load_writer_locked());
   g_shrinkers.store(&shrinker);
 }
 
-void unregister_shrinker(Shrinker& shrinker) noexcept {
+void unregister_shrinker(const Shrinker& shrinker) noexcept {
   {
     utils::IrqSaveGuard guard{g_lock};
 
@@ -47,11 +52,11 @@ void unregister_shrinker(Shrinker& shrinker) noexcept {
   g_walks.synchronize();
 }
 
-std::size_t run_shrinkers(const std::uint32_t node_id) noexcept {
+std::size_t run_shrinkers(std::uint32_t node_id) noexcept {
   std::size_t released = 0;
 
-  utils::rcu::SleepableReadGuard walk{g_walks};
-  for (Shrinker* shrinker = g_shrinkers.load(walk); shrinker != nullptr;
+  const utils::rcu::SleepableReadGuard walk{g_walks};
+  for (const Shrinker* shrinker = g_shrinkers.load(walk); shrinker != nullptr;
        shrinker = shrinker->m_next.load(walk)) {
     released += shrinker->m_callback(node_id, shrinker->m_context);
   }

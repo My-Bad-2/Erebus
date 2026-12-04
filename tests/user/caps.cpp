@@ -35,7 +35,8 @@ KTEST(Capabilities, create_makes_what_can_be_made_from_nothing) {
   // The rest stand for something only the kernel can hand out.
   for (const sys::CapType type :
        {sys::CapType::Null, sys::CapType::Reply, sys::CapType::Mmio, sys::CapType::IrqHandler,
-        sys::CapType::DmaPool, sys::CapType::Thread, sys::CapType::Process}) {
+        sys::CapType::DmaPool, sys::CapType::Thread, sys::CapType::Process, sys::CapType::DmaDomain,
+        sys::CapType::Iommu, sys::CapType::IrqControl, sys::CapType::DeviceMemory}) {
     KEXPECT_ERROR(sys::cap::create(type), Error::InvalidArgument);
   }
   KEXPECT_ERROR(sys::SyscallInvoker::invoke_as<CapId>(sys::Syscall::CapCreate, 0x101),

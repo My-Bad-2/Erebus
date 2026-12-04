@@ -18,29 +18,28 @@ namespace {
 constexpr auto TIMER_VECTOR = std::to_underlying(interrupts::InterruptVector::LocalApicTimer);
 
 [[nodiscard]] std::uint64_t clock_ns() noexcept { return drivers::SystemClock::now().raw_ns(); }
-
 interrupts::InterruptStatus on_timer_interrupt(const interrupts::Event&, void*) noexcept {
   percpu::timers().on_interrupt();
   return interrupts::InterruptStatus::Handled;
 }
 
-constinit interrupts::InterruptRegistration g_timer_handler{&on_timer_interrupt, nullptr};
+interrupts::InterruptRegistration g_timer_handler{&on_timer_interrupt, nullptr};
 
 // A timer that became the first on another CPU's queue: only that CPU can reach its hardware.
 void reprogram_here(void*) noexcept { percpu::timers().reprogram(); }
 }  // namespace
 
-bool Timer::start_at(const klib::TimePoint deadline, const klib::Duration slack) noexcept {
+bool Timer::start_at(klib::TimePoint deadline, klib::Duration slack) noexcept {
   utils::IrqDisableGuard irq_guard;
   return percpu::timers().add(*this, deadline, slack);
 }
 
-bool Timer::start_after(const klib::Duration delay, const klib::Duration slack) noexcept {
+bool Timer::start_after(klib::Duration delay, klib::Duration slack) noexcept {
   return start_at(drivers::SystemClock::now() + delay, slack);
 }
 
-auto Timer::start_on(const std::uint32_t cpu, const klib::TimePoint deadline,
-                     const klib::Duration slack) noexcept -> std::expected<bool, Error> {
+auto Timer::start_on(std::uint32_t cpu, klib::TimePoint deadline, klib::Duration slack) noexcept
+    -> std::expected<bool, Error> {
   if (!smp::is_online(cpu)) {
     return std::unexpected(Error::InvalidState);
   }
@@ -90,11 +89,13 @@ void Timer::cancel_sync() noexcept {
   }
 }
 
-std::uint64_t Timer::forward(const klib::Duration period, const klib::TimePoint now) noexcept {
-  const auto step = static_cast<std::uint64_t>(period.to_ns());
-  if (step == 0) {
+std::uint64_t Timer::forward(klib::Duration period, klib::TimePoint now) noexcept {
+  const std::int64_t raw_step = period.to_ns();
+  if (raw_step <= 0) {
     return 0;
   }
+
+  const auto step = static_cast<std::uint64_t>(raw_step);
 
   const std::uint64_t time = now.raw_ns();
   const std::uint64_t periods = time >= m_deadline_ns ? (time - m_deadline_ns) / step + 1 : 1;
@@ -103,11 +104,11 @@ std::uint64_t Timer::forward(const klib::Duration period, const klib::TimePoint 
   return periods;
 }
 
-std::uint64_t Timer::forward(const klib::Duration period) noexcept {
+std::uint64_t Timer::forward(klib::Duration period) noexcept {
   return forward(period, drivers::SystemClock::now());
 }
 
-void TimerQueue::attach(const std::uint32_t cpu, const std::uint64_t limit_ns) noexcept {
+void TimerQueue::attach(std::uint32_t cpu, std::uint64_t limit_ns) noexcept {
   utils::IrqSaveGuard guard{*this};
 
   m_cpu = cpu;
@@ -115,7 +116,7 @@ void TimerQueue::attach(const std::uint32_t cpu, const std::uint64_t limit_ns) n
   m_has_hardware = limit_ns != 0;
 }
 
-void TimerQueue::limit_hardware_wait(const std::uint64_t limit_ns) noexcept {
+void TimerQueue::limit_hardware_wait(std::uint64_t limit_ns) noexcept {
   utils::IrqSaveGuard guard{*this};
   m_hardware_limit_ns = limit_ns;
 }
@@ -129,7 +130,11 @@ void TimerQueue::link_locked(Timer& timer) noexcept {
 
   // An Exact timer goes off early and spins. Anything else may go any time in its slack, and the
   // hardware waits for the end of that: something else may yet come along to share the interrupt.
-  timer.m_fire_ns = timer.m_deadline_ns + slack - std::min(advance, timer.m_deadline_ns);
+  // Keep m_fire_ns strictly below NOT_ARMED so reprogram_locked() never confuses it for disarmed.
+  const std::uint64_t capped_deadline = std::min(timer.m_deadline_ns, NOT_ARMED - 1);
+  const std::uint64_t with_slack =
+      slack > (NOT_ARMED - 1) - capped_deadline ? (NOT_ARMED - 1) : capped_deadline + slack;
+  timer.m_fire_ns = with_slack - std::min(advance, with_slack);
   timer.m_earliest_ns =
       timer.m_precision == TimerPrecision::Exact ? timer.m_fire_ns : timer.m_deadline_ns;
 
@@ -158,7 +163,7 @@ void TimerQueue::reprogram_locked() noexcept {
     return;
   }
 
-  // One reading of the clock, so that the two sides of the conversion agree. How far off it can be
+  // One reading of the clock, so that the two sides of the conversion agree. How far off it can be,
   // depends on how far ahead the timer is, however long the machine has been running.
   const std::uint64_t raw = drivers::SystemClock::raw_ticks();
   const std::uint64_t now = drivers::SystemClock::raw_to_ns(raw);
@@ -190,8 +195,7 @@ void TimerQueue::prepare_for_idle() noexcept {
   }
 }
 
-bool TimerQueue::add(Timer& timer, const klib::TimePoint deadline,
-                     const klib::Duration slack) noexcept {
+bool TimerQueue::add(Timer& timer, klib::TimePoint deadline, klib::Duration slack) noexcept {
   KASSERT(timer.m_callback != nullptr);
 
   utils::IrqDisableGuard irq_guard;
@@ -201,7 +205,6 @@ bool TimerQueue::add(Timer& timer, const klib::TimePoint deadline,
   // it somewhere: whoever loses goes around, takes it off again, and has the last word.
   while (true) {
     was_waiting |= timer.cancel();
-
     lock();
 
     TimerQueue* expected = nullptr;
@@ -218,13 +221,11 @@ bool TimerQueue::add(Timer& timer, const klib::TimePoint deadline,
 
   const bool local = !m_has_hardware || this == &percpu::timers();
   const bool remote_kick = !local && m_first == &timer;
-
   if (local) {
     reprogram_locked();
   }
 
   unlock();
-
   if (remote_kick) {
     (void)ipi::call(m_cpu, &reprogram_here, nullptr, ipi::Wait::No);
   }
@@ -248,7 +249,6 @@ void TimerQueue::run(Timer& timer, std::uint64_t& now_ns) noexcept {
   }
 
   const TimerAction action = timer.m_callback(timer, timer.m_context);
-
   lock();
 
   // The callback may have started the timer itself, in which case that is what counts.
@@ -262,10 +262,8 @@ void TimerQueue::run(Timer& timer, std::uint64_t& now_ns) noexcept {
   timer.m_running_on.store(nullptr, std::memory_order_release);
 }
 
-std::uint32_t TimerQueue::expire(std::uint64_t now_ns) noexcept {
+std::uint32_t TimerQueue::expire_locked(std::uint64_t now_ns) noexcept {
   std::uint32_t expired = 0;
-
-  lock();
   m_expiring = true;
 
   while (expired < MAX_EXPIRIES_PER_PASS) {
@@ -276,9 +274,8 @@ std::uint32_t TimerQueue::expire(std::uint64_t now_ns) noexcept {
 
     unlink_locked(*timer);
 
-    // In this order. Between the two a timer must not look like it is neither waiting nor running,
-    // or cancel_sync() on another CPU would take that for nothing being left, and whoever owns the
-    // timer would free it right before the callback gets to it.
+    // In this order: in between, the timer must never look neither waiting nor running, or
+    // cancel_sync() elsewhere would let the owner free it under the callback.
     timer->m_running_on.store(this, std::memory_order_release);
     timer->m_queue.store(nullptr, std::memory_order_release);
     unlock();
@@ -295,14 +292,19 @@ std::uint32_t TimerQueue::expire(std::uint64_t now_ns) noexcept {
 
   m_expiring = false;
   reprogram_locked();
-  unlock();
 
+  return expired;
+}
+
+std::uint32_t TimerQueue::expire(std::uint64_t now_ns) noexcept {
+  lock();
+  const std::uint32_t expired = expire_locked(now_ns);
+  unlock();
   return expired;
 }
 
 void TimerQueue::on_interrupt() noexcept {
   const std::uint64_t now = clock_ns();
-
   lock();
 
   const std::uint64_t armed_for = m_armed_ns;
@@ -312,11 +314,11 @@ void TimerQueue::on_interrupt() noexcept {
     m_latency.observe(now - armed_for);
   }
 
-  unlock();
-
-  if (expire(now) == 0) {
+  if (expire_locked(now) == 0) {
     ++m_stats.idle_wakeups;
   }
+
+  unlock();
 }
 
 bool TimerQueue::is_consistent() const noexcept {

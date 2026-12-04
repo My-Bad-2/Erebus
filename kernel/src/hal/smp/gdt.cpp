@@ -18,7 +18,6 @@ std::array<GdtEntry, 2> GlobalDescriptorTable::make_tss_descriptors(
   low |= (base & 0xff000000) << 32;
 
   const std::uint64_t high = base >> 32;
-
   return {GdtEntry(low), GdtEntry(high)};
 }
 

@@ -7,7 +7,7 @@
 
 namespace kernel::core::syscall::handlers {
 namespace {
-// Puts the original capability to a new object in @p cspace, which keeps the object alive from
+// Puts the original capability to a new object in cspace, which keeps the object alive from
 // then on, with every right.
 template <typename T>
 [[nodiscard]] std::int64_t insert_new(ipc::CSpace& cspace,
@@ -26,18 +26,22 @@ struct Pair {
 };
 
 [[nodiscard]] std::expected<Pair, Error> resolve_pair(const Frame& frame,
-                                                      const ipc::CapRights from_source) noexcept {
+                                                      ipc::CapRights from_source) noexcept {
   const auto own = caller_cspace();
-  if (!own) [[unlikely]] {
-    return std::unexpected(own.error());
+  const auto src_space_id = frame.cap_arg<0>();
+  const auto dst_space_id = frame.cap_arg<2>();
+
+  const Error err = first_error(own, src_space_id, dst_space_id);
+  if (err != Error::Success) [[unlikely]] {
+    return std::unexpected(err);
   }
 
-  auto source = resolve_cspace(**own, frame.cap<0>(), from_source);
+  auto source = resolve_cspace(**own, *src_space_id, from_source);
   if (!source) [[unlikely]] {
     return std::unexpected(source.error());
   }
 
-  auto target = resolve_cspace(**own, frame.cap<2>(), ipc::CapRights::Write);
+  auto target = resolve_cspace(**own, *dst_space_id, ipc::CapRights::Write);
   if (!target) [[unlikely]] {
     return std::unexpected(target.error());
   }
@@ -46,13 +50,18 @@ struct Pair {
 }
 
 [[nodiscard]] std::expected<ipc::CapRef<ipc::CSpace>, Error> resolve_one(
-    const Frame& frame, const ipc::CapRights required) noexcept {
+    const Frame& frame, ipc::CapRights required) noexcept {
+  const auto space_id = frame.cap_arg<0>();
+  if (!space_id) [[unlikely]] {
+    return std::unexpected(space_id.error());
+  }
+
   return caller_cspace().and_then(
-      [&](ipc::CSpace* own) { return resolve_cspace(*own, frame.cap<0>(), required); });
+      [&](ipc::CSpace* own) { return resolve_cspace(*own, *space_id, required); });
 }
 }  // namespace
 
-std::int64_t cap_create(Frame& frame) noexcept {
+std::int64_t cap_create(const Frame& frame) noexcept {
   const auto cspace = caller_cspace();
   if (!cspace) [[unlikely]] {
     return encode_error(cspace.error());
@@ -62,17 +71,14 @@ std::int64_t cap_create(Frame& frame) noexcept {
     return encode_error(Error::InvalidArgument);
   }
 
-  memory::Quota* const quota = caller_quota();
+  memory::Quota* quota = caller_quota();
   switch (static_cast<ipc::CapType>(frame.arg<0>())) {
     case ipc::CapType::Endpoint:
       return insert_new(**cspace, ipc::Endpoint::create_charged(quota));
-
     case ipc::CapType::Notification:
       return insert_new(**cspace, ipc::Notification::create_charged(quota));
-
     case ipc::CapType::CSpace:
       return insert_new(**cspace, ipc::CSpace::create_charged(quota));
-
     case ipc::CapType::VmObject: {
       const auto size = size_arg(frame.arg<1>());
       const auto page_size = page_size_arg(frame.arg<2>());
@@ -82,21 +88,21 @@ std::int64_t cap_create(Frame& frame) noexcept {
 
       return insert_new(**cspace, ipc::SharedVmObject::create(*size, *page_size, quota));
     }
-
     default:
-      // Interrupts, MMIO, DMA pools, threads and processes stand for something nobody can make
-      // out of nothing: their capabilities are handed down from whoever has them.
+      // Interrupts, MMIO, DMA, the IOMMU, threads and processes can't be made from nothing: their
+      // capabilities are only handed down.
       return encode_error(Error::InvalidArgument);
   }
 }
 
-std::int64_t cap_mint(Frame& frame) noexcept {
+std::int64_t cap_mint(const Frame& frame) noexcept {
+  const auto src_id = frame.cap_arg<1>();
   const auto rights = rights_arg(frame.arg<3>());
-  if (!rights) [[unlikely]] {
-    return encode_error(rights.error());
+  if (const Error error = first_error(src_id, rights); error != Error::Success) [[unlikely]] {
+    return encode_error(error);
   }
 
-  if (frame.arg<5>() > 0xFF) [[unlikely]] {
+  if ((frame.arg<5>() & ~std::to_underlying(ipc::CapFlags::Pinned)) != 0) [[unlikely]] {
     return encode_error(Error::InvalidFlags);
   }
 
@@ -105,14 +111,15 @@ std::int64_t cap_mint(Frame& frame) noexcept {
     return encode_error(pair.error());
   }
 
-  return to_rax(pair->source->mint(frame.cap<1>(), *pair->target, *rights, frame.arg<4>(),
+  return to_rax(pair->source->mint(*src_id, *pair->target, *rights, frame.arg<4>(),
                                    static_cast<ipc::CapFlags>(frame.arg<5>())));
 }
 
-std::int64_t cap_copy(Frame& frame) noexcept {
+std::int64_t cap_copy(const Frame& frame) noexcept {
+  const auto src_id = frame.cap_arg<1>();
   const auto mask = rights_arg(frame.arg<3>());
-  if (!mask) [[unlikely]] {
-    return encode_error(mask.error());
+  if (const Error error = first_error(src_id, mask); error != Error::Success) [[unlikely]] {
+    return encode_error(error);
   }
 
   const auto pair = resolve_pair(frame, ipc::CapRights::Read);
@@ -120,27 +127,42 @@ std::int64_t cap_copy(Frame& frame) noexcept {
     return encode_error(pair.error());
   }
 
-  return to_rax(pair->source->copy(frame.cap<1>(), *pair->target, *mask));
+  return to_rax(pair->source->copy(*src_id, *pair->target, *mask));
 }
 
-std::int64_t cap_move(Frame& frame) noexcept {
+std::int64_t cap_move(const Frame& frame) noexcept {
+  const auto src_id = frame.cap_arg<1>();
+  if (!src_id) [[unlikely]] {
+    return encode_error(src_id.error());
+  }
+
   const auto pair = resolve_pair(frame, ipc::CapRights::Write);
   if (!pair) [[unlikely]] {
     return encode_error(pair.error());
   }
 
-  return to_rax(pair->source->move(frame.cap<1>(), *pair->target));
+  return to_rax(pair->source->move(*src_id, *pair->target));
 }
 
 std::int64_t cap_delete(const Frame& frame) noexcept {
+  const auto target_id = frame.cap_arg<1>();
+  if (!target_id) [[unlikely]] {
+    return encode_error(target_id.error());
+  }
+
   return to_rax(resolve_one(frame, ipc::CapRights::Write).and_then([&](const auto& cspace) {
-    return cspace->remove(frame.cap<1>());
+    return cspace->remove(*target_id);
   }));
 }
 
 std::int64_t cap_revoke(const Frame& frame) noexcept {
+  const auto target_id = frame.cap_arg<1>();
+  if (!target_id) [[unlikely]] {
+    return encode_error(target_id.error());
+  }
+
   return to_rax(resolve_one(frame, ipc::CapRights::Revoke).and_then([&](const auto& cspace) {
-    return cspace->revoke(frame.cap<1>());
+    return cspace->revoke(*target_id);
   }));
 }
 }  // namespace kernel::core::syscall::handlers

@@ -1,7 +1,9 @@
 // The Thread family from user code, and threads of one process running at once.
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <span>
 
 #include "ktest.hpp"
 #include "rt/thread.hpp"
@@ -80,7 +82,9 @@ KTEST(Threads, stats_of_another_come_through_its_capability) {
 // every CPU the process runs on, which would end the next spinner whether its exit did its part
 // or not. Nothing here blocks, for the same reason: a CPU that went idle sends IPIs of its own.
 KTEST(Threads, exit_through_a_capability_ends_threads_spinning_in_ring_3) {
-  std::array<sys::CapId, ktest::USER_PARTICIPANTS> spinners{};
+  std::array<sys::CapId, ktest::MAX_USER_PARTICIPANTS> all{};
+  const std::span spinners{all.data(),
+                           std::clamp(sys::thread::cpu_count(), 1u, ktest::MAX_USER_PARTICIPANTS)};
   for (sys::CapId& thread_id : spinners) {
     const auto thread = sys::thread::spawn("spinner", &spin_forever);
     KREQUIRE_OK(thread);

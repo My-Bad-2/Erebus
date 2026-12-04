@@ -112,8 +112,8 @@ KTEST(Process, a_waiting_parent_is_woken_when_its_child_is_done) {
 
 KTEST(Process, any_child_will_do) {
   const auto first = Process::create("first");
-  const auto second = Process::create("second", *first);
   KREQUIRE(first.has_value());
+  const auto second = Process::create("second", *first);
   KREQUIRE(second.has_value());
 
   // Nobody else's children: the second is the first's, and the first has nothing else.

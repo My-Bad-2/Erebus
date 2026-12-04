@@ -1,43 +1,61 @@
+#include <bitfield.hpp>
+
 #include "hal/smp/percpu.hpp"
 #include "hal/smp/smp.hpp"
-#include "utils/lock.hpp"
+#include "utils/assert.hpp"
+#include "utils/locks/locks.hpp"
 
 namespace kernel::utils {
 namespace {
-// Layout of the lock word:
-//
-//   bits  0- 7  locked byte, owned by the lock holder
-//   bit      8  pending, set by the one waiter that spins without queueing
-//   bits  9-10  node index of the CPU at the tail of the queue
-//   bits 11-31  that CPU's ID plus one, so that 0 means "no queue"
-constexpr std::uint32_t LOCKED_VAL = 1u << 0;
-constexpr std::uint32_t LOCKED_MASK = 0xFF;
-constexpr std::uint32_t PENDING_VAL = 1u << 8;
-constexpr std::uint32_t PENDING_MASK = PENDING_VAL;
-constexpr std::uint32_t LOCKED_PENDING_MASK = LOCKED_MASK | PENDING_MASK;
+// Lock word: locked byte (bits 0-7), pending (8), tail node index (9-10), tail CPU + 1 (11-31).
+struct QSpinlockWord {
+  std::uint32_t m_data{0};
+
+  constexpr QSpinlockWord() noexcept = default;
+  explicit constexpr QSpinlockWord(const std::uint32_t raw) noexcept : m_data(raw) {}
+
+  BF_RW(std::uint8_t, locked, 0, 8)
+  BF_BIT_RW(pending, 8)
+  BF_RW(std::uint32_t, tail_idx, 9, 2)
+  BF_RW(std::uint32_t, tail_cpu_plus_one, 11, 21)
+
+  [[nodiscard]] constexpr std::uint32_t raw() const noexcept { return m_data; }
+  [[nodiscard]] constexpr bool is_locked() const noexcept { return get_locked() != 0; }
+  [[nodiscard]] constexpr bool has_tail() const noexcept { return get_tail_cpu_plus_one() != 0; }
+  [[nodiscard]] constexpr bool has_waiters() const noexcept { return get_pending() || has_tail(); }
+  [[nodiscard]] constexpr bool locked_or_pending() const noexcept {
+    return is_locked() || get_pending();
+  }
+};
+
+constexpr std::uint32_t LOCKED_VAL = QSpinlockWord{}.with_locked(1).raw();
+constexpr std::uint32_t PENDING_VAL = QSpinlockWord{}.with_pending().raw();
+constexpr std::uint32_t LOCKED_PENDING_MASK =
+    QSpinlockWord{}.with_locked(0xFF).with_pending().raw();
 constexpr std::uint32_t TAIL_MASK = ~LOCKED_PENDING_MASK;
-constexpr std::uint32_t TAIL_IDX_SHIFT = 9;
-constexpr std::uint32_t TAIL_CPU_SHIFT = 11;
 
 static_assert(hw::smp::MAX_CPUS <= QSpinlock::MAX_CPUS, "the tail cannot name every CPU");
-static_assert(QSpinlock::MAX_CPUS == TAIL_MASK >> TAIL_CPU_SHIFT);
+static_assert(QSpinlock::MAX_CPUS ==
+              QSpinlockWord{}.with_tail_cpu_plus_one(0xFFFF'FFFFu).get_tail_cpu_plus_one());
+static_assert(QSpinlock::MAX_NESTING <= 4, "the tail has two bits for the node index");
 
 constexpr std::uint32_t PENDING_LOOPS = 512;
-static_assert(QSpinlock::MAX_NESTING <= 4, "the tail has two bits for the node index");
 
 [[nodiscard]] constexpr std::uint32_t encode_tail(const std::uint32_t cpu,
                                                   const std::uint32_t idx) noexcept {
-  return ((cpu + 1) << TAIL_CPU_SHIFT) | (idx << TAIL_IDX_SHIFT);
+  return QSpinlockWord{}.with_tail_cpu_plus_one(cpu + 1u).with_tail_idx(idx).raw();
 }
 
-[[nodiscard]] McsNode* decode_tail(const std::uint32_t tail) noexcept {
-  const std::uint32_t cpu = (tail >> TAIL_CPU_SHIFT) - 1;
-  const std::uint32_t idx = (tail >> TAIL_IDX_SHIFT) & 0x3;
-  return &hw::percpu::cpu_area(cpu)->qnodes[idx];
+[[nodiscard]] McsNode* decode_tail(const std::uint32_t raw) noexcept {
+  const QSpinlockWord word{raw};
+  return &hw::percpu::cpu_area(word.get_tail_cpu_plus_one() - 1u)->qnodes[word.get_tail_idx()];
 }
 
 // Waits until `done(value)` holds for the word and returns that value.
 template <typename Pred>
+  requires requires(Pred& p, std::uint32_t v) {
+    { p(v) } -> std::convertible_to<bool>;
+  }
 [[nodiscard]] std::uint32_t wait_until(std::atomic<std::uint32_t>& word, Pred&& done,
                                        const std::memory_order order) noexcept {
   std::uint32_t val = word.load(order);
@@ -83,13 +101,13 @@ void QSpinlock::slow_path_lock(std::uint32_t val) noexcept {
 
   // With only an owner and nobody waiting, try to become the pending waiter. It spins on the
   // lock word directly, which saves the queue node round trip for the common two-CPU case.
-  if ((val & ~LOCKED_MASK) == 0) {
-    val = m_val.fetch_or(PENDING_VAL, std::memory_order_acquire);
+  if (!QSpinlockWord{val}.has_waiters()) {
+    const QSpinlockWord prev{m_val.fetch_or(PENDING_VAL, std::memory_order_acquire)};
 
-    if ((val & ~LOCKED_MASK) == 0) {
-      if (val & LOCKED_MASK) {
+    if (!prev.has_waiters()) {
+      if (prev.is_locked()) {
         (void)wait_until(
-            m_val, [](const std::uint32_t v) { return (v & LOCKED_MASK) == 0; },
+            m_val, [](const std::uint32_t v) { return !QSpinlockWord{v}.is_locked(); },
             std::memory_order_acquire);
       }
 
@@ -100,7 +118,7 @@ void QSpinlock::slow_path_lock(std::uint32_t val) noexcept {
     }
 
     // Lost the race to someone else. Take our pending bit back, if it was ours, and queue.
-    if ((val & PENDING_MASK) == 0) {
+    if (!prev.get_pending()) {
       m_val.fetch_and(~PENDING_VAL, std::memory_order_relaxed);
     }
   }
@@ -109,17 +127,18 @@ void QSpinlock::slow_path_lock(std::uint32_t val) noexcept {
 }
 
 void QSpinlock::queue_and_lock() noexcept {
+  KASSERT(!hw::percpu::can_sleep());
   hw::PerCpu* self = hw::percpu::self();
   McsNode* nodes = self->qnodes.data();
 
-  // An interrupt arriving now may take node `idx` for a lock of its own. That is fine: it is
-  // done with the node before we get to run again, which is also why a plain increment is safe.
-  const std::uint32_t idx = nodes[0].count++;
+  // Only accessed on this CPU; an IRQ may nest and restore count before returning.
+  const std::uint32_t idx = nodes[0].count.load(std::memory_order_relaxed);
+  nodes[0].count.store(idx + 1u, std::memory_order_relaxed);
   std::atomic_signal_fence(std::memory_order_seq_cst);
 
   const auto release_node = [&] {
     std::atomic_signal_fence(std::memory_order_seq_cst);
-    nodes[0].count--;
+    nodes[0].count.store(idx, std::memory_order_relaxed);
   };
 
   if (idx >= MAX_NESTING) [[unlikely]] {
@@ -152,7 +171,7 @@ void QSpinlock::queue_and_lock() noexcept {
   }
 
   McsNode* next = nullptr;
-  if (old & TAIL_MASK) {
+  if (QSpinlockWord{old}.has_tail()) {
     decode_tail(old)->next.store(node, std::memory_order_release);
 
     // Wait to be handed the front of the queue, spinning on our own cache line.
@@ -161,18 +180,23 @@ void QSpinlock::queue_and_lock() noexcept {
     next = node->next.load(std::memory_order_acquire);
   }
 
-  // At the front. Wait for the owner and any pending waiter; nobody can get ahead of us now,
-  // since both the fast path and the pending path back off when the tail is set.
   std::uint32_t val = wait_until(
-      m_val, [](const std::uint32_t v) { return (v & LOCKED_PENDING_MASK) == 0; },
+      m_val, [](const std::uint32_t v) { return !QSpinlockWord{v}.locked_or_pending(); },
       std::memory_order_acquire);
 
-  // Still the tail: take the lock and empty the queue in one go.
-  if ((val & TAIL_MASK) == tail &&
-      m_val.compare_exchange_strong(val, LOCKED_VAL, std::memory_order_relaxed,
-                                    std::memory_order_relaxed)) {
-    release_node();
-    return;
+  // Retry while still the tail if a transient pending waiter raced with our CAS.
+  while ((val & TAIL_MASK) == tail) {
+    if (m_val.compare_exchange_strong(val, LOCKED_VAL, std::memory_order_relaxed,
+                                      std::memory_order_acquire)) {
+      release_node();
+      return;
+    }
+
+    if ((val & TAIL_MASK) == tail && QSpinlockWord{val}.locked_or_pending()) {
+      val = wait_until(
+          m_val, [](const std::uint32_t v) { return !QSpinlockWord{v}.locked_or_pending(); },
+          std::memory_order_acquire);
+    }
   }
 
   // Others queued behind us. The locked byte is ours to set, then the front of the queue goes

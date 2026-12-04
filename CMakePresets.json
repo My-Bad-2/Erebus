@@ -31,6 +31,16 @@
       }
     },
     {
+      "name": "release-no-tests",
+      "displayName": "Release, without tests",
+      "description": "Release build of the kernel and user images only: no test images, no check or qemu_stress",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build-release-no-tests",
+      "cacheVariables": {
+        "EREBUS_BUILD_TESTS": "OFF"
+      }
+    },
+    {
       "name": "lint",
       "displayName": "clang-tidy",
       "description": "Debug build that runs clang-tidy on Erebus's own sources",
@@ -45,6 +55,7 @@
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
+    { "name": "release-no-tests", "configurePreset": "release-no-tests" },
     { "name": "lint", "configurePreset": "lint" },
     { "name": "docs", "configurePreset": "release", "targets": ["docs"] },
     { "name": "check", "configurePreset": "debug", "targets": ["check"] },

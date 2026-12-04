@@ -9,11 +9,11 @@
 
 namespace kernel::sched::reaper {
 namespace {
-constinit utils::QSpinlock g_lock{};
-constinit utils::SList<Thread, ReapQueueTag> g_zombies{};
-constinit WaitQueue g_reap_wq{};
-constinit std::atomic<std::uint32_t> g_pending{0};
-constinit std::atomic<std::uint64_t> g_reaped{0};
+utils::QSpinlock g_lock{};
+utils::SList<Thread, ReapQueueTag> g_zombies{};
+WaitQueue g_reap_wq{};
+std::atomic<std::uint32_t> g_pending{0};
+std::atomic<std::uint64_t> g_reaped{0};
 
 void reaper_loop() noexcept {
   while (true) {
@@ -25,7 +25,8 @@ void reaper_loop() noexcept {
       dead = std::move(g_zombies);
     }
 
-    std::uint32_t count = 0;
+    std::uint32_t processed = 0;
+    std::uint32_t destroyed_ok = 0;
     while (!dead.empty()) {
       Thread* thread = dead.pop_front();
       const ThreadId tid = thread->tid();
@@ -33,13 +34,15 @@ void reaper_loop() noexcept {
       if (const auto destroyed = Thread::destroy(thread); !destroyed) [[unlikely]] {
         utils::logger::warn("kreaperd: cannot destroy thread {}: {:#x}\n", tid,
                             std::to_underlying(destroyed.error()));
+      } else {
+        ++destroyed_ok;
       }
 
-      ++count;
+      ++processed;
     }
 
-    g_reaped.fetch_add(count, std::memory_order_relaxed);
-    g_pending.fetch_sub(count, std::memory_order_release);
+    g_reaped.fetch_add(destroyed_ok, std::memory_order_relaxed);
+    g_pending.fetch_sub(processed, std::memory_order_release);
   }
 }
 }  // namespace
@@ -77,12 +80,15 @@ void enqueue_dead(utils::SList<Thread, ReapQueueTag>& dead) noexcept {
 }
 
 void enqueue_dead(Thread* thread) noexcept {
+  if (thread == nullptr) [[unlikely]] {
+    return;
+  }
+
   utils::SList<Thread, ReapQueueTag> one;
   one.push_front(*thread);
   enqueue_dead(one);
 }
 
 std::uint64_t reaped_count() noexcept { return g_reaped.load(std::memory_order_relaxed); }
-
 std::uint32_t pending_count() noexcept { return g_pending.load(std::memory_order_relaxed); }
 }  // namespace kernel::sched::reaper

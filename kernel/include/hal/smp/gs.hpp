@@ -18,19 +18,19 @@ template <std::size_t Offset, typename T>
 [[nodiscard, gnu::always_inline]] T read() noexcept {
   if constexpr (sizeof(T) == 8) {
     std::uint64_t val;
-    asm volatile("movq %%gs:%c1, %0" : "=r"(val) : "i"(Offset));
+    asm volatile("movq %%gs:%c1, %0" : "=r"(val) : "i"(Offset) : "memory");
     return std::bit_cast<T>(val);
   } else if constexpr (sizeof(T) == 4) {
     std::uint32_t val;
-    asm volatile("movl %%gs:%c1, %0" : "=r"(val) : "i"(Offset));
+    asm volatile("movl %%gs:%c1, %0" : "=r"(val) : "i"(Offset) : "memory");
     return std::bit_cast<T>(val);
   } else if constexpr (sizeof(T) == 2) {
     std::uint16_t val;
-    asm volatile("movw %%gs:%c1, %0" : "=r"(val) : "i"(Offset));
+    asm volatile("movw %%gs:%c1, %0" : "=r"(val) : "i"(Offset) : "memory");
     return std::bit_cast<T>(val);
   } else if constexpr (sizeof(T) == 1) {
     std::uint8_t val;
-    asm volatile("movb %%gs:%c1, %0" : "=r"(val) : "i"(Offset));
+    asm volatile("movb %%gs:%c1, %0" : "=r"(val) : "i"(Offset) : "memory");
     return std::bit_cast<T>(val);
   }
 }
@@ -86,18 +86,13 @@ template <std::size_t Offset, std::size_t Size>
   }
 }
 
-/// @brief Sets bits of a byte. A single instruction, so an interrupt is either before or after it.
 template <std::size_t Offset>
-[[gnu::always_inline]] void set_bits(const std::uint8_t mask) noexcept {
+[[gnu::always_inline]] void set_bits(std::uint8_t mask) noexcept {
   asm volatile("orb %1, %%gs:%c0" : : "i"(Offset), "iq"(mask) : "memory", "cc");
 }
 
-/// @brief Clears bits of a byte and says what it held before.
-///
-/// CMPXCHG without a LOCK prefix: this is only about interrupts on this CPU, and those arrive
-/// between instructions. Nothing else writes to a CPU's own area.
 template <std::size_t Offset>
-[[nodiscard, gnu::always_inline]] std::uint8_t fetch_clear_bits(const std::uint8_t mask) noexcept {
+[[nodiscard, gnu::always_inline]] std::uint8_t fetch_clear_bits(std::uint8_t mask) noexcept {
   std::uint8_t old;
   std::uint8_t next;
   asm volatile(
@@ -116,7 +111,8 @@ template <std::size_t Offset>
 template <std::size_t Offset, std::size_t Size, std::uint32_t Amount>
 [[gnu::always_inline]] void add() noexcept {
   if constexpr (Size == 8) {
-    asm volatile("addq %1, %%gs:%c0" : : "i"(Offset), "i"(Amount) : "memory", "cc");
+    static_assert(Amount <= 0x7FFF'FFFF, "addq imm32 is sign-extended on x86-64");
+    asm volatile("addq %1, %%gs:%c0" : : "i"(Offset), "e"(Amount) : "memory", "cc");
   } else if constexpr (Size == 4) {
     asm volatile("addl %1, %%gs:%c0" : : "i"(Offset), "i"(Amount) : "memory", "cc");
   } else if constexpr (Size == 2) {
@@ -129,7 +125,8 @@ template <std::size_t Offset, std::size_t Size, std::uint32_t Amount>
 template <std::size_t Offset, std::size_t Size, std::uint32_t Amount>
 [[gnu::always_inline]] void sub() noexcept {
   if constexpr (Size == 8) {
-    asm volatile("subq %1, %%gs:%c0" : : "i"(Offset), "i"(Amount) : "memory", "cc");
+    static_assert(Amount <= 0x7FFF'FFFF, "subq imm32 is sign-extended on x86-64");
+    asm volatile("subq %1, %%gs:%c0" : : "i"(Offset), "e"(Amount) : "memory", "cc");
   } else if constexpr (Size == 4) {
     asm volatile("subl %1, %%gs:%c0" : : "i"(Offset), "i"(Amount) : "memory", "cc");
   } else if constexpr (Size == 2) {

@@ -5,7 +5,10 @@
 #
 #   add_doxygen_docs(<target> INPUTS <dirs or files...>
 #                    [EXCLUDE <paths...>] [INCLUDE_PATH <dirs...>]
-#                    [BRIEF <one-line description>])
+#                    [BRIEF <one-line description>] [MAINPAGE <file.md>])
+#
+#     Markdown files among the inputs become pages, and MAINPAGE is the front
+#     page.
 #
 #     <build>/<target>/html/index.html   browsable HTML
 #     <build>/<target>/xml/              Doxygen's XML
@@ -44,7 +47,7 @@ endfunction()
 # Function: add_doxygen_docs
 # ==============================================================================
 function(add_doxygen_docs target)
-  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "BRIEF" "INPUTS;EXCLUDE;INCLUDE_PATH")
+  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "BRIEF;MAINPAGE" "INPUTS;EXCLUDE;INCLUDE_PATH")
 
   if (NOT ARG_INPUTS)
     message(FATAL_ERROR "add_doxygen_docs(${target}): INPUTS is required.")
@@ -68,6 +71,7 @@ function(add_doxygen_docs target)
   _erebus_doxygen_list(DOXYGEN_INCLUDE_PATH ${ARG_INCLUDE_PATH})
   set(DOXYGEN_OUTPUT_DIR "${out}")
   set(DOXYGEN_PROJECT_BRIEF "${ARG_BRIEF}")
+  set(DOXYGEN_MAINPAGE "${ARG_MAINPAGE}")
   if (DOXYGEN_DOT_FOUND)
     set(DOXYGEN_HAVE_DOT YES)
     cmake_path(GET DOXYGEN_DOT_EXECUTABLE PARENT_PATH DOXYGEN_DOT_PATH)
@@ -84,7 +88,7 @@ function(add_doxygen_docs target)
   foreach (input IN LISTS ARG_INPUTS)
     if (IS_DIRECTORY "${input}")
       file(GLOB_RECURSE found CONFIGURE_DEPENDS
-          "${input}/*.h" "${input}/*.hpp" "${input}/*.c" "${input}/*.cpp")
+          "${input}/*.h" "${input}/*.hpp" "${input}/*.c" "${input}/*.cpp" "${input}/*.md")
       list(APPEND sources ${found})
     else ()
       list(APPEND sources "${input}")

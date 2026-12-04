@@ -5,12 +5,20 @@
 #include <cstdint>
 
 namespace kernel::drivers::hpet {
-constexpr std::size_t GENERAL_CAP_AND_ID_OFFSET = 0x0;
-constexpr std::size_t GENERAL_CONFIG_OFFSET = 0x10;
-constexpr std::size_t GENERAL_INTR_STATUS_OFFSET = 0x20;
-constexpr std::size_t MAIN_COUNTER_OFFSET = 0xF0;
-constexpr std::size_t TIMER0_CONFIG_OFFSET = 0x100;
-constexpr std::size_t TIMER0_COMPARATOR_OFFSET = 0x108;
+inline constexpr std::size_t GENERAL_CAP_AND_ID_OFFSET = 0x0;
+inline constexpr std::size_t GENERAL_CONFIG_OFFSET = 0x10;
+inline constexpr std::size_t GENERAL_INTR_STATUS_OFFSET = 0x20;
+inline constexpr std::size_t MAIN_COUNTER_OFFSET = 0xF0;
+inline constexpr std::size_t TIMER0_CONFIG_OFFSET = 0x100;
+inline constexpr std::size_t TIMER0_COMPARATOR_OFFSET = 0x108;
+
+[[nodiscard]] constexpr std::size_t timer_config_offset(std::size_t index) noexcept {
+  return TIMER0_CONFIG_OFFSET + 0x20 * index;
+}
+
+[[nodiscard]] constexpr std::size_t timer_comparator_offset(std::size_t index) noexcept {
+  return TIMER0_COMPARATOR_OFFSET + 0x20 * index;
+}
 
 struct GeneralCap {
  private:
@@ -18,8 +26,7 @@ struct GeneralCap {
 
  public:
   constexpr explicit GeneralCap(std::uint64_t data = 0) noexcept : m_data{data} {}
-
-  std::uint64_t raw() const noexcept { return m_data; }
+  [[nodiscard]] constexpr std::uint64_t raw() const noexcept { return m_data; }
 
   BF_RO(std::uint8_t, rev_id, 0, 8)
   BF_RO(std::uint8_t, num_timers_minus_one, 8, 5)
@@ -35,8 +42,7 @@ struct GeneralConfig {
 
  public:
   constexpr explicit GeneralConfig(std::uint64_t data = 0) noexcept : m_data{data} {}
-
-  std::uint64_t raw() const noexcept { return m_data; }
+  [[nodiscard]] constexpr std::uint64_t raw() const noexcept { return m_data; }
 
   BF_BIT_RW(enable_cnf, 0)
   BF_BIT_RW(legacy_replacement_cnf, 1)
@@ -48,8 +54,7 @@ struct GeneralIntrStatus {
 
  public:
   constexpr explicit GeneralIntrStatus(std::uint64_t data = 0) noexcept : m_data{data} {}
-
-  std::uint64_t raw() const noexcept { return m_data; }
+  [[nodiscard]] constexpr std::uint64_t raw() const noexcept { return m_data; }
 
   BF_BIT_W1C(t0_int_sts, 0)
   BF_BIT_W1C(t1_int_sts, 1)
@@ -63,8 +68,7 @@ struct TimerConfig {
 
  public:
   constexpr explicit TimerConfig(std::uint64_t data = 0) noexcept : m_data{data} {}
-
-  std::uint64_t raw() const noexcept { return m_data; }
+  [[nodiscard]] constexpr std::uint64_t raw() const noexcept { return m_data; }
 
   BF_BIT_RW(level_triggered_cnf, 1)
   BF_BIT_RW(int_enable_cnf, 2)

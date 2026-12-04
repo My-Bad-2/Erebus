@@ -322,15 +322,15 @@ KTEST(Reclaim, a_daemon_with_nothing_to_do_stays_quiet) {
   const memory::pmm::DaemonStats before = memory::pmm::daemon_stats(0);
 
   memory::pmm::wake_reclaim_daemon(0);
-  memory::pmm::wake_compaction_daemon(0);
+  memory::pmm::wake_compaction_daemon(0, 9);
   (void)sched::sleep_for(Duration::milliseconds(50));
   const memory::pmm::DaemonStats woken = memory::pmm::daemon_stats(0);
 
   (void)sched::sleep_for(Duration::milliseconds(200));
   const memory::pmm::DaemonStats later = memory::pmm::daemon_stats(0);
 
-  // Compaction may well have something to try, as fragmentation is measured in 1 GiB blocks. What
-  // it must not do is keep at it.
+  // Compaction may well have something to try, or move, for a 2 MiB block. What it must not do is
+  // keep at it.
   KEXPECT_EQ(later.compaction_passes, woken.compaction_passes);
   KEXPECT_EQ(later.reclaim_passes, woken.reclaim_passes);
   KEXPECT_GE(woken.reclaim_passes, before.reclaim_passes);

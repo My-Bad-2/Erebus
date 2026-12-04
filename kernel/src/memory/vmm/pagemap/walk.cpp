@@ -2,26 +2,25 @@
 #include "memory/pmm.hpp"
 #include "memory/vmm/pagemap/pagemap.hpp"
 #include "memory/vmm/pagemap/tlb.hpp"
+#include "utils/lock.hpp"
 
 namespace kernel::memory::vmm {
 namespace {
-[[nodiscard]] constexpr std::uint32_t table_index(const VirtualAddress virt,
-                                                  const std::uint8_t lvl) noexcept {
-  return (virt.value() >> (PAGE_SHIFT_4KB + 9 * (lvl - 1))) & 0x1FF;
-}
-
-[[nodiscard]] PageTableEntry* table_at(const PhysicalAddress phys) noexcept {
+[[nodiscard]] PageTableEntry* table_at(PhysicalAddress phys) noexcept {
   return DirectMap::phys_to_virt(phys).as<PageTableEntry>();
 }
 
-[[nodiscard]] PageTableEntry* next_table(const PTEntry directory) noexcept {
-  return table_at(PhysicalAddress{directory.get_pfn_4k() << PAGE_SHIFT_4KB});
+[[nodiscard]] PageTableEntry* next_table(PTEntry directory) noexcept {
+  return table_at(PhysicalAddress::from_pfn(directory.get_pfn_4k()));
 }
 }  // namespace
 
-std::expected<void, Error> PageMap::shatter_huge_page(PageTableEntry* pte,
-                                                      const VirtualAddress virt,
-                                                      const std::uint8_t curr_lvl) noexcept {
+std::expected<void, Error> PageMap::shatter_huge_page(PageTableEntry* pte, VirtualAddress virt,
+                                                      std::uint8_t curr_lvl) noexcept {
+  // Serialize shatter + TLB shootdown so concurrent walkers cannot modify child PTEs while a CPU
+  // still holds the huge leaf translation in its TLB.
+  const utils::PreemptGuard shatter_guard{m_shatter_lock};
+
   PTEntry old_schema = pte->load(std::memory_order_acquire);
   if (!old_schema.get_present() || !old_schema.get_huge()) {
     return {};  // Already shattered or not mapped, nothing to do
@@ -34,7 +33,7 @@ std::expected<void, Error> PageMap::shatter_huge_page(PageTableEntry* pte,
 
   const PageSize curr_size = (curr_lvl == 3) ? PageSize::Size1G : PageSize::Size2M;
   const PageSize next_size = (curr_lvl == 3) ? PageSize::Size2M : PageSize::Size4K;
-  const std::size_t step_bytes = size_to_bytes(next_size);
+  const std::size_t step_bytes = get_page_bytes(next_size);
 
   const auto base_phys = PageTableEntry{old_schema.raw()}.extract_address(curr_size);
   if (!base_phys) {
@@ -68,25 +67,25 @@ std::expected<void, Error> PageMap::shatter_huge_page(PageTableEntry* pte,
   if (pte->cas(old_schema, dir_schema, std::memory_order_release, std::memory_order_acquire))
       [[likely]] {
     // The huge translation and the new small ones must not coexist in the TLB.
-    const std::size_t size = size_to_bytes(curr_size);
+    const std::size_t size = get_page_bytes(curr_size);
     tlb::ShootdownCoordinator::broadcast(this, virt.align_down(size), size, curr_size);
     return {};
   }
 
-  // Someone changed the entry first, most likely by shattering it too. Drop our copy and let the
-  // caller look at the entry again.
+  // Another CPU cleared or replaced the entry concurrently.
   pmm::free_pages(new_phys);
   return {};
 }
 
-std::expected<PageTableEntry*, Error> PageMap::walk(const VirtualAddress virt, const bool alloc,
-                                                    const PageSize target_size) noexcept {
+template <std::uint8_t Levels>
+std::expected<PageTableEntry*, Error> PageMap::walk_impl(VirtualAddress virt, bool alloc,
+                                                         PageSize target_size) noexcept {
   PageTableEntry* curr_table = table_at(m_root_phys);
   const std::uint8_t target_lvl = std::to_underlying(target_size);
   const bool user = !virt.is_upper_half();
 
-  for (std::uint8_t lvl = m_lvls; lvl > target_lvl; --lvl) {
-    PageTableEntry* pte = &curr_table[table_index(virt, lvl)];
+  for (std::uint8_t lvl = Levels; lvl > target_lvl; --lvl) {
+    PageTableEntry* pte = &curr_table[virt.pt_index(lvl)];
 
     while (true) {
       PTEntry schema = pte->load(std::memory_order_acquire);
@@ -127,14 +126,21 @@ std::expected<PageTableEntry*, Error> PageMap::walk(const VirtualAddress virt, c
     }
   }
 
-  return &curr_table[table_index(virt, target_lvl)];
+  return &curr_table[virt.pt_index(target_lvl)];
 }
 
-PageMap::Probe PageMap::probe(const VirtualAddress virt) const noexcept {
+std::expected<PageTableEntry*, Error> PageMap::walk(VirtualAddress virt, bool alloc,
+                                                    PageSize target_size) noexcept {
+  return m_lvls == 4 ? walk_impl<4>(virt, alloc, target_size)
+                     : walk_impl<5>(virt, alloc, target_size);
+}
+
+template <std::uint8_t Levels>
+PageMap::Probe PageMap::probe_impl(VirtualAddress virt) const noexcept {
   PageTableEntry* table = table_at(m_root_phys);
 
-  for (std::uint8_t lvl = m_lvls;; --lvl) {
-    PageTableEntry* pte = &table[table_index(virt, lvl)];
+  for (std::uint8_t lvl = Levels;; --lvl) {
+    PageTableEntry* pte = &table[virt.pt_index(lvl)];
     const PTEntry value = pte->load(std::memory_order_acquire);
 
     // The PS bit only means "leaf" in PDEs and PDPTEs; it is reserved above that.
@@ -147,8 +153,12 @@ PageMap::Probe PageMap::probe(const VirtualAddress virt) const noexcept {
   }
 }
 
-std::optional<TranslationResult> PageMap::translate(const VirtualAddress virt) const noexcept {
-  const auto [entry, lvl, value] = probe(virt);
+PageMap::Probe PageMap::probe(VirtualAddress virt) const noexcept {
+  return m_lvls == 4 ? probe_impl<4>(virt) : probe_impl<5>(virt);
+}
+
+std::optional<TranslationResult> PageMap::translate(VirtualAddress virt) const noexcept {
+  const auto [_, lvl, value] = probe(virt);
   if (!value.get_present()) {
     return std::nullopt;
   }
@@ -162,7 +172,7 @@ std::optional<TranslationResult> PageMap::translate(const VirtualAddress virt) c
 
   return TranslationResult{
       .phys_address = *base_phys + static_cast<PhysicalAddress::OffsetType>(
-                                       virt.page_offset(size_to_bytes(mapped_size))),
+                                       virt.page_offset(get_page_bytes(mapped_size))),
       .flags = extract_flags(value),
       .cache = extract_cache(value, lvl > 1),
       .mapped_size = mapped_size,

@@ -4,12 +4,12 @@
 #include "string.h"
 
 namespace klib {
-size_t strlen(const char* str) noexcept {
+std::size_t strlen(const char* str) noexcept {
   return strnlen(str, std::numeric_limits<std::size_t>::max());
 }
 
 // Reads aligned words only, so it never touches a page past the one holding the terminator.
-size_t strnlen(const char* str, const size_t maxlen) noexcept {
+std::size_t strnlen(const char* str, const std::size_t maxlen) noexcept {
   using string::has_zero_byte;
   using string::unaligned_load;
 

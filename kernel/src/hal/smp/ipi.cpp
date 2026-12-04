@@ -60,7 +60,7 @@ struct alignas(std::hardware_destructive_interference_size) Inbox {
 
 Inbox* g_inboxes = nullptr;
 
-// Runs everything waiting in @p box. Owner only, with interrupts disabled.
+// Runs everything waiting in box. Owner only, with interrupts disabled.
 void drain(Inbox& box) noexcept {
   while (true) {
     const std::uint64_t pos = box.head;
@@ -87,8 +87,8 @@ void drain(Inbox& box) noexcept {
 
 void drain_local() noexcept { drain(g_inboxes[percpu::id()]); }
 
-// Puts @p req into @p target's inbox. Lock-free for any number of senders.
-void post(const std::uint32_t target, Request* req) noexcept {
+// Puts req into target's inbox. Lock-free for any number of senders.
+void post(std::uint32_t target, Request* req) noexcept {
   Inbox& box = g_inboxes[target];
   std::uint64_t pos = box.tail.load(std::memory_order_relaxed);
 
@@ -115,8 +115,7 @@ void post(const std::uint32_t target, Request* req) noexcept {
   }
 }
 
-/// Whether @p target needs an IPI for what was just posted to it.
-[[nodiscard]] bool needs_kick(const std::uint32_t target) noexcept {
+[[nodiscard]] bool needs_kick(std::uint32_t target) noexcept {
   return !g_inboxes[target].kicked.exchange(true, std::memory_order_acq_rel);
 }
 
@@ -161,7 +160,7 @@ class Kicker {
 
 // A free request for a Wait::No call. Interrupts are disabled, so nothing else on this CPU can
 // claim the same one.
-[[nodiscard]] Request* claim_async(const std::uint32_t me) noexcept {
+[[nodiscard]] Request* claim_async(std::uint32_t me) noexcept {
   auto& pool = g_inboxes[me].async;
 
   while (true) {
@@ -184,8 +183,8 @@ void wait_for(const Request& req) noexcept {
   }
 }
 
-std::uint32_t dispatch(const Selector select, const void* ctx, const Function fn, void* arg,
-                       const Wait wait, const bool include_self) noexcept {
+std::uint32_t dispatch(Selector select, const void* ctx, Function fn, void* arg, Wait wait,
+                       bool include_self) noexcept {
   std::atomic_thread_fence(std::memory_order_seq_cst);
 
   if (!g_inboxes || smp::online_cpus() <= 1) [[unlikely]] {
@@ -193,6 +192,7 @@ std::uint32_t dispatch(const Selector select, const void* ctx, const Function fn
       utils::IrqDisableGuard guard;
       fn(arg);
     }
+
     return 0;
   }
 
@@ -209,9 +209,8 @@ std::uint32_t dispatch(const Selector select, const void* ctx, const Function fn
     req->arg = arg;
     req->pending.store(POSTING_BIAS, std::memory_order_relaxed);
 
-    // With every CPU online and every one of them targeted, a single "all but self" IPI does
-    // the job of one per CPU. The per-target flags can be skipped then: the IPI is sent after
-    // all the posts, and reaches everybody regardless.
+    // With every CPU online and targeted, one "all but self" IPI does the job. It goes out after
+    // all the posts, so the per-target flags can be skipped.
     const bool broadcast = select == nullptr && smp::all_online();
     Kicker kicker;
 
@@ -266,19 +265,17 @@ interrupts::InterruptStatus on_reschedule(const interrupts::Event&, void*) noexc
   return interrupts::InterruptStatus::Handled;
 }
 
-constinit interrupts::InterruptRegistration g_call_handler{&on_call, nullptr};
-constinit interrupts::InterruptRegistration g_reschedule_handler{&on_reschedule, nullptr};
+interrupts::InterruptRegistration g_call_handler{&on_call, nullptr};
+interrupts::InterruptRegistration g_reschedule_handler{&on_reschedule, nullptr};
 }  // namespace
 
-std::expected<void, Error> call(const std::uint32_t cpu, const Function fn, void* arg,
-                                const Wait wait) noexcept {
+std::expected<void, Error> call(std::uint32_t cpu, Function fn, void* arg, Wait wait) noexcept {
   if (cpu >= smp::possible_cpus()) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
   Request local;
-  Request* req = nullptr;
-
+  Request* req;
   {
     utils::IrqDisableGuard guard;
     const std::uint32_t me = percpu::id();
@@ -310,16 +307,16 @@ std::expected<void, Error> call(const std::uint32_t cpu, const Function fn, void
   return {};
 }
 
-std::uint32_t call_many(const Selector select, const void* ctx, const Function fn, void* arg,
-                        const Wait wait) noexcept {
+std::uint32_t call_many(Selector select, const void* ctx, Function fn, void* arg,
+                        Wait wait) noexcept {
   return dispatch(select, ctx, fn, arg, wait, false);
 }
 
-void call_all(const Function fn, void* arg, const Wait wait) noexcept {
+void call_all(Function fn, void* arg, Wait wait) noexcept {
   (void)dispatch(nullptr, nullptr, fn, arg, wait, true);
 }
 
-void send_reschedule(const std::uint32_t cpu) noexcept {
+void send_reschedule(std::uint32_t cpu) noexcept {
   if (!smp::is_online(cpu)) {
     return;
   }

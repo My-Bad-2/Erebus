@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <optional>
 
 #include "core/ipc/driver_caps.hpp"
 #include "core/ipc/notification.hpp"
@@ -12,82 +13,105 @@ namespace kernel::core::syscall::handlers {
 namespace {
 constexpr std::size_t MAX_DMA_SEGMENTS = 32;
 
-template <typename T>
-[[nodiscard]] std::expected<ipc::Held<T>, Error> held(
-    const ipc::CapId id, const ipc::CapRights required = ipc::CapRights::None) noexcept {
-  return caller_cspace().and_then(
-      [&](const ipc::CSpace* cspace) { return cspace->template acquire<T>(id, required); });
+// A PCI function as user code names it: segment << 16 | requester ID.
+[[nodiscard]] std::expected<hw::iommu::Source, Error> function_arg(
+    const std::uint64_t raw) noexcept {
+  if (raw > 0xFFFFFFFF) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
+  return hw::iommu::Source{
+      .segment = static_cast<std::uint16_t>(raw >> 16),
+      .requester_id = static_cast<std::uint16_t>(raw),
+  };
 }
 }  // namespace
 
-std::int64_t dev_irq_bind(Frame& frame) noexcept {
-  const auto irq = held<ipc::IrqHandler>(frame.cap<0>());
+std::int64_t dev_irq_bind(const Frame& frame) noexcept {
+  const auto irq_id = frame.cap_arg<0>();
+  const auto notification_id = frame.cap_arg<1>();
+  const auto cspace = caller_cspace();
+
+  const Error error = first_error(irq_id, notification_id, cspace);
+  if (error != Error::Success) [[unlikely]] {
+    return encode_error(error);
+  }
+
+  const auto irq = (*cspace)->acquire<ipc::IrqHandler>(*irq_id);
   if (!irq) [[unlikely]] {
     return encode_error(irq.error());
   }
 
-  const ipc::CapId notification_id = frame.cap<1>();
-  if (notification_id.is_null()) {
+  if (notification_id->is_null()) {
     return to_rax(irq->object->clear_notification(irq->rights));
   }
 
-  const auto notification = held<ipc::Notification>(notification_id, ipc::CapRights::Write);
+  const auto notification =
+      (*cspace)->acquire<ipc::Notification>(*notification_id, ipc::CapRights::Write);
   if (!notification) [[unlikely]] {
     return encode_error(notification.error());
   }
 
-  // The badge it was asked for, or the one its capability carries, as a signal through it would
-  // raise, or bit 0 for one without.
-  std::uint64_t badge = frame.arg<2>();
-  if (badge == 0) {
-    badge = notification->badge != 0 ? notification->badge : 1;
+  const auto badge = resolve_badge(*notification, frame.arg<2>());
+  if (!badge) [[unlikely]] {
+    return encode_error(badge.error());
   }
 
-  return to_rax(irq->object->set_notification(irq->rights, *notification->object, badge));
+  const std::uint64_t effective_badge = *badge != 0 ? *badge : irq->object->default_badge();
+  return to_rax(irq->object->set_notification(irq->rights, *notification->object, effective_badge));
 }
 
-std::int64_t dev_irq_ack(Frame& frame) noexcept {
-  return to_rax(held<ipc::IrqHandler>(frame.cap<0>()).and_then([](const auto& irq) {
-    return irq.object->acknowledge(irq.rights);
-  }));
+std::int64_t dev_irq_ack(const Frame& frame) noexcept {
+  const auto irq_id = frame.cap_arg<0>();
+  if (!irq_id) [[unlikely]] {
+    return encode_error(irq_id.error());
+  }
+
+  return to_rax(acquire_cap<ipc::IrqHandler>(*irq_id).and_then(
+      [](const auto& irq) { return irq.object->acknowledge(irq.rights); }));
 }
 
-std::int64_t dev_mmio_map(Frame& frame) noexcept {
+std::int64_t dev_mmio_map(const Frame& frame) noexcept {
+  const auto proc_id = frame.cap_arg<0>();
+  const auto region = frame.cap_arg<1>();
   const auto hint = hint_arg(frame.arg<4>());
-  if (!hint) [[unlikely]] {
-    return encode_error(hint.error());
+
+  const Error error = first_error(proc_id, region, hint);
+  if (error != Error::Success) [[unlikely]] {
+    return encode_error(error);
   }
 
-  const ipc::CapId region = frame.cap<1>();
   const std::size_t offset = frame.arg<2>();
   const std::size_t length = frame.arg<3>();
-
-  if (frame.cap<0>().is_null()) [[likely]] {
-    const auto space = caller_space();
-    if (!space) [[unlikely]] {
-      return encode_error(space.error());
-    }
-
-    return to_rax(held<ipc::MmioRegion>(region).and_then([&](const auto& mmio) {
-      return mmio.object->map_into(**space, mmio.rights, offset, length, true, *hint);
-    }));
-  }
 
   const auto cspace = caller_cspace();
   if (!cspace) [[unlikely]] {
     return encode_error(cspace.error());
   }
 
-  return to_rax(
-      (*cspace)->acquire<ipc::ProcessCap>(frame.cap<0>()).and_then([&](const auto& process) {
-        return process.object->map_mmio(process.rights, **cspace, region, offset, length, *hint);
-      }));
+  if (proc_id->is_null()) [[likely]] {
+    const auto space = caller_space();
+    if (!space) [[unlikely]] {
+      return encode_error(space.error());
+    }
+
+    return to_rax((*cspace)->acquire<ipc::MmioRegion>(*region).and_then([&](const auto& mmio) {
+      return mmio.object->map_into(**space, mmio.rights, offset, length, true, *hint);
+    }));
+  }
+
+  return to_rax((*cspace)->acquire<ipc::ProcessCap>(*proc_id).and_then([&](const auto& process) {
+    return process.object->map_mmio(process.rights, **cspace, *region, offset, length, *hint);
+  }));
 }
 
-std::int64_t dev_mmio_derive(Frame& frame) noexcept {
+std::int64_t dev_mmio_derive(const Frame& frame) noexcept {
+  const auto mmio_id = frame.cap_arg<0>();
   const auto cache = cache_mode_arg(frame.arg<3>());
   const auto rights = rights_arg(frame.arg<4>());
-  if (const Error error = first_error(cache, rights); error != Error::Success) [[unlikely]] {
+
+  const Error error = first_error(mmio_id, cache, rights);
+  if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
 
@@ -96,7 +120,7 @@ std::int64_t dev_mmio_derive(Frame& frame) noexcept {
     return encode_error(cspace.error());
   }
 
-  const auto mmio = (*cspace)->acquire<ipc::MmioRegion>(frame.cap<0>());
+  const auto mmio = (*cspace)->acquire<ipc::MmioRegion>(*mmio_id);
   if (!mmio) [[unlikely]] {
     return encode_error(mmio.error());
   }
@@ -110,14 +134,17 @@ std::int64_t dev_mmio_derive(Frame& frame) noexcept {
   return to_rax((*cspace)->insert(**part, *rights & mmio->rights));
 }
 
-std::int64_t dev_dma_alloc(Frame& frame) noexcept {
+std::int64_t dev_dma_alloc(const Frame& frame) noexcept {
+  const auto pool_id = frame.cap_arg<0>();
   const auto size = size_arg(frame.arg<1>());
   const auto cache = cache_mode_arg(frame.arg<2>());
-  if (const Error error = first_error(size, cache); error != Error::Success) [[unlikely]] {
+  const auto domain_id = frame.cap_arg<5>();
+
+  Error error = first_error(pool_id, size, cache, domain_id);
+  if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
 
-  // Where the segments go is checked before anything is allocated for them.
   const memory::VirtualAddress segments_at = frame.address<3>();
   const std::size_t wanted = segments_at.is_null() ? 0 : std::min(frame.arg<4>(), MAX_DMA_SEGMENTS);
   if (!hw::user::is_user_range(segments_at, wanted * sizeof(ipc::DmaSegment))) [[unlikely]] {
@@ -125,15 +152,32 @@ std::int64_t dev_dma_alloc(Frame& frame) noexcept {
   }
 
   const auto space = caller_space();
-  const auto pool = held<ipc::DmaPool>(frame.cap<0>());
-  if (const Error error = first_error(space, pool); error != Error::Success) [[unlikely]] {
+  const auto cspace = caller_cspace();
+  error = first_error(space, cspace);
+  if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
+  }
+
+  const auto pool = (*cspace)->acquire<ipc::DmaPool>(*pool_id);
+  if (!pool) [[unlikely]] {
+    return encode_error(pool.error());
+  }
+
+  std::optional<ipc::Held<ipc::DmaDomain>> domain;
+  if (!domain_id->is_null()) {
+    auto held_domain = (*cspace)->acquire<ipc::DmaDomain>(*domain_id);
+    if (!held_domain) [[unlikely]] {
+      return encode_error(held_domain.error());
+    }
+
+    domain = std::move(*held_domain);
   }
 
   std::array<ipc::DmaSegment, MAX_DMA_SEGMENTS> segments{};
   const std::span<ipc::DmaSegment> wanted_segments = std::span{segments}.first(wanted);
-  const auto buffer =
-      pool->object->allocate(**space, pool->rights, *size, true, *cache, wanted_segments);
+  const auto buffer = pool->object->allocate(**space, pool->rights, *size, true, *cache,
+                                             wanted_segments, domain ? &*domain->object : nullptr,
+                                             domain ? domain->rights : ipc::CapRights::None);
   if (!buffer) [[unlikely]] {
     return encode_error(buffer.error());
   }
@@ -142,8 +186,6 @@ std::int64_t dev_dma_alloc(Frame& frame) noexcept {
   const auto copied =
       copy_to_user(segments_at, std::as_bytes(wanted_segments.first(std::min(pages, wanted))));
   if (!copied) [[unlikely]] {
-    // The address was checked, so the memory there went away meanwhile. Nobody would know where
-    // the buffer is, so it goes too.
     (void)pool->object->free(**space, pool->rights, buffer->virt_addr);
     return encode_error(copied.error());
   }
@@ -152,13 +194,331 @@ std::int64_t dev_dma_alloc(Frame& frame) noexcept {
   return to_rax(std::expected<memory::VirtualAddress, Error>{buffer->virt_addr});
 }
 
-std::int64_t dev_dma_free(Frame& frame) noexcept {
+std::int64_t dev_dma_free(const Frame& frame) noexcept {
+  const auto pool_id = frame.cap_arg<0>();
+  if (!pool_id) [[unlikely]] {
+    return encode_error(pool_id.error());
+  }
+
   const auto space = caller_space();
-  const auto pool = held<ipc::DmaPool>(frame.cap<0>());
+  const auto pool = acquire_cap<ipc::DmaPool>(*pool_id);
   if (const Error error = first_error(space, pool); error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
 
   return to_rax(pool->object->free(**space, pool->rights, frame.address<1>()));
+}
+
+std::int64_t dev_domain_create(const Frame& frame) noexcept {
+  const auto iommu_id = frame.cap_arg<0>();
+  if (!iommu_id) [[unlikely]] {
+    return encode_error(iommu_id.error());
+  }
+
+  constexpr std::uint64_t FIRST_STAGE = 1u << 0;  // the CPU's page table format
+  if ((frame.arg<1>() & ~FIRST_STAGE) != 0) [[unlikely]] {
+    return encode_error(Error::InvalidFlags);
+  }
+
+  const auto cspace = caller_cspace();
+  if (!cspace) [[unlikely]] {
+    return encode_error(cspace.error());
+  }
+
+  const auto iommu = (*cspace)->acquire<ipc::IommuControl>(*iommu_id);
+  if (!iommu) [[unlikely]] {
+    return encode_error(iommu.error());
+  }
+
+  const auto domain = iommu->object->create_domain(iommu->rights, caller_quota(),
+                                                   (frame.arg<1>() & FIRST_STAGE) != 0);
+  if (!domain) [[unlikely]] {
+    return encode_error(domain.error());
+  }
+
+  return to_rax((*cspace)->insert(**domain, ipc::CapRights::DriverFull));
+}
+
+std::int64_t dev_domain_attach(const Frame& frame) noexcept {
+  constexpr std::uint64_t DEVICE_IOTLB = 1u << 0;
+  constexpr std::uint64_t TAGGED = 1u << 1;
+  constexpr std::uint64_t NESTED = 1u << 2;
+  constexpr unsigned QUEUE_DEPTH_SHIFT = 8;
+  constexpr std::uint64_t QUEUE_DEPTH = 0x1Fu << QUEUE_DEPTH_SHIFT;
+  constexpr unsigned GCR3_LEVELS_SHIFT = 16;
+  constexpr std::uint64_t GCR3_LEVELS = 0x3u << GCR3_LEVELS_SHIFT;
+  constexpr std::uint64_t UNTAGGED_FIRST_STAGE = 1u << 18;
+  const std::uint64_t flags = frame.arg<3>();
+  const bool device_iotlb = (flags & DEVICE_IOTLB) != 0;
+  const bool tagged = (flags & TAGGED) != 0;
+  const bool nested = (flags & NESTED) != 0;
+
+  constexpr auto kSupportedFlags =
+      DEVICE_IOTLB | TAGGED | NESTED | QUEUE_DEPTH | GCR3_LEVELS | UNTAGGED_FIRST_STAGE;
+
+  const bool has_unknown_flags = (flags & ~kSupportedFlags) != 0;
+  const bool invalid_queue_depth = !device_iotlb && (flags & QUEUE_DEPTH);
+  const bool invalid_nested_flags = !nested && (flags & (GCR3_LEVELS | UNTAGGED_FIRST_STAGE));
+
+  if (has_unknown_flags || invalid_queue_depth || invalid_nested_flags) [[unlikely]] {
+    return encode_error(Error::InvalidFlags);
+  }
+
+  if ((tagged && frame.arg<4>() >= hw::iommu::NO_PASID) || (!tagged && frame.arg<4>() != 0) ||
+      (!nested && frame.arg<5>() != 0)) [[unlikely]] {
+    return encode_error(Error::InvalidArgument);
+  }
+
+  const auto domain_id = frame.cap_arg<0>();
+  const auto iommu_id = frame.cap_arg<1>();
+  const auto function = function_arg(frame.arg<2>());
+  const auto cspace = caller_cspace();
+
+  Error error = first_error(domain_id, iommu_id, function, cspace);
+  if (error != Error::Success) [[unlikely]] {
+    return encode_error(error);
+  }
+
+  const auto domain = (*cspace)->acquire<ipc::DmaDomain>(*domain_id);
+  const auto iommu = (*cspace)->acquire<ipc::IommuControl>(*iommu_id);
+
+  error = first_error(domain, iommu);
+  if (error != Error::Success) [[unlikely]] {
+    return encode_error(error);
+  }
+
+  const hw::iommu::AttachOptions options{
+      .device_iotlb = device_iotlb,
+      .ats_queue_depth = static_cast<std::uint8_t>((flags & QUEUE_DEPTH) >> QUEUE_DEPTH_SHIFT),
+      .pasid = tagged ? static_cast<std::uint32_t>(frame.arg<4>()) : hw::iommu::NO_PASID,
+      .nested = nested,
+      .first_stage_root = nested ? frame.arg<5>() : 0,
+      .gcr3_levels = static_cast<std::uint8_t>((flags & GCR3_LEVELS) >> GCR3_LEVELS_SHIFT),
+      .untagged_first_stage = (flags & UNTAGGED_FIRST_STAGE) != 0,
+  };
+
+  return to_rax(
+      iommu->object->attach(iommu->rights, *domain->object, domain->rights, *function, options));
+}
+
+std::int64_t dev_domain_detach(const Frame& frame) noexcept {
+  constexpr std::uint64_t TAGGED = 1u << 1;  // the attachment for the PASID in arg 4
+  const std::uint64_t flags = frame.arg<3>();
+  if ((flags & ~TAGGED) != 0) [[unlikely]] {
+    return encode_error(Error::InvalidFlags);
+  }
+
+  const bool tagged = (flags & TAGGED) != 0;
+  if ((tagged && frame.arg<4>() >= hw::iommu::NO_PASID) || (!tagged && frame.arg<4>() != 0))
+      [[unlikely]] {
+    return encode_error(Error::InvalidArgument);
+  }
+
+  const auto domain_id = frame.cap_arg<0>();
+  const auto iommu_id = frame.cap_arg<1>();
+  const auto function = function_arg(frame.arg<2>());
+  const auto cspace = caller_cspace();
+
+  Error error = first_error(domain_id, iommu_id, function, cspace);
+  if (error != Error::Success) [[unlikely]] {
+    return encode_error(error);
+  }
+
+  const auto domain = (*cspace)->acquire<ipc::DmaDomain>(*domain_id);
+  const auto iommu = (*cspace)->acquire<ipc::IommuControl>(*iommu_id);
+
+  error = first_error(domain, iommu);
+  if (error != Error::Success) [[unlikely]] {
+    return encode_error(error);
+  }
+
+  return to_rax(iommu->object->detach(
+      iommu->rights, *domain->object, domain->rights, *function,
+      tagged ? static_cast<std::uint32_t>(frame.arg<4>()) : hw::iommu::NO_PASID));
+}
+
+std::int64_t dev_domain_map(const Frame& frame) noexcept {
+  constexpr std::uint64_t WRITABLE = 1u << 0;
+  if ((frame.arg<5>() & ~WRITABLE) != 0) [[unlikely]] {
+    return encode_error(Error::InvalidFlags);
+  }
+
+  const auto domain_id = frame.cap_arg<0>();
+  const auto object_id = frame.cap_arg<1>();
+  const auto cspace = caller_cspace();
+
+  Error error = first_error(domain_id, object_id, cspace);
+  if (error != Error::Success) [[unlikely]] {
+    return encode_error(error);
+  }
+
+  const auto domain = (*cspace)->acquire<ipc::DmaDomain>(*domain_id);
+  const auto object = (*cspace)->acquire<ipc::SharedVmObject>(*object_id);
+
+  error = first_error(domain, object);
+  if (error != Error::Success) [[unlikely]] {
+    return encode_error(error);
+  }
+
+  return to_rax(domain->object->map(domain->rights, *object->object, object->rights, frame.arg<2>(),
+                                    frame.arg<3>(), frame.arg<4>(),
+                                    (frame.arg<5>() & WRITABLE) != 0, caller_quota()));
+}
+
+std::int64_t dev_domain_unmap(const Frame& frame) noexcept {
+  const auto domain_id = frame.cap_arg<0>();
+  if (!domain_id) [[unlikely]] {
+    return encode_error(domain_id.error());
+  }
+
+  return to_rax(acquire_cap<ipc::DmaDomain>(*domain_id).and_then([&](const auto& domain) {
+    return domain.object->unmap(domain.rights, frame.arg<1>());
+  }));
+}
+
+std::int64_t dev_domain_flush(const Frame& frame) noexcept {
+  const auto domain_id = frame.cap_arg<0>();
+  if (!domain_id) [[unlikely]] {
+    return encode_error(domain_id.error());
+  }
+
+  return to_rax(acquire_cap<ipc::DmaDomain>(*domain_id).and_then([](const auto& domain) {
+    return domain.object->flush(domain.rights);
+  }));
+}
+
+std::int64_t dev_irq_create_msi(const Frame& frame) noexcept {
+  const auto control_id = frame.cap_arg<0>();
+  const std::uint64_t count = frame.arg<3>() == 0 ? 1 : frame.arg<3>();
+  const auto function = function_arg(frame.arg<1>());
+  if (!control_id || !function || frame.arg<2>() > 0xFFFFFFFF ||
+      count > ipc::IrqHandler::MAX_MSI_MESSAGES) [[unlikely]] {
+    return encode_error(!control_id ? control_id.error() : Error::InvalidArgument);
+  }
+
+  const auto cspace = caller_cspace();
+  if (!cspace) [[unlikely]] {
+    return encode_error(cspace.error());
+  }
+
+  const auto control = (*cspace)->acquire<ipc::IrqControl>(*control_id);
+  if (!control) [[unlikely]] {
+    return encode_error(control.error());
+  }
+
+  const auto vector = static_cast<std::uint32_t>(frame.arg<2>());
+  const auto vector_count = static_cast<std::uint32_t>(count);
+
+  const auto handler =
+      control->object->create_msi(control->rights, *function, vector, vector_count, caller_quota());
+  if (!handler) [[unlikely]] {
+    return encode_error(handler.error());
+  }
+
+  const ipc::IrqHandler::MsiMessage message = (*handler)->msi_message();
+  const auto inserted = (*cspace)->insert(**handler, ipc::CapRights::DriverFull);
+  if (inserted) [[likely]] {
+    frame.set_second_result(message.address | (std::uint64_t{message.data} << 32));
+  }
+
+  return to_rax(inserted);
+}
+
+std::int64_t dev_irq_create_gsi(const Frame& frame) noexcept {
+  constexpr std::uint64_t LEVEL = 1u << 0;
+  constexpr std::uint64_t ACTIVE_LOW = 1u << 1;
+  const std::uint64_t flags = frame.arg<3>();
+  if ((flags & ~(LEVEL | ACTIVE_LOW)) != 0) [[unlikely]] {
+    return encode_error(Error::InvalidFlags);
+  }
+
+  const auto control_id = frame.cap_arg<0>();
+  if (!control_id || frame.arg<1>() > 0xFFFFFFFF || frame.arg<2>() > 0xFFFFFFFF) [[unlikely]] {
+    return encode_error(!control_id ? control_id.error() : Error::InvalidArgument);
+  }
+
+  const auto cspace = caller_cspace();
+  if (!cspace) [[unlikely]] {
+    return encode_error(cspace.error());
+  }
+
+  const auto control = (*cspace)->acquire<ipc::IrqControl>(*control_id);
+  if (!control) [[unlikely]] {
+    return encode_error(control.error());
+  }
+
+  const auto gsi = static_cast<std::uint32_t>(frame.arg<1>());
+  const auto vector = static_cast<std::uint32_t>(frame.arg<2>());
+  const auto trigger_mode =
+      (flags & LEVEL) != 0 ? hw::apic::TriggerMode::Level : hw::apic::TriggerMode::Edge;
+  const auto polarity =
+      (flags & ACTIVE_LOW) != 0 ? hw::apic::PinPolarity::Low : hw::apic::PinPolarity::High;
+
+  const auto handler = control->object->create_gsi(control->rights, gsi, vector, trigger_mode,
+                                                   polarity, caller_quota());
+  if (!handler) [[unlikely]] {
+    return encode_error(handler.error());
+  }
+
+  return to_rax((*cspace)->insert(**handler, ipc::CapRights::DriverFull));
+}
+
+std::int64_t dev_memory_create(Frame& frame) noexcept {
+  const auto device_id = frame.cap_arg<0>();
+  const auto size = size_arg(frame.arg<2>());
+  const auto cache = cache_mode_arg(frame.arg<3>());
+  if (const Error error = first_error(device_id, size, cache); error != Error::Success)
+      [[unlikely]] {
+    return encode_error(error);
+  }
+
+  const auto cspace = caller_cspace();
+  if (!cspace) [[unlikely]] {
+    return encode_error(cspace.error());
+  }
+
+  const auto device = (*cspace)->acquire<ipc::DeviceMemory>(*device_id);
+  if (!device) [[unlikely]] {
+    return encode_error(device.error());
+  }
+
+  const auto region = device->object->create_region(
+      device->rights, memory::PhysicalAddress{frame.arg<1>()}, *size, *cache, caller_quota());
+  if (!region) [[unlikely]] {
+    return encode_error(region.error());
+  }
+
+  return to_rax((*cspace)->insert(**region, ipc::CapRights::DriverFull));
+}
+
+std::int64_t dev_irq_move(Frame& frame) noexcept {
+  const auto irq_id = frame.cap_arg<0>();
+  if (!irq_id || frame.arg<1>() > 0xFFFFFFFF) [[unlikely]] {
+    return encode_error(!irq_id ? irq_id.error() : Error::InvalidArgument);
+  }
+
+  const auto irq = acquire_cap<ipc::IrqHandler>(*irq_id);
+  if (!irq) [[unlikely]] {
+    return encode_error(irq.error());
+  }
+
+  const auto message =
+      irq->object->move_to(irq->rights, static_cast<std::uint32_t>(frame.arg<1>()));
+  if (!message) [[unlikely]] {
+    return encode_error(message.error());
+  }
+
+  frame.set_second_result(message->address | (std::uint64_t{message->data} << 32));
+  return 0;
+}
+
+std::int64_t dev_irq_move_done(Frame& frame) noexcept {
+  const auto irq_id = frame.cap_arg<0>();
+  if (!irq_id) [[unlikely]] {
+    return encode_error(irq_id.error());
+  }
+
+  return to_rax(acquire_cap<ipc::IrqHandler>(*irq_id).and_then(
+      [](const auto& irq) { return irq.object->finish_move(irq.rights); }));
 }
 }  // namespace kernel::core::syscall::handlers

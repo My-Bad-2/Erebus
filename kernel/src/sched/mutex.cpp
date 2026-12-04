@@ -17,9 +17,8 @@ constexpr std::uint32_t MAX_SPINS = 1024;
 static_assert(alignof(Thread) >= 4, "The flags of a Mutex live in the low bits of its owner");
 }  // namespace
 
-// The owner's memory may be gone by the time this looks, as it can unlock and exit at any point.
-// So this does not touch it, and compares its address with what a CPU says it is running. If it
-// moved to another CPU while holding the lock, that says no, and the waiter sleeps.
+// The owner may unlock and exit any time, so its memory isn't touched: its address is compared
+// with what each CPU runs. If it moved CPUs, that says no and the waiter sleeps.
 bool Mutex::spin_on_owner() noexcept {
   for (std::uint32_t spin = 0; spin < MAX_SPINS; ++spin) {
     const std::uintptr_t state = m_state.load(std::memory_order_relaxed);
@@ -49,7 +48,7 @@ bool Mutex::spin_on_owner() noexcept {
   return false;
 }
 
-// Tries to become the owner, which only works if nobody is, and if @p waiter has as much right to
+// Tries to become the owner, which only works if nobody is, and if waiter has as much right to
 // it as the first in line.
 bool Mutex::try_take_locked(MutexWaiter& waiter) noexcept {
   std::uintptr_t state = m_state.load(std::memory_order_relaxed);
@@ -73,9 +72,8 @@ bool Mutex::try_take_locked(MutexWaiter& waiter) noexcept {
   return false;
 }
 
-// Works out what @p thread inherits, and acts on it.
-// @return Whether that changed anything.
-// @pre Holds the thread's m_pi_lock.
+// Works out what thread inherits and applies it. Returns whether anything changed.
+// Requires: the thread's m_pi_lock.
 bool Mutex::refresh_priority(Thread& thread) noexcept {
   Priority best = thread.m_base_priority;
   for (const Mutex& mutex : thread.m_contended_mutexes) {
@@ -91,7 +89,7 @@ bool Mutex::refresh_priority(Thread& thread) noexcept {
   return true;
 }
 
-// The thread of @p waiter is the owner now. Takes it out of line, and starts lending it the
+// The thread of waiter is the owner now. Takes it out of line, and starts lending it the
 // priority of whoever is left.
 void Mutex::settle_owner_locked(MutexWaiter& waiter) noexcept {
   if (waiter.in_tree()) {
@@ -110,8 +108,8 @@ void Mutex::settle_owner_locked(MutexWaiter& waiter) noexcept {
   }
 }
 
-// Gets @p waiter in line if it is not yet, and makes sure that the owner can tell.
-// @return false if the lock turned out to be free, so that there is no point in sleeping.
+// Gets waiter in line if it is not yet, and makes sure that the owner can tell.
+// Returns false if the lock turned out to be free, so that there is no point in sleeping.
 bool Mutex::stand_in_line_locked(MutexWaiter& waiter) noexcept {
   Thread& self = *waiter.thread;
   const bool first_visit = !waiter.in_tree();
@@ -150,16 +148,7 @@ bool Mutex::stand_in_line_locked(MutexWaiter& waiter) noexcept {
   }
 }
 
-/// One step down a chain: @p owner got a new priority, and if it is in line somewhere, its place
-/// there has to change.
-///
-/// Taking m_wait_lock after m_pi_lock goes against the lock order, so this has to be able to back
-/// off. The owner has to stay around for that, as without its m_pi_lock nothing holds it here.
-///
-/// @param deadlock_on Cleared if this says nothing about a deadlock: see propagate().
-/// @param retain      Called with @p owner before this lets go of it.
-/// @return The next mutex with its m_wait_lock held, or null at the end of the chain.
-/// @pre Holds the m_pi_lock of @p owner, and does not when this returns.
+// Requires: holds the m_pi_lock of owner, and does not when this returns.
 template <typename Retain>
 Mutex* Mutex::next_in_chain(Thread* owner, const Thread*& deadlock_on, Retain&& retain) noexcept {
   while (true) {
@@ -194,17 +183,7 @@ Mutex* Mutex::next_in_chain(Thread* owner, const Thread*& deadlock_on, Retain&& 
   }
 }
 
-/// Brings the owner of @p mutex in line with who is waiting for it, then the owner of whatever that
-/// one waits for, and so on until nothing changes any more.
-///
-/// Each step finishes before the next one starts, with no lock held across them that the next one
-/// would need. If the chain changes in the meantime, whoever changed it saw what was done so far,
-/// and takes it from there.
-///
-/// @param deadlock_on Reaching this thread as an owner means a deadlock, as every step of the way
-///                    held for as long as it took to get to the next. Not if a wait on the way has
-///                    a time limit, which gets everyone out of it by itself.
-/// @pre Holds the m_wait_lock of @p mutex, and does not when this returns. Preemption is off.
+// Requires: holds the m_wait_lock of mutex, and does not when this returns. Preemption is off.
 void Mutex::propagate(Mutex* mutex, const Thread* deadlock_on) noexcept {
   Thread* retained = nullptr;
   WakeList wakes;
@@ -230,8 +209,6 @@ void Mutex::propagate(Mutex* mutex, const Thread* deadlock_on) noexcept {
       // just got ahead of the one that was woken for it.
       if (first != nullptr) {
         wakes.add(*first->thread);
-      } else {
-        mutex->clear_flags();
       }
 
       mutex->m_wait_lock.unlock();
@@ -256,12 +233,11 @@ void Mutex::propagate(Mutex* mutex, const Thread* deadlock_on) noexcept {
 
     const bool changed = refresh_priority(*owner);
 
-    // Last, and in this order. The flags are all that sends the owner through m_wait_lock, so from
-    // here on it can unlock and exit without this code ever hearing about it. And a thread that
-    // has unlocked everything should find itself back at its own priority, not on its way there.
+    // Last, and in this order: let go of the lock after updating the owner's priority. Leave
+    // WAITERS intact so any subsequent unlock serializes through m_wait_lock instead of racing
+    // with Mutex destruction.
     if (first == nullptr) {
       retain(owner);
-      mutex->clear_flags();
     }
 
     mutex->m_wait_lock.unlock();
@@ -281,7 +257,8 @@ void Mutex::propagate(Mutex* mutex, const Thread* deadlock_on) noexcept {
   wakes.wake_all();
 }
 
-// Takes a thread that gave up out of line. @pre Holds m_wait_lock, and does not when this returns.
+// Takes a thread that gave up out of line. Requires: holds m_wait_lock, and does not when this
+// returns.
 void Mutex::leave_line_locked(MutexWaiter& waiter) noexcept {
   if (!waiter.in_tree()) {
     m_wait_lock.unlock();
@@ -333,6 +310,7 @@ bool Mutex::lock_slow(const klib::TimePoint* deadline) noexcept {
     m_wait_lock.lock();
 
     if (waiter.granted) {
+      note_owner_cpu();
       acquired = true;
       m_wait_lock.unlock();
       break;
@@ -383,41 +361,59 @@ void Mutex::unlock_slow() noexcept {
   Thread* self = current();
   WakeList wakes;
 
-  hw::percpu::preempt_disable();
-  m_wait_lock.lock();
+  while (true) {
+    hw::percpu::preempt_disable();
+    m_wait_lock.lock();
 
-  const std::uintptr_t state = m_state.load(std::memory_order_relaxed);
-  KASSERT(owner_of(state) == self);
+    const std::uintptr_t state = m_state.load(std::memory_order_relaxed);
+    KASSERT(owner_of(state) == self);
 
-  if (is_linked()) {
-    utils::NakedGuard pi_guard{self->m_pi_lock};
-    self->m_contended_mutexes.remove(*this);
-    (void)refresh_priority(*self);
+    if (is_linked()) {
+      utils::NakedGuard pi_guard{self->m_pi_lock};
+      self->m_contended_mutexes.remove(*this);
+      (void)refresh_priority(*self);
+    }
+
+    MutexWaiter* first = m_line.first();
+    if (first == nullptr) {
+      // Keep ownership while dropping WAITERS|HANDOFF under m_wait_lock so fast-path try_lock()
+      // stays blocked; only clear the owner word after unlocking m_wait_lock so a concurrent
+      // acquirer cannot destroy the Mutex before m_wait_lock.unlock() runs.
+      m_state.store(word_of(self), std::memory_order_relaxed);
+      m_wait_lock.unlock();
+
+      std::uintptr_t expected = word_of(self);
+      if (m_state.compare_exchange_strong(expected, 0, std::memory_order_release,
+                                          std::memory_order_relaxed)) {
+        hw::percpu::preempt_enable();
+        return;
+      }
+
+      hw::percpu::preempt_enable();
+      continue;
+    }
+
+    if ((state & HANDOFF) != 0) {
+      const bool others_left = Line::next(*first) != nullptr;
+
+      m_state.store(word_of(first->thread) | (others_left ? WAITERS : 0),
+                    std::memory_order_release);
+      m_owner_cpu.store(first->thread->cpu_id(), std::memory_order_relaxed);
+
+      first->granted = true;
+      settle_owner_locked(*first);
+      wakes.add(*first->thread);
+    } else {
+      m_state.store(WAITERS, std::memory_order_release);
+      wakes.add(*first->thread);
+    }
+
+    m_wait_lock.unlock();
+
+    wakes.wake_all();
+    hw::percpu::preempt_enable();
+    return;
   }
-
-  // Plain stores are fine here. Everyone else needs m_wait_lock with these flags set, and without
-  // them all a compare-and-swap could expect is 0, which this is not.
-  MutexWaiter* first = m_line.first();
-  if (first == nullptr) {
-    m_state.store(0, std::memory_order_release);
-  } else if ((state & HANDOFF) != 0) {
-    const bool others_left = Line::next(*first) != nullptr;
-
-    m_state.store(word_of(first->thread) | (others_left ? WAITERS : 0), std::memory_order_release);
-    m_owner_cpu.store(first->thread->cpu_id(), std::memory_order_relaxed);
-
-    first->granted = true;
-    settle_owner_locked(*first);
-    wakes.add(*first->thread);
-  } else {
-    m_state.store(WAITERS, std::memory_order_release);
-    wakes.add(*first->thread);
-  }
-
-  m_wait_lock.unlock();
-
-  wakes.wake_all();
-  hw::percpu::preempt_enable();
 }
 
 bool Mutex::try_lock_for(const klib::Duration timeout) noexcept {
@@ -425,7 +421,9 @@ bool Mutex::try_lock_for(const klib::Duration timeout) noexcept {
     return true;
   }
 
-  const klib::TimePoint deadline = drivers::SystemClock::now() + timeout;
+  const klib::TimePoint deadline = timeout.count() <= 0
+                                       ? drivers::SystemClock::now()
+                                       : drivers::SystemClock::now().saturating_add(timeout);
   return lock_slow(&deadline);
 }
 }  // namespace kernel::sched

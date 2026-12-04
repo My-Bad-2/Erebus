@@ -3,12 +3,29 @@
 #include <algorithm>
 #include <array>
 
+#include "patch/static_call.hpp"
 #include "utils/logger.hpp"
 
 namespace kernel::drivers {
+namespace detail {
+struct ClockOps {
+  static std::uint64_t from_tsc() noexcept { return hw::read_tsc(); }
+  static std::uint64_t from_hpet64() noexcept { return SystemClock::read_hpet(); }
+  static std::uint64_t from_hpet32() noexcept {
+    return SystemClock::widen(SystemClock::read_hpet());
+  }
+
+  static std::uint64_t from_pm_timer() noexcept {
+    return SystemClock::widen(SystemClock::read_pm_timer());
+  }
+};
+}  // namespace detail
+
+DEFINE_STATIC_CALL(clock_raw_ticks, detail::ClockOps::from_tsc);
+
 namespace {
 constexpr std::uint64_t FS_PER_SEC = 1'000'000'000'000'000ul;
-constexpr std::uint64_t PM_TIMER_HZ = 3'579'545;
+constexpr std::uint64_t PM_TIMER_HZ = 3'579'545ul;
 
 // A reference counter to measure the TSC against. Its frequency is `hz_num / hz_den` Hz, which
 // lets the HPET pass its period in femtoseconds without rounding.
@@ -21,12 +38,11 @@ struct Reference {
 
 // Three 10ms windows, median taken. Each window gives up after a bounded number of reads, so
 // a reference counter that does not count fails the calibration instead of hanging the boot.
-std::uint64_t calibrate_tsc(const Reference& ref) noexcept {
+[[nodiscard]] std::uint64_t calibrate_tsc(const Reference& ref) noexcept {
   constexpr std::uint64_t WINDOWS_PER_SEC = 100;
   constexpr std::uint64_t READ_LIMIT = 2'000'000;
 
-  const std::uint64_t window_ticks =
-      std::max<std::uint64_t>(1, ref.hz_num / (ref.hz_den * WINDOWS_PER_SEC));
+  const auto window_ticks = std::max<std::uint64_t>(1, ref.hz_num / (ref.hz_den * WINDOWS_PER_SEC));
   std::array<std::uint64_t, 3> samples{};
 
   for (std::uint64_t& sample : samples) {
@@ -56,16 +72,16 @@ std::uint64_t calibrate_tsc(const Reference& ref) noexcept {
 
     const std::uint64_t tsc_ticks = hw::read_tsc() - tsc_start;
 
-    const __uint128_t numer = static_cast<__uint128_t>(tsc_ticks) * ref.hz_num;
-    const __uint128_t denom = static_cast<__uint128_t>(ticks) * ref.hz_den;
-    sample = static_cast<std::uint64_t>(numer / denom);
+    const auto numer = static_cast<__uint128_t>(tsc_ticks) * ref.hz_num;
+    const auto denom = static_cast<__uint128_t>(ticks) * ref.hz_den;
+    sample = static_cast<std::uint64_t>((numer + denom / 2) / denom);
   }
 
   std::ranges::sort(samples);
   return samples[1];
 }
 
-[[nodiscard]] constexpr const char* to_string(const hw::timer::Source source) noexcept {
+[[nodiscard]] constexpr const char* to_string(hw::timer::Source source) noexcept {
   using hw::timer::Source;
   switch (source) {
     case Source::HypervisorLeaf:
@@ -91,7 +107,7 @@ std::uint64_t calibrate_tsc(const Reference& ref) noexcept {
   }
 }
 
-[[nodiscard]] constexpr const char* to_string(const ClockBackend backend) noexcept {
+[[nodiscard]] constexpr const char* to_string(ClockBackend backend) noexcept {
   switch (backend) {
     case ClockBackend::InvariantTsc:
       return "TSC";
@@ -105,7 +121,7 @@ std::uint64_t calibrate_tsc(const Reference& ref) noexcept {
 }
 }  // namespace
 
-std::uint64_t SystemClock::widen(const std::uint64_t raw) noexcept {
+std::uint64_t SystemClock::widen(std::uint64_t raw) noexcept {
   std::uint64_t last = s_widened.load(std::memory_order_relaxed);
 
   while (true) {
@@ -122,20 +138,8 @@ std::uint64_t SystemClock::widen(const std::uint64_t raw) noexcept {
   }
 }
 
-std::uint64_t SystemClock::raw_ticks_slow() noexcept {
-  switch (s_backend) {
-    case ClockBackend::Hpet:
-      return s_backend_mask == ~0ul ? read_hpet() : widen(read_hpet());
-    case ClockBackend::AcpiPmTimer:
-      return widen(read_pm_timer());
-    default:
-      // No clock: the TSC still orders events, even if nobody knows how fast it runs.
-      return hw::read_tsc();
-  }
-}
-
-void SystemClock::use_backend(const ClockBackend backend, const std::uint64_t hz,
-                              const hw::timer::Source source, const std::uint64_t mask) noexcept {
+void SystemClock::use_backend(ClockBackend backend, std::uint64_t hz, hw::timer::Source source,
+                              std::uint64_t mask) noexcept {
   s_backend = backend;
   s_calib_src = source;
   s_scaler = FrequencyScaler{hz};
@@ -143,8 +147,13 @@ void SystemClock::use_backend(const ClockBackend backend, const std::uint64_t hz
 
   if (backend == ClockBackend::Hpet) {
     s_widened.store(read_hpet(), std::memory_order_relaxed);
+    const auto fn = mask == ~0ull ? &detail::ClockOps::from_hpet64 : &detail::ClockOps::from_hpet32;
+    const std::array ops{patch::make_patch_op(&clock_raw_ticks, fn)};
+    (void)patch::StaticCallPatcher::patch(ops);
   } else if (backend == ClockBackend::AcpiPmTimer) {
     s_widened.store(read_pm_timer(), std::memory_order_relaxed);
+    const std::array ops{patch::make_patch_op(&clock_raw_ticks, &detail::ClockOps::from_pm_timer)};
+    (void)patch::StaticCallPatcher::patch(ops);
   }
 
   s_boot_ticks = raw_ticks();
@@ -154,22 +163,31 @@ void SystemClock::initialize() noexcept {
   const hw::CpuInfo& cpu = *hw::profile_manager.get_current();
   const bool tsc_usable = hw::timer::is_tsc_invariant(cpu);
 
-  // The CPU or the hypervisor may simply say how fast the TSC runs.
-  if (tsc_usable) {
-    const hw::timer::Result res = hw::timer::probe_hardware_frequencies(cpu);
-    s_cached_apic_bus_hz = res.apic_bus_hz;
+  // Always probe hardware frequencies so APIC bus Hz is cached even if TSC isn't invariant.
+  hw::timer::Result res = hw::timer::probe_hardware_frequencies(cpu);
+  s_cached_apic_bus_hz = res.apic_bus_hz;
 
-    if (res.tsc_hz != 0) {
-      use_backend(ClockBackend::InvariantTsc, res.tsc_hz, res.source, ~0ul);
-    }
+  if (tsc_usable && res.tsc_hz != 0) {
+    use_backend(ClockBackend::InvariantTsc, res.tsc_hz, res.source, ~0ull);
   }
 
   if (s_scaler.freq_hz == 0) {
     const std::uint64_t hpet_period_fs = initialize_hpet();
     const bool pm_timer = initialize_pm_timer();
 
-    const Reference hpet_ref{&read_hpet, s_hpet_mask, FS_PER_SEC, hpet_period_fs};
-    const Reference pm_ref{&read_pm_timer, s_pm_timer_mask, PM_TIMER_HZ, 1};
+    const Reference hpet_ref{
+        .read = &read_hpet,
+        .mask = s_hpet_mask,
+        .hz_num = FS_PER_SEC,
+        .hz_den = hpet_period_fs,
+    };
+
+    const Reference pm_ref{
+        .read = &read_pm_timer,
+        .mask = s_pm_timer_mask,
+        .hz_num = PM_TIMER_HZ,
+        .hz_den = 1,
+    };
 
     if (tsc_usable) {
       // Measure the TSC against whatever reference there is. The HPET is far quicker to read.
@@ -182,14 +200,14 @@ void SystemClock::initialize() noexcept {
       }
 
       if (tsc_hz != 0) {
-        use_backend(ClockBackend::InvariantTsc, tsc_hz, source, ~0ul);
+        use_backend(ClockBackend::InvariantTsc, tsc_hz, source, ~0ull);
       }
     }
 
     // The TSC cannot be trusted: keep time with the reference directly.
     if (s_scaler.freq_hz == 0 && hpet_period_fs != 0) {
-      use_backend(ClockBackend::Hpet, FS_PER_SEC / hpet_period_fs, hw::timer::Source::HpetDirect,
-                  s_hpet_mask);
+      use_backend(ClockBackend::Hpet, (FS_PER_SEC + hpet_period_fs / 2) / hpet_period_fs,
+                  hw::timer::Source::HpetDirect, s_hpet_mask);
     } else if (s_scaler.freq_hz == 0 && pm_timer) {
       use_backend(ClockBackend::AcpiPmTimer, PM_TIMER_HZ, hw::timer::Source::PmTimerDirect,
                   s_pm_timer_mask);

@@ -1,6 +1,3 @@
-/// @file hashmap.hpp
-/// @brief Sharded open-addressing hash map from 64-bit keys to pointers.
-
 #pragma once
 
 #include <string.h>
@@ -14,6 +11,7 @@
 #include <new>
 
 #include "locks/guards.hpp"
+#include "locks/locks.hpp"
 #include "memory/heap.hpp"
 
 namespace kernel::utils {
@@ -30,26 +28,19 @@ inline constexpr std::uint32_t GROUP_SIZE = 8;
 inline constexpr std::uint64_t LSB = 0x0101010101010101ul;
 inline constexpr std::uint64_t MSB = 0x8080808080808080ul;
 
-/// @brief One 64x64->128 bit multiply, folded. Every output bit depends on every input bit, so
-///        keys that only differ in a few low bits (page numbers, aligned addresses) spread out.
 [[nodiscard, gnu::always_inline]] constexpr std::uint64_t hash(std::uint64_t key) noexcept {
   const __uint128_t product =
       static_cast<__uint128_t>(key ^ 0x9E3779B97F4A7C15ul) * 0xBF58476D1CE4E5B9ul;
   return static_cast<std::uint64_t>(product) ^ static_cast<std::uint64_t>(product >> 64);
 }
 
-/// @brief High bit of every byte of @p group equal to @p ctrl.
-///
-/// The usual "has zero byte" trick. It can flag a byte right above a real match as well, which
-/// for signatures only costs an extra key comparison. For CTRL_EMPTY it is exact: a false hit
-/// would need a 0x81 control byte, which never exists.
 [[nodiscard, gnu::always_inline]] constexpr std::uint64_t match(std::uint64_t group,
                                                                 std::uint8_t ctrl) noexcept {
   const std::uint64_t x = group ^ (LSB * ctrl);
-  return (x - LSB) & ~x & MSB;
+  const std::uint64_t m = (x & 0x7F7F7F7F7F7F7F7Ful) + 0x7F7F7F7F7F7F7F7Ful;
+  return ~(m | x | 0x7F7F7F7F7F7F7F7Ful);
 }
 
-/// @brief High bit of every free (empty or deleted) byte of @p group.
 [[nodiscard, gnu::always_inline]] constexpr std::uint64_t match_free(std::uint64_t group) noexcept {
   return group & MSB;
 }
@@ -62,17 +53,6 @@ inline constexpr std::uint64_t MSB = 0x8080808080808080ul;
 }
 }  // namespace detail::swiss
 
-/// @brief Concurrent map from 64-bit keys to `V*`, split into independently locked shards.
-///
-/// Each shard is a Swiss-table style open-addressing table: one control byte per slot holding 7
-/// bits of the key's hash, scanned eight at a time with plain 64-bit arithmetic, so most misses
-/// and hits are decided without looking at a key. Probing walks whole groups of eight.
-///
-/// The hash is split three ways: the top 7 bits are the control byte, the bits below pick the
-/// shard, and the low bits pick the slot, so none of them is correlated with another.
-///
-/// The map stores pointers and never owns what they point to. lookup() returns the pointer as
-/// it was under the shard's lock; keeping the object alive afterwards is the caller's business.
 template <KernelKey K, typename V, std::size_t NumShards = 64>
 class FastHashMap {
   static_assert(std::has_single_bit(NumShards), "NumShards must be a power of 2");
@@ -111,10 +91,22 @@ class FastHashMap {
     Shard* shard;
   };
 
-  [[nodiscard]] Hashed locate(const K key) noexcept {
+  template <typename Self>
+  [[nodiscard]] auto locate_impl(this Self& self, const K key) noexcept {
     const std::uint64_t hash = detail::swiss::hash(key);
     const auto shard = (hash >> (57 - SHARD_BITS)) & (NumShards - 1);
-    return {hash, static_cast<std::uint8_t>(hash >> 57), &m_shards[shard]};
+    using ShardPtr = std::conditional_t<std::is_const_v<Self>, const Shard*, Shard*>;
+    struct Result {
+      std::uint64_t hash;
+      std::uint8_t sig;
+      ShardPtr shard;
+    };
+    return Result{hash, static_cast<std::uint8_t>(hash >> 57), &self.m_shards[shard]};
+  }
+
+  [[nodiscard]] Hashed locate(const K key) noexcept {
+    const auto r = locate_impl(key);
+    return {r.hash, r.sig, r.shard};
   }
 
   [[nodiscard]] static std::uint32_t first_group(const Table* tbl, std::uint64_t hash) noexcept {
@@ -142,7 +134,7 @@ class FastHashMap {
     return tbl;
   }
 
-  // Finds the slot of @p key, or returns `capacity` if it is not in the table.
+  // Finds the slot of key, or returns `capacity` if it is not in the table.
   [[nodiscard]] static std::uint32_t find_slot(const Table* tbl, const K key,
                                                const Hashed& h) noexcept {
     using namespace detail::swiss;
@@ -224,8 +216,8 @@ class FastHashMap {
     }
   }
 
-  [[nodiscard]] V* lookup(const K key) noexcept {
-    const Hashed h = locate(key);
+  [[nodiscard]] V* lookup(const K key) const noexcept {
+    const auto h = locate_impl(key);
     SharedPreemptGuard guard(h.shard->lock);
 
     const Table* tbl = h.shard->table;
@@ -233,11 +225,11 @@ class FastHashMap {
       return nullptr;
     }
 
-    const std::uint32_t slot = find_slot(tbl, key, h);
+    const Hashed hashed{h.hash, h.sig, nullptr};
+    const std::uint32_t slot = find_slot(tbl, key, hashed);
     return slot != tbl->capacity ? tbl->entries[slot].value : nullptr;
   }
 
-  /// @brief Adds @p key. @return false if it is already present or memory ran out.
   bool insert(const K key, V* value) noexcept {
     using namespace detail::swiss;
 
@@ -252,12 +244,12 @@ class FastHashMap {
       }
     }
 
-    // Lookups stop at the first group with an empty slot, so tombstones count against the load
-    // factor too; otherwise erase-heavy use could leave no empty slot and a miss would never end.
-    // If growing fails we may still use the table as long as one empty slot is left over.
+    // Tombstones count toward the load: lookups stop at the first group with an empty slot, so a
+    // miss could otherwise never end. A failed grow is fine while one empty slot is left.
     if ((static_cast<std::uint64_t>(shard.size) + shard.tombstones) * 8 >=
         static_cast<std::uint64_t>(shard.table->capacity) * 7) {
-      if (!rehash(shard) && shard.size + shard.tombstones + 1 >= shard.table->capacity) {
+      if (!rehash(shard) &&
+          static_cast<std::uint64_t>(shard.size) + shard.tombstones + 1 >= shard.table->capacity) {
         return false;
       }
     }
@@ -296,7 +288,24 @@ class FastHashMap {
     return true;
   }
 
-  /// @brief Removes @p key. @return Its value, or null if it was not present.
+  bool replace(const K key, V* const expected, V* const desired) noexcept {
+    const Hashed h = locate(key);
+    ExclusivePreemptGuard guard(h.shard->lock);
+
+    Table* tbl = h.shard->table;
+    if (!tbl) {
+      return false;
+    }
+
+    const std::uint32_t slot = find_slot(tbl, key, h);
+    if (slot == tbl->capacity || tbl->entries[slot].value != expected) {
+      return false;
+    }
+
+    tbl->entries[slot].value = desired;
+    return true;
+  }
+
   [[nodiscard]] V* erase(const K key) noexcept {
     using namespace detail::swiss;
 
@@ -328,7 +337,6 @@ class FastHashMap {
     return tbl->entries[slot].value;
   }
 
-  /// @brief Number of keys. Shards are read one at a time, so it is a snapshot at best.
   [[nodiscard]] std::size_t size() const noexcept {
     std::size_t total = 0;
     for (const Shard& shard : m_shards) {
@@ -339,10 +347,9 @@ class FastHashMap {
     return total;
   }
 
-  /// @brief Calls `callback(key, value)` for every entry, one shard at a time under its lock.
   template <typename Func>
-  void for_each(Func&& callback) noexcept {
-    for (Shard& shard : m_shards) {
+  void for_each(Func&& callback) const noexcept {
+    for (const Shard& shard : m_shards) {
       SharedPreemptGuard guard(shard.lock);
 
       const Table* tbl = shard.table;

@@ -15,19 +15,33 @@ void* bsearch(const void* key, const void* ptr, std::size_t count, std::size_t s
 
   const char* base = static_cast<const char*>(ptr);
 
-  if (compar(key, base) == 0) {
-    return const_cast<char*>(base);
+  const int c0 = compar(key, base);
+  if (c0 <= 0) {
+    return (c0 == 0) ? const_cast<char*>(base) : nullptr;
   }
 
   // Gallop: double the bound until it passes the key, which brackets the key between the last
   // two bounds in O(log i) comparisons for a key at index i.
+  std::size_t prev = 0;
   std::size_t bound = 1;
-  while (bound < count && compar(key, base + bound * size) > 0) {
+  std::size_t right = count - 1;
+  while (bound < count) {
+    const int cmp = compar(key, base + bound * size);
+    if (cmp == 0) {
+      return const_cast<char*>(base + bound * size);
+    }
+    if (cmp < 0) {
+      right = bound - 1;
+      break;
+    }
+    prev = bound;
+    if (bound > (count - 1) / 2) {
+      break;
+    }
     bound *= 2;
   }
 
-  std::size_t left = bound / 2;
-  std::size_t right = (bound < count) ? bound : count - 1;
+  std::size_t left = prev + 1;
 
   while (left <= right) {
     std::size_t mid = left + (right - left) / 2;

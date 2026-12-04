@@ -633,11 +633,22 @@ KTEST(MachineTopology, work_spills_over_to_another_cache) {
   const NumaDomain& domain = sched::Scheduler::numa_domain(entry.numa_node);
   const SlotSpan cache = domain.group_of(entry.node_slot, Sharing::Cache);
 
-  if (cache.count == domain.cpu_count() || cache.count > MAX_SPINNERS ||
-      cache.contains(smp::entry(hw::percpu::id()).node_slot)) {
+  // Slots count within a node.
+  const auto in_cache = [&](const std::uint32_t other) {
+    const smp::CpuEntry& at = smp::entry(other);
+    return at.numa_node == entry.numa_node && cache.contains(at.node_slot);
+  };
+
+  // The CPU running the test isn't idle, and its idle thread only takes work from its idle loop.
+  // Another CPU of the node, outside the cache, has to be there to take the runner.
+  const std::uint32_t here = hw::percpu::id();
+  const bool here_in_node = smp::entry(here).numa_node == entry.numa_node;
+  const std::uint32_t idle_outside =
+      in_cache(here) ? 0 : domain.cpu_count() - cache.count - (here_in_node ? 1 : 0);
+  if (cache.count > MAX_SPINNERS || idle_outside == 0) {
     runner.stop.store(true, std::memory_order_release);
     KEXPECT(support::wait_for([&] { return runner.done.load(std::memory_order_acquire); }));
-    KTEST_SKIP("takes a cache of its own, with CPUs left outside of it");
+    KTEST_SKIP("takes a cache of its own, with an idle CPU of the node left outside of it");
   }
 
   std::array<Spinner, MAX_SPINNERS> spinners;
@@ -672,9 +683,8 @@ KTEST(MachineTopology, work_spills_over_to_another_cache) {
 
   if (taken != nullptr) {
     KEXPECT(support::wait_for([&] { return usurper.started.load(std::memory_order_acquire); }));
-    KEXPECT(
-        support::wait_for([&] { return !cache.contains(smp::entry(runner.cpu.load()).node_slot); },
-                          klib::Duration::seconds(1)));
+    KEXPECT(support::wait_for([&] { return !in_cache(runner.cpu.load()); },
+                              klib::Duration::seconds(1)));
     KEXPECT(!usurper.done.load(std::memory_order_acquire));
   }
 

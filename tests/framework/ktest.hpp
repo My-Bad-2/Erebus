@@ -7,7 +7,7 @@
 ///  - kernel_test, the kernel with tests/kernel/ and tests/klib/ built in, which runs them on the
 ///    BSP and, for KTEST_ALL_CPUS(), on every CPU at once;
 ///  - user_test, the root task with tests/user/ and tests/klib/ built in, which runs them in ring 3
-///    and, for KTEST_ALL_CPUS(), on several threads at once (see USER_PARTICIPANTS).
+///    and, for KTEST_ALL_CPUS(), on several threads at once (see MAX_USER_PARTICIPANTS).
 ///
 /// So klib's tests run twice, once against klib as the kernel builds it, and once against the
 /// copy user code gets, which is compiled for a different ABI. The test kernel starts the user
@@ -89,6 +89,9 @@
 /// @brief A KTEST() that runs after every other test, for one that leaves the machine changed.
 #define KTEST_LAST(suite, name) KTEST_REGISTER(suite, name, Bsp, Last, ktest_cpu)
 
+/// @brief A KTEST() that runs after KTEST_LAST() tests, for tests that halt other CPUs.
+#define KTEST_DESTRUCTIVE(suite, name) KTEST_REGISTER(suite, name, Bsp, Destructive, ktest_cpu)
+
 #define KTEST_HERE std::source_location::current()
 
 /// @brief Fails the test if `cond` is false.
@@ -142,10 +145,9 @@
   } while (false)
 
 namespace ktest {
-/// @brief How many threads a KTEST_ALL_CPUS() body runs on in user space, which has no way to ask
-///        how many CPUs there are. More than one, so that the body does run concurrently, and
-///        enough that two CPUs or more get some of them.
-inline constexpr std::uint32_t USER_PARTICIPANTS = 4;
+/// @brief The most threads a KTEST_ALL_CPUS() body runs on in user space: one per online CPU, as
+///        sys::thread::cpu_count() says, up to this.
+inline constexpr std::uint32_t MAX_USER_PARTICIPANTS = 64;
 
 /// @brief What a run of tests came to.
 struct Totals {
@@ -193,7 +195,7 @@ class Rng {
 // The checks return whether they held, which KREQUIRE_*() use, and KEXPECT_*() ignore.
 namespace detail {
 enum class Mode : std::uint8_t { Bsp, AllCpus };
-enum class Order : std::uint8_t { Normal, Last };
+enum class Order : std::uint8_t { Normal, Last, Destructive };
 
 struct TestCase {
   const char* suite;

@@ -1,6 +1,3 @@
-/// @file pte.hpp
-/// @brief A page table slot with atomic accessors, and builders for its contents.
-
 #pragma once
 
 #include <atomic>
@@ -12,11 +9,6 @@
 #include "memory/memory.hpp"
 
 namespace kernel::memory::vmm {
-/// @brief One 64-bit slot of a paging structure.
-///
-/// Page tables are walked by the MMU and modified concurrently by several CPUs, so every access
-/// goes through std::atomic_ref. Updates that depend on the old value use cas(); the PageMap
-/// code is written so that a failed CAS simply means "someone else got there first, look again".
 struct PageTableEntry {
  private:
   std::uint64_t m_raw{0};
@@ -30,20 +22,17 @@ struct PageTableEntry {
   constexpr PageTableEntry() noexcept = default;
   constexpr explicit PageTableEntry(const std::uint64_t raw) noexcept : m_raw{raw} {}
 
-  [[nodiscard]] PTEntry load(
-      const std::memory_order order = std::memory_order_acquire) const noexcept {
+  [[nodiscard]] PTEntry load(std::memory_order order = std::memory_order_acquire) const noexcept {
     return PTEntry{atomic().load(order)};
   }
 
-  void store(const PTEntry schema,
-             const std::memory_order order = std::memory_order_release) noexcept {
+  void store(PTEntry schema, std::memory_order order = std::memory_order_release) noexcept {
     atomic().store(schema, order);
   }
 
-  /// @brief Compare-and-swap. On failure @p expected receives the current value.
   [[nodiscard]] bool cas(PTEntry& expected, const PTEntry& desired,
-                         const std::memory_order success = std::memory_order_acq_rel,
-                         const std::memory_order failure = std::memory_order_acquire) noexcept {
+                         std::memory_order success = std::memory_order_acq_rel,
+                         std::memory_order failure = std::memory_order_acquire) noexcept {
     std::uint64_t expected_raw = expected;
     const bool result = atomic().compare_exchange_strong(expected_raw, desired, success, failure);
 
@@ -58,18 +47,19 @@ struct PageTableEntry {
   [[nodiscard]] bool is_present() const noexcept {
     return load(std::memory_order_relaxed).get_present() == 1;
   }
+
   [[nodiscard]] bool is_cow() const noexcept {
     return load(std::memory_order_relaxed).get_cow() == 1;
   }
+
   [[nodiscard]] bool is_swapped() const noexcept {
     return load(std::memory_order_relaxed).get_swapped() == 1;
   }
+
   [[nodiscard]] bool is_huge() const noexcept { return load(std::memory_order_relaxed).get_huge(); }
 
-  /// @brief Frame address of the entry, interpreted as a leaf of @p context_size.
-  /// @return std::nullopt for swapped-out entries, whose frame field is a swap slot.
   [[nodiscard]] std::optional<PhysicalAddress> extract_address(
-      const PageSize context_size) const noexcept {
+      PageSize context_size) const noexcept {
     const PTEntry schema = load(std::memory_order_relaxed);
 
     if (schema.get_swapped() == 1) {
@@ -88,24 +78,15 @@ struct PageTableEntry {
     std::unreachable();
   }
 
-  /// @brief Entry pointing at a next-level table.
-  ///
-  /// Directories are always present and writable; permissions are decided at the leaf. The user
-  /// bit is only set in the lower half, so a kernel leaf that somehow ended up with U=1 is still
-  /// not reachable from ring 3.
-  [[nodiscard]] static constexpr PTEntry build_directory(const PhysicalAddress table_phys,
-                                                         const bool user) noexcept {
+  [[nodiscard]] static constexpr PTEntry build_directory(PhysicalAddress table_phys,
+                                                         bool user) noexcept {
     return PTEntry{}.with_present().with_rw().with_user(user).with_pfn_4k(table_phys.value() >>
                                                                           PAGE_SHIFT_4KB);
   }
 
-  /// @brief Leaf entry mapping @p phys with the given attributes.
-  ///
-  /// Copy-on-write mappings are always read-only in hardware; the write fault is what triggers
-  /// the copy. A Swapped entry is built non-present.
-  [[nodiscard]] static PTEntry build_schema(const PhysicalAddress phys, const AccessFlags flags,
-                                            const CacheMode cache, const PageSize size,
-                                            const std::uint8_t pkey = 0) noexcept {
+  [[nodiscard]] static PTEntry build_schema(PhysicalAddress phys, AccessFlags flags,
+                                            CacheMode cache, PageSize size,
+                                            std::uint8_t pkey = 0) noexcept {
     // Matches the PAT layout programmed by initialize_hw(): index = PAT*4 + PCD*2 + PWT.
     bool pwt = false, pcd = false, pat = false;
     switch (cache) {
@@ -136,13 +117,14 @@ struct PageTableEntry {
     entry.set_rw(has_flag(flags, AccessFlags::Write) && !cow);
     entry.set_user(has_flag(flags, AccessFlags::User));
     entry.set_global(has_flag(flags, AccessFlags::Global));
+
     // Without EFER.NXE bit 63 is reserved and setting it faults.
     entry.set_nx(g_paging_features.nx && !has_flag(flags, AccessFlags::Execute));
     entry.set_cow(cow);
     entry.set_shared(has_flag(flags, AccessFlags::Shared));
     entry.set_swapped(has_flag(flags, AccessFlags::Swapped));
     entry.set_stack(has_flag(flags, AccessFlags::Stack));
-    entry.set_pkey(pkey);
+    entry.set_pkey(g_paging_features.pke ? (pkey & 0xFu) : 0u);
     entry.set_pwt(pwt);
     entry.set_pcd(pcd);
 

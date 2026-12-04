@@ -4,7 +4,6 @@
 
 #include "hal/hal.hpp"
 #include "hal/smp/cpu_info.hpp"
-#include "interrupts/register_asm.hpp"
 #include "patch/static_call.hpp"
 
 namespace kernel::hw::user {
@@ -44,8 +43,8 @@ namespace details {
       : [ss] "i"(DATA_SELECTOR), [cs] "i"(CODE_SELECTOR), [flags] "i"(INITIAL_RFLAGS));
 }
 
-// The frame FRED event delivery would have pushed, error code included, which ERETU skips. It
-// swaps GS the way SWAPGS would.
+// The frame FRED event delivery leaves, without error code (ERETU pops RIP first). It swaps
+// GS the way SWAPGS would.
 [[gnu::naked]] void enter_eretu(std::uint64_t, std::uint64_t, std::uint64_t) noexcept {
   asm volatile(
       "andq $-64, %%rsp\n\t"
@@ -56,7 +55,6 @@ namespace details {
       "pushq %[flags]\n\t"
       "pushq %[cs]\n\t"
       "pushq %%rdi\n\t"
-      "pushq $0\n\t"  // Error code
       "movq %%rdx, %%rdi\n\t"
 
       USER_CLEAR_REGISTERS
@@ -68,24 +66,23 @@ namespace details {
 
 #undef USER_CLEAR_REGISTERS
 
-// Pushes the registers of the ResumeFrame RDI points at, in the order ASM_POP_ALL_REGISTERS pops
-// them, so that popping them takes every one, RDI included, at once.
-#define USER_PUSH_FRAME_REGISTERS \
-  "pushq 112(%%rdi)\n\t"          \
-  "pushq 104(%%rdi)\n\t"          \
-  "pushq 96(%%rdi)\n\t"           \
-  "pushq 88(%%rdi)\n\t"           \
-  "pushq 80(%%rdi)\n\t"           \
-  "pushq 72(%%rdi)\n\t"           \
-  "pushq 64(%%rdi)\n\t"           \
-  "pushq 56(%%rdi)\n\t"           \
-  "pushq 48(%%rdi)\n\t"           \
-  "pushq 40(%%rdi)\n\t"           \
-  "pushq 32(%%rdi)\n\t"           \
-  "pushq 24(%%rdi)\n\t"           \
-  "pushq 16(%%rdi)\n\t"           \
-  "pushq 8(%%rdi)\n\t"            \
-  "pushq 0(%%rdi)\n\t"
+// Loads the 15 general-purpose registers directly from the ResumeFrame in RDI (RDI itself last).
+#define USER_LOAD_FRAME_REGISTERS \
+  "movq 112(%%rdi), %%rax\n\t"    \
+  "movq 104(%%rdi), %%rbx\n\t"    \
+  "movq 96(%%rdi), %%rcx\n\t"     \
+  "movq 88(%%rdi), %%rdx\n\t"     \
+  "movq 80(%%rdi), %%rsi\n\t"     \
+  "movq 64(%%rdi), %%rbp\n\t"     \
+  "movq 56(%%rdi), %%r8\n\t"      \
+  "movq 48(%%rdi), %%r9\n\t"      \
+  "movq 40(%%rdi), %%r10\n\t"     \
+  "movq 32(%%rdi), %%r11\n\t"     \
+  "movq 24(%%rdi), %%r12\n\t"     \
+  "movq 16(%%rdi), %%r13\n\t"     \
+  "movq 8(%%rdi), %%r14\n\t"      \
+  "movq 0(%%rdi), %%r15\n\t"      \
+  "movq 72(%%rdi), %%rdi\n\t"
 
 using Registers = interrupts::RegisterContext;
 static_assert(offsetof(Registers, r15) == 0 && offsetof(Registers, r14) == 8 &&
@@ -96,10 +93,9 @@ static_assert(offsetof(Registers, r15) == 0 && offsetof(Registers, r14) == 8 &&
                   offsetof(Registers, rsi) == 80 && offsetof(Registers, rdx) == 88 &&
                   offsetof(Registers, rcx) == 96 && offsetof(Registers, rbx) == 104 &&
                   offsetof(Registers, rax) == 112,
-              "USER_PUSH_FRAME_REGISTERS knows these offsets");
+              "USER_LOAD_FRAME_REGISTERS knows these offsets");
 
-// Both take the frame in RDI, which stays put while the stack below it is built: the frame a return
-// to user mode wants, then the registers, which come off last.
+// Both take the frame in RDI, build the return frame below it, then load the saved GPRs directly.
 [[gnu::naked]] void resume_iret(const ResumeFrame*) noexcept {
   asm volatile(
       "pushq %[ss]\n\t"
@@ -108,8 +104,7 @@ static_assert(offsetof(Registers, r15) == 0 && offsetof(Registers, r14) == 8 &&
       "pushq %[cs]\n\t"
       "pushq %c[rip](%%rdi)\n\t"
 
-      USER_PUSH_FRAME_REGISTERS  // and off again, into the registers
-      ASM_POP_ALL_REGISTERS
+      USER_LOAD_FRAME_REGISTERS
 
       "swapgs\n\t"
       "iretq\n\t"
@@ -128,10 +123,8 @@ static_assert(offsetof(Registers, r15) == 0 && offsetof(Registers, r14) == 8 &&
       "pushq %c[rflags](%%rdi)\n\t"
       "pushq %[cs]\n\t"
       "pushq %c[rip](%%rdi)\n\t"
-      "pushq $0\n\t"  // Error code
 
-      USER_PUSH_FRAME_REGISTERS  // and off again, into the registers
-      ASM_POP_ALL_REGISTERS
+      USER_LOAD_FRAME_REGISTERS
 
       "eretu\n\t"
       : /* No Output */
@@ -139,12 +132,10 @@ static_assert(offsetof(Registers, r15) == 0 && offsetof(Registers, r14) == 8 &&
         [rsp] "i"(offsetof(ResumeFrame, rsp)), [rflags] "i"(offsetof(ResumeFrame, rflags)));
 }
 
-#undef USER_PUSH_FRAME_REGISTERS
+#undef USER_LOAD_FRAME_REGISTERS
 
 void clac() noexcept { asm volatile("clac" ::: "memory"); }
-
 std::uint32_t no_pkru() noexcept { return 0; }
-
 std::uint32_t rdpkru() noexcept {
   std::uint32_t pkru;
   std::uint32_t edx;
@@ -173,8 +164,7 @@ DECLARE_STATIC_CALL(std::uint32_t, read_pkru_register);
 DEFINE_STATIC_CALL(read_pkru_register, details::no_pkru);
 REGISTER_STATIC_CALL_ALT(read_pkru_register, details::rdpkru, Feature::PKU);
 
-void enter(const memory::VirtualAddress pc, const memory::VirtualAddress sp,
-           const std::uint64_t arg) noexcept {
+void enter(memory::VirtualAddress pc, memory::VirtualAddress sp, std::uint64_t arg) noexcept {
   enter_user_mode(pc.value(), sp.value(), arg);
   std::unreachable();
 }
@@ -189,12 +179,8 @@ void resume(const ResumeFrame& frame) noexcept {
 }
 
 void clear_ac() noexcept { clear_ac_flag(); }
-
 std::uint64_t read_gs_base() noexcept { return read::msr(IA32_KERNEL_GS_BASE); }
-
 void write_gs_base(const std::uint64_t base) noexcept { write::msr(IA32_KERNEL_GS_BASE, base); }
-
 bool can_change_bases() noexcept { return fsgsbase_enabled(); }
-
 std::uint32_t read_pkru() noexcept { return read_pkru_register(); }
 }  // namespace kernel::hw::user

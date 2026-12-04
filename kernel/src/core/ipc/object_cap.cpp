@@ -2,6 +2,9 @@
 
 #include <utility>
 
+#include "hal/hal.hpp"
+#include "hal/interrupts/interrupts.hpp"
+#include "hal/smp/percpu.hpp"
 #include "sched/scheduler.hpp"
 
 namespace kernel::core::ipc {
@@ -12,7 +15,7 @@ struct SpawnSetup {
   CSpace* cspace;
   Endpoint* fault_endpoint;
   std::uint64_t fault_badge;
-  memory::VirtualAddress user_buffer{};  ///< Where the thread's user code keeps its IpcBuffer.
+  memory::VirtualAddress user_buffer{};  // Where the thread's user code keeps its IpcBuffer.
   CapRef<ThreadCap> result{};
 };
 
@@ -38,8 +41,10 @@ std::expected<void, Error> attach_spawned(sched::Thread& thread, void* context) 
 }
 }  // namespace
 
-ThreadCap::ThreadCap(sched::Thread& thread, CSpace* const cspace) noexcept
+ThreadCap::ThreadCap(sched::Thread& thread, CSpace* cspace) noexcept
     : m_thread(&thread), m_tid(thread.tid()), m_ipc(&thread, cspace, &m_buffer) {
+  m_ipc.m_owner = this;
+
   // User code says where its own buffer is before it can use this one (see set_user_buffer()).
   if (!thread.is_kthread()) {
     m_ipc.set_user_buffer(memory::VirtualAddress{});
@@ -55,9 +60,9 @@ ThreadCap::~ThreadCap() noexcept {
 }
 
 std::expected<CapRef<ThreadCap>, Error> ThreadCap::attach(sched::Thread& thread,
-                                                          CSpace* const cspace) noexcept {
+                                                          CSpace* cspace) noexcept {
   // A user thread's counts against its process's tree, with the rest of what the thread takes.
-  const proc::Process* const process = thread.process();
+  const proc::Process* process = thread.process();
   auto cap = create_charged(process != nullptr ? process->quota() : nullptr, thread, cspace);
   if (!cap) [[unlikely]] {
     return cap;
@@ -73,7 +78,7 @@ std::expected<CapRef<ThreadCap>, Error> ThreadCap::attach(sched::Thread& thread,
   return cap;
 }
 
-void ThreadCap::on_thread_destroyed(sched::Thread* const thread, void* const self) noexcept {
+void ThreadCap::on_thread_destroyed(sched::Thread* thread, void* self) noexcept {
   auto& cap = *static_cast<ThreadCap*>(self);
   {
     Guard guard{cap.m_lock};
@@ -90,8 +95,8 @@ void ThreadCap::on_thread_destroyed(sched::Thread* const thread, void* const sel
 }
 
 std::expected<CapRef<ThreadCap>, Error> ThreadCap::create_kernel_thread(
-    const std::string_view name, const sched::Thread::RawEntryFn entry, void* const arg,
-    CSpace* const cspace, const sched::ThreadCreateOptions& opts) noexcept {
+    std::string_view name, sched::Thread::RawEntryFn entry, void* arg, CSpace* cspace,
+    const sched::ThreadCreateOptions& opts) noexcept {
   const auto thread = sched::Thread::create_kernel(name, entry, arg, opts);
   if (!thread) [[unlikely]] {
     return std::unexpected(thread.error());
@@ -171,9 +176,10 @@ std::expected<void, Error> ThreadCap::unbind_notification(const CapRights rights
   return {};
 }
 
-std::expected<void, Error> ThreadCap::set_fault_endpoint(const CapRights rights,
-                                                         Endpoint* const endpoint,
-                                                         const std::uint64_t badge) noexcept {
+static std::expected<void, Error> swap_fault_endpoint(utils::QSpinlock& lock, Endpoint*& slot,
+                                                      std::uint64_t& slot_badge, CapRights rights,
+                                                      Endpoint* endpoint,
+                                                      std::uint64_t badge) noexcept {
   if (!has_rights(rights, CapRights::Manage)) [[unlikely]] {
     return std::unexpected(Error::AccessDenied);
   }
@@ -184,9 +190,9 @@ std::expected<void, Error> ThreadCap::set_fault_endpoint(const CapRights rights,
 
   Endpoint* previous;
   {
-    Guard guard{m_lock};
-    previous = std::exchange(m_fault_endpoint, endpoint);
-    m_fault_badge = badge;
+    Guard guard{lock};
+    previous = std::exchange(slot, endpoint);
+    slot_badge = badge;
   }
 
   if (previous != nullptr) {
@@ -196,9 +202,13 @@ std::expected<void, Error> ThreadCap::set_fault_endpoint(const CapRights rights,
   return {};
 }
 
-std::expected<void, Error> ThreadCap::send_fault(const FaultMsgLabel label,
-                                                 const std::uint64_t arg0, const std::uint64_t arg1,
-                                                 const std::uint64_t rip) noexcept {
+std::expected<void, Error> ThreadCap::set_fault_endpoint(CapRights rights, Endpoint* endpoint,
+                                                         std::uint64_t badge) noexcept {
+  return swap_fault_endpoint(m_lock, m_fault_endpoint, m_fault_badge, rights, endpoint, badge);
+}
+
+std::expected<void, Error> ThreadCap::send_fault(FaultMsgLabel label, std::uint64_t arg0,
+                                                 std::uint64_t arg1, std::uint64_t rip) noexcept {
   KASSERT(m_ipc.thread() == sched::current());
 
   CapRef<Endpoint> endpoint;
@@ -227,6 +237,41 @@ std::expected<void, Error> ThreadCap::send_fault(const FaultMsgLabel label,
   }
 
   return {};
+}
+
+bool ThreadCap::forward_fault(const hw::interrupts::Event& event) noexcept {
+  using hw::interrupts::InterruptVector;
+
+  // Page fault error code bits: the access was a "write", or an "instruction fetch".
+  constexpr std::uint16_t PF_WRITE = 1u << 1;
+  constexpr std::uint16_t PF_FETCH = 1u << 4;
+
+  ThreadCap* self = current();
+  if (self == nullptr) [[unlikely]] {
+    return false;
+  }
+
+  auto label = FaultMsgLabel::UserException;
+  std::uint64_t what = event.vector;
+  std::uint64_t detail = event.error_code;
+  if (event.vector == std::to_underlying(InterruptVector::PageFault)) {
+    using memory::vmm::AccessFlags;
+    label = FaultMsgLabel::PageFault;
+    what = event.payload;
+    const AccessFlags access = (event.error_code & PF_WRITE) != 0   ? AccessFlags::Write
+                               : (event.error_code & PF_FETCH) != 0 ? AccessFlags::Execute
+                                                                    : AccessFlags::Read;
+    detail = std::to_underlying(access);
+  }
+
+  // Exceptions come in with interrupts off. User code always runs with them on, and holds
+  // nothing, so the thread may block here as it would in a system call.
+  hw::irq::enable();
+  KASSERT(hw::percpu::can_sleep());
+  const auto answered = self->send_fault(label, what, detail, event.rip);
+  hw::irq::disable();
+
+  return answered.has_value();
 }
 
 class ProcessCap::SpaceLoan {
@@ -262,8 +307,8 @@ ProcessCap::~ProcessCap() noexcept {
   m_process->release();
 }
 
-std::expected<CapRef<ProcessCap>, Error> ProcessCap::create(const std::string_view name,
-                                                            proc::Process* const parent) noexcept {
+std::expected<CapRef<ProcessCap>, Error> ProcessCap::create(std::string_view name,
+                                                            proc::Process* parent) noexcept {
   const auto process = proc::Process::create(name, parent);
   if (!process) [[unlikely]] {
     return std::unexpected(process.error());
@@ -271,14 +316,14 @@ std::expected<CapRef<ProcessCap>, Error> ProcessCap::create(const std::string_vi
 
   auto cap = wrap(**process);
   if (!cap) [[unlikely]] {
-    (*process)->exit(proc::EXIT_FAULT);
+    (*process)->discard();
   }
 
   return cap;
 }
 
 std::expected<CapRef<ProcessCap>, Error> ProcessCap::wrap(proc::Process& process,
-                                                          CSpace* const cspace) noexcept {
+                                                          CSpace* cspace) noexcept {
   CapRef<CSpace> space;
   if (cspace != nullptr) {
     space = CapRef<CSpace>::share(cspace);
@@ -288,15 +333,19 @@ std::expected<CapRef<ProcessCap>, Error> ProcessCap::wrap(proc::Process& process
     return std::unexpected(made.error());
   }
 
-  return TypedCapObject::create_charged(process.quota(), process, std::move(space));
+  return create_charged(process.quota(), process, std::move(space));
 }
 
 std::expected<CapRef<ThreadCap>, Error> ThreadCap::spawn_user(
-    proc::Process& process, CSpace* const cspace, const std::string_view name,
-    const memory::VirtualAddress entry, const std::uint64_t arg,
-    const sched::UserThreadCreateOptions& opts, Endpoint* const fault_endpoint,
-    const std::uint64_t fault_badge) noexcept {
-  SpawnSetup setup{.cspace = cspace, .fault_endpoint = fault_endpoint, .fault_badge = fault_badge};
+    proc::Process& process, CSpace* cspace, std::string_view name, memory::VirtualAddress entry,
+    std::uint64_t arg, const sched::UserThreadCreateOptions& opts, Endpoint* fault_endpoint,
+    std::uint64_t fault_badge) noexcept {
+  SpawnSetup setup{
+      .cspace = cspace,
+      .fault_endpoint = fault_endpoint,
+      .fault_badge = fault_badge,
+  };
+
   const auto thread = process.spawn_thread(name, entry, arg, opts, &attach_spawned, &setup);
   if (!thread) [[unlikely]] {
     return std::unexpected(thread.error());
@@ -325,19 +374,21 @@ std::expected<CapRef<ThreadCap>, Error> ProcessCap::spawn_thread(
 }
 
 std::expected<CapRef<ProcessCap>, Error> ProcessCap::fork_from(
-    proc::Process& parent, const std::string_view name, const memory::VirtualAddress entry,
-    const std::uint64_t arg, const sched::UserThreadCreateOptions& opts,
-    Endpoint* const fault_endpoint, const std::uint64_t fault_badge) noexcept {
-  // The child's CSpace comes first: its thread gets it before it may run, and with it the IPC
-  // context every thread of a ProcessCap has. It counts against the tree's quota, which the child
-  // shares (see proc::Process::create()).
+    proc::Process& parent, std::string_view name, memory::VirtualAddress entry, std::uint64_t arg,
+    const sched::UserThreadCreateOptions& opts, Endpoint* fault_endpoint,
+    std::uint64_t fault_badge) noexcept {
+  // The CSpace comes first: the child's thread needs it for its IPC context before it may run.
   auto cspace = CSpace::create_charged(parent.quota());
   if (!cspace) [[unlikely]] {
     return std::unexpected(cspace.error());
   }
 
   SpawnSetup setup{
-      .cspace = cspace->get(), .fault_endpoint = fault_endpoint, .fault_badge = fault_badge};
+      .cspace = cspace->get(),
+      .fault_endpoint = fault_endpoint,
+      .fault_badge = fault_badge,
+  };
+
   const auto child = parent.fork(name, entry, arg, opts, &attach_spawned, &setup);
   if (!child) [[unlikely]] {
     return std::unexpected(child.error());
@@ -347,9 +398,8 @@ std::expected<CapRef<ProcessCap>, Error> ProcessCap::fork_from(
 }
 
 std::expected<CapRef<ProcessCap>, Error> ProcessCap::fork_here(
-    proc::Process& parent, const std::string_view name, const hw::user::ResumeFrame& at,
-    const ThreadIpcContext& caller, Endpoint* const fault_endpoint,
-    const std::uint64_t fault_badge) noexcept {
+    proc::Process& parent, std::string_view name, const hw::user::ResumeFrame& at,
+    const ThreadIpcContext& caller, Endpoint* fault_endpoint, std::uint64_t fault_badge) noexcept {
   // The child carries on as the caller was, so it has the caller's capabilities, under the IDs it
   // knows them by, before its thread may run.
   auto cspace = CSpace::create_charged(parent.quota());
@@ -364,10 +414,13 @@ std::expected<CapRef<ProcessCap>, Error> ProcessCap::fork_here(
   }
 
   // And its IpcBuffer, which the address space has a copy of where it was.
-  SpawnSetup setup{.cspace = cspace->get(),
-                   .fault_endpoint = fault_endpoint,
-                   .fault_badge = fault_badge,
-                   .user_buffer = caller.user_buffer()};
+  SpawnSetup setup{
+      .cspace = cspace->get(),
+      .fault_endpoint = fault_endpoint,
+      .fault_badge = fault_badge,
+      .user_buffer = caller.user_buffer(),
+  };
+
   const auto child = parent.fork_here(name, at, &attach_spawned, &setup);
   if (!child) [[unlikely]] {
     return std::unexpected(child.error());
@@ -377,8 +430,8 @@ std::expected<CapRef<ProcessCap>, Error> ProcessCap::fork_here(
 }
 
 std::expected<CapRef<ProcessCap>, Error> ProcessCap::wrap_forked(
-    proc::Process& child, CSpace& cspace, Endpoint* const fault_endpoint,
-    const std::uint64_t fault_badge) noexcept {
+    proc::Process& child, CSpace& cspace, Endpoint* fault_endpoint,
+    std::uint64_t fault_badge) noexcept {
   auto cap = wrap(child, &cspace);
   if (!cap) [[unlikely]] {
     child.exit(proc::EXIT_FAULT);
@@ -434,7 +487,7 @@ std::expected<void, Error> ProcessCap::terminate(CapRights rights, int status) c
 
 std::expected<proc::ProcessId, Error> ProcessCap::wait_child(CapRights rights,
                                                              proc::ProcessId target,
-                                                             int* const status) const noexcept {
+                                                             int* status) const noexcept {
   if (!has_rights(rights, CapRights::Read)) [[unlikely]] {
     return std::unexpected(Error::AccessDenied);
   }
@@ -442,10 +495,10 @@ std::expected<proc::ProcessId, Error> ProcessCap::wait_child(CapRights rights,
   return m_process->wait_child(target, status);
 }
 
-std::expected<proc::ProcessId, Error> ProcessCap::wait_child_for(const CapRights rights,
-                                                                 const proc::ProcessId target,
-                                                                 const klib::Duration timeout,
-                                                                 int* const status) const noexcept {
+std::expected<proc::ProcessId, Error> ProcessCap::wait_child_for(CapRights rights,
+                                                                 proc::ProcessId target,
+                                                                 klib::Duration timeout,
+                                                                 int* status) const noexcept {
   if (!has_rights(rights, CapRights::Read)) [[unlikely]] {
     return std::unexpected(Error::AccessDenied);
   }
@@ -453,29 +506,9 @@ std::expected<proc::ProcessId, Error> ProcessCap::wait_child_for(const CapRights
   return m_process->wait_child_for(target, timeout, status);
 }
 
-std::expected<void, Error> ProcessCap::set_fault_endpoint(CapRights rights,
-                                                          Endpoint* const endpoint,
+std::expected<void, Error> ProcessCap::set_fault_endpoint(CapRights rights, Endpoint* endpoint,
                                                           std::uint64_t badge) noexcept {
-  if (!has_rights(rights, CapRights::Manage)) [[unlikely]] {
-    return std::unexpected(Error::AccessDenied);
-  }
-
-  if (endpoint != nullptr) {
-    endpoint->add_ref();
-  }
-
-  Endpoint* previous;
-  {
-    Guard guard{m_lock};
-    previous = std::exchange(m_fault_endpoint, endpoint);
-    m_fault_badge = badge;
-  }
-
-  if (previous != nullptr) {
-    previous->release_ref();
-  }
-
-  return {};
+  return swap_fault_endpoint(m_lock, m_fault_endpoint, m_fault_badge, rights, endpoint, badge);
 }
 
 std::expected<memory::VirtualAddress, Error> ProcessCap::allocate(
@@ -534,9 +567,9 @@ std::expected<memory::VirtualAddress, Error> ProcessCap::map_mmio(
   return held->object->map_into(*loan.get(), held->rights, offset, length, true, hint);
 }
 
-std::expected<void, Error> ProcessCap::protect(
-    const CapRights rights, const memory::VirtualAddress address, const std::size_t size,
-    const memory::vmm::AccessFlags access) const noexcept {
+std::expected<void, Error> ProcessCap::protect(CapRights rights, memory::VirtualAddress address,
+                                               std::size_t size,
+                                               memory::vmm::AccessFlags access) const noexcept {
   if (!has_rights(rights, CapRights::Write | CapRights::Manage)) [[unlikely]] {
     return std::unexpected(Error::AccessDenied);
   }

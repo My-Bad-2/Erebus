@@ -18,7 +18,17 @@ namespace {
 memory::heap::KmemCache* g_process_cache = nullptr;
 Process* g_kernel_process = nullptr;
 std::atomic g_next_pid{KERNEL_PID + 1};
-constinit utils::QSpinlock g_family_lock{};
+utils::QSpinlock g_family_lock{};
+std::atomic<FaultForwarder> g_fault_forwarder{nullptr};
+
+[[nodiscard]] ProcessId allocate_pid() noexcept {
+  ProcessId pid = g_next_pid.fetch_add(1, std::memory_order_relaxed);
+  while (pid == KERNEL_PID || pid == ANY_CHILD) [[unlikely]] {
+    pid = g_next_pid.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  return pid;
+}
 
 [[nodiscard]] memory::vmm::AddressSpace* current_user_space() noexcept {
   const Process* process = sched::current()->process();
@@ -32,6 +42,18 @@ void on_user_fault(const hw::interrupts::Event& event) noexcept {
                          event.vector, sched::current()->tid());
   }
 
+  // A thread told to exit ends on its way back to ring 3 anyway, so its fault needn't end the
+  // process. Nor does one told while its handler had the fault, which gave up waiting for that.
+  const sched::Thread* const self = sched::current();
+  if (self->exit_requested()) {
+    return;
+  }
+
+  if (const FaultForwarder forward = g_fault_forwarder.load(std::memory_order_acquire);
+      (forward != nullptr && forward(event)) || self->exit_requested()) {
+    return;
+  }
+
   utils::logger::warn("proc: {} (pid {}) ends on exception {} at {:#x} (error {:#x}, data {:#x})\n",
                       process->name(), process->pid(), event.vector, event.rip, event.error_code,
                       event.payload);
@@ -41,10 +63,7 @@ void on_user_fault(const hw::interrupts::Event& event) noexcept {
 }
 
 void free_address_space(memory::vmm::AddressSpace* space) noexcept {
-  if (space != nullptr) {
-    std::destroy_at(space);
-    memory::heap::kfree(space);
-  }
+  memory::vmm::AddressSpace::destroy(space);
 }
 }  // namespace
 
@@ -127,23 +146,19 @@ auto Process::create(const std::string_view name, Process* parent) noexcept
   }
 
   Process* process = allocate(name);
-  void* space_memory =
-      memory::heap::kmalloc(sizeof(memory::vmm::AddressSpace), alignof(memory::vmm::AddressSpace));
-  if (process == nullptr || space_memory == nullptr) {
-    memory::heap::kfree(space_memory);
-    if (process != nullptr) {
-      free(process);
-    }
-
+  if (process == nullptr) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
+  }
+
+  const auto space = memory::vmm::AddressSpace::create(memory::VirtualAddress{USER_SPACE_BASE});
+  if (!space) [[unlikely]] {
+    free(process);
+    return std::unexpected(space.error());
   }
 
   process->m_quota = std::move(quota);
   process->m_footprint = std::move(*footprint);
-
-  process->m_address_space =
-      std::construct_at(static_cast<memory::vmm::AddressSpace*>(space_memory),
-                        memory::VirtualAddress{USER_SPACE_BASE});
+  process->m_address_space = *space;
   process->m_address_space->set_quota(process->m_quota.get());
 
   bool adopted = false;
@@ -152,7 +167,7 @@ auto Process::create(const std::string_view name, Process* parent) noexcept
 
     // A parent that is a zombie already gave its children away, and would never see this one.
     if (owner->state() < ProcessState::Zombie) {
-      process->m_pid = g_next_pid.fetch_add(1, std::memory_order_relaxed);
+      process->m_pid = allocate_pid();
       process->m_parent = owner;
       owner->m_children.push_front(*process);
       adopted = true;
@@ -259,16 +274,20 @@ auto Process::launch_thread(const std::expected<sched::Thread*, Error>& created,
 
 auto Process::fork_address_space(const std::string_view name) noexcept
     -> std::expected<Process*, Error> {
-  if (m_address_space == nullptr) {
+  memory::vmm::AddressSpace* const src = acquire_address_space();
+  if (src == nullptr) {
     return std::unexpected(Error::InvalidState);
   }
 
   const auto child = create(name, this);
   if (!child) {
+    release_address_space();
     return child;
   }
 
-  if (const auto cloned = m_address_space->clone_into(*(*child)->m_address_space); !cloned) {
+  const auto cloned = src->clone_into(*(*child)->m_address_space);
+  release_address_space();
+  if (!cloned) {
     (*child)->discard();
     return std::unexpected(cloned.error());
   }
@@ -395,6 +414,7 @@ void Process::finish() noexcept {
       }
     }
 
+    (void)m_child_exit_wq.wake_all();
     m_state.store(ProcessState::Zombie, std::memory_order_release);
 
     if (m_detached) {
@@ -410,6 +430,24 @@ void Process::finish() noexcept {
   }
 
   if (free_self) {
+    free(this);
+  }
+}
+
+void Process::detach() noexcept {
+  bool free_now = false;
+  {
+    utils::IrqSaveGuard guard{g_family_lock};
+    m_detached = true;
+
+    // finish() decides under the same lock, so exactly one of the two frees it.
+    if (state() == ProcessState::Zombie) {
+      (void)m_parent->m_children.remove(*this);
+      free_now = true;
+    }
+  }
+
+  if (free_now) {
     free(this);
   }
 }
@@ -463,7 +501,13 @@ auto Process::wait_child_for(const ProcessId target, const klib::Duration timeou
   const klib::TimePoint deadline =
       forever ? klib::TimePoint{} : drivers::SystemClock::now() + timeout;
 
+  // A thread told to exit stops waiting for children: it ends on its way back to ring 3.
+  const sched::KillableWait exit_ends;
   const auto settled = [&] {
+    if (exit_ends.killed()) {
+      return true;
+    }
+
     utils::IrqSaveGuard guard{g_family_lock};
     for (const Process& child : m_children) {
       if ((target == ANY_CHILD || child.m_pid == target) && child.state() == ProcessState::Zombie) {
@@ -487,6 +531,10 @@ auto Process::wait_child_for(const ProcessId target, const klib::Duration timeou
     if (zombie != nullptr) {
       free(zombie);
       return found;
+    }
+
+    if (exit_ends.killed()) [[unlikely]] {
+      return std::unexpected(Error::InvalidState);
     }
 
     if (forever) {
@@ -515,5 +563,9 @@ void initialize() noexcept {
 
   memory::vmm::set_user_space_lookup(&current_user_space);
   hw::interrupts::InterruptManager::set_user_fault_handler(&on_user_fault);
+}
+
+void set_fault_forwarder(const FaultForwarder forwarder) noexcept {
+  g_fault_forwarder.store(forwarder, std::memory_order_release);
 }
 }  // namespace kernel::proc

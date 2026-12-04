@@ -40,8 +40,7 @@ void bump(std::atomic<std::uint64_t>& counter, const std::uint64_t by = 1) noexc
   counter.store(counter.load(std::memory_order_relaxed) + by, std::memory_order_relaxed);
 }
 
-// PerCpu::rcu_reader of @p cpu. Its CPU updates it with plain instructions; an aligned load of
-// all eight bytes still sees one whole value or the next.
+// PerCpu::rcu_reader of cpu. Read lock uses a locked increment; unlock uses plain add/dec.
 [[nodiscard]] std::uint64_t reader_word(const std::uint32_t cpu) noexcept {
   return __atomic_load_n(&hw::percpu::cpu_area(cpu)->rcu_reader, __ATOMIC_ACQUIRE);
 }
@@ -50,13 +49,13 @@ void bump(std::atomic<std::uint64_t>& counter, const std::uint64_t by = 1) noexc
   return (word & hw::percpu::RCU_DEPTH_MASK) != 0;
 }
 
-// Whether a CPU whose word was @p seen has finished that outermost section since.
+// Whether a CPU whose word was seen has finished that outermost section since.
 [[nodiscard]] constexpr bool has_moved_on(const std::uint64_t now,
                                           const std::uint64_t seen) noexcept {
   return now / hw::percpu::RCU_SECTION_DONE != seen / hw::percpu::RCU_SECTION_DONE;
 }
 
-// Spins until the section @p cpu was in when its word read @p seen is over. Keeps answering IPIs,
+// Spins until the section cpu was in when its word read seen is over. Keeps answering IPIs,
 // as the reader may be waiting for one from here, and gives the CPU away now and then if it can.
 void wait_for_reader(const std::uint32_t cpu, const std::uint64_t seen) noexcept {
   for (std::uint32_t spins = 1; !has_moved_on(reader_word(cpu), seen); ++spins) {
@@ -77,7 +76,7 @@ void wait_for_all_readers() noexcept {
 
   // Every CPU, this one too: a thread that moves while it looks must not skip the CPU it started
   // on.
-  hw::smp::for_each_online([](const std::uint32_t cpu) {
+  hw::smp::for_each_online([](std::uint32_t cpu) {
     if (const std::uint64_t word = reader_word(cpu); is_reading(word)) {
       wait_for_reader(cpu, word);
     }
@@ -109,9 +108,9 @@ void recycle(CpuState& st, RetireBatch* batch) noexcept {
   }
 }
 
-// Room for at least one more waiter, on the heap. @return false without memory.
+// Room for at least one more waiter, on the heap. Returns false without memory.
 [[nodiscard]] bool grow_waiters(RetireBatch& batch, std::uint32_t& capacity) noexcept {
-  const std::uint32_t wanted = std::max(hw::smp::online_cpus(), capacity * 2);
+  const std::uint32_t wanted = std::max(hw::smp::possible_cpus(), capacity * 2);
   auto* bigger =
       static_cast<Waiter*>(memory::heap::kmalloc(sizeof(Waiter) * wanted, alignof(Waiter)));
   if (bigger == nullptr) [[unlikely]] {
@@ -128,10 +127,10 @@ void recycle(CpuState& st, RetireBatch* batch) noexcept {
   return true;
 }
 
-// Writes down every reader @p batch has to wait for. The batch is nobody else's yet, so interrupts
-// can be on, as long as the thread stays on its CPU.
-// @return Whether the calling CPU is one of them.
-[[nodiscard]] bool find_readers(RetireBatch& batch) noexcept {
+// Records every reader batch must wait for. Returns false only if waiter allocation failed inside
+// an interrupt context where synchronous waiting is unsafe.
+[[nodiscard]] bool find_readers(RetireBatch& batch, const bool allow_wait,
+                                bool& waits_for_me) noexcept {
   // The other half of what makes this work is the locked increment in hw::percpu::rcu_read_lock().
   std::atomic_thread_fence(std::memory_order_seq_cst);
 
@@ -139,8 +138,6 @@ void recycle(CpuState& st, RetireBatch* batch) noexcept {
   batch.waiters = batch.inline_waiters.data();
   batch.waiter_count = 0;
 
-  // This CPU first. It may be retiring from inside a read section of its own, and that is the one
-  // reader nobody here could wait for, so it must not be the one that finds no room.
   const std::uint32_t me = hw::percpu::id();
   const std::uint64_t mine = reader_word(me);
   const bool me_too = is_reading(mine);
@@ -148,14 +145,23 @@ void recycle(CpuState& st, RetireBatch* batch) noexcept {
     batch.waiters[batch.waiter_count++] = Waiter{.cpu = me, .reader = mine};
   }
 
+  bool oom_deferred = false;
   hw::smp::for_each_online([&](const std::uint32_t cpu) {
+    if (oom_deferred) {
+      return;
+    }
+
     const std::uint64_t word = cpu != me ? reader_word(cpu) : 0;
     if (!is_reading(word)) {
       return;
     }
 
     if (batch.waiter_count == capacity && !grow_waiters(batch, capacity)) [[unlikely]] {
-      // Nowhere to write it down: wait for it here instead. It is in a read section, which ends.
+      if (!allow_wait) {
+        oom_deferred = true;
+        return;
+      }
+
       wait_for_reader(cpu, word);
       return;
     }
@@ -163,10 +169,21 @@ void recycle(CpuState& st, RetireBatch* batch) noexcept {
     batch.waiters[batch.waiter_count++] = Waiter{.cpu = cpu, .reader = word};
   });
 
-  return me_too;
+  if (oom_deferred) [[unlikely]] {
+    if (batch.waiters != nullptr && batch.waiters != batch.inline_waiters.data()) {
+      memory::heap::kfree(batch.waiters);
+    }
+
+    batch.waiters = nullptr;
+    batch.waiter_count = 0;
+    return false;
+  }
+
+  waits_for_me = me_too;
+  return true;
 }
 
-// Whether every reader @p batch waits for is gone. Forgets those that are, so the next look is
+// Whether every reader batch waits for is gone. Forgets those that are, so the next look is
 // shorter: a waiter that is done stays done.
 [[nodiscard]] bool readers_gone(RetireBatch& batch) noexcept {
   for (std::uint32_t i = 0; i < batch.waiter_count;) {
@@ -181,7 +198,7 @@ void recycle(CpuState& st, RetireBatch* batch) noexcept {
   return batch.waiter_count == 0;
 }
 
-// Frees and calls everything in @p batch, in the order it was retired.
+// Frees and calls everything in batch, in the order it was retired.
 std::size_t run_entries(const RetireBatch& batch) noexcept {
   for (std::uint16_t i = 0; i < batch.count; ++i) {
     const Entry& entry = batch.entries[i];
@@ -201,10 +218,8 @@ void finish(CpuState& st, RetireBatch* batch) noexcept {
   recycle(st, batch);
 }
 
-// Moves along whatever is done waiting, in order. Frees are fine anywhere, so a batch of nothing
-// but frees goes right away, unless something is ahead of it. Callbacks, and whatever is behind
-// them, are for the DPC.
-// @pre Interrupts are off, on the CPU that owns @p st, which is not in an NMI.
+// Moves on whatever is done waiting, in order: frees right away, callbacks (and what's behind
+// them) through the DPC. Requires: interrupts off, on st's CPU, not in an NMI.
 std::size_t advance(CpuState& st) noexcept {
   std::size_t reclaimed = 0;
 
@@ -226,27 +241,28 @@ std::size_t advance(CpuState& st) noexcept {
   return reclaimed;
 }
 
-// Makes sure the CPU looks again soon. Not before the CPU has its timers, which is when it comes
-// online: until then, everything waits for the next seal or flush.
-// @pre Interrupts are off, on the CPU that owns @p st.
+// Makes the CPU look again soon, once it has timers (when it comes online).
+// Requires: interrupts off, on st's CPU.
 void arm_timer(CpuState& st) noexcept {
   if (!st.timer.is_pending() && hw::smp::is_online(hw::percpu::id())) {
     (void)st.timer.start_after(POLL_PERIOD, POLL_SLACK);
   }
 }
 
-// Seals @p batch, which the calling CPU has just taken out of its `current`, and takes it as far
-// as it can go right now.
-// @pre The thread stays on its CPU, which owns @p st. Interrupts may be on.
-void seal(CpuState& st, RetireBatch* batch) noexcept {
-  // In an interrupt, this CPU is always a reader: interrupts are dispatched in a read section
-  // (hal/interrupts/interrupt_manager.hpp), and the timer, barrier()'s IPI and a handler that
-  // retires all seal from one. That section is over by the time the DPC runs, so the DPC looks
-  // again then, rather than leaving it to the timer a millisecond later.
-  const bool waits_for_me = find_readers(*batch);
+// Seals batch (already counted in st.sealing), pushing it back to deferred_seal on hard-IRQ OOM.
+// Requires: the thread stays on st's CPU. Interrupts may be on when allow_wait is true.
+[[nodiscard]] bool seal(CpuState& st, RetireBatch* batch, const bool allow_wait = true) noexcept {
+  bool waits_for_me = false;
+  if (!find_readers(*batch, allow_wait, waits_for_me)) [[unlikely]] {
+    IrqDisableGuard irq_guard;
+    st.deferred_seal.push_back(batch);
+    arm_timer(st);
+    return false;
+  }
 
   IrqDisableGuard irq_guard;
   batch->sequence = ++st.sealed;
+  --st.sealing;
   bump(batch->waiter_count == 0 ? st.fastpath_batches : st.hyaline_batches);
 
   st.waiting.push_back(batch);
@@ -258,10 +274,30 @@ void seal(CpuState& st, RetireBatch* batch) noexcept {
       (void)st.dpc.queue();
     }
   }
+
+  return true;
 }
 
-// Takes the batch being filled out of `current`, if there is anything in it.
-// @pre Interrupts are off, on the CPU that owns @p st.
+void flush_deferred(CpuState& st, const bool allow_wait) noexcept {
+  while (true) {
+    RetireBatch* batch;
+    {
+      IrqDisableGuard irq_guard;
+      batch = st.deferred_seal.pop_front();
+    }
+
+    if (batch == nullptr) {
+      return;
+    }
+
+    if (!seal(st, batch, allow_wait)) [[unlikely]] {
+      return;
+    }
+  }
+}
+
+// Takes the batch being filled out of `current` and accounts it in st.sealing.
+// Requires: interrupts are off, on the CPU that owns st.
 [[nodiscard]] RetireBatch* take_current(CpuState& st) noexcept {
   RetireBatch* batch = st.current;
   if (batch == nullptr || batch->empty()) {
@@ -269,6 +305,7 @@ void seal(CpuState& st, RetireBatch* batch) noexcept {
   }
 
   st.current = new_batch(st);
+  ++st.sealing;
   return batch;
 }
 
@@ -276,14 +313,17 @@ hw::timer::TimerAction on_timer(hw::timer::Timer&, void* context) noexcept {
   auto& st = *static_cast<CpuState*>(context);
   KASSERT(&st == &local_state());
 
+  flush_deferred(st, false);
+
   // Anything that waited this long for its batch to fill up is sealed as it is.
   if (RetireBatch* batch = take_current(st)) {
-    seal(st, batch);
+    (void)seal(st, batch, false);
   } else {
     (void)advance(st);
   }
 
-  if (!st.waiting.empty() || (st.current != nullptr && !st.current->empty())) {
+  if (!st.waiting.empty() || !st.deferred_seal.empty() ||
+      (st.current != nullptr && !st.current->empty())) {
     arm_timer(st);
   }
 
@@ -291,7 +331,7 @@ hw::timer::TimerAction on_timer(hw::timer::Timer&, void* context) noexcept {
 }
 
 // Runs what is on `ready`, one batch at a time, with interrupts on.
-// @pre The thread stays on the CPU that owns @p st, and interrupts are on.
+// Requires: the thread stays on the CPU that owns st, and interrupts are on.
 std::size_t reclaim_ready(CpuState& st) noexcept {
   std::size_t reclaimed = 0;
 
@@ -300,6 +340,10 @@ std::size_t reclaim_ready(CpuState& st) noexcept {
     {
       IrqDisableGuard irq_guard;
       reclaimed += advance(st);
+      if (st.reclaiming) [[unlikely]] {
+        return reclaimed;
+      }
+
       batch = st.ready.pop_front();
       if (batch == nullptr) {
         return reclaimed;
@@ -348,6 +392,7 @@ void reclaim_without_batch(CpuState& st, const Entry entry) noexcept {
     memory::heap::kfree(entry.arg);
   }
 
+  IrqDisableGuard irq_guard;
   bump(st.retired);
   bump(st.reclaimed);
 }
@@ -378,6 +423,7 @@ void enqueue(const Entry entry) noexcept {
 
       if (batch->full()) {
         full = batch;
+        ++st.sealing;
         st.current = new_batch(st);
       } else if (batch->count == 1) {
         // Something has to seal it if nothing else comes along.
@@ -388,8 +434,11 @@ void enqueue(const Entry entry) noexcept {
     }
   }
 
+  const bool allow_wait = !hw::percpu::in_interrupt();
+  flush_deferred(st, allow_wait);
+
   if (full != nullptr) {
-    seal(st, full);
+    (void)seal(st, full, allow_wait);
   } else if (no_batch) [[unlikely]] {
     reclaim_without_batch(st, entry);
   }
@@ -401,13 +450,15 @@ void enqueue(const Entry entry) noexcept {
 // CPU by barrier(), in an IPI.
 void flush_here(void* sealed) {
   CpuState& st = local_state();
+  flush_deferred(st, false);
+
   if (RetireBatch* batch = take_current(st)) {
-    seal(st, batch);
+    (void)seal(st, batch, false);
   } else {
     (void)advance(st);
   }
 
-  *static_cast<std::uint64_t*>(sealed) = st.sealed;
+  *static_cast<std::uint64_t*>(sealed) = st.sealed + st.sealing;
 }
 }  // namespace
 
@@ -442,6 +493,7 @@ void initialize() noexcept {
   }
 
   g_state_count = cpus;
+  std::atomic_thread_fence(std::memory_order_release);
   g_states = states;
 }
 
@@ -475,8 +527,10 @@ void flush_local_batch() noexcept {
     }
   }
 
+  flush_deferred(st, !hw::percpu::in_interrupt());
+
   if (batch != nullptr) {
-    seal(st, batch);
+    (void)seal(st, batch, !hw::percpu::in_interrupt());
   }
 
   hw::percpu::preempt_enable();

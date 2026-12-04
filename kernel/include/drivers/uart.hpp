@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <expected>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 #include "hal/io.hpp"
 
@@ -18,11 +20,11 @@ enum class ReceiveError : std::uint8_t {
 };
 
 class LCR {
-  std::uint8_t m_data;
+  std::uint8_t m_data{0};
 
  public:
-  constexpr explicit LCR(std::uint8_t val = 0) : m_data(val) {}
-  [[nodiscard]] std::uint8_t raw() const noexcept { return m_data; }
+  constexpr explicit LCR(const std::uint8_t val = 0) noexcept : m_data(val) {}
+  [[nodiscard]] constexpr std::uint8_t raw() const noexcept { return m_data; }
 
   BF_RW(std::uint8_t, word_length, 0, 2)
   BF_BIT_RW(stop_bits, 2)
@@ -32,11 +34,11 @@ class LCR {
 };
 
 class FCR {
-  std::uint8_t m_data;
+  std::uint8_t m_data{0};
 
  public:
-  constexpr explicit FCR(std::uint8_t val = 0) : m_data(val) {}
-  [[nodiscard]] std::uint8_t raw() const noexcept { return m_data; }
+  constexpr explicit FCR(const std::uint8_t val = 0) noexcept : m_data(val) {}
+  [[nodiscard]] constexpr std::uint8_t raw() const noexcept { return m_data; }
 
   BF_BIT_WO(fifo_enable, 0)
   BF_BIT_WO(clear_rx, 1)
@@ -47,11 +49,11 @@ class FCR {
 };
 
 class IIR {
-  std::uint8_t m_data;
+  std::uint8_t m_data{0};
 
  public:
-  constexpr explicit IIR(std::uint8_t val = 0) : m_data(val) {}
-  [[nodiscard]] std::uint8_t raw() const noexcept { return m_data; }
+  constexpr explicit IIR(const std::uint8_t val = 0) noexcept : m_data(val) {}
+  [[nodiscard]] constexpr std::uint8_t raw() const noexcept { return m_data; }
 
   BF_BIT_RO(interrupt_pending, 0)
   BF_RO(std::uint8_t, interrupt_id, 1, 3)
@@ -60,11 +62,11 @@ class IIR {
 };
 
 class LSR {
-  std::uint8_t m_data;
+  std::uint8_t m_data{0};
 
  public:
-  constexpr explicit LSR(std::uint8_t val = 0) : m_data(val) {}
-  [[nodiscard]] std::uint8_t raw() const noexcept { return m_data; }
+  constexpr explicit LSR(const std::uint8_t val = 0) noexcept : m_data(val) {}
+  [[nodiscard]] constexpr std::uint8_t raw() const noexcept { return m_data; }
 
   BF_BIT_RO(data_ready, 0)
   BF_BIT_RO(overrun_error, 1)
@@ -77,11 +79,11 @@ class LSR {
 };
 
 class IER {
-  std::uint8_t m_data;
+  std::uint8_t m_data{0};
 
  public:
-  constexpr explicit IER(std::uint8_t val = 0) : m_data(val) {}
-  [[nodiscard]] std::uint8_t raw() const noexcept { return m_data; }
+  constexpr explicit IER(const std::uint8_t val = 0) noexcept : m_data(val) {}
+  [[nodiscard]] constexpr std::uint8_t raw() const noexcept { return m_data; }
 
   BF_BIT_RW(rx_available, 0)
   BF_BIT_RW(tx_empty, 1)
@@ -90,11 +92,11 @@ class IER {
 };
 
 class MCR {
-  std::uint8_t m_data;
+  std::uint8_t m_data{0};
 
  public:
-  constexpr explicit MCR(std::uint8_t val = 0) : m_data(val) {}
-  [[nodiscard]] std::uint8_t raw() const noexcept { return m_data; }
+  constexpr explicit MCR(const std::uint8_t val = 0) noexcept : m_data(val) {}
+  [[nodiscard]] constexpr std::uint8_t raw() const noexcept { return m_data; }
 
   BF_BIT_RW(dtr, 0)
   BF_BIT_RW(rts, 1)
@@ -103,12 +105,6 @@ class MCR {
   BF_BIT_RW(loopback, 4)
 };
 
-/// @brief Polled driver for a 16550-compatible UART.
-///
-/// Output never blocks for long: the driver remembers how much room the transmit FIFO has, so
-/// it only looks at the line status once per FIFO-full of bytes, and if the UART stops draining
-/// (no hardware, a stuck line, flow control nobody honours) it gives up after a bounded wait and
-/// drops output until the transmitter comes back. A console must not be able to hang the kernel.
 class SerialPort {
   hw::IoResource m_io;
   std::uint8_t m_fifo_depth{1};
@@ -131,7 +127,7 @@ class SerialPort {
 
   template <typename Reg>
     requires klib::bitfield::WritableReg<Reg>
-  void write(Reg::Type val) const noexcept {
+  [[gnu::always_inline]] void write(const typename Reg::Type val) const noexcept {
     static_assert(Reg::access != klib::bitfield::Access::RO,
                   "Attempting to write a Read-Only register!");
 
@@ -145,7 +141,7 @@ class SerialPort {
 
   template <typename Reg>
     requires klib::bitfield::ReadableReg<Reg>
-  [[nodiscard, gnu::always_inline]] Reg::Type read() const noexcept {
+  [[nodiscard, gnu::always_inline]] typename Reg::Type read() const noexcept {
     static_assert(Reg::access != klib::bitfield::Access::WO,
                   "Attempting to read a Write-Only register!");
 
@@ -153,8 +149,7 @@ class SerialPort {
       return m_io.read<typename Reg::Type>(Reg::offset);
     } else {
       using BackingType = decltype(std::declval<typename Reg::Type>().raw());
-      auto val = m_io.read<BackingType>(Reg::offset);
-      return typename Reg::Type(val);
+      return typename Reg::Type{m_io.read<BackingType>(Reg::offset)};
     }
   }
 
@@ -164,28 +159,19 @@ class SerialPort {
   [[nodiscard]] std::expected<char, ReceiveError> take(LSR lsr) const noexcept;
 
  public:
-  /// The crystal of a PC serial port. Divisor 1 gives 115200 baud.
   static constexpr std::uint32_t DEFAULT_CLOCK_HZ = 1'843'200;
 
   constexpr explicit SerialPort(const hw::IoResource io) noexcept : m_io(io) {}
-
-  /// @brief Checks that a UART is there and sets it up for 8N1 with FIFOs.
-  /// @param baud_rate     0 keeps the divisor the firmware programmed.
-  /// @param base_clock_hz UART input clock; 0 means DEFAULT_CLOCK_HZ.
   [[nodiscard]] std::expected<void, std::string_view> initialize(
       std::uint32_t baud_rate = 115200, std::uint32_t base_clock_hz = DEFAULT_CLOCK_HZ) noexcept;
 
-  [[nodiscard]] bool is_transmit_fifo_empty() const noexcept {
-    return read<Lsr>().get_thr_empty() != 0;
-  }
-  [[nodiscard]] bool has_data() const noexcept { return read<Lsr>().get_data_ready() != 0; }
+  [[nodiscard]] bool is_transmit_fifo_empty() const noexcept { return read<Lsr>().get_thr_empty(); }
+  [[nodiscard]] bool has_data() const noexcept { return read<Lsr>().get_data_ready(); }
 
-  /// @brief Sends @p str, turning `\n` into `\r\n`.
   void append(std::string_view str) noexcept;
   void push(char c) noexcept;
   void append_fill(std::size_t count, char c) noexcept;
 
-  /// @brief Waits (boundedly) until every byte has left the shift register.
   void flush() const noexcept;
 
   [[nodiscard]] static constexpr char* advance(std::size_t /* n */) noexcept {
@@ -194,10 +180,7 @@ class SerialPort {
     return nullptr;
   }
 
-  /// @brief Waits for a byte. A byte that arrived damaged is consumed and reported as an error.
   [[nodiscard]] std::expected<char, ReceiveError> read_char() const noexcept;
-
-  /// @brief Like read_char(), but returns ReceiveError::Empty instead of waiting.
   [[nodiscard]] std::expected<char, ReceiveError> try_read_char() const noexcept;
 };
 }  // namespace kernel::drivers::uart

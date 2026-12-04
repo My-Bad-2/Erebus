@@ -7,7 +7,7 @@ namespace {
 template <typename T, typename... Offsets>
 [[gnu::always_inline]] int compare_chunks(std::uintptr_t p1, std::uintptr_t p2,
                                           Offsets... offsets) noexcept {
-  int diff = 0;
+  int diff;
   (void)(((diff = string::check_chunk<T>(p1, p2, static_cast<std::size_t>(offsets))) != 0) || ...);
   return diff;
 }

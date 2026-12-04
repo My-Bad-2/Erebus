@@ -38,19 +38,14 @@ void Notification::signal(std::uint64_t bits) noexcept {
 }
 
 std::expected<std::uint64_t, Error> Notification::wait() noexcept {
+  const sched::KillableWait exit_ends;
   std::uint64_t bits = 0;
   m_waiters.wait([&] {
-    bits = m_word.exchange(0, std::memory_order_acq_rel);
-    return bits != 0 || m_closed.load(std::memory_order_acquire);
-  });
+    // One on its way out leaves the bits to whoever stays.
+    if (exit_ends.killed()) {
+      return true;
+    }
 
-  return bits != 0 ? std::expected<std::uint64_t, Error>{bits}
-                   : std::unexpected(Error::InvalidState);
-}
-
-std::expected<std::uint64_t, Error> Notification::wait_for(klib::Duration timeout) noexcept {
-  std::uint64_t bits = 0;
-  const bool done = m_waiters.wait_for(timeout, [&] {
     bits = m_word.exchange(0, std::memory_order_acq_rel);
     return bits != 0 || m_closed.load(std::memory_order_acquire);
   });
@@ -59,21 +54,68 @@ std::expected<std::uint64_t, Error> Notification::wait_for(klib::Duration timeou
     return bits;
   }
 
+  pass_on_if_killed(exit_ends.killed());
+  return std::unexpected(Error::InvalidState);
+}
+
+std::expected<std::uint64_t, Error> Notification::wait_for(klib::Duration timeout) noexcept {
+  const sched::KillableWait exit_ends;
+  std::uint64_t bits = 0;
+  const bool done = m_waiters.wait_for(timeout, [&] {
+    if (exit_ends.killed()) {
+      return true;
+    }
+
+    bits = m_word.exchange(0, std::memory_order_acq_rel);
+    return bits != 0 || m_closed.load(std::memory_order_acquire);
+  });
+
+  if (bits != 0) {
+    return bits;
+  }
+
+  pass_on_if_killed(exit_ends.killed());
   return std::unexpected(done ? Error::InvalidState : Error::Timeout);
 }
 
-std::expected<void, Error> Notification::bind(ThreadIpcContext& ctx) noexcept {
-  Guard guard{m_lock};
-  const Notification* current = ctx.m_bound.load(std::memory_order_relaxed);
-  if ((m_bound != nullptr && m_bound != &ctx) || (current != nullptr && current != this))
-      [[unlikely]] {
-    return std::unexpected(Error::InvalidState);
+void Notification::pass_on_if_killed(bool killed) noexcept {
+  // signal() wakes one waiter. If that was this one, leaving without the bits, the next one
+  // has to hear about them.
+  if (killed && m_word.load(std::memory_order_acquire) != 0) {
+    (void)m_waiters.wake_one();
   }
+}
 
-  if (m_bound == nullptr) {
+std::expected<void, Error> Notification::bind(ThreadIpcContext& ctx) noexcept {
+  bool wake_receiver = false;
+  {
+    Guard guard{m_lock};
+    if (m_bound != nullptr && m_bound != &ctx) [[unlikely]] {
+      return std::unexpected(Error::InvalidState);
+    }
+
+    if (m_bound == &ctx) {
+      if (ctx.m_bound.load(std::memory_order_acquire) != this) [[unlikely]] {
+        return std::unexpected(Error::InvalidState);
+      }
+
+      return {};
+    }
+
+    Notification* expected = nullptr;
+    if (!ctx.m_bound.compare_exchange_strong(expected, this, std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) [[unlikely]] {
+      return std::unexpected(Error::InvalidState);
+    }
+
     add_ref();
     m_bound = &ctx;
-    ctx.m_bound.store(this, std::memory_order_release);
+    wake_receiver = m_word.load(std::memory_order_seq_cst) != 0 &&
+                    ctx.m_wait.load(std::memory_order_seq_cst) == IpcWait::Receiving;
+  }
+
+  if (wake_receiver) {
+    (void)sched::Scheduler::wake(ctx.m_thread);
   }
 
   return {};
@@ -87,7 +129,9 @@ void Notification::unbind(ThreadIpcContext& ctx) noexcept {
     }
 
     m_bound = nullptr;
-    ctx.m_bound.store(nullptr, std::memory_order_release);
+    auto* expected = this;
+    (void)ctx.m_bound.compare_exchange_strong(expected, nullptr, std::memory_order_release,
+                                              std::memory_order_relaxed);
   }
 
   // Readers of ctx.m_bound look in a read section, so the memory waits for them.

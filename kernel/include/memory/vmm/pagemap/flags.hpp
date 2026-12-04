@@ -1,27 +1,26 @@
-/// @file flags.hpp
-/// @brief Architecture-neutral mapping attributes and the raw x86-64 page table entry layout.
-
 #pragma once
 
 #include <bitfield.hpp>
 #include <cstdint>
 #include <utility>
 
-#include "core/errors.hpp"
+#include "memory/memory.hpp"
 
 namespace kernel::memory::vmm {
-/// @brief Mapping granularity. The value is the paging level that holds the leaf entry.
 enum class PageSize : std::uint8_t {
   Size4K = 1,
   Size2M = 2,
   Size1G = 3,
 };
 
-/// @brief What a mapping allows, plus a few software-only attributes.
-///
-/// Read/Write/Execute/User/Global map directly onto PTE bits. CopyOnWrite, Shared, Swapped and
-/// Stack live in the PTE's software-available bits. Mmio and Populate never reach the page
-/// tables: they only steer the VMA layer.
+[[nodiscard]] constexpr std::uint8_t get_page_order(const PageSize size) noexcept {
+  return static_cast<std::uint8_t>((std::to_underlying(size) - 1) * 9);
+}
+
+[[nodiscard]] constexpr std::size_t get_page_bytes(const PageSize size) noexcept {
+  return PAGE_SIZE << get_page_order(size);
+}
+
 enum class AccessFlags : std::uint32_t {
   None = 0,
   Read = 1 << 0,
@@ -59,17 +58,13 @@ constexpr AccessFlags& operator&=(AccessFlags& a, const AccessFlags b) noexcept 
   return a = a & b;
 }
 
-/// @brief True if *all* bits of @p flag are set in @p flags.
 constexpr bool has_flag(const AccessFlags flags, const AccessFlags flag) noexcept {
   return (flags & flag) == flag;
 }
 
-/// @brief The flags a user of `protect()` is allowed to change. The rest describe what a mapping
-///        is (shared, copy-on-write, a stack, ...) and are kept as they are.
 inline constexpr AccessFlags PROTECTION_FLAGS =
     AccessFlags::Read | AccessFlags::Write | AccessFlags::Execute;
 
-/// @brief Memory type of a mapping, encoded through the PAT (see initialize_hw()).
 enum class CacheMode : std::uint8_t {
   WriteBack,         // Normal RAM
   WriteThrough,      // Writes update cache and RAM synchronously
@@ -79,11 +74,6 @@ enum class CacheMode : std::uint8_t {
   WriteProtected     // reads hit cache, writes go to RAM
 };
 
-/// @brief Bit layout of an x86-64 paging structure entry.
-///
-/// The same layout serves every level; which fields are meaningful depends on whether the entry
-/// is a leaf. Bit 7 is the PAT bit in a 4 KiB leaf but the page-size bit in a PDE/PDPTE, and a
-/// huge leaf moves its PAT bit to bit 12 (which is why its frame number starts higher).
 class PTEntry {
   std::uint64_t m_data;
 

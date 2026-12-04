@@ -9,10 +9,10 @@
 
 namespace kernel::memory {
 namespace {
-constinit Quota* g_root = nullptr;
+Quota* g_root = nullptr;
 }  // namespace
 
-Quota* Quota::create(const std::size_t limit, Quota* const parent) noexcept {
+Quota* Quota::create(std::size_t limit, Quota* parent) noexcept {
   void* memory = heap::kmalloc(sizeof(Quota), alignof(Quota));
   if (memory == nullptr) [[unlikely]] {
     return nullptr;
@@ -38,22 +38,23 @@ void Quota::initialize_root() noexcept {
 }
 
 Quota* Quota::root() noexcept { return g_root; }
-
 Quota* Quota::create_tree() noexcept { return create(tree_limit_for(pmm::total_bytes()), g_root); }
 
 void Quota::release() noexcept {
-  if (m_refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-    KASSERT(m_used.load(std::memory_order_relaxed) == 0);
-    Quota* const parent = m_parent;
-    std::destroy_at(this);
-    heap::kfree(this);
-    if (parent != nullptr) {
-      parent->release();
+  for (auto curr = this; curr != nullptr;) {
+    if (curr->m_refs.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+      return;
     }
+
+    KASSERT(curr->m_used.load(std::memory_order_relaxed) == 0);
+    Quota* parent = curr->m_parent;
+    std::destroy_at(curr);
+    heap::kfree(curr);
+    curr = parent;
   }
 }
 
-bool Quota::charge_here(const std::size_t bytes) noexcept {
+bool Quota::charge_here(std::size_t bytes) noexcept {
   std::size_t used = m_used.load(std::memory_order_relaxed);
   do {
     if (bytes > m_limit - used) [[unlikely]] {
@@ -64,12 +65,16 @@ bool Quota::charge_here(const std::size_t bytes) noexcept {
   return true;
 }
 
-void Quota::uncharge_here(const std::size_t bytes) noexcept {
-  [[maybe_unused]] const std::size_t used = m_used.fetch_sub(bytes, std::memory_order_relaxed);
+void Quota::uncharge_here(std::size_t bytes) noexcept {
+  const std::size_t used = m_used.fetch_sub(bytes, std::memory_order_relaxed);
   KASSERT(used >= bytes);
 }
 
-std::expected<void, Error> Quota::charge(const std::size_t bytes) noexcept {
+std::expected<void, Error> Quota::charge(std::size_t bytes) noexcept {
+  if (bytes == 0) {
+    return {};
+  }
+
   for (auto* level = this; level != nullptr; level = level->m_parent) {
     if (!level->charge_here(bytes)) [[unlikely]] {
       for (auto* below = this; below != level; below = below->m_parent) {
@@ -83,20 +88,29 @@ std::expected<void, Error> Quota::charge(const std::size_t bytes) noexcept {
   return {};
 }
 
-void Quota::uncharge(const std::size_t bytes) noexcept {
+void Quota::uncharge(std::size_t bytes) noexcept {
+  if (bytes == 0) {
+    return;
+  }
+
   for (Quota* level = this; level != nullptr; level = level->m_parent) {
     level->uncharge_here(bytes);
   }
 }
 
-std::expected<QuotaCharge, Error> QuotaCharge::take(Quota* const quota,
-                                                    const std::size_t bytes) noexcept {
+std::expected<QuotaCharge, Error> QuotaCharge::take(Quota* quota, std::size_t bytes) noexcept {
   QuotaCharge charge;
   if (quota == nullptr) {
     return charge;
   }
 
-  if (const auto charged = quota->charge(bytes); !charged) [[unlikely]] {
+  if (bytes == 0) {
+    charge.m_quota = QuotaRef::share(quota);
+    return charge;
+  }
+
+  auto charged = quota->charge(bytes);
+  if (!charged) [[unlikely]] {
     return std::unexpected(charged.error());
   }
 
@@ -105,13 +119,18 @@ std::expected<QuotaCharge, Error> QuotaCharge::take(Quota* const quota,
   return charge;
 }
 
-std::expected<void, Error> QuotaCharge::grow(const std::size_t bytes) noexcept {
-  Quota* const quota = m_quota.get();
+std::expected<void, Error> QuotaCharge::grow(std::size_t bytes) noexcept {
+  if (bytes == 0) {
+    return {};
+  }
+
+  Quota* quota = m_quota.get();
   if (quota == nullptr) {
     return {};
   }
 
-  if (const auto charged = quota->charge(bytes); !charged) [[unlikely]] {
+  auto charged = quota->charge(bytes);
+  if (!charged) [[unlikely]] {
     return charged;
   }
 
@@ -120,16 +139,23 @@ std::expected<void, Error> QuotaCharge::grow(const std::size_t bytes) noexcept {
 }
 
 void QuotaCharge::shrink(const std::size_t bytes) noexcept {
-  if (Quota* const quota = m_quota.get()) {
-    [[maybe_unused]] const std::size_t had = m_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+  if (bytes == 0) {
+    return;
+  }
+
+  if (Quota* quota = m_quota.get()) {
+    const std::size_t had = m_bytes.fetch_sub(bytes, std::memory_order_relaxed);
     KASSERT(had >= bytes);
     quota->uncharge(bytes);
   }
 }
 
 void QuotaCharge::reset() noexcept {
-  if (Quota* const quota = m_quota.get()) {
-    quota->uncharge(m_bytes.exchange(0, std::memory_order_relaxed));
+  if (Quota* quota = m_quota.get()) {
+    if (const std::size_t had = m_bytes.exchange(0, std::memory_order_relaxed); had != 0) {
+      quota->uncharge(had);
+    }
+
     m_quota.reset();
   }
 }

@@ -2,12 +2,65 @@
 #include "memory/pmm.hpp"
 #include "memory/vmm/pagemap/pagemap.hpp"
 #include "memory/vmm/pagemap/tlb.hpp"
+#include "patch/static_call.hpp"
 
 namespace kernel::memory::vmm {
-std::expected<void, Error> PageMap::remap_1gb_as_2mb(const VirtualAddress virt,
-                                                     const PhysicalAddress new_phys,
-                                                     const AccessFlags flags, const CacheMode cache,
-                                                     const std::uint8_t pkey) noexcept {
+namespace {
+using VoidResult = std::expected<void, Error>;
+}  // namespace
+
+namespace detail {
+struct PageMap1G {
+  static VoidResult remap_emulated(PageMap& map, VirtualAddress virt, PhysicalAddress new_phys,
+                                   AccessFlags flags, CacheMode cache, std::uint8_t pkey) noexcept {
+    return map.remap_1gb_as_2mb(virt, new_phys, flags, cache, pkey);
+  }
+
+  static VoidResult remap_hw(PageMap& map, VirtualAddress virt, PhysicalAddress new_phys,
+                             AccessFlags flags, CacheMode cache, std::uint8_t pkey) noexcept {
+    return map.remap_1gb_native(virt, new_phys, flags, cache, pkey);
+  }
+};
+
+DECLARE_STATIC_CALL(VoidResult, remap_1gb_sc, PageMap&, VirtualAddress, PhysicalAddress,
+                    AccessFlags, CacheMode, std::uint8_t);
+DEFINE_STATIC_CALL(remap_1gb_sc, PageMap1G::remap_emulated);
+REGISTER_STATIC_CALL_ALT(remap_1gb_sc, PageMap1G::remap_hw, hw::Feature::GIB);
+}  // namespace detail
+
+std::expected<void, Error> PageMap::remap_1gb_native(VirtualAddress virt, PhysicalAddress new_phys,
+                                                     AccessFlags flags, CacheMode cache,
+                                                     std::uint8_t pkey) noexcept {
+  const auto pte_res = walk(virt, false, PageSize::Size1G);
+  if (!pte_res) [[unlikely]] {
+    return std::unexpected(pte_res.error());
+  }
+
+  PageTableEntry* pte = *pte_res;
+  const PTEntry desired = PageTableEntry::build_schema(new_phys, leaf_flags(virt, flags), cache,
+                                                       PageSize::Size1G, pkey);
+  PTEntry expected = pte->load(std::memory_order_acquire);
+
+  while (true) {
+    if (!expected.get_present()) [[unlikely]] {
+      return std::unexpected(Error::NotMapped);
+    }
+
+    if (!expected.get_huge()) [[unlikely]] {
+      return std::unexpected(Error::InvalidFlags);
+    }
+
+    if (pte->cas(expected, desired, std::memory_order_release, std::memory_order_acquire))
+        [[likely]] {
+      tlb::ShootdownCoordinator::broadcast(this, virt, PAGE_SIZE_1GB, PageSize::Size1G);
+      return {};
+    }
+  }
+}
+
+std::expected<void, Error> PageMap::remap_1gb_as_2mb(VirtualAddress virt, PhysicalAddress new_phys,
+                                                     AccessFlags flags, CacheMode cache,
+                                                     std::uint8_t pkey) noexcept {
   if (!virt.is_aligned(PAGE_SIZE_1GB) || !new_phys.is_aligned(PAGE_SIZE_1GB)) [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }
@@ -58,26 +111,29 @@ std::expected<void, Error> PageMap::remap_1gb_as_2mb(const VirtualAddress virt,
 
   tlb::ShootdownCoordinator::broadcast(this, virt, PAGE_SIZE_1GB, PageSize::Size2M);
 
-  // TODO: Defer this with RCU once lockless walkers exist; today every walker that could still
-  // be inside the old directory is serialised by the VMA layer.
-  pmm::free_pages(PhysicalAddress{expected.get_pfn_4k() << PAGE_SHIFT_4KB}, 0);
+  // A walker that came from a frame rather than the VMA layer (rmap.hpp) may still be inside it.
+  free_table_later(PhysicalAddress::from_pfn(expected.get_pfn_4k()));
   return {};
 }
 
-std::expected<void, Error> PageMap::remap(const VirtualAddress virt, const PhysicalAddress new_phys,
-                                          const AccessFlags flags, const CacheMode cache,
-                                          const std::uint8_t pkey, const PageSize size) noexcept {
+std::expected<void, Error> PageMap::remap(VirtualAddress virt, PhysicalAddress new_phys,
+                                          AccessFlags flags, CacheMode cache, std::uint8_t pkey,
+                                          PageSize size) noexcept {
+  const std::size_t page_size_bytes = get_page_bytes(size);
+  if (!is_valid_range(virt, page_size_bytes)) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
   if (virt.is_upper_half() && has_flag(flags, AccessFlags::User)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
 
-  const std::size_t page_size_bytes = size_to_bytes(size);
   if (!virt.is_aligned(page_size_bytes) || !new_phys.is_aligned(page_size_bytes)) [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }
 
-  if (size == PageSize::Size1G && !g_paging_features.huge_1g) [[unlikely]] {
-    return remap_1gb_as_2mb(virt, new_phys, flags, cache, pkey);
+  if (size == PageSize::Size1G) [[unlikely]] {
+    return detail::remap_1gb_sc(*this, virt, new_phys, flags, cache, pkey);
   }
 
   const auto pte_res = walk(virt, false, size);
@@ -93,6 +149,10 @@ std::expected<void, Error> PageMap::remap(const VirtualAddress virt, const Physi
   while (true) {
     if (!expected.get_present()) [[unlikely]] {
       return std::unexpected(Error::NotMapped);
+    }
+
+    if (size != PageSize::Size4K && !expected.get_huge()) [[unlikely]] {
+      return std::unexpected(Error::InvalidFlags);
     }
 
     if (pte->cas(expected, desired, std::memory_order_release, std::memory_order_acquire))
@@ -117,9 +177,8 @@ struct UndoLogNode {
 static_assert(sizeof(UndoLogNode) <= PAGE_SIZE);
 }  // namespace
 
-// Owns the undo log of a range operation. On failure, it restores every logged entry, newest
-// first; either way it frees the log. This assumes nobody else modifies the range meanwhile,
-// which the VMA layer guarantees by holding its lock.
+// Owns a range operation's undo log: on failure restores every entry, newest first, and frees
+// the log either way. The VMA layer's lock keeps everyone else off the range.
 struct RollbackGuard {
   PageMap& pmap;
   UndoLogNode* tail_log{nullptr};
@@ -127,13 +186,12 @@ struct RollbackGuard {
   VirtualAddress start_virt;
   std::size_t attempted_bytes{0};
 
-  RollbackGuard(PageMap& map, const VirtualAddress start) noexcept : pmap(map), start_virt(start) {}
+  RollbackGuard(PageMap& map, VirtualAddress start) noexcept : pmap(map), start_virt(start) {}
 
   RollbackGuard(const RollbackGuard&) = delete;
   RollbackGuard& operator=(const RollbackGuard&) = delete;
 
-  /// @brief Starts a new log node for entries beginning at @p base_virt.
-  [[nodiscard]] UndoLogNode* begin(const VirtualAddress base_virt, const PageSize size) noexcept {
+  [[nodiscard]] UndoLogNode* begin(VirtualAddress base_virt, PageSize size) noexcept {
     const auto log_page = pmm::alloc_pages(pmm::PageMobility::Unmovable, 0);
     if (!log_page) [[unlikely]] {
       return nullptr;
@@ -179,11 +237,14 @@ struct RollbackGuard {
   }
 };
 
-std::expected<void, Error> PageMap::remap_range(const VirtualAddress start_virt,
-                                                const PhysicalAddress start_phys,
-                                                const std::size_t size_bytes,
-                                                const AccessFlags flags, const CacheMode cache,
-                                                const std::uint8_t pkey) noexcept {
+std::expected<void, Error> PageMap::remap_range(VirtualAddress start_virt,
+                                                PhysicalAddress start_phys, std::size_t size_bytes,
+                                                AccessFlags flags, CacheMode cache,
+                                                std::uint8_t pkey) noexcept {
+  if (!is_valid_range(start_virt, size_bytes)) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
   if (start_virt.is_upper_half() && has_flag(flags, AccessFlags::User)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
@@ -210,7 +271,7 @@ std::expected<void, Error> PageMap::remap_range(const VirtualAddress start_virt,
     // size (walk() shatters on the way).
     PageSize target_size = PageSize::Size4K;
     for (const PageSize size : {PageSize::Size1G, PageSize::Size2M}) {
-      const std::size_t bytes = size_to_bytes(size);
+      const std::size_t bytes = get_page_bytes(size);
       if (trans->mapped_size >= size && remaining >= bytes && curr_virt.is_aligned(bytes) &&
           curr_phys.is_aligned(bytes)) {
         target_size = size;
@@ -219,7 +280,7 @@ std::expected<void, Error> PageMap::remap_range(const VirtualAddress start_virt,
     }
 
     const std::uint8_t target_lvl = std::to_underlying(target_size);
-    const std::size_t step_size = size_to_bytes(target_size);
+    const std::size_t step_size = get_page_bytes(target_size);
     const std::size_t table_coverage = level_coverage(target_lvl + 1);
 
     const std::size_t batch_bytes =
@@ -240,24 +301,33 @@ std::expected<void, Error> PageMap::remap_range(const VirtualAddress start_virt,
     for (std::size_t i = 0; i < batch_bytes / step_size; ++i) {
       PTEntry expected = pte[i].load(std::memory_order_acquire);
 
-      if (!expected.get_present()) [[unlikely]] {
-        return std::unexpected(Error::NotMapped);
-      }
-
-      // A huge batch ends at the first slot that points to a table instead; the next round
-      // handles it at the smaller size.
-      if (target_size != PageSize::Size4K && !expected.get_huge()) {
-        break;
-      }
-
       const PhysicalAddress offset_phys =
           curr_phys + static_cast<PhysicalAddress::OffsetType>(i * step_size);
       const PTEntry desired =
           PageTableEntry::build_schema(offset_phys, lflags, cache, target_size, pkey);
 
-      log->original_ptes[log->count] = expected;
-      while (!pte[i].cas(expected, desired, std::memory_order_release, std::memory_order_acquire)) {
+      bool batch_split = false;
+      while (true) {
+        if (!expected.get_present()) [[unlikely]] {
+          return std::unexpected(Error::NotMapped);
+        }
+
+        // A huge batch ends at the first slot that points to a table instead; the next round
+        // handles it at the smaller size.
+        if (target_size != PageSize::Size4K && !expected.get_huge()) {
+          batch_split = true;
+          break;
+        }
+
         log->original_ptes[log->count] = expected;
+        if (pte[i].cas(expected, desired, std::memory_order_release, std::memory_order_acquire))
+            [[likely]] {
+          break;
+        }
+      }
+
+      if (batch_split) {
+        break;
       }
 
       log->count++;
@@ -276,9 +346,13 @@ std::expected<void, Error> PageMap::remap_range(const VirtualAddress start_virt,
   return {};
 }
 
-std::expected<void, Error> PageMap::protect_virtual_range(const VirtualAddress start_virt,
-                                                          const std::size_t size_bytes,
-                                                          const AccessFlags flags) noexcept {
+std::expected<void, Error> PageMap::protect_virtual_range(VirtualAddress start_virt,
+                                                          std::size_t size_bytes,
+                                                          AccessFlags flags) noexcept {
+  if (!is_valid_range(start_virt, size_bytes)) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
   if (start_virt.is_upper_half() && has_flag(flags, AccessFlags::User)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
@@ -290,7 +364,9 @@ std::expected<void, Error> PageMap::protect_virtual_range(const VirtualAddress s
 
   RollbackGuard guard{*this, start_virt};
 
+  const bool prot_none = (flags & PROTECTION_FLAGS) == AccessFlags::None;
   const bool writable = has_flag(flags, AccessFlags::Write);
+  const bool force_cow = has_flag(flags, AccessFlags::CopyOnWrite);
   const bool no_exec = g_paging_features.nx && !has_flag(flags, AccessFlags::Execute);
   const bool user = has_flag(flags, AccessFlags::User);
 
@@ -340,11 +416,14 @@ std::expected<void, Error> PageMap::protect_virtual_range(const VirtualAddress s
       log->original_ptes[log->count] = expected;
 
       while (expected.get_present()) {
-        PTEntry desired = expected;
-        // Write access on a copy-on-write page is granted by the fault handler, after the copy.
-        desired.set_rw(writable && !expected.get_cow());
-        desired.set_nx(no_exec);
-        desired.set_user(user);
+        PTEntry desired{};
+        if (!prot_none) {
+          desired = expected;
+          // Write access on a copy-on-write page is granted by the fault handler after copying.
+          desired.set_rw(writable && !expected.get_cow() && !force_cow);
+          desired.set_nx(no_exec);
+          desired.set_user(user);
+        }
 
         if (desired.raw() == expected.raw() ||
             entry[i].cas(expected, desired, std::memory_order_release, std::memory_order_acquire)) {
@@ -368,17 +447,20 @@ std::expected<void, Error> PageMap::protect_virtual_range(const VirtualAddress s
   return {};
 }
 
-void PageMap::write_protect_range(const VirtualAddress start_virt,
-                                  const std::size_t size_bytes) noexcept {
+void PageMap::write_protect_range(VirtualAddress start_virt, std::size_t size_bytes) noexcept {
+  if (!is_valid_range(start_virt, size_bytes) || size_bytes == 0) [[unlikely]] {
+    return;
+  }
+
   const VirtualAddress end_virt = start_virt + static_cast<VirtualAddress::OffsetType>(size_bytes);
   VirtualAddress curr = start_virt;
   bool changed = false;
 
-  const auto clear_rw = [&](PageTableEntry& pte) {
+  const auto mark_cow = [&](PageTableEntry& pte) {
     PTEntry expected = pte.load(std::memory_order_acquire);
-    while (expected.get_present() && expected.get_rw()) {
-      if (pte.cas(expected, PTEntry{expected.raw()}.with_rw(false), std::memory_order_release,
-                  std::memory_order_acquire)) {
+    while (expected.get_present() && (expected.get_rw() || !expected.get_cow())) {
+      const PTEntry desired = PTEntry{expected.raw()}.with_rw(false).with_cow(true);
+      if (pte.cas(expected, desired, std::memory_order_release, std::memory_order_acquire)) {
         changed = true;
         return;
       }
@@ -393,7 +475,7 @@ void PageMap::write_protect_range(const VirtualAddress start_virt,
     if (!value.get_present() || lvl > 1) {
       // A hole, or a huge page that is protected as a whole.
       if (value.get_present()) {
-        clear_rw(*entry);
+        mark_cow(*entry);
       }
 
       curr += static_cast<VirtualAddress::OffsetType>(
@@ -404,7 +486,7 @@ void PageMap::write_protect_range(const VirtualAddress start_virt,
     const std::size_t batch_bytes =
         std::min(remaining, PAGE_SIZE_2MB - curr.page_offset(PAGE_SIZE_2MB));
     for (std::size_t i = 0; i < batch_bytes / PAGE_SIZE; ++i) {
-      clear_rw(entry[i]);
+      mark_cow(entry[i]);
     }
 
     curr += static_cast<VirtualAddress::OffsetType>(batch_bytes);

@@ -57,7 +57,7 @@ enum class Error : std::uint32_t {
 
 [[nodiscard]] constexpr bool IsSuccess(const Error e) noexcept { return e == Error::Success; }
 [[nodiscard]] constexpr bool IsError(const Error e) noexcept { return e != Error::Success; }
-[[nodiscard]] constexpr uint32_t GetErrorSubsystem(const Error e) noexcept {
-  return static_cast<uint32_t>(e) & 0xF000;
+[[nodiscard]] constexpr std::uint32_t GetErrorSubsystem(const Error e) noexcept {
+  return static_cast<std::uint32_t>(e) & 0xF000;
 }
 }  // namespace kernel

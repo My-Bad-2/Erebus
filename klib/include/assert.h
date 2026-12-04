@@ -1,9 +1,3 @@
-/// @file assert.h
-/// @brief ISO C assert(), reporting through the glibc-compatible `__assert_fail` hook.
-///
-/// The kernel defines `__assert_fail` to halt with the failed condition and where it is. Defining
-/// NDEBUG, as release builds do, compiles the checks out.
-
 #include "internal/compiler.h"
 
 #ifdef __cplusplus
@@ -11,7 +5,7 @@ extern "C" {
 #endif
 
 [[noreturn]] void __assert_fail(const char* assertion, const char* file, unsigned int line,
-                                const char* function) noexcept;
+                                const char* function) KLIB_NOEXCEPT;
 
 #ifdef __cplusplus
 }

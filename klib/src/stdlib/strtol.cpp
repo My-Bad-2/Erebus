@@ -20,12 +20,20 @@ namespace {
 
 template <typename T>
 constexpr T strtoX(const char* __restrict nptr, char** __restrict endptr, int base) noexcept {
+  if (base != 0 && (base < 2 || base > 36)) {
+    if (endptr) {
+      *endptr = const_cast<char*>(nptr);
+    }
+
+    return 0;
+  }
+
   using U = std::make_unsigned_t<T>;
   constexpr bool is_signed = std::is_signed_v<T>;
 
   const char* s = nptr;
 
-  while (isspace(*s)) {
+  while (isspace(static_cast<unsigned char>(*s))) {
     ++s;
   }
 
@@ -46,20 +54,16 @@ constexpr T strtoX(const char* __restrict nptr, char** __restrict endptr, int ba
     } else if (base == 0) {
       base = 8;
     }
+  } else if (base == 2 && s[0] == '0' && (s[1] | 0x20) == 'b') {
+    if (digit_value(static_cast<unsigned char>(s[2])) < 2) {
+      s += 2;
+    }
   } else if (base == 0) {
     if (*s == '0') {
       base = 8;
     } else {
       base = 10;
     }
-  }
-
-  if (base < 2 || base > 36) {
-    if (endptr) {
-      *endptr = const_cast<char*>(nptr);
-    }
-
-    return 0;
   }
 
   U limit;

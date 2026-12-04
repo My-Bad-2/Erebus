@@ -208,8 +208,8 @@ KTEST_ALL_CPUS(Ipi, survives_every_cpu_calling_every_other, cpu) {
   }
 }
 
-// What a panic does: every other CPU parks for good. Runs last, as nothing can use them after.
-KTEST_LAST(Smp, stops_every_other_cpu_like_a_panic) {
+// What a panic does: every other CPU parks for good. Runs after normal and KTEST_LAST tests.
+KTEST_DESTRUCTIVE(Smp, stops_every_other_cpu_like_a_panic) {
   const std::uint32_t cpus = smp::online_cpus();
   if (cpus < 2) {
     KTEST_SKIP("needs a second CPU to stop");

@@ -1,9 +1,10 @@
-// The runner in the user test image: tests on the root task's first thread, or on
-// USER_PARTICIPANTS threads at once, each an rt::Thread.
+// The runner in the user test image: tests on the root task's first thread, or on one thread per
+// CPU at once (up to MAX_USER_PARTICIPANTS), each an rt::Thread.
 //
 // Nothing here can pin a thread to a CPU or keep it from being preempted, unlike the kernel's
 // runner, so whoever waits yields: on one CPU, a participant that spun would hold up the very
 // ones it waits for until its time slice ran out.
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <utility>
@@ -102,6 +103,7 @@ int run_all() noexcept {
 
   Totals totals = detail::run_tests(detail::Order::Normal);
   totals += detail::run_tests(detail::Order::Last);
+  totals += detail::run_tests(detail::Order::Destructive);
 
   detail::report(totals);
   return totals.failed == 0 ? 0 : 1;
@@ -128,13 +130,15 @@ void write(const std::string_view line) noexcept { (void)user::sys::debug::log(l
 std::uint64_t now_ns() noexcept { return user::sys::time::now(); }
 
 void run_everywhere(const detail::TestCase& test) noexcept {
-  g_participants = USER_PARTICIPANTS;
-  g_barrier.reset(USER_PARTICIPANTS);
+  const std::uint32_t participants =
+      std::clamp(user::sys::thread::cpu_count(), 1u, MAX_USER_PARTICIPANTS);
+  g_participants = participants;
+  g_barrier.reset(participants);
 
   // This thread is participant 0, the others are threads of their own, joined below.
-  std::array<Share, USER_PARTICIPANTS> shares{};
-  std::array<user::rt::Thread, USER_PARTICIPANTS> threads{};
-  for (std::uint32_t index = 1; index < USER_PARTICIPANTS; ++index) {
+  std::array<Share, MAX_USER_PARTICIPANTS> shares{};
+  std::array<user::rt::Thread, MAX_USER_PARTICIPANTS> threads{};
+  for (std::uint32_t index = 1; index < participants; ++index) {
     shares[index] = Share{.test = &test, .index = index};
     auto thread = user::rt::Thread::spawn("utest", &participate, &shares[index]);
     if (!thread) [[unlikely]] {

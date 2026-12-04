@@ -5,14 +5,14 @@ namespace kernel::utils {
 namespace {
 constexpr std::uint32_t BASE_PAUSE_LOOPS = 64;
 constexpr std::uint32_t BASE_WAIT_TSC = 2000;
+constexpr std::uint32_t MAX_BACKOFF_DISTANCE = 64;
 
 // UMWAIT/TPAUSE state: C0.1 wakes up faster than C0.2, and a lock waiter cares more about how
 // soon it notices the lock than about the power it saves.
 constexpr std::uint32_t LIGHT_SLEEP = 1;
 
-// Sleeps until *addr changes from `curr` or BASE_WAIT_TSC have passed. Arming the monitor
-// before checking the value is what makes this race-free: a store that lands in between still
-// ends the wait. The time limit bounds the damage if the value changes some other way.
+// Sleeps until *addr changes from curr or BASE_WAIT_TSC passes. Arming the monitor before the
+// check means a store in between still ends the wait.
 void wait_umonitor(std::atomic<std::uint32_t>* addr, const std::uint32_t curr) noexcept {
   hw::umonitor(addr);
   if (addr->load(std::memory_order_relaxed) == curr) {
@@ -32,13 +32,16 @@ void wait_monitorx(std::atomic<std::uint32_t>* addr, const std::uint32_t curr) n
 
 void wait_pause(std::atomic<std::uint32_t>*, std::uint32_t) noexcept { hw::pause(); }
 
-// Backoff proportional to how many tickets are ahead of us.
+// Backoff proportional to how many tickets are ahead of us (hw::tpause takes a relative delay).
 void wait_time_tpause(const std::uint32_t distance) noexcept {
-  hw::tpause(LIGHT_SLEEP, static_cast<std::uint64_t>(distance) * BASE_WAIT_TSC);
+  const std::uint64_t delta =
+      static_cast<std::uint64_t>(std::min(distance, MAX_BACKOFF_DISTANCE)) * BASE_WAIT_TSC;
+  hw::tpause(LIGHT_SLEEP, delta);
 }
 
 void wait_time_pause(const std::uint32_t distance) noexcept {
-  for (std::uint32_t delay = distance * BASE_PAUSE_LOOPS; delay > 0; --delay) {
+  const std::uint32_t clamped = std::min(distance, MAX_BACKOFF_DISTANCE);
+  for (std::uint32_t delay = clamped * BASE_PAUSE_LOOPS; delay > 0; --delay) {
     hw::pause();
   }
 }

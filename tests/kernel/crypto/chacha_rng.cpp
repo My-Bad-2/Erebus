@@ -77,14 +77,16 @@ KTEST(ChaChaRng, serves_small_requests_from_what_is_left) {
 
 KTEST(ChaChaRng, forgets_buffered_output_when_reseeded) {
   ChaChaRng rng = seeded();
-  (void)take(rng, 4);
+  (void)take(rng, 4);  // 28 bytes remain buffered
+
+  ChaChaRng drained = seeded();
+  (void)take(drained, 32);  // same ratcheted m_key, 0 bytes buffered
 
   chacha20::Key other{};
   other[0] = std::byte{1};
   rng.reseed(other);
-  ChaChaRng fresh;
-  fresh.reseed(other);
-  KEXPECT_STREQ(take(rng, 48), take(fresh, 48));
+  drained.reseed(other);
+  KEXPECT_STREQ(take(rng, 48), take(drained, 48));
 }
 
 KTEST(ChaChaRng, does_not_repeat_itself) {

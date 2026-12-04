@@ -31,14 +31,82 @@ void idle_mwait(const std::atomic<std::uint32_t>* work) noexcept {
 
   irq::enable();
 }
+
+std::uint64_t rdtsc() noexcept {
+  std::uint32_t low, high;
+  // MFENCE serializes on both Intel and AMD (LFENCE is not serializing on all AMD CPUs unless MSR
+  // DE_CFG[1] is set).
+  asm volatile("mfence; rdtsc" : "=a"(low), "=d"(high) : /* No Input */ : "memory");
+  return (static_cast<std::uint64_t>(high) << 32) | static_cast<std::uint64_t>(low);
+}
+
+std::uint64_t rdtscp() noexcept {
+  std::uint32_t low, high;
+  asm volatile("rdtscp" : "=a"(low), "=d"(high) : /* No Input */ : "rcx", "memory");
+  return (static_cast<std::uint64_t>(high) << 32) | static_cast<std::uint64_t>(low);
+}
+
+enum class CacheFlushMode { Clflush, Clflushopt, Clwb };
+
+template <CacheFlushMode Mode>
+[[gnu::always_inline]] void flush_range_impl(const void* addr, std::size_t size) noexcept {
+  if (size == 0) {
+    return;
+  }
+
+  std::size_t line = profile_manager.get_current()->clflush_size();
+  if (line == 0) {
+    line = 64;
+  }
+
+  const auto start = reinterpret_cast<std::uintptr_t>(addr);
+  const auto end = start + size;
+  if (end < start) {
+    return;
+  }
+
+  for (auto cur = start & ~(line - 1); cur < end; cur += line) {
+    if constexpr (Mode == CacheFlushMode::Clwb) {
+      asm volatile("clwb (%0)" : : "r"(cur) : "memory");
+    } else if constexpr (Mode == CacheFlushMode::Clflushopt) {
+      asm volatile("clflushopt (%0)" : : "r"(cur) : "memory");
+    } else {
+      asm volatile("clflush (%0)" : : "r"(cur) : "memory");
+    }
+  }
+
+  if constexpr (Mode == CacheFlushMode::Clflush) {
+    asm volatile("mfence" ::: "memory");
+  } else {
+    asm volatile("sfence" ::: "memory");
+  }
+}
+
+void flush_clflush(const void* addr, std::size_t size) noexcept {
+  flush_range_impl<CacheFlushMode::Clflush>(addr, size);
+}
+
+void flush_clflushopt(const void* addr, std::size_t size) noexcept {
+  flush_range_impl<CacheFlushMode::Clflushopt>(addr, size);
+}
+
+void flush_clwb(const void* addr, std::size_t size) noexcept {
+  flush_range_impl<CacheFlushMode::Clwb>(addr, size);
+}
 }  // namespace
 
-void tpause(const std::uint32_t state, const std::uint64_t delay) noexcept {
-  std::uint64_t target_tsc = read_tsc() + delay;
-  const std::uint32_t target_hi = static_cast<std::uint32_t>(target_tsc >> 32);
-  const std::uint32_t target_lo = static_cast<std::uint32_t>(target_tsc & 0xFFFFFFFF);
+DEFINE_STATIC_CALL(read_tsc, rdtsc);
+REGISTER_STATIC_CALL_ALT(read_tsc, rdtscp, Feature::RDTSCP);
 
-  asm volatile("tpause %%ecx" : : "c"(state), "a"(target_lo), "d"(target_hi) : "memory");
+void tpause(std::uint32_t state, std::uint64_t delay) noexcept {
+  std::uint32_t low, high;
+  asm volatile("rdtsc" : "=a"(low), "=d"(high) : : "memory");
+  auto target_tsc =
+      ((static_cast<std::uint64_t>(high) << 32) | static_cast<std::uint64_t>(low)) + delay;
+  const auto target_hi = static_cast<std::uint32_t>(target_tsc >> 32);
+  const auto target_lo = static_cast<std::uint32_t>(target_tsc & 0xFFFFFFFF);
+
+  asm volatile("tpause %2" : : "a"(target_lo), "d"(target_hi), "r"(state & 1u) : "cc", "memory");
 }
 
 DEFINE_STATIC_CALL(cpu_relax_impl, pause);
@@ -46,16 +114,22 @@ REGISTER_STATIC_CALL_ALT(cpu_relax_impl, tpause, Feature::WAITPKG);
 
 // The two go together: whatever makes cpu_idle() use MWAIT is what makes the kick unnecessary. The
 // IPI is the default, as being woken once too often is a good deal better than not being woken.
+// MWAIT with ECX=1 (break on interrupt while IF=0) requires MWAIT_EXT + IBE to avoid #GP.
 DEFINE_STATIC_CALL(cpu_idle, idle_generic);
-REGISTER_STATIC_CALL_ALT(cpu_idle, idle_mwait, Feature::MONITOR, !Feature::HYPERVISOR);
+REGISTER_STATIC_CALL_ALT(cpu_idle, idle_mwait, Feature::MONITOR, Feature::MWAIT_EXT, Feature::IBE,
+                         !Feature::HYPERVISOR);
 
 DEFINE_STATIC_CALL(kick_idle_cpu, ipi::send_reschedule);
-DISABLE_STATIC_CALL_ON_FEATURE(kick_idle_cpu, Feature::MONITOR, !Feature::HYPERVISOR);
+DISABLE_STATIC_CALL_ON_FEATURE(kick_idle_cpu, Feature::MONITOR, Feature::MWAIT_EXT, Feature::IBE,
+                               !Feature::HYPERVISOR);
+
+DEFINE_STATIC_CALL(cache_flush_range, flush_clflush);
+REGISTER_STATIC_CALL_ALT_PRIO(cache_flush_range, flush_clflushopt, 100, Feature::CLFLUSHOPT);
+REGISTER_STATIC_CALL_ALT_PRIO(cache_flush_range, flush_clwb, 200, Feature::CLWB);
 
 namespace read {
 namespace {
-std::uint64_t legacy_gs() noexcept { return msr(IA32_GS_BASE); }
-
+std::uint64_t read_gs() noexcept { return msr(IA32_GS_BASE); }
 std::uint64_t rdgsbase() noexcept {
   std::uint64_t base;
   asm volatile("rdgsbase %0"
@@ -65,8 +139,7 @@ std::uint64_t rdgsbase() noexcept {
   return base;
 }
 
-std::uint64_t legacy_fs() noexcept { return msr(IA32_FS_BASE); }
-
+std::uint64_t read_fs() noexcept { return msr(IA32_FS_BASE); }
 std::uint64_t rdfsbase() noexcept {
   std::uint64_t base;
   asm volatile("rdfsbase %0"
@@ -77,27 +150,25 @@ std::uint64_t rdfsbase() noexcept {
 }
 }  // namespace
 
-DEFINE_STATIC_CALL(read_gs_base, legacy_gs);
+DEFINE_STATIC_CALL(read_gs_base, read_gs);
 REGISTER_STATIC_CALL_ALT(read_gs_base, rdgsbase, Feature::FSGSBASE);
 
-DEFINE_STATIC_CALL(read_fs_base, legacy_fs);
+DEFINE_STATIC_CALL(read_fs_base, read_fs);
 REGISTER_STATIC_CALL_ALT(read_fs_base, rdfsbase, Feature::FSGSBASE);
 }  // namespace read
 
 namespace write {
 namespace {
-void legacy_gs(const std::uint64_t base) noexcept { msr(IA32_GS_BASE, base); }
-
-void wrgsbase(const std::uint64_t base) noexcept {
+void write_gs(std::uint64_t base) noexcept { msr(IA32_GS_BASE, base); }
+void wrgsbase(std::uint64_t base) noexcept {
   asm volatile("wrgsbase %0"
                : /* No Output */
                : "r"(base)
                : "memory");
 }
 
-void legacy_fs(const std::uint64_t base) noexcept { msr(IA32_FS_BASE, base); }
-
-void wrfsbase(const std::uint64_t base) noexcept {
+void write_fs(std::uint64_t base) noexcept { msr(IA32_FS_BASE, base); }
+void wrfsbase(std::uint64_t base) noexcept {
   asm volatile("wrfsbase %0"
                : /* No Output */
                : "r"(base)
@@ -105,10 +176,10 @@ void wrfsbase(const std::uint64_t base) noexcept {
 }
 }  // namespace
 
-DEFINE_STATIC_CALL(gs_base, legacy_gs);
+DEFINE_STATIC_CALL(gs_base, write_gs);
 REGISTER_STATIC_CALL_ALT(gs_base, wrgsbase, Feature::FSGSBASE);
 
-DEFINE_STATIC_CALL(fs_base, legacy_fs);
+DEFINE_STATIC_CALL(fs_base, write_fs);
 REGISTER_STATIC_CALL_ALT(fs_base, wrfsbase, Feature::FSGSBASE);
 }  // namespace write
 

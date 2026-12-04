@@ -23,13 +23,18 @@ bool SerialPort::probe() const noexcept {
   return cleared && set;
 }
 
-std::expected<void, std::string_view> SerialPort::initialize(const std::uint32_t baud_rate,
+std::expected<void, std::string_view> SerialPort::initialize(std::uint32_t baud_rate,
                                                              std::uint32_t base_clock_hz) noexcept {
+  // Disconnect IRQ output (OUT2=0) and clear DLAB before probing IER.
+  write<Mcr>(MCR{0});
   write<Lcr>(read<Lcr>().without_dlab());
 
   if (!probe()) {
     return std::unexpected("no UART responds at this address");
   }
+
+  // Enable DLAB for both divisor programming and 16750 FCR[5] (64-byte FIFO) access.
+  write<Lcr>(LCR{}.with_word_length(3).with_dlab());
 
   if (baud_rate != 0) {
     if (base_clock_hz == 0) {
@@ -40,32 +45,33 @@ std::expected<void, std::string_view> SerialPort::initialize(const std::uint32_t
     const std::uint64_t bit_clock = 16ull * baud_rate;
     const std::uint64_t divisor = (base_clock_hz + bit_clock / 2) / bit_clock;
     if (divisor == 0 || divisor > std::numeric_limits<std::uint16_t>::max()) {
+      write<Lcr>(LCR{}.with_word_length(3));
       return std::unexpected("baud rate unsupported by the UART clock");
     }
 
-    write<Lcr>(LCR{0}.with_dlab());
     write<Dll>(static_cast<std::uint8_t>(divisor & 0xFF));
     write<Dlm>(static_cast<std::uint8_t>(divisor >> 8));
   }
 
+  // Ask for the 64-byte FIFO of a 16750 while DLAB=1; older UARTs ignore bit 5.
+  constexpr auto fcr = FCR{}
+                           .with_fifo_enable()
+                           .with_clear_rx()
+                           .with_clear_tx()
+                           .with_enable_64byte_fifo()
+                           .with_trigger_level(3);
+  write<Fcr>(fcr);
+
   // 8N1, DLAB off.
   write<Lcr>(LCR{}.with_word_length(3));
 
-  // Ask for the 64-byte FIFO of a 16750; anything older ignores that bit.
-  const auto fcr = FCR{}
-                       .with_fifo_enable()
-                       .with_clear_rx()
-                       .with_clear_tx()
-                       .with_enable_64byte_fifo()
-                       .with_trigger_level(3);
-  write<Fcr>(fcr);
-
   // IIR[7:6] == 3 means working FIFOs (16550A and later); a plain 16550 reports 2 because its
-  // FIFO is broken, and a 16450 has none.
+  // FIFO is broken, so explicitly disable it in that case.
   const auto iir = read<Iir>();
   if (iir.get_fifo_status() == 3) {
-    m_fifo_depth = iir.get_fifo_64byte_enabled() != 0 ? 64 : 16;
+    m_fifo_depth = iir.get_fifo_64byte_enabled() ? 64 : 16;
   } else {
+    write<Fcr>(FCR{0});
     m_fifo_depth = 1;
   }
 
@@ -92,7 +98,7 @@ bool SerialPort::wait_for_tx_room() noexcept {
   return false;
 }
 
-void SerialPort::put(const std::uint8_t byte) noexcept {
+void SerialPort::put(std::uint8_t byte) noexcept {
   if (m_tx_room == 0 && !wait_for_tx_room()) [[unlikely]] {
     return;  // the transmitter is stuck; better to lose output than the machine
   }
@@ -101,7 +107,7 @@ void SerialPort::put(const std::uint8_t byte) noexcept {
   --m_tx_room;
 }
 
-void SerialPort::push(const char c) noexcept {
+void SerialPort::push(char c) noexcept {
   if (c == '\n') {
     put('\r');
   }
@@ -109,13 +115,13 @@ void SerialPort::push(const char c) noexcept {
   put(static_cast<std::uint8_t>(c));
 }
 
-void SerialPort::append(const std::string_view str) noexcept {
+void SerialPort::append(std::string_view str) noexcept {
   for (const char c : str) {
     push(c);
   }
 }
 
-void SerialPort::append_fill(const std::size_t count, const char c) noexcept {
+void SerialPort::append_fill(std::size_t count, char c) noexcept {
   for (std::size_t i = 0; i < count; ++i) {
     push(c);
   }
@@ -127,7 +133,7 @@ void SerialPort::flush() const noexcept {
   }
 }
 
-std::expected<char, ReceiveError> SerialPort::take(const LSR lsr) const noexcept {
+std::expected<char, ReceiveError> SerialPort::take(LSR lsr) const noexcept {
   const auto byte = static_cast<char>(read<RBR>());
 
   if (lsr.get_break_interrupt()) return std::unexpected(ReceiveError::BreakInterrupt);

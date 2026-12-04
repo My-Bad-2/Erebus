@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <utility>
 
-#include "core/syscall/abi.hpp"
 #include "core/syscall/syscall.hpp"
 #include "hal/hal.hpp"
 #include "hal/interrupts/interrupt_manager.hpp"
@@ -25,26 +24,19 @@ namespace {
 struct Frame {
   interrupts::RegisterContext regs;
   std::uint64_t rip;
-  std::uint64_t cs;
+  [[maybe_unused]] std::uint64_t cs;
   std::uint64_t rflags;
   std::uint64_t rsp;
-  std::uint64_t ss;
+  [[maybe_unused]] std::uint64_t ss;
 };
-
 static_assert(offsetof(Frame, rip) == sizeof(interrupts::RegisterContext));
 static_assert(sizeof(Frame) % 16 == 0, "the C++ half is called with the stack the ABI wants");
 
 constexpr std::size_t KERNEL_STACK_SLOT = offsetof(PerCpu, syscall_stack);
 constexpr std::size_t USER_STACK_SLOT = offsetof(PerCpu, syscall_scratch);
 
-// SYSCALL loads CS from the base in IA32_STAR and SS from the entry after it. SYSRET loads SS from
-// the entry after its base and CS from the one after that, which is why user data comes before
-// user code in the GDT.
-//
-// SYSRET's base carries RPL 3. Intel CPUs force it to 3 in both selectors anyway, but AMD CPUs take
-// SS's from the base as it is, and user code would run with an SS of RPL 0. Nothing minds in
-// 64-bit mode until the first interrupt from ring 3 pushes that SS, and the IRET back refuses it
-// with a #GP, in ring 0, after SWAPGS has already put the user's GS back.
+// SYSRET loads SS from base + 8 and CS from base + 16, hence user data before user code in the
+// GDT. The base needs RPL 3 because AMD takes SS's RPL as is (docs/syscalls.md).
 constexpr std::uint16_t SYSCALL_BASE = std::to_underlying(gdt::Selector::KernelCode);
 constexpr std::uint16_t SYSRET_BASE =
     std::to_underlying(gdt::with_rpl(gdt::Selector::KernelData, gdt::PrivilegeLevel::Ring3));
@@ -52,10 +44,7 @@ static_assert(SYSCALL_BASE + 8 == std::to_underlying(gdt::Selector::KernelData))
 static_assert(SYSRET_BASE + 8 == user::DATA_SELECTOR, "SS after SYSRET, RPL 3 and all");
 static_assert(SYSRET_BASE + 16 == user::CODE_SELECTOR, "CS after SYSRET, RPL 3 and all");
 
-// What SYSCALL clears, which is whatever would change how kernel code runs: TF would single-step
-// it, IF would let an interrupt in before there is a kernel stack, DF would run string
-// instructions backwards, AC would turn SMAP off, and NT would make the IRET out fault. RF and
-// IOPL are not the kernel's to inherit either. The arithmetic flags do not matter to it.
+// Every flag that would change how kernel code runs (TF, IF, DF, AC, NT), and RF and IOPL.
 constexpr RFlags CLEARED_ON_ENTRY = RFlags{}
                                         .with_trap_flag()
                                         .with_interrupt_flag()
@@ -65,10 +54,8 @@ constexpr RFlags CLEARED_ON_ENTRY = RFlags{}
                                         .with_resume_flag()
                                         .with_alignment_check();
 
-// Where SYSCALL left is not canonical. Nothing in the kernel sends a thread there, and nothing can
-// be mapped where SYSCALL could leave one, so this is a bug. Neither way back could take it: both
-// fault in ring 0 on Intel CPUs, with the user's GS loaded. The thread gets the #GP it would have
-// had on AMD, where the fault comes after the return, and does not come back from it.
+// A non-canonical return address is a kernel bug, and both ways back fault in ring 0 on Intel
+// with the user's GS loaded. The thread gets the #GP it would have had on AMD.
 [[noreturn]] void refuse_return(Frame& frame) noexcept {
   const interrupts::Event event{
       .category = interrupts::EventClass::Exception,
@@ -87,10 +74,13 @@ constexpr RFlags CLEARED_ON_ENTRY = RFlags{}
 }
 
 // The C++ half of entry(), with interrupts off on the way in and out.
-// @return Whether the way back can be SYSRET.
+// Returns whether the way back can be SYSRET.
 [[gnu::used]] bool from_user(Frame* const frame) noexcept {
-  core::syscall::handle(frame->regs,
-                        {.rip = frame->rip, .rsp = frame->rsp, .rflags = frame->rflags});
+  core::syscall::handle(frame->regs, {
+                                         .rip = frame->rip,
+                                         .rsp = frame->rsp,
+                                         .rflags = frame->rflags,
+                                     });
   sched::Scheduler::return_to_user();
 
   if (frame->rip >= user::lower_half_end()) [[unlikely]] {
@@ -103,12 +93,8 @@ constexpr RFlags CLEARED_ON_ENTRY = RFlags{}
   return !flags.get_trap_flag() && !flags.get_resume_flag();
 }
 
-// SYSCALL from 64-bit user code. Interrupts are off, as IA32_FMASK says, but nothing else is the
-// kernel's yet: not GS, and not the stack. An NMI in that window takes care of GS by itself (see
-// legacy_nmi_common()), and runs on a stack of its own.
-//
-// The registers are cleared once they are saved, so that no value user code chose is around for
-// the kernel to speculate with. The handlers read the arguments from the frame.
+// Interrupts are off, but GS and the stack are still the user's (an NMI here fixes GS itself).
+// Registers are zeroed once saved, so no value user code chose is left to speculate with.
 [[gnu::naked]] void entry() noexcept {
   asm volatile(
       "swapgs\n\t"
@@ -161,21 +147,61 @@ constexpr RFlags CLEARED_ON_ENTRY = RFlags{}
       : "memory");
 }
 
-// SYSCALL from compatibility mode, which only AMD CPUs send here. There is no 32-bit user code,
-// as the GDT has no 32-bit code segment for it, so this is for completeness: straight back, with
-// the error a call nobody answers gets, and without touching the stack or GS.
+// SYSCALL from 32-bit compatibility mode (AMD). Switches GS and kernel stack safely, then
+// delivers #UD cleanly rather than executing sysretl with a 64-bit STAR layout.
+[[noreturn, gnu::used]] void refuse_compat(Frame* const frame) noexcept {
+  const interrupts::Event event{
+      .category = interrupts::EventClass::Exception,
+      .vector = std::to_underlying(interrupts::InterruptVector::InvalidOpcode),
+      .cpl = interrupts::EventCpl::Ring3,
+      .error_code = 0,
+      .payload = 0,
+      .rip = frame->rip,
+      .rsp = frame->rsp,
+      .rflags = frame->rflags,
+      .gprs = &frame->regs,
+  };
+
+  interrupts::InterruptManager::route_event(event);
+  sched::Scheduler::exit_current();
+}
+
 [[gnu::naked]] void compat_entry() noexcept {
   asm volatile(
-      "movl %[error], %%eax\n\t"
-      "sysretl\n\t"
+      "swapgs\n\t"
+      "movq %%rsp, %%gs:%c[user_stack]\n\t"
+      "movq %%gs:%c[kernel_stack], %%rsp\n\t"
+
+      "pushq %[user_ss]\n\t"
+      "pushq %%gs:%c[user_stack]\n\t"
+      "pushq %%r11\n\t"
+      "pushq %[user_cs]\n\t"
+      "pushq %%rcx\n\t"
+
+      ASM_PUSH_ALL_REGISTERS
+
+      "movq %%rsp, %%rdi\n\t"
+      "call %P[refuse_compat]\n\t"
+      "ud2\n\t"
       : /* No Output */
-      : [error] "i"(static_cast<std::int32_t>(core::syscall::encode_error(Error::NotImplemented)))
+      : [user_stack] "i"(USER_STACK_SLOT), [kernel_stack] "i"(KERNEL_STACK_SLOT),
+        [user_ss] "i"(user::DATA_SELECTOR), [user_cs] "i"(user::CODE_SELECTOR),
+        [refuse_compat] "s"(&refuse_compat)
       : "memory");
 }
 }  // namespace
 
+[[nodiscard]] bool is_entry_ip(std::uint64_t rip) noexcept {
+  return rip == reinterpret_cast<std::uintptr_t>(&entry) ||
+         rip == reinterpret_cast<std::uintptr_t>(&compat_entry);
+}
+
 void initialize() noexcept {
-  const CpuInfo* const cpu = profile_manager.get_current();
+  const CpuInfo* cpu = percpu::self()->info;
+  if (!cpu) {
+    cpu = profile_manager.get_current();
+  }
+
   if (!cpu->has<Feature::SYSCALL>()) [[unlikely]] {
     utils::logger::fatal("Syscall: this CPU has no SYSCALL instruction\n");
   }

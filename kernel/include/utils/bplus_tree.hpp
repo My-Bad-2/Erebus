@@ -1,14 +1,15 @@
-/// @file bplus_tree.hpp
-/// @brief Ordered map with cache-line sized nodes.
-
 #pragma once
 
 #include <string.h>
 
+#include <algorithm>
 #include <atomic>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <new>
+#include <optional>
 #include <type_traits>
 
 #include "memory/heap.hpp"
@@ -18,45 +19,41 @@
 
 namespace kernel::utils {
 template <typename T>
-concept BTreeData = requires(T a, T b) {
+concept BTreeKey = requires(const T& a, const T& b) {
   { a < b } -> std::same_as<bool>;
   { a == b } -> std::same_as<bool>;
-} && std::is_trivially_copyable_v<T>;
+} && std::is_trivially_copyable_v<T> && std::is_default_constructible_v<T>;
 
-/// @brief B+ tree from @p K to @p V, for small trivially copyable keys and values.
-///
-/// Nodes are sized to @p NodeBytes, so a lookup touches one cache line (or a few) per level.
-/// Values live in the leaves only, and the leaves are linked both ways for range walks and
-/// floor lookups. Every node except the root is kept at least half full: inserts split full
-/// nodes, erases borrow from a sibling or merge with it.
-///
-/// Inserts never fail half way: every node a split may need is allocated before the tree is
-/// touched, so running out of memory leaves it unchanged. Nodes come from one slab cache shared
-/// by every tree with the same node layout, and an empty tree allocates nothing.
-///
-/// @tparam Lock Protects the tree. RWLock by default; NullLock for trees that are only ever
-///              used under a lock their owner already holds.
-template <BTreeData K, BTreeData V, size_t NodeBytes = std::hardware_destructive_interference_size,
+template <typename T>
+concept BTreeValue = std::is_trivially_copyable_v<T> && std::is_default_constructible_v<T>;
+
+template <BTreeKey K, BTreeValue V,
+          std::size_t NodeBytes = std::hardware_destructive_interference_size,
           typename Lock = RWLock>
 class BPlusTree {
-  static consteval std::size_t calc_max_keys() {
-    for (std::size_t n = 64; n >= 3; --n) {
-      std::size_t offset = sizeof(uint16_t);  // Header
+  static constexpr std::size_t kNodeAlign = std::max(
+      {std::hardware_destructive_interference_size, alignof(K), alignof(V), alignof(void*)});
+
+  static consteval std::size_t calc_max_keys() noexcept {
+    constexpr std::size_t max_possible = std::min<std::size_t>(NodeBytes / sizeof(K), 32767);
+
+    for (std::size_t n = max_possible; n >= 3; --n) {
+      std::size_t offset = sizeof(std::uint16_t);  // Header
 
       offset = maths::align_up(offset, alignof(K));
       offset += n * sizeof(K);
 
       const std::size_t children_size = (n + 1) * sizeof(void*);
       const std::size_t leaf_data_size =
-          n * sizeof(V) + 2 * sizeof(void*);  // values + next_leaf + prev_leaf
+          maths::align_up(n * sizeof(V), alignof(void*)) + 2 * sizeof(void*);
 
-      const std::size_t union_size =
-          (children_size > leaf_data_size) ? children_size : leaf_data_size;
-      const std::size_t union_align = (alignof(V) > alignof(void*)) ? alignof(V) : alignof(void*);
+      const std::size_t union_size = std::max(children_size, leaf_data_size);
+      const std::size_t union_align = std::max(alignof(V), alignof(void*));
 
       offset = maths::align_up(offset, union_align);
+      const std::size_t total = maths::align_up(offset + union_size, kNodeAlign);
 
-      if (offset + union_size <= NodeBytes) {
+      if (total <= NodeBytes) {
         return n;
       }
     }
@@ -66,7 +63,7 @@ class BPlusTree {
 
   // Room in a node. A node is split as soon as it fills up, so between operations it holds at
   // most MAX_KEYS; the extra slot is what lets an insert land before the split.
-  static constexpr size_t MAX_PHYSICAL_KEYS = calc_max_keys();
+  static constexpr std::size_t MAX_PHYSICAL_KEYS = calc_max_keys();
   static_assert(MAX_PHYSICAL_KEYS >= 3, "NodeBytes too small to satisfy minimum branching factor.");
 
   static constexpr std::size_t MAX_KEYS = MAX_PHYSICAL_KEYS - 1;
@@ -75,7 +72,7 @@ class BPlusTree {
   static constexpr std::size_t MIN_KEYS = MAX_KEYS / 2;
   static_assert(MIN_KEYS >= 1 && 2 * MIN_KEYS <= MAX_KEYS);
 
-  struct alignas(std::hardware_destructive_interference_size) Node {
+  struct alignas(kNodeAlign) Node {
     std::uint16_t is_leaf : 1;
     std::uint16_t count : 15;
 
@@ -114,14 +111,44 @@ class BPlusTree {
   using WriteGuard =
       std::conditional_t<std::is_same_v<Lock, NullLock>, NoGuard, ExclusivePreemptGuard<Lock>>;
 
+  static constexpr std::size_t MAX_SPARE_NODES = 32;
+
+  struct SparePool {
+    memory::heap::KmemCache* cache;
+    void* nodes[MAX_SPARE_NODES]{};
+    std::size_t count{0};
+
+    explicit SparePool(memory::heap::KmemCache* c) noexcept : cache(c) {}
+
+    ~SparePool() noexcept {
+      while (count > 0) {
+        cache->free(nodes[--count]);
+      }
+    }
+
+    SparePool(const SparePool&) = delete;
+    SparePool& operator=(const SparePool&) = delete;
+
+    [[nodiscard]] bool reserve(const std::size_t needed) noexcept {
+      while (count < needed) {
+        const auto mem = cache->alloc();
+        if (!mem) [[unlikely]] {
+          return false;
+        }
+        nodes[count++] = *mem;
+      }
+      return true;
+    }
+
+    [[nodiscard]] Node* take(const bool is_leaf) noexcept {
+      KASSERT(count > 0);
+      return std::construct_at(static_cast<Node*>(nodes[--count]), is_leaf);
+    }
+  };
+
   Node* m_root{nullptr};
   std::size_t m_size{0};
   [[no_unique_address]] mutable Lock m_lock;
-
-  // Nodes set aside by insert() before it changes anything; splits take them from here.
-  static constexpr std::size_t MAX_SPARE_NODES = 32;
-  void* m_spare[MAX_SPARE_NODES]{};
-  std::size_t m_spare_count{0};
 
   // One cache for every tree of this type, created on first use. Losing the creation race
   // just means destroying the extra cache again.
@@ -147,20 +174,8 @@ class BPlusTree {
     return *created;
   }
 
-  [[nodiscard]] Node* take_spare(const bool is_leaf) noexcept {
-    KASSERT(m_spare_count > 0);
-    return new (m_spare[--m_spare_count]) Node(is_leaf);
-  }
-
-  void release_spares() noexcept {
-    while (m_spare_count > 0) {
-      node_cache()->free(m_spare[--m_spare_count]);
-    }
-  }
-
-  // Nodes an insert of `key` can need: one per full node on the way down from the root,
-  // counted upwards from the leaf for as long as the split keeps cascading, plus a new root if
-  // it reaches the top.
+  // Nodes an insert of key can need: 0 on overwrite, otherwise one per full node from the leaf up
+  // while splits cascade, plus a new root if they reach the top.
   [[nodiscard]] std::size_t spares_needed(const K& key) const noexcept {
     if (!m_root) {
       return 1;
@@ -169,8 +184,9 @@ class BPlusTree {
     const Node* path[MAX_SPARE_NODES];
     std::size_t depth = 0;
 
-    for (const Node* n = m_root;; n = n->children[search_upper_bound(n->keys, n->count, key)]) {
-      if (depth == MAX_SPARE_NODES) {
+    const Node* n = m_root;
+    while (true) {
+      if (depth == MAX_SPARE_NODES) [[unlikely]] {
         return MAX_SPARE_NODES + 1;
       }
 
@@ -178,6 +194,14 @@ class BPlusTree {
       if (n->is_leaf) {
         break;
       }
+
+      n = n->children[search_upper_bound(n->keys, n->count, key)];
+    }
+
+    // Overwriting an existing key never splits.
+    if (const std::size_t idx = search_lower_bound(n->keys, n->count, key);
+        idx < n->count && n->keys[idx] == key) {
+      return 0;
     }
 
     std::size_t needed = 0;
@@ -188,18 +212,18 @@ class BPlusTree {
     return needed == depth ? needed + 1 : needed;
   }
 
-  void free_node(Node* node) noexcept {
-    node->~Node();
+  static void free_node(Node* node) noexcept {
+    std::destroy_at(node);
     node_cache()->free(node);
   }
 
-  static std::size_t search_lower_bound(const K* arr, const std::size_t len,
-                                        const K& key) noexcept {
+  [[nodiscard]] static std::size_t search_lower_bound(const K* arr, const std::size_t len,
+                                                      const K& key) noexcept {
     if constexpr (MAX_PHYSICAL_KEYS <= 16) {
       [[assume(len <= MAX_PHYSICAL_KEYS)]];
       std::size_t i = 0;
       while (i < len && arr[i] < key) {
-        i++;
+        ++i;
       }
 
       return i;
@@ -223,13 +247,13 @@ class BPlusTree {
     }
   }
 
-  static std::size_t search_upper_bound(const K* arr, const std::size_t len,
-                                        const K& key) noexcept {
+  [[nodiscard]] static std::size_t search_upper_bound(const K* arr, const std::size_t len,
+                                                      const K& key) noexcept {
     if constexpr (MAX_PHYSICAL_KEYS <= 16) {
       [[assume(len <= MAX_PHYSICAL_KEYS)]];
       std::size_t i = 0;
       while (i < len && !(key < arr[i])) {
-        i++;
+        ++i;
       }
 
       return i;
@@ -261,7 +285,7 @@ class BPlusTree {
     return curr;
   }
 
-  void clear_recursive(Node* node) noexcept {
+  static void clear_recursive(Node* node) noexcept {
     if (!node->is_leaf) {
       for (std::size_t i = 0; i <= node->count; ++i) {
         clear_recursive(node->children[i]);
@@ -272,8 +296,8 @@ class BPlusTree {
   }
 
   // Returns true if the key was new (rather than overwritten).
-  bool insert_recursive(Node* node, const K& key, const V& val, K& out_split_key,
-                        Node*& out_right_sibling) noexcept {
+  static bool insert_recursive(Node* node, const K& key, const V& val, SparePool& spares,
+                               K& out_split_key, Node*& out_right_sibling) noexcept {
     out_right_sibling = nullptr;
 
     if (node->is_leaf) {
@@ -300,9 +324,10 @@ class BPlusTree {
       const std::size_t idx = search_upper_bound(node->keys, node->count, key);
       KASSERT(idx <= node->count && node->count < MAX_PHYSICAL_KEYS);
 
-      K child_split_key;
+      K child_split_key{};
       Node* child_right_sib = nullptr;
-      if (!insert_recursive(node->children[idx], key, val, child_split_key, child_right_sib)) {
+      if (!insert_recursive(node->children[idx], key, val, spares, child_split_key,
+                            child_right_sib)) {
         return false;
       }
 
@@ -321,12 +346,12 @@ class BPlusTree {
     }
 
     if (node->count == MAX_PHYSICAL_KEYS) [[unlikely]] {
-      out_right_sibling = take_spare(node->is_leaf);
+      out_right_sibling = spares.take(node->is_leaf);
       const std::size_t mid = MAX_PHYSICAL_KEYS / 2;
 
       if (node->is_leaf) {
         // Both halves keep their keys; the right one's first key goes up as a copy.
-        out_right_sibling->count = MAX_PHYSICAL_KEYS - mid;
+        out_right_sibling->count = static_cast<std::uint16_t>(MAX_PHYSICAL_KEYS - mid);
         klib::memcpy(out_right_sibling->keys, &node->keys[mid],
                      out_right_sibling->count * sizeof(K));
         klib::memcpy(out_right_sibling->values, &node->values[mid],
@@ -335,6 +360,7 @@ class BPlusTree {
 
         out_right_sibling->next_leaf = node->next_leaf;
         out_right_sibling->prev_leaf = node;
+
         if (node->next_leaf) {
           node->next_leaf->prev_leaf = out_right_sibling;
         }
@@ -342,7 +368,7 @@ class BPlusTree {
         node->next_leaf = out_right_sibling;
       } else {
         // The middle key moves up and belongs to neither half.
-        out_right_sibling->count = MAX_PHYSICAL_KEYS - mid - 1;
+        out_right_sibling->count = static_cast<std::uint16_t>(MAX_PHYSICAL_KEYS - mid - 1);
         klib::memcpy(out_right_sibling->keys, &node->keys[mid + 1],
                      out_right_sibling->count * sizeof(K));
         klib::memcpy(out_right_sibling->children, &node->children[mid + 1],
@@ -350,7 +376,7 @@ class BPlusTree {
         out_split_key = node->keys[mid];
       }
 
-      node->count = mid;
+      node->count = static_cast<std::uint16_t>(mid);
     }
 
     return true;
@@ -361,10 +387,15 @@ class BPlusTree {
     Node* child = parent->children[idx];
     Node* left = parent->children[idx - 1];
 
-    klib::memmove(&child->keys[1], &child->keys[0], child->count * sizeof(K));
+    if (child->count > 0) {
+      klib::memmove(&child->keys[1], &child->keys[0], child->count * sizeof(K));
+    }
 
     if (child->is_leaf) {
-      klib::memmove(&child->values[1], &child->values[0], child->count * sizeof(V));
+      if (child->count > 0) {
+        klib::memmove(&child->values[1], &child->values[0], child->count * sizeof(V));
+      }
+
       child->keys[0] = left->keys[left->count - 1];
       child->values[0] = left->values[left->count - 1];
       parent->keys[idx - 1] = child->keys[0];
@@ -404,7 +435,7 @@ class BPlusTree {
   }
 
   // Folds children[idx + 1] into children[idx] and drops the separator between them.
-  void merge_children(Node* parent, const std::size_t idx) noexcept {
+  static void merge_children(Node* parent, const std::size_t idx) noexcept {
     Node* left = parent->children[idx];
     Node* right = parent->children[idx + 1];
 
@@ -427,17 +458,19 @@ class BPlusTree {
 
     KASSERT(left->count <= MAX_KEYS);
 
-    const std::size_t tail = parent->count - idx - 1;
-    klib::memmove(&parent->keys[idx], &parent->keys[idx + 1], tail * sizeof(K));
-    klib::memmove(&parent->children[idx + 1], &parent->children[idx + 2], tail * sizeof(Node*));
+    if (const std::size_t tail = parent->count - idx - 1; tail > 0) {
+      klib::memmove(&parent->keys[idx], &parent->keys[idx + 1], tail * sizeof(K));
+      klib::memmove(&parent->children[idx + 1], &parent->children[idx + 2], tail * sizeof(Node*));
+    }
+
     --parent->count;
 
     free_node(right);
   }
 
-  // Brings children[idx] of @p parent, which just dropped below MIN_KEYS, back up. Borrowing is
+  // Brings children[idx] of parent, which just dropped below MIN_KEYS, back up. Borrowing is
   // preferred: it touches two nodes and never changes the parent's size.
-  void rebalance(Node* parent, const std::size_t idx) noexcept {
+  static void rebalance(Node* parent, const std::size_t idx) noexcept {
     Node* left = idx > 0 ? parent->children[idx - 1] : nullptr;
     Node* right = idx < parent->count ? parent->children[idx + 1] : nullptr;
 
@@ -454,16 +487,18 @@ class BPlusTree {
     }
   }
 
-  bool erase_recursive(Node* node, const K& key) noexcept {
+  static bool erase_recursive(Node* node, const K& key) noexcept {
     if (node->is_leaf) {
       const std::size_t idx = search_lower_bound(node->keys, node->count, key);
       if (idx == node->count || !(node->keys[idx] == key)) {
         return false;
       }
 
-      const std::size_t move_cnt = node->count - idx - 1;
-      klib::memmove(&node->keys[idx], &node->keys[idx + 1], move_cnt * sizeof(K));
-      klib::memmove(&node->values[idx], &node->values[idx + 1], move_cnt * sizeof(V));
+      if (const std::size_t move_cnt = node->count - idx - 1; move_cnt > 0) {
+        klib::memmove(&node->keys[idx], &node->keys[idx + 1], move_cnt * sizeof(K));
+        klib::memmove(&node->values[idx], &node->values[idx + 1], move_cnt * sizeof(V));
+      }
+
       --node->count;
       return true;
     }
@@ -483,12 +518,13 @@ class BPlusTree {
  public:
   constexpr BPlusTree() noexcept = default;
 
-  BPlusTree(const BPlusTree&) = delete;
-  BPlusTree& operator=(const BPlusTree&) = delete;
+  BPlusTree(const BPlusTree&) = delete ("BPlusTree cannot be copied");
+  BPlusTree& operator=(const BPlusTree&) = delete ("BPlusTree cannot be copied");
+  BPlusTree(BPlusTree&&) = delete ("BPlusTree owns a lock and cannot be moved");
+  BPlusTree& operator=(BPlusTree&&) = delete ("BPlusTree owns a lock and cannot be moved");
 
   ~BPlusTree() noexcept { clear(); }
 
-  /// @brief Number of keys in the tree.
   [[nodiscard]] std::size_t size() const noexcept {
     ReadGuard guard(m_lock);
     return m_size;
@@ -496,7 +532,6 @@ class BPlusTree {
 
   [[nodiscard]] bool empty() const noexcept { return size() == 0; }
 
-  /// @brief Removes every key and gives the nodes back.
   void clear() noexcept {
     WriteGuard guard(m_lock);
     if (m_root) {
@@ -506,7 +541,7 @@ class BPlusTree {
     }
   }
 
-  bool get(const K& key, V& out_val) const noexcept {
+  [[nodiscard]] bool get(const K& key, V& out_val) const noexcept {
     ReadGuard guard(m_lock);
     if (!m_root) {
       return false;
@@ -522,6 +557,15 @@ class BPlusTree {
     return false;
   }
 
+  [[nodiscard]] std::optional<V> find(const K& key) const noexcept {
+    V out{};
+    if (get(key, out)) {
+      return out;
+    }
+
+    return std::nullopt;
+  }
+
   [[nodiscard]] bool contains(const K& key) const noexcept {
     ReadGuard guard(m_lock);
     if (!m_root) {
@@ -533,21 +577,19 @@ class BPlusTree {
     return idx < leaf->count && leaf->keys[idx] == key;
   }
 
-  /// @brief Calls `callback(key, value)` for every key in [@p start_key, @p end_key], in order,
-  ///        until it returns false.
   template <typename Func>
+    requires requires(Func& fn, const K& k, const V& v) {
+      { fn(k, v) } -> std::convertible_to<bool>;
+    }
   void range(const K& start_key, const K& end_key, Func&& callback) const noexcept {
     ReadGuard guard(m_lock);
-    if (!m_root) {
+    if (!m_root || end_key < start_key) {
       return;
     }
 
-    const Node* curr = m_root;
-    while (!curr->is_leaf) {
-      curr = curr->children[search_lower_bound(curr->keys, curr->count, start_key)];
-    }
-
+    const Node* curr = find_leaf(start_key);
     std::size_t idx = search_lower_bound(curr->keys, curr->count, start_key);
+
     while (curr != nullptr) {
       while (idx < curr->count) {
         if (end_key < curr->keys[idx]) {
@@ -566,14 +608,13 @@ class BPlusTree {
     }
   }
 
-  /// @brief Inserts @p key, or overwrites its value if it is already present.
-  /// @return false if a node could not be allocated, in which case the tree is unchanged.
   [[nodiscard]] bool insert(const K& key, const V& val) noexcept {
-    WriteGuard guard(m_lock);
-
-    if (!node_cache()) [[unlikely]] {
+    auto* cache = node_cache();
+    if (!cache) [[unlikely]] {
       return false;
     }
+
+    WriteGuard guard(m_lock);
 
     // Allocate every node the insert may need before touching the tree, so that running out of
     // memory cannot leave it half split.
@@ -582,29 +623,24 @@ class BPlusTree {
       return false;
     }
 
-    while (m_spare_count < needed) {
-      const auto mem = node_cache()->alloc();
-      if (!mem) [[unlikely]] {
-        release_spares();
-        return false;
-      }
-
-      m_spare[m_spare_count++] = *mem;
+    SparePool spares{cache};
+    if (!spares.reserve(needed)) [[unlikely]] {
+      return false;
     }
 
     if (!m_root) {
-      m_root = take_spare(true);
+      m_root = spares.take(true);
     }
 
-    K split_key;
+    K split_key{};
     Node* right_node = nullptr;
 
-    if (insert_recursive(m_root, key, val, split_key, right_node)) {
+    if (insert_recursive(m_root, key, val, spares, split_key, right_node)) {
       ++m_size;
     }
 
     if (right_node) [[unlikely]] {
-      Node* elevated_root = take_spare(false);
+      Node* elevated_root = spares.take(false);
       elevated_root->count = 1;
       elevated_root->keys[0] = split_key;
       elevated_root->children[0] = m_root;
@@ -612,12 +648,10 @@ class BPlusTree {
       m_root = elevated_root;
     }
 
-    release_spares();
     return true;
   }
 
-  /// @brief Removes @p key. @return false if it was not in the tree.
-  bool erase(const K& key) noexcept {
+  [[nodiscard]] bool erase(const K& key) noexcept {
     WriteGuard guard(m_lock);
     if (!m_root || !erase_recursive(m_root, key)) {
       return false;
@@ -636,8 +670,7 @@ class BPlusTree {
     return true;
   }
 
-  /// @brief Finds the largest key that is not greater than @p key.
-  bool get_floor(const K& key, K& out_key, V& out_val) const noexcept {
+  [[nodiscard]] bool get_floor(const K& key, K& out_key, V& out_val) const noexcept {
     ReadGuard guard(m_lock);
     if (!m_root) {
       return false;
@@ -651,9 +684,8 @@ class BPlusTree {
       return true;
     }
 
-    // Every key of this leaf is larger, and everything in the previous leaf is smaller than the
-    // separator we followed, so the answer, if any, is the previous leaf's last key. Leaves other
-    // than the root are never empty.
+    // Everything here is larger and everything in the previous leaf smaller, so the answer is its
+    // last key. Leaves other than the root are never empty.
     if (const Node* prev = leaf->prev_leaf) [[unlikely]] {
       out_key = prev->keys[prev->count - 1];
       out_val = prev->values[prev->count - 1];

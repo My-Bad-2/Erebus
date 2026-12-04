@@ -1,5 +1,3 @@
-/// @file chacha20.hpp
-/// @brief The ChaCha20 stream cipher (RFC 8439), and the random generator built on it.
 #pragma once
 
 #include <array>
@@ -15,51 +13,47 @@ inline constexpr std::size_t BLOCK_BYTES = 64;
 
 using Key = std::array<std::byte, KEY_BYTES>;
 using Nonce = std::array<std::byte, NONCE_BYTES>;
+using KeyView = std::span<const std::byte, KEY_BYTES>;
+using NonceView = std::span<const std::byte, NONCE_BYTES>;
 
-/// @brief The RFC 8439 block function: 64 bytes of keystream for block `counter`.
-void block(const Key& key, std::uint32_t counter, const Nonce& nonce,
+void block(KeyView key, std::uint32_t counter, NonceView nonce,
            std::span<std::byte, BLOCK_BYTES> out) noexcept;
 
-/// @brief Writes keystream into `out`, starting at block `counter`.
-///
-/// The block counter is 32 bits wide, so one key and nonce give 256 GiB of keystream; asking
-/// for more wraps around and repeats it.
-void keystream(const Key& key, std::uint32_t counter, const Nonce& nonce,
+void keystream(KeyView key, std::uint32_t counter, NonceView nonce,
                std::span<std::byte> out) noexcept;
 
-/// @brief XORs keystream into `data`, starting at block `counter`: encrypts or decrypts.
-void xor_stream(const Key& key, std::uint32_t counter, const Nonce& nonce,
+void xor_stream(KeyView key, std::uint32_t counter, NonceView nonce,
                 std::span<std::byte> data) noexcept;
 }  // namespace chacha20
 
-/// @brief Bernstein's fast-key-erasure random generator over ChaCha20.
-///
-/// Each refill turns the key into one block of keystream. The first half of the block becomes
-/// the next key, the second half is output, and every byte is wiped as soon as it has been
-/// handed out. Someone who later reads the generator's memory therefore learns nothing about
-/// what it produced before. Larger requests get the rest of that key's stream directly.
-///
-/// The generator only stretches its seed; reseed() it with fresh entropy from time to time. It
-/// is not thread-safe, and has no destructor so that it can live in per-CPU data: call wipe()
-/// when a copy is no longer needed.
 class ChaChaRng {
+  static constexpr std::size_t BUFFER_BYTES = chacha20::BLOCK_BYTES - chacha20::KEY_BYTES;
+  // Rekey at most every 1 MiB. Prevents 32-bit wraparound, and limits exposure per key.
+  static constexpr std::size_t MAX_BYTES_PER_KEY = 1024 * 1024;
+
   chacha20::Key m_key{};
-  // Unused output, at the end of the buffer.
-  std::array<std::byte, chacha20::BLOCK_BYTES - chacha20::KEY_BYTES> m_buffer{};
+  std::array<std::byte, BUFFER_BYTES> m_buffer{};
   std::uint32_t m_available = 0;
+  bool m_seeded = false;
 
   void take_buffered(std::span<std::byte>& out) noexcept;
 
  public:
   constexpr ChaChaRng() noexcept = default;
+  explicit ChaChaRng(chacha20::KeyView seed) noexcept;
 
-  /// @brief Replaces the key with `seed` and forgets any buffered output.
-  void reseed(const chacha20::Key& seed) noexcept;
+  ChaChaRng(const ChaChaRng&) = delete;
+  ChaChaRng& operator=(const ChaChaRng&) = delete;
 
-  /// @brief Fills `out` with output.
+  ChaChaRng(ChaChaRng&& other) noexcept;
+  ChaChaRng& operator=(ChaChaRng&& other) noexcept;
+
+  ~ChaChaRng() noexcept { wipe(); }
+
+  void reseed(chacha20::KeyView seed) noexcept;
   void fill(std::span<std::byte> out) noexcept;
-
-  /// @brief Wipes the key and buffered output. The generator must be reseeded before use.
   void wipe() noexcept;
+
+  [[nodiscard]] bool seeded() const noexcept { return m_seeded; }
 };
 }  // namespace kernel::crypto

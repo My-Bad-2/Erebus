@@ -27,8 +27,8 @@ void TicketSpinlock::unlock() noexcept {
 }
 
 bool TicketSpinlock::try_lock() noexcept {
-  // Free means nobody holds or waits for a ticket: take the next one only if it is served now.
-  std::uint32_t ticket = m_now_serving.load(std::memory_order_relaxed);
+  // Acquire synchronizes with the previous owner's release store to m_now_serving.
+  std::uint32_t ticket = m_now_serving.load(std::memory_order_acquire);
   return m_next_ticket.compare_exchange_strong(ticket, ticket + 1, std::memory_order_acquire,
                                                std::memory_order_relaxed);
 }

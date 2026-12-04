@@ -156,6 +156,7 @@ void run_all(const StartUserTests start_user_tests) noexcept {
   Totals totals = ::ktest::detail::run_tests(::ktest::detail::Order::Normal);
   totals += ::ktest::detail::run_one(USER_IMAGE);
   totals += ::ktest::detail::run_tests(::ktest::detail::Order::Last);
+  totals += ::ktest::detail::run_tests(::ktest::detail::Order::Destructive);
 
   g_run_over.store(true, std::memory_order_release);
 

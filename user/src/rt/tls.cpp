@@ -19,21 +19,27 @@ namespace user::rt::tls {
 namespace {
 constexpr std::size_t PAGE_SIZE = 4096;
 
-[[nodiscard]] constexpr std::size_t align_up(const std::size_t value,
-                                             const std::size_t alignment) noexcept {
+[[nodiscard]] constexpr std::size_t align_up(std::size_t value, std::size_t alignment) noexcept {
   return (value + alignment - 1) & ~(alignment - 1);
 }
 
 struct Layout {
-  std::size_t file_bytes;   ///< What the template starts with, copied as it is.
-  std::size_t tls_bytes;    ///< The whole template, rounded up to its own alignment.
-  std::size_t tp_offset;    ///< Where tp is in the block; the template ends there.
-  std::size_t block_bytes;  ///< Up to the end of the Tcb, in whole pages.
+  std::size_t file_bytes;   // What the template starts with, copied as it is.
+  std::size_t tls_bytes;    // The whole template, rounded up to its own alignment.
+  std::size_t tp_offset;    // Where tp is in the block; the template ends there.
+  std::size_t block_bytes;  // Up to the end of the Tcb, in whole pages.
 };
 
-[[nodiscard]] Layout layout() noexcept {
+[[nodiscard]] std::size_t tls_alignment() noexcept {
+  // Load the SHN_ABS linker value as an immediate so -fPIE neither adds an image bias nor lets the
+  // compiler assume non-zero from an extern object declaration.
+  std::size_t alignment = 0;
+  asm("movq $__tls_align, %0" : "=r"(alignment));
+  return alignment;
+}
+
+[[nodiscard]] Layout layout(const std::size_t alignment) noexcept {
   const auto start = reinterpret_cast<std::uintptr_t>(__tdata_start);
-  const auto alignment = reinterpret_cast<std::uintptr_t>(__tls_align);
 
   const std::size_t tls_bytes =
       align_up(reinterpret_cast<std::uintptr_t>(__tbss_end) - start, alignment);
@@ -48,12 +54,12 @@ struct Layout {
 }  // namespace
 
 sys::Result<Tcb*> create() noexcept {
-  const auto alignment = reinterpret_cast<std::uintptr_t>(__tls_align);
+  const std::size_t alignment = tls_alignment();
   if (!std::has_single_bit(alignment) || alignment > PAGE_SIZE) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidAlignment);
   }
 
-  const Layout layout = tls::layout();
+  const Layout layout = tls::layout(alignment);
   const auto block = sys::mem::allocate(layout.block_bytes, sys::AccessFlags::ReadWrite);
   if (!block) [[unlikely]] {
     return std::unexpected(block.error());

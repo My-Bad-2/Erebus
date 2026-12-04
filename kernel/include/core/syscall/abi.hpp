@@ -1,27 +1,6 @@
-/// @file abi.hpp
-/// @brief System calls as user code sees them: their numbers, their registers, their results.
-///
-/// A system call is a SYSCALL instruction with the number of the call in RAX and its arguments in
-/// RDI, RSI, RDX, R10, R8 and R9, in that order. The result comes back in RAX: what the call
-/// returns, which is never negative, or the negated Error that stopped it. RCX and R11 are lost, as
-/// SYSCALL itself uses them; every other register keeps its value unless the call says it returns
-/// something there.
-///
-/// Calls that send a message take it in RSI (the tag) and RDX, R10, R8, R9, R12 and R13 (words 0 to
-/// 5). Calls that receive one give it back in the same registers, with the badge in RDI. What does
-/// not fit in registers goes through the IpcBuffer the thread names with IpcSetBuffer.
-///
-/// A number is a family and a function in it:
-///
-///     63                 12 11      8 7            0
-///     [    must be zero    |  family  |   function   ]
-///
-/// A family is what the calls act on, and each has room to grow without moving anyone else's
-/// numbers. Finding a call is one lookup for the family and one for the function, the same for
-/// every number. An unhandled syscall, or bits above the family included, fails with
-/// Error::NotImplemented.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -34,15 +13,15 @@ inline constexpr unsigned FAMILY_BITS = 4;
 inline constexpr std::uint64_t FUNCTION_MASK = (1u << FUNCTION_BITS) - 1;
 
 enum class Family : std::uint8_t {
-  Ipc = 0x0,      ///< Endpoints, notifications, and the thread's IPC buffer.
-  Cap = 0x1,      ///< Capabilities and the CSpaces they are in.
-  Memory = 0x2,   ///< Address spaces, and shared memory objects.
-  Device = 0x3,   ///< Interrupts, MMIO, DMA for userspace drivers.
-  Process = 0x4,  ///< Processes.
-  Thread = 0x5,   ///< Threads, and their part in scheduling.
-  Time = 0x6,     ///< The clock, and sleeping.
-  Arch = 0x7,     ///< x86-64 state of the calling thread.
-  Debug = 0x8,    ///< Help while there is nothing better.
+  Ipc = 0x0,     // Endpoints, notifications, and the thread's IPC buffer.
+  Cap = 0x1,     // Capabilities and the CSpaces they are in.
+  Memory = 0x2,  // Address spaces, and shared memory objects.
+  Device = 0x3,  // Interrupts, MMIO, DMA for userspace drivers.
+  Process = 0x4,
+  Thread = 0x5,  // Threads, and their part in scheduling.
+  Time = 0x6,    // The clock, and sleeping.
+  Arch = 0x7,    // x86-64 state of the calling thread.
+  Debug = 0x8,   // Help while there is nothing better.
 };
 
 inline constexpr std::size_t FAMILY_COUNT = 9;
@@ -53,7 +32,6 @@ static_assert(FAMILY_COUNT <= (1u << FAMILY_BITS));
   return (static_cast<std::uint32_t>(family) << FUNCTION_BITS) | function;
 }
 
-/// @brief Every Syscall defined by the kernel.
 enum class Syscall : std::uint32_t {
   IpcCall = make_number(Family::Ipc, 0x00),
   IpcReplyRecv = make_number(Family::Ipc, 0x01),
@@ -90,6 +68,17 @@ enum class Syscall : std::uint32_t {
   DevMmioDerive = make_number(Family::Device, 0x03),
   DevDmaAlloc = make_number(Family::Device, 0x04),
   DevDmaFree = make_number(Family::Device, 0x05),
+  DevDomainCreate = make_number(Family::Device, 0x06),
+  DevDomainAttach = make_number(Family::Device, 0x07),
+  DevDomainDetach = make_number(Family::Device, 0x08),
+  DevDomainMap = make_number(Family::Device, 0x09),
+  DevDomainUnmap = make_number(Family::Device, 0x0A),
+  DevIrqCreateMsi = make_number(Family::Device, 0x0B),
+  DevMemoryCreate = make_number(Family::Device, 0x0C),
+  DevIrqMove = make_number(Family::Device, 0x0D),
+  DevIrqMoveDone = make_number(Family::Device, 0x0E),
+  DevIrqCreateGsi = make_number(Family::Device, 0x0F),
+  DevDomainFlush = make_number(Family::Device, 0x10),
 
   ProcCreate = make_number(Family::Process, 0x00),
   ProcFork = make_number(Family::Process, 0x01),
@@ -106,6 +95,7 @@ enum class Syscall : std::uint32_t {
   ThreadSetPriority = make_number(Family::Thread, 0x04),
   ThreadId = make_number(Family::Thread, 0x05),
   ThreadStats = make_number(Family::Thread, 0x06),
+  ThreadCpus = make_number(Family::Thread, 0x07),
 
   TimeNow = make_number(Family::Time, 0x00),
   TimeSleep = make_number(Family::Time, 0x01),
@@ -120,14 +110,39 @@ enum class Syscall : std::uint32_t {
 };
 
 struct MemoryInfo {
-  std::uint64_t total_bytes;      ///< RAM the kernel manages, in use or not.
-  std::uint64_t free_bytes;       ///< RAM free right now, about.
-  std::uint64_t quota_used;       ///< What the caller's tree of processes is charged.
-  std::uint64_t quota_limit;      ///< How far the tree's quota goes.
-  std::uint64_t quota_available;  ///< What the caller can be charged more, right now.
+  std::uint64_t total_bytes;      // RAM the kernel manages, in use or not.
+  std::uint64_t free_bytes;       // RAM free right now, about.
+  std::uint64_t quota_used;       // What the caller's tree of processes is charged.
+  std::uint64_t quota_limit;      // How far the tree's quota goes.
+  std::uint64_t quota_available;  // What the caller can be charged more, right now.
 };
-
 static_assert(sizeof(MemoryInfo) == 40, "user code has the same layout");
+
+struct BootInfo {
+  static constexpr std::uint64_t MAGIC = 0x4F464E49544F4F42;  // "BOOTINFO", as bytes.
+  static constexpr std::uint32_t VERSION = 2;
+
+  struct PciConfig {
+    std::uint32_t mmio;  // An Mmio capability to the piece, uncached.
+    std::uint16_t segment;
+    std::uint8_t start_bus;  // The window's first bus.
+    std::uint8_t end_bus;    // The window's last bus.
+    std::uint64_t offset;    // Where in the window the piece starts.
+    std::uint64_t bytes;
+  };
+
+  std::uint64_t magic;
+  std::uint32_t version;
+  std::uint32_t size;   // Of all of it, the pieces included.
+  std::uint32_t iommu;  // IommuControl, or 0 without an IOMMU that translates DMA.
+  std::uint32_t irq_control;
+  std::uint32_t device_memory;
+  std::uint32_t cpu_count;  // CPUs are 0 to this, for IrqControl.
+  std::uint32_t pci_config_count;
+  std::uint32_t pci_config_offset;  // From the start of this: where the pieces are, in a row.
+};
+static_assert(sizeof(BootInfo) == 40, "user code has the same");
+static_assert(sizeof(BootInfo::PciConfig) == 24, "user code has the same");
 
 [[nodiscard]] constexpr Family family_of(const Syscall call) noexcept {
   return static_cast<Family>(std::to_underlying(call) >> FUNCTION_BITS);
@@ -142,6 +157,7 @@ static_assert(sizeof(MemoryInfo) == 40, "user code has the same layout");
 }
 
 [[nodiscard]] constexpr Error decode_error(const std::int64_t rax) noexcept {
-  return rax < 0 ? static_cast<Error>(-rax) : Error::Success;
+  return rax < 0 ? static_cast<Error>(std::uint64_t{0} - static_cast<std::uint64_t>(rax))
+                 : Error::Success;
 }
 }  // namespace kernel::core::syscall

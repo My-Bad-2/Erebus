@@ -113,7 +113,11 @@ void DpcQueue::drain() noexcept {
 
   (void)percpu::fetch_clear_ast(percpu::AST_DPC_PENDING);
 
-  m_retry.set_callback(&retry_pending_calls);
+  if (!m_retry_init) {
+    m_retry.set_callback(&retry_pending_calls);
+    m_retry_init = true;
+  }
+
   (void)m_retry.start_after(RETRY_DELAY);
 
   percpu::softirq_exit();

@@ -1,9 +1,3 @@
-/// @file fixed_point.hpp
-/// @brief Printing integers that stand for fractions, without floating point.
-///
-/// `klib::fixed<1000>(uptime_ms)` prints milliseconds as seconds: 12345 becomes `12.345`. The
-/// precision of the specifier picks the number of decimals, rounding half up; without one, as
-/// many as `Scale` needs.
 #pragma once
 
 #include <algorithm>
@@ -14,7 +8,6 @@
 #include "kformat/formatters.hpp"
 
 namespace klib {
-/// @brief `value / Scale`, for printing.
 template <std::uint64_t Scale, std::integral T>
 struct FixedPoint {
   static_assert(Scale > 0, "Scale cannot be zero");
@@ -78,7 +71,12 @@ struct formatter<FixedPoint<Scale, T>> {
     }
 
     // -0.0001 shown with two decimals is just 0.00.
-    const bool show_sign = is_neg && (int_part != 0 || frac_part != 0);
+    char sign_char = '\0';
+    if (is_neg && (int_part != 0 || frac_part != 0)) {
+      sign_char = '-';
+    } else if (spec.sign == '+' || spec.sign == ' ') {
+      sign_char = spec.sign;
+    }
 
     char text[1 + 20 + 1 + 18];
     char* ptr = text + sizeof(text);
@@ -98,21 +96,21 @@ struct formatter<FixedPoint<Scale, T>> {
     } while (int_part != 0);
 
     const auto digits_len = static_cast<int>(text + sizeof(text) - ptr);
-    const int len = digits_len + (show_sign ? 1 : 0);
+    const int len = digits_len + (sign_char != '\0' ? 1 : 0);
     const char align = spec.align != '\0' ? spec.align : '>';
 
     // As for integers, zero padding goes between the sign and the digits.
     int zeros = 0;
     detail::Padding pad{};
-    if (spec.fill == '0' && align == '>') {
+    if (spec.zero_pad) {
       zeros = spec.width > len ? spec.width - len : 0;
     } else {
       pad = detail::split_padding(len, spec.width, align);
     }
 
     detail::write_pad(sink, pad.left, spec.fill);
-    if (show_sign) {
-      sink.push('-');
+    if (sign_char != '\0') {
+      sink.push(sign_char);
     }
 
     detail::write_pad(sink, zeros, '0');

@@ -24,6 +24,6 @@ struct Result {
   Source source{Source::None};
 };
 
-bool is_tsc_invariant(const CpuInfo& cpu) noexcept;
-Result probe_hardware_frequencies(const CpuInfo& cpu) noexcept;
+[[nodiscard]] bool is_tsc_invariant(const CpuInfo& cpu) noexcept;
+[[nodiscard]] Result probe_hardware_frequencies(const CpuInfo& cpu) noexcept;
 }  // namespace kernel::hw::timer

@@ -1,12 +1,10 @@
-/// @file vector.hpp
-/// @brief A growable array.
-
 #pragma once
 
 #include <algorithm>
 #include <compare>
 #include <cstddef>
 #include <expected>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -27,11 +25,6 @@ enum class VectorError {
   InvalidIterator,
 };
 
-/// @brief `std::vector` for the kernel.
-///
-/// Everything that allocates returns `std::expected`, and running out of memory leaves the
-/// vector as it was. Elements must be nothrow movable; trivially copyable ones are moved around
-/// with memcpy/memmove. Storage comes from the nothrow global allocator.
 template <typename T>
 class Vector {
   static_assert(std::is_nothrow_destructible_v<T>, "Types must not throw on destruction");
@@ -40,8 +33,8 @@ class Vector {
 
  public:
   using value_type = T;
-  using size_type = size_t;
-  using difference_type = ptrdiff_t;
+  using size_type = std::size_t;
+  using difference_type = std::ptrdiff_t;
   using reference = value_type&;
   using const_reference = const value_type&;
   using pointer = value_type*;
@@ -61,8 +54,22 @@ class Vector {
   using propagate_const_t =
       std::conditional_t<std::is_const_v<std::remove_reference_t<Self>>, const_pointer, pointer>;
 
+  [[nodiscard]] bool is_valid_iterator(const_iterator pos, const bool allow_end) const noexcept {
+    if (m_data == nullptr) {
+      return allow_end && pos == nullptr;
+    }
+
+    constexpr std::less<const_pointer> ptr_less{};
+    const const_pointer end_ptr = m_data + m_size;
+    if (ptr_less(pos, m_data)) {
+      return false;
+    }
+
+    return allow_end ? !ptr_less(end_ptr, pos) : ptr_less(pos, end_ptr);
+  }
+
   [[nodiscard]] static pointer allocate(const size_type count) noexcept {
-    if (count > max_size()) [[unlikely]] {
+    if (count == 0 || count > max_size()) [[unlikely]] {
       return nullptr;
     }
 
@@ -76,7 +83,7 @@ class Vector {
     }
   }
 
-  // Moves @p count elements to uninitialised memory and ends the lifetime of the originals.
+  // Moves count elements to uninitialised memory and ends the lifetime of the originals.
   static void relocate(pointer dest, pointer src, const size_type count) noexcept {
     if constexpr (std::is_trivially_copyable_v<T>) {
       if (count > 0) {
@@ -90,7 +97,7 @@ class Vector {
     }
   }
 
-  // Opens a hole of one element at @p index, with `m_size < m_capacity`. The hole is left
+  // Opens a hole of one element at index, with `m_size < m_capacity`. The hole is left
   // uninitialised for trivially copyable types and moved-from otherwise.
   void shift_up(const size_type index) noexcept {
     if constexpr (std::is_trivially_copyable_v<T>) {
@@ -102,11 +109,18 @@ class Vector {
   }
 
   [[nodiscard]] constexpr size_type calculate_growth(const size_type required) const noexcept {
-    const size_type grown = m_capacity == 0 ? 4 : m_capacity + (m_capacity >> 1);
+    constexpr size_type limit = max_size();
+    if (required > limit) [[unlikely]] {
+      return required;  // Let allocate() reject cleanly.
+    }
+
+    const size_type half = m_capacity >> 1;
+    const size_type grown =
+        m_capacity == 0 ? size_type{4} : (m_capacity > limit - half ? limit : m_capacity + half);
     return std::max(grown, required);
   }
 
-  // Swaps in a new buffer of @p new_capacity holding the current elements.
+  // Swaps in a new buffer of new_capacity holding the current elements.
   [[nodiscard]] bool reallocate(const size_type new_capacity) noexcept {
     pointer new_data = allocate(new_capacity);
     if (!new_data) [[unlikely]] {
@@ -143,15 +157,16 @@ class Vector {
  public:
   constexpr Vector() noexcept = default;
 
-  Vector(const Vector&) = delete;
-  Vector& operator=(const Vector&) = delete;
+  Vector(const Vector&) = delete ("Vector cannot be copied implicitly; clone explicitly");
+  Vector& operator=(const Vector&) =
+      delete ("Vector cannot be copied implicitly; clone explicitly");
 
   constexpr Vector(Vector&& other) noexcept
       : m_data(std::exchange(other.m_data, nullptr)),
         m_size(std::exchange(other.m_size, 0)),
         m_capacity(std::exchange(other.m_capacity, 0)) {}
 
-  constexpr Vector& operator=(Vector&& other) noexcept {
+  Vector& operator=(Vector&& other) noexcept {
     if (this != &other) {
       clear();
       deallocate(m_data);
@@ -169,20 +184,29 @@ class Vector {
     deallocate(m_data);
   }
 
+  constexpr void swap(Vector& other) noexcept {
+    std::swap(m_data, other.m_data);
+    std::swap(m_size, other.m_size);
+    std::swap(m_capacity, other.m_capacity);
+  }
+
   template <class Self>
-  [[nodiscard]] constexpr auto begin(this Self&& self) noexcept {
+  [[nodiscard]] constexpr auto begin(this Self& self) noexcept {
     return static_cast<propagate_const_t<Self>>(self.m_data);
   }
+
   template <class Self>
-  [[nodiscard]] constexpr auto end(this Self&& self) noexcept {
+  [[nodiscard]] constexpr auto end(this Self& self) noexcept {
     return static_cast<propagate_const_t<Self>>(self.m_data + self.m_size);
   }
+
   template <class Self>
-  [[nodiscard]] constexpr auto rbegin(this Self&& self) noexcept {
+  [[nodiscard]] constexpr auto rbegin(this Self& self) noexcept {
     return std::reverse_iterator<propagate_const_t<Self>>(self.end());
   }
+
   template <class Self>
-  [[nodiscard]] constexpr auto rend(this Self&& self) noexcept {
+  [[nodiscard]] constexpr auto rend(this Self& self) noexcept {
     return std::reverse_iterator<propagate_const_t<Self>>(self.begin());
   }
 
@@ -191,6 +215,7 @@ class Vector {
   [[nodiscard]] constexpr const_reverse_iterator crbegin() const noexcept {
     return const_reverse_iterator(cend());
   }
+
   [[nodiscard]] constexpr const_reverse_iterator crend() const noexcept {
     return const_reverse_iterator(cbegin());
   }
@@ -199,7 +224,7 @@ class Vector {
   [[nodiscard]] constexpr size_type capacity() const noexcept { return m_capacity; }
   [[nodiscard]] constexpr bool empty() const noexcept { return m_size == 0; }
   [[nodiscard]] static constexpr size_type max_size() noexcept {
-    return std::numeric_limits<ptrdiff_t>::max() / sizeof(T);
+    return static_cast<size_type>(std::numeric_limits<difference_type>::max()) / sizeof(T);
   }
 
   [[nodiscard]] std::expected<void, VectorError> reserve(const size_type new_capacity) noexcept {
@@ -214,8 +239,7 @@ class Vector {
     return {};
   }
 
-  /// @brief Drops unused capacity. Keeps the old buffer if a smaller one cannot be allocated.
-  bool shrink_to_fit() noexcept {
+  [[nodiscard]] bool shrink_to_fit() noexcept {
     if (m_capacity == m_size) {
       return true;
     }
@@ -231,13 +255,13 @@ class Vector {
   }
 
   template <class Self>
-  [[nodiscard]] constexpr auto&& operator[](this Self&& self, size_type index) noexcept {
+  [[nodiscard]] constexpr auto&& operator[](this Self&& self, const size_type index) noexcept {
     KASSERT(index < self.m_size);
     return std::forward_like<Self>(self.m_data[index]);
   }
 
   template <class Self>
-  [[nodiscard]] constexpr auto* at(this Self&& self, size_type index) noexcept {
+  [[nodiscard]] constexpr auto* at(this Self& self, const size_type index) noexcept {
     if (index >= self.m_size) [[unlikely]] {
       return static_cast<propagate_const_t<Self>>(nullptr);
     }
@@ -258,11 +282,12 @@ class Vector {
   }
 
   template <class Self>
-  [[nodiscard]] constexpr auto* data(this Self&& self) noexcept {
+  [[nodiscard]] constexpr auto* data(this Self& self) noexcept {
     return static_cast<propagate_const_t<Self>>(self.m_data);
   }
 
   template <typename... Args>
+    requires std::is_nothrow_constructible_v<T, Args...>
   [[nodiscard]] std::expected<iterator, VectorError> emplace_back(Args&&... args) noexcept {
     if (m_size == m_capacity) [[unlikely]] {
       return emplace_back_slow(std::forward<Args>(args)...);
@@ -288,11 +313,14 @@ class Vector {
     }
   }
 
-  [[nodiscard]] std::expected<iterator, VectorError> insert(const_iterator pos, T value) noexcept {
-    const auto index = static_cast<size_type>(pos - m_data);
-    if (index > m_size) [[unlikely]] {
+  [[nodiscard]] std::expected<iterator, VectorError> insert(const_iterator pos, T value) noexcept
+    requires(std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>)
+  {
+    if (!is_valid_iterator(pos, /*allow_end=*/true)) [[unlikely]] {
       return std::unexpected(VectorError::InvalidIterator);
     }
+
+    const auto index = m_data ? static_cast<size_type>(pos - m_data) : size_type{0};
 
     if (m_size == m_capacity) [[unlikely]] {
       if (auto res = reserve(calculate_growth(m_size + 1)); !res) {
@@ -314,14 +342,19 @@ class Vector {
     return m_data + index;
   }
 
-  iterator erase(const_iterator pos) noexcept {
-    const auto index = static_cast<size_type>(pos - m_data);
-    if (index >= m_size) [[unlikely]] {
+  iterator erase(const_iterator pos) noexcept
+    requires(std::is_trivially_copyable_v<T> || std::is_nothrow_move_assignable_v<T>)
+  {
+    if (!is_valid_iterator(pos, /*allow_end=*/false)) [[unlikely]] {
       return end();
     }
 
+    const auto index = static_cast<size_type>(pos - m_data);
     if constexpr (std::is_trivially_copyable_v<T>) {
-      klib::memmove(&m_data[index], &m_data[index + 1], (m_size - index - 1) * sizeof(T));
+      if (const size_type tail = m_size - index - 1; tail > 0) {
+        klib::memmove(&m_data[index], &m_data[index + 1], tail * sizeof(T));
+      }
+
       --m_size;
     } else {
       std::move(&m_data[index + 1], &m_data[m_size], &m_data[index]);
@@ -331,14 +364,14 @@ class Vector {
     return m_data + index;
   }
 
-  /// @brief Removes the element at @p pos by moving the last one into its place. O(1), but
-  ///        does not keep the order.
-  iterator swap_erase(const_iterator pos) noexcept {
-    const auto index = static_cast<size_type>(pos - m_data);
-    if (index >= m_size) [[unlikely]] {
+  iterator swap_erase(const_iterator pos) noexcept
+    requires std::is_nothrow_move_assignable_v<T>
+  {
+    if (!is_valid_iterator(pos, /*allow_end=*/false)) [[unlikely]] {
       return end();
     }
 
+    const auto index = static_cast<size_type>(pos - m_data);
     if (index != m_size - 1) {
       m_data[index] = std::move(m_data[m_size - 1]);
     }
@@ -350,31 +383,91 @@ class Vector {
   template <std::ranges::input_range R>
     requires std::convertible_to<std::ranges::range_reference_t<R>, T>
   [[nodiscard]] std::expected<void, VectorError> append_range(R&& range) noexcept {
-    if constexpr (std::ranges::sized_range<R>) {
-      const size_type required_capacity = m_size + std::ranges::size(range);
-      if (required_capacity > m_capacity) {
-        if (auto res = reserve(calculate_growth(required_capacity)); !res) {
-          return res;
-        }
-      }
-    }
-
-    for (auto&& item : range) {
-      if (m_size >= m_capacity) {
-        if (auto res = reserve(calculate_growth(m_size + 1)); !res) {
-          return res;
-        }
+    if constexpr (std::ranges::contiguous_range<R> && std::ranges::sized_range<R> &&
+                  std::same_as<std::remove_cv_t<std::ranges::range_value_t<R>>, T> &&
+                  std::is_trivially_copyable_v<T>) {
+      const size_type count = std::ranges::size(range);
+      if (count == 0) {
+        return {};
       }
 
-      std::construct_at(&m_data[m_size++], std::forward<decltype(item)>(item));
-    }
+      if (count > max_size() - m_size) [[unlikely]] {
+        return std::unexpected(VectorError::AllocationFailed);
+      }
 
-    return {};
+      const const_pointer src = std::ranges::data(range);
+      const size_type new_size = m_size + count;
+      if (new_size > m_capacity) {
+        // Allocate new buffer first so self-append (vec.append_range(vec.view())) stays valid.
+        const size_type new_capacity = calculate_growth(new_size);
+        pointer new_data = allocate(new_capacity);
+        if (!new_data) [[unlikely]] {
+          return std::unexpected(VectorError::AllocationFailed);
+        }
+        klib::memcpy(&new_data[m_size], src, count * sizeof(T));
+        relocate(new_data, m_data, m_size);
+        deallocate(m_data);
+        m_data = new_data;
+        m_capacity = new_capacity;
+      } else {
+        klib::memmove(&m_data[m_size], src, count * sizeof(T));
+      }
+
+      m_size = new_size;
+      return {};
+    } else if constexpr (std::ranges::sized_range<R>) {
+      const size_type count = std::ranges::size(range);
+      if (count > max_size() - m_size) [[unlikely]] {
+        return std::unexpected(VectorError::AllocationFailed);
+      }
+
+      const size_type new_size = m_size + count;
+      if (new_size > m_capacity) {
+        const size_type new_capacity = calculate_growth(new_size);
+        pointer new_data = allocate(new_capacity);
+        if (!new_data) [[unlikely]] {
+          return std::unexpected(VectorError::AllocationFailed);
+        }
+
+        size_type dst = m_size;
+        for (auto&& item : range) {
+          std::construct_at(&new_data[dst++], std::forward<decltype(item)>(item));
+        }
+
+        relocate(new_data, m_data, m_size);
+        deallocate(m_data);
+        m_data = new_data;
+        m_capacity = new_capacity;
+        m_size = new_size;
+      } else {
+        for (auto&& item : range) {
+          std::construct_at(&m_data[m_size++], std::forward<decltype(item)>(item));
+        }
+      }
+
+      return {};
+    } else {
+      for (auto&& item : range) {
+        if (m_size == m_capacity) [[unlikely]] {
+          if (auto res = reserve(calculate_growth(m_size + 1)); !res) {
+            return res;
+          }
+        }
+
+        std::construct_at(&m_data[m_size++], std::forward<decltype(item)>(item));
+      }
+
+      return {};
+    }
   }
 
-  [[nodiscard]] std::expected<void, VectorError> resize(size_type count) noexcept {
+  [[nodiscard]] std::expected<void, VectorError> resize(const size_type count) noexcept
+    requires std::is_nothrow_default_constructible_v<T>
+  {
     if (count < m_size) {
-      std::destroy_n(m_data + count, m_size - count);
+      if constexpr (!std::is_trivially_destructible_v<T>) {
+        std::destroy_n(m_data + count, m_size - count);
+      }
     } else if (count > m_size) {
       // Geometric growth, so that growing one element at a time stays amortised O(1).
       if (count > m_capacity) {
@@ -391,7 +484,10 @@ class Vector {
   }
 
   void clear() noexcept {
-    std::destroy_n(m_data, m_size);
+    if constexpr (!std::is_trivially_destructible_v<T>) {
+      std::destroy_n(m_data, m_size);
+    }
+
     m_size = 0;
   }
 
@@ -402,21 +498,22 @@ class Vector {
   };
 
   [[nodiscard]] DetachedBuffer release() noexcept {
-    DetachedBuffer buffer{m_data, m_size, m_capacity};
-    m_data = nullptr;
-    m_size = 0;
-    m_capacity = 0;
-    return buffer;
+    return DetachedBuffer{
+        .data = std::exchange(m_data, nullptr),
+        .size = std::exchange(m_size, 0),
+        .capacity = std::exchange(m_capacity, 0),
+    };
   }
 
   template <class Self>
-  [[nodiscard]] constexpr auto view(this Self&& self) noexcept {
-    using ElementType =
-        std::conditional_t<std::is_const_v<std::remove_reference_t<Self>>, const T, T>;
+  [[nodiscard]] constexpr auto view(this Self& self) noexcept {
+    using ElementType = std::conditional_t<std::is_const_v<Self>, const T, T>;
     return std::span<ElementType>(self.m_data, self.m_size);
   }
 
-  [[nodiscard]] constexpr bool operator==(const Vector& other) const noexcept {
+  [[nodiscard]] constexpr bool operator==(const Vector& other) const noexcept
+    requires std::equality_comparable<T>
+  {
     if (m_size != other.m_size) {
       return false;
     }
@@ -426,6 +523,7 @@ class Vector {
         return false;
       }
     }
+
     return true;
   }
 

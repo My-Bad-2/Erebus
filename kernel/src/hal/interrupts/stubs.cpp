@@ -1,10 +1,11 @@
 #include "hal/hal.hpp"
 #include "hal/interrupts/interrupt_manager.hpp"
 #include "hal/interrupts/interrupts.hpp"
+#include "hal/smp/percpu.hpp"
+#include "hal/syscall.hpp"
 #include "hal/user.hpp"
 #include "register_asm.hpp"
 #include "sched/scheduler.hpp"
-#include "utils/logger.hpp"
 
 namespace kernel::hw::interrupts {
 namespace {
@@ -12,17 +13,14 @@ constexpr std::size_t SAVED_REGISTERS_BYTES = sizeof(RegisterContext);
 constexpr std::size_t VECTOR_AND_ERROR_BYTES = 2 * sizeof(std::uint64_t);
 constexpr std::size_t CS_BEFORE_PUSHES = VECTOR_AND_ERROR_BYTES + sizeof(std::uint64_t);
 constexpr std::size_t HARDWARE_FRAME_BYTES = 5 * sizeof(std::uint64_t);
-constexpr std::size_t NMI_PERCPU_SLOT =
+constexpr std::size_t IST_PERCPU_SLOT =
     SAVED_REGISTERS_BYTES + VECTOR_AND_ERROR_BYTES + HARDWARE_FRAME_BYTES;
 static_assert(SAVED_REGISTERS_BYTES == 15 * sizeof(std::uint64_t));
 
 constexpr std::uint32_t IA32_GS_BASE = 0xC0000101;
 
-// The vector FRED gives SYSCALL; SYSENTER's is 2.
 constexpr std::uint8_t FRED_SYSCALL_VECTOR = 1;
-
-// Bit 1 of a #GP error code: the selector part is an IDT vector.
-constexpr std::uint16_t IDT_ERROR_CODE = 1u << 1;
+constexpr std::uint32_t IDT_ERROR_CODE = 1u << 1;
 }  // namespace
 
 [[gnu::naked, gnu::used]] void legacy_isr_common() noexcept {
@@ -46,12 +44,14 @@ constexpr std::uint16_t IDT_ERROR_CODE = 1u << 1;
       "2:\n\t"
       "addq $16, %%rsp\n\t"
       "iretq\n\t"
-      : /* No Output */
+      :
       : [dispatch] "s"(&dispatch_legacy), [cs] "i"(CS_BEFORE_PUSHES)
       : "memory");
 }
 
-[[gnu::naked, gnu::used]] void legacy_nmi_common() noexcept {
+// NMI, #MC and #DF: they can arrive between SWAPGS and the return to ring 3, where the CS on the
+// frame says nothing about GS. The CPU's PerCpu at the top of the IST stack says what GS should be.
+[[gnu::naked, gnu::used]] void legacy_ist_common() noexcept {
   asm volatile(ASM_PUSH_ALL_REGISTERS
 
                "cld\n\t"
@@ -84,13 +84,13 @@ constexpr std::uint16_t IDT_ERROR_CODE = 1u << 1;
 
                "addq $16, %%rsp\n\t"
                "iretq\n\t"
-               : /* No Output */
-               : [dispatch] "s"(&dispatch_legacy_nmi), [slot] "i"(NMI_PERCPU_SLOT),
+               :
+               : [dispatch] "s"(&dispatch_legacy_ist), [slot] "i"(IST_PERCPU_SLOT),
                  [gs_msr] "i"(IA32_GS_BASE)
                : "memory");
 }
 
-[[gnu::section(".text.fred"), gnu::aligned(4096)]] void fred_entrypoint() noexcept {
+[[gnu::naked, gnu::section(".text.fred"), gnu::aligned(4096)]] void fred_entrypoint() noexcept {
   asm volatile(
       "0:\n\t"
       "jmp 1f\n\t"
@@ -106,51 +106,113 @@ constexpr std::uint16_t IDT_ERROR_CODE = 1u << 1;
 
       ASM_POP_ALL_REGISTERS
 
-      "addq $8, %%rsp\n\t"
-      "testb $3, 16(%%rsp)\n\t"  // CPL of the interrupted context, from the saved CS
+      // Drop both alignment padding and FRED's error_code so RSP points at RIP for ERETS/ERETU.
+      "addq $16, %%rsp\n\t"
+      "testb $3, 8(%%rsp)\n\t"  // CPL of the interrupted context, from saved CS at [RSP + 8]
       "jnz 2f\n\t"
       "erets\n\t"
       "2:\n\t"
       "eretu\n\t"
-      : /* No Output */
+      :
       : "s"(&dispatch_fred)
       : "memory");
 }
 
 namespace {
 template <std::size_t Vector>
-  requires(Vector == std::to_underlying(InterruptVector::NonMaskableInterrupt))
+constexpr bool USES_IST = Vector == std::to_underlying(InterruptVector::NonMaskableInterrupt) ||
+                          Vector == std::to_underlying(InterruptVector::MachineCheck) ||
+                          Vector == std::to_underlying(InterruptVector::DoubleFault) ||
+                          Vector == std::to_underlying(InterruptVector::Debug);
+
+// Ring-3 #DB must run on the thread's kernel stack so fault forwarding can block; Ring-0 #DB
+// (including CVE-2018-8897 across SYSCALL entry) stays on DEBUG_IST.
+template <std::size_t Vector>
+  requires(Vector == std::to_underlying(InterruptVector::Debug))
 [[gnu::naked, gnu::used]] void legacy_stub() noexcept {
   asm volatile(
       "pushq $0\n\t"
-      "pushq %0\n\t"
-      "jmp %P1\n\t"
-      : /* No Output */
-      : "i"(Vector), "s"(&legacy_nmi_common)
+      "pushq %[vec]\n\t"
+      "testb $3, 24(%%rsp)\n\t"
+      "jnz 1f\n\t"
+      "jmp %P[ist_common]\n\t"
+      "1:\n\t"
+      "swapgs\n\t"
+      "pushq %%rax\n\t"
+      "pushq %%rcx\n\t"
+      "movq %%gs:%c[kstack], %%rax\n\t"
+      "movq 64(%%rsp), %%rcx\n\t"
+      "movq %%rcx, -8(%%rax)\n\t"
+      "movq 56(%%rsp), %%rcx\n\t"
+      "movq %%rcx, -16(%%rax)\n\t"
+      "movq 48(%%rsp), %%rcx\n\t"
+      "movq %%rcx, -24(%%rax)\n\t"
+      "movq 40(%%rsp), %%rcx\n\t"
+      "movq %%rcx, -32(%%rax)\n\t"
+      "movq 32(%%rsp), %%rcx\n\t"
+      "movq %%rcx, -40(%%rax)\n\t"
+      "movq 24(%%rsp), %%rcx\n\t"
+      "movq %%rcx, -48(%%rax)\n\t"
+      "movq 16(%%rsp), %%rcx\n\t"
+      "movq %%rcx, -56(%%rax)\n\t"
+      "movq 8(%%rsp), %%rcx\n\t"
+      "movq %%rcx, -64(%%rax)\n\t"
+      "movq 0(%%rsp), %%rcx\n\t"
+      "movq %%rcx, -72(%%rax)\n\t"
+      "leaq -72(%%rax), %%rsp\n\t"
+      "popq %%rcx\n\t"
+      "popq %%rax\n\t"
+      "swapgs\n\t"
+      "jmp %P[isr_common]\n\t"
+      :
+      : [vec] "i"(Vector), [ist_common] "s"(&legacy_ist_common),
+        [isr_common] "s"(&legacy_isr_common), [kstack] "i"(offsetof(PerCpu, syscall_stack))
       : "memory");
 }
 
 template <std::size_t Vector>
-  requires(Vector != std::to_underlying(InterruptVector::NonMaskableInterrupt) &&
-           !has_error_code(InterruptVector{Vector}))
+  requires(USES_IST<Vector> && !has_error_code(InterruptVector{Vector}) &&
+           Vector != std::to_underlying(InterruptVector::Debug))
 [[gnu::naked, gnu::used]] void legacy_stub() noexcept {
   asm volatile(
       "pushq $0\n\t"
       "pushq %0\n\t"
       "jmp %P1\n\t"
-      : /* No Output */
+      :
+      : "i"(Vector), "s"(&legacy_ist_common)
+      : "memory");
+}
+
+template <std::size_t Vector>
+  requires(USES_IST<Vector> && has_error_code(InterruptVector{Vector}))
+[[gnu::naked, gnu::used]] void legacy_stub() noexcept {
+  asm volatile(
+      "pushq %0\n\t"
+      "jmp %P1\n\t"
+      :
+      : "i"(Vector), "s"(&legacy_ist_common)
+      : "memory");
+}
+
+template <std::size_t Vector>
+  requires(!USES_IST<Vector> && !has_error_code(InterruptVector{Vector}))
+[[gnu::naked, gnu::used]] void legacy_stub() noexcept {
+  asm volatile(
+      "pushq $0\n\t"
+      "pushq %0\n\t"
+      "jmp %P1\n\t"
+      :
       : "i"(Vector), "s"(&legacy_isr_common)
       : "memory");
 }
 
 template <std::size_t Vector>
-  requires(Vector != std::to_underlying(InterruptVector::NonMaskableInterrupt) &&
-           has_error_code(InterruptVector{Vector}))
+  requires(!USES_IST<Vector> && has_error_code(InterruptVector{Vector}))
 [[gnu::naked, gnu::used]] void legacy_stub() noexcept {
   asm volatile(
       "pushq %0\n\t"
       "jmp %P1\n\t"
-      : /* No Output */
+      :
       : "i"(Vector), "s"(&legacy_isr_common)
       : "memory");
 }
@@ -164,8 +226,8 @@ consteval auto generate_legacy_stubs(std::index_sequence<Is...>) {
   Event event{
       .category = EventClass::Unknown,
       .vector = static_cast<std::uint8_t>(frame->vector),
-      .cpl = static_cast<EventCpl>(frame->cs & 0x3),
-      .error_code = static_cast<std::uint16_t>(frame->error_code),
+      .cpl = static_cast<EventCpl>(frame->cs & 0x3u),
+      .error_code = static_cast<std::uint32_t>(frame->error_code),
       .payload = 0,
       .rip = frame->rip,
       .rsp = frame->rsp,
@@ -177,16 +239,13 @@ consteval auto generate_legacy_stubs(std::index_sequence<Is...>) {
     event.category = EventClass::NMI;
   } else if (event.vector < 32) {
     event.category = EventClass::Exception;
-
-    if (event.vector == 0xe) {
+    if (event.vector == 0xE) {
       event.payload = read::cr2();
     }
   } else {
     event.category = EventClass::Interrupt;
   }
 
-  // System calls never come this way: SYSCALL has an entry of its own (hal/syscall.hpp), and every
-  // gate refuses INT n from ring 3.
   return event;
 }
 
@@ -194,8 +253,8 @@ consteval auto generate_legacy_stubs(std::index_sequence<Is...>) {
   Event event{
       .category = EventClass::Unknown,
       .vector = frame->event_info.get_vector(),
-      .cpl = static_cast<EventCpl>(frame->cs_info.get_cs_selector() & 0x3),
-      .error_code = static_cast<std::uint16_t>(frame->error_code),
+      .cpl = static_cast<EventCpl>(frame->cs_info.get_cs_selector() & 0x3u),
+      .error_code = static_cast<std::uint32_t>(frame->error_code),
       .payload = frame->event_data,
       .rip = frame->rip,
       .rsp = frame->rsp,
@@ -203,11 +262,9 @@ consteval auto generate_legacy_stubs(std::index_sequence<Is...>) {
       .gprs = &frame->gprs,
   };
 
-  // What the IDT gives INT n, INT3 and INTO from ring 3, as all of its gates are DPL 0: a #GP that
-  // names the vector. FRED has no gates to check, so it is up to us to give the same.
-  const auto refuse_from_user = [&event] {
+  auto refuse_from_user = [&event] {
     event.category = EventClass::Exception;
-    event.error_code = static_cast<std::uint16_t>((event.vector << 3) | IDT_ERROR_CODE);
+    event.error_code = (static_cast<std::uint32_t>(event.vector) << 3) | IDT_ERROR_CODE;
     event.vector = std::to_underlying(InterruptVector::GeneralProtectionFault);
   };
 
@@ -223,14 +280,12 @@ consteval auto generate_legacy_stubs(std::index_sequence<Is...>) {
       event.category = EventClass::Exception;
       break;
     case fred::EventType::SoftwareException:  // INT3 and INTO
+    case fred::EventType::SoftwareInterrupt:  // INT n
       if (event.cpl == EventCpl::Ring3) {
         refuse_from_user();
       } else {
         event.category = EventClass::Exception;
       }
-      break;
-    case fred::EventType::SoftwareInterrupt:  // INT n
-      refuse_from_user();
       break;
     case fred::EventType::OtherEvent:
       // SYSCALL from 64-bit code is a system call. SYSENTER, and SYSCALL from compatibility mode,
@@ -258,11 +313,9 @@ std::array<StubPtr, IDT_SIZE> legacy_idt_stubs =
 // From ring 3, the kernel first takes back what user code may have changed under it, and on the
 // way back makes sure the thread that returns is still meant to.
 void dispatch_legacy(LegacyFrame* frame) noexcept {
-  const auto event = translate_event(frame);
+  user::clear_ac();
+  const Event event = translate_event(frame);
   const bool from_user = event.cpl == EventCpl::Ring3;
-  if (from_user) {
-    user::clear_ac();
-  }
 
   InterruptManager::route_event(event);
 
@@ -272,21 +325,25 @@ void dispatch_legacy(LegacyFrame* frame) noexcept {
 }
 
 // An NMI can arrive anywhere, ring 3 included, and must never switch threads.
-void dispatch_legacy_nmi(LegacyFrame* frame) noexcept {
-  const auto event = translate_event(frame);
-  if (event.cpl == EventCpl::Ring3) {
-    user::clear_ac();
+void dispatch_legacy_ist(LegacyFrame* frame) noexcept {
+  user::clear_ac();
+
+  if (frame->vector == std::to_underlying(InterruptVector::Debug) && (frame->cs & 0x3u) == 0 &&
+      syscall::is_entry_ip(frame->rip)) [[unlikely]] {
+    asm volatile("movq %0, %%dr6" : : "r"(std::uint64_t{0xFFFF'0FF0ULL}) : "memory");
+    frame->rflags |= (std::uint64_t{1} << 16);  // RFLAGS.RF
+    return;
   }
+
+  Event event = translate_event(frame);
 
   InterruptManager::route_event(event);
 }
 
 void dispatch_fred(FredFrame* frame) noexcept {
-  const auto event = translate_event(frame);
+  user::clear_ac();
+  const Event event = translate_event(frame);
   const bool from_user = event.cpl == EventCpl::Ring3;
-  if (from_user) {
-    user::clear_ac();
-  }
 
   InterruptManager::route_event(event);
 

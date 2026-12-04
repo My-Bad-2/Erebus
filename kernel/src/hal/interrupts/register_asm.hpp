@@ -1,7 +1,5 @@
-// The general-purpose registers, saved and restored in inline assembly in the order of
-// interrupts::RegisterContext: RAX is pushed first, so R15 ends up at the lowest address, where the
-// struct starts. Every way into the kernel from outside it uses these, so that one RegisterContext
-// describes them all.
+// Saves and restores registers in RegisterContext order (RAX pushed first). Every way into the
+// kernel uses these, so one RegisterContext describes them all.
 #pragma once
 
 #define ASM_PUSH_ALL_REGISTERS \

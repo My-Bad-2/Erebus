@@ -1,0 +1,134 @@
+#include <uacpi/acpi.h>
+
+#include "drivers/pci.hpp"
+#include "internal.hpp"
+
+namespace kernel::hw::iommu::vtd::detail {
+namespace {
+[[nodiscard]] bool covers_explicitly(const Unit& unit, Source source) noexcept {
+  if (unit.segment != source.segment) {
+    return false;
+  }
+
+  for (std::size_t i = 0; i < unit.scope_count; ++i) {
+    if (source.requester_id >= unit.scopes[i].first && source.requester_id <= unit.scopes[i].last) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+struct Resolved {
+  drivers::pci::Address device;
+  bool found;
+};
+
+[[nodiscard]] Resolved resolve(std::uint16_t segment, const acpi_dmar_dss& scope) noexcept {
+  const std::size_t path_bytes = scope.length - offsetof(acpi_dmar_dss, path);
+  if (path_bytes < 2 || (path_bytes & 1u) != 0) [[unlikely]] {
+    return {
+        .device = {},
+        .found = false,
+    };
+  }
+
+  const std::size_t pairs = path_bytes / 2;
+  const auto* path = reinterpret_cast<const std::uint8_t*>(&scope.path[0]);
+  drivers::pci::Address at{.segment = segment, .bus = scope.start_bus};
+  for (std::size_t i = 0; i < pairs; ++i) {
+    at.device = path[2 * i];
+    at.function = path[2 * i + 1];
+
+    if (i + 1 < pairs) {
+      const auto secondary = drivers::pci::read<std::uint8_t>(at, regs::BRIDGE_SECONDARY_BUS);
+      if (!secondary) {
+        return {
+            .device = at,
+            .found = false,
+        };
+      }
+
+      at.bus = *secondary;
+    }
+  }
+
+  return {at, true};
+}
+
+template <typename Visit>
+void for_each_scope(const std::uint8_t* first, const std::uint8_t* const end,
+                    Visit&& visit) noexcept {
+  while (end - first >= static_cast<std::ptrdiff_t>(offsetof(acpi_dmar_dss, path))) {
+    const auto* scope = reinterpret_cast<const acpi_dmar_dss*>(first);
+    if (scope->length < offsetof(acpi_dmar_dss, path) || scope->length > end - first) [[unlikely]] {
+      return;
+    }
+
+    visit(*scope);
+    first += scope->length;
+  }
+}
+}  // namespace
+
+Unit* unit_for(const Source source) noexcept {
+  for (std::size_t i = 0; i < g_unit_count; ++i) {
+    if (covers_explicitly(g_units[i], source)) {
+      return &g_units[i];
+    }
+  }
+
+  for (std::size_t i = 0; i < g_unit_count; ++i) {
+    if (g_units[i].include_all && g_units[i].segment == source.segment) {
+      return &g_units[i];
+    }
+  }
+
+  return nullptr;
+}
+
+void add_scopes(Unit& unit, const acpi_dmar_drhd& drhd, const std::uint8_t* end) noexcept {
+  for_each_scope(
+      reinterpret_cast<const std::uint8_t*>(&drhd.entries[0]), end,
+      [&](const acpi_dmar_dss& scope) {
+        const Resolved at = resolve(unit.segment, scope);
+        if (!at.found) {
+          return;
+        }
+
+        const std::uint16_t rid = at.device.requester_id();
+        if (scope.type == ACPI_DSS_IOAPIC && unit.ioapic_count < MAX_IOAPICS) {
+          unit.ioapics[unit.ioapic_count++] = {scope.enumeration_id, rid};
+        } else if (scope.type == ACPI_DSS_PCI_ENDPOINT && unit.scope_count < MAX_SCOPES) {
+          unit.scopes[unit.scope_count++] = {rid, rid};
+        } else if (scope.type == ACPI_DSS_PCI_BRIDGE && unit.scope_count < MAX_SCOPES) {
+          const std::uint8_t secondary =
+              drivers::pci::read<std::uint8_t>(at.device, regs::BRIDGE_SECONDARY_BUS).value_or(0);
+          const std::uint8_t subordinate =
+              drivers::pci::read<std::uint8_t>(at.device, regs::BRIDGE_SUBORDINATE_BUS).value_or(0);
+
+          unit.scopes[unit.scope_count++] = {.first = rid, .last = rid};
+          if (secondary != 0 && subordinate >= secondary && unit.scope_count < MAX_SCOPES) {
+            unit.scopes[unit.scope_count++] = {
+                .first = static_cast<std::uint16_t>(secondary << 8),
+                .last = static_cast<std::uint16_t>((subordinate << 8) | 0xFF),
+            };
+          }
+        }
+      });
+}
+
+void add_reserved(const acpi_dmar_rmrr& rmrr, const std::uint8_t* end) noexcept {
+  for_each_scope(reinterpret_cast<const std::uint8_t*>(&rmrr.entries[0]), end,
+                 [&](const acpi_dmar_dss& scope) {
+                   const Resolved at = resolve(rmrr.segment, scope);
+                   if (at.found && scope.type == ACPI_DSS_PCI_ENDPOINT &&
+                       g_reserved_count < MAX_RESERVED && rmrr.limit > rmrr.base) {
+                     g_reserved[g_reserved_count++] = {
+                         .source = {rmrr.segment, at.device.requester_id()},
+                         .base = rmrr.base,
+                         .limit = rmrr.limit};
+                   }
+                 });
+}
+}  // namespace kernel::hw::iommu::vtd::detail

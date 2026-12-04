@@ -1,18 +1,3 @@
-/// @file avl_tree.hpp
-/// @brief Intrusive height-balanced search tree.
-///
-/// Items carry their own links in an AvlNode, so the tree never allocates, and a thing that goes
-/// into one can never fail to. That is what keeps it usable from an interrupt handler
-/// or with a spinlock held, where the BPlusTree next door is not.
-///
-/// Every operation walks at most the height of the tree, which an AVL tree keeps to about 1.44
-/// log2(n), and nothing is amortized: a worst case of a few dozen steps is one, with a million
-/// items or at the moment that matters. Removing an item needs no search, since its node knows
-/// where it is.
-///
-/// A tree can carry extra data in its nodes that depends on the node's subtree. After any change
-/// below a node, the tree calls `Traits::update()` on it, children first, all the way to the root.
-/// sched::EevdfQueue finds the earliest eligible deadline that way.
 #pragma once
 
 #include <algorithm>
@@ -22,12 +7,25 @@
 #include "utils/assert.hpp"
 
 namespace kernel::utils {
+template <typename Traits, typename T>
+concept AvlTraits = requires(const T& a, const T& b) {
+  { Traits::less(a, b) } noexcept -> std::same_as<bool>;
+};
+
+template <typename Traits, typename T>
+concept AvlHasUpdate =
+    requires(T& item) {
+      { Traits::update(item) } noexcept;
+    } && (std::same_as<decltype(Traits::update(std::declval<T&>())), void> ||
+          std::same_as<decltype(Traits::update(std::declval<T&>())), bool>);
+
 template <typename T, typename Traits>
+  requires AvlTraits<Traits, T>
 class AvlTree;
 
-/// @brief The links an item needs to be in an AvlTree.
 class AvlNode {
   template <typename T, typename Traits>
+    requires AvlTraits<Traits, T>
   friend class AvlTree;
 
   AvlNode* m_parent{nullptr};
@@ -38,47 +36,30 @@ class AvlNode {
  public:
   constexpr AvlNode() noexcept = default;
 
-  AvlNode(const AvlNode&) = delete;
-  AvlNode& operator=(const AvlNode&) = delete;
+  AvlNode(const AvlNode&) = delete ("AvlNode links cannot be copied");
+  AvlNode& operator=(const AvlNode&) = delete ("AvlNode links cannot be copied");
+  AvlNode(AvlNode&&) = delete ("AvlNode links cannot be moved while intrusive pointers may exist");
+  AvlNode& operator=(AvlNode&&) =
+      delete ("AvlNode links cannot be moved while intrusive pointers may exist");
 
-  /// @brief Whether the item is in a tree right now.
   [[nodiscard]] constexpr bool in_tree() const noexcept { return m_height != 0; }
 };
 
-/// @brief What an AvlTree wants to know about its items.
-template <typename Traits, typename T>
-concept AvlTraits = requires(const T& a, const T& b, T& item) {
-  { Traits::less(a, b) } noexcept -> std::same_as<bool>;
-  { Traits::update(item) } noexcept -> std::same_as<void>;
-};
-
-/// @brief Traits that say where an item keeps its links, for items that hold an AvlNode rather
-///        than derive from one.
 template <typename Traits, typename T>
 concept AvlMemberNode = requires(const T& item, const AvlNode* node) {
   { Traits::node(item) } noexcept -> std::same_as<const AvlNode&>;
   { Traits::item(node) } noexcept -> std::same_as<const T*>;
 };
 
-/// @brief Intrusive search tree of @p T.
-///
-/// @tparam Traits `static bool less(const T&, const T&)` gives the order, which must not change
-///                while an item is in the tree. `static void update(T&)` recomputes whatever the
-///                item keeps about its subtree; it can use left() and right(), whose updates are
-///                done by then, and can be empty.
-///
-/// An item either derives from AvlNode, or holds one and @p Traits says where (AvlMemberNode).
-/// The second keeps the item a standard-layout type if the AvlNode is its only base: a class whose
-/// base and itself both have data members is not one, and neither is anything that contains it,
-/// which rules out offsetof() for whatever holds such an item.
-///
-/// Items that compare equal stay in the order they went in. The tree does not own its items.
 template <typename T, typename Traits>
+  requires AvlTraits<Traits, T>
 class AvlTree {
+  static_assert(AvlMemberNode<Traits, T> || std::derived_from<T, AvlNode>,
+                "T must derive from AvlNode or Traits must satisfy AvlMemberNode");
+
   AvlNode* m_root{nullptr};
 
-  // The links of an item, and the item of some links. The tree only ever changes the links, so
-  // casting away the const of an item it is handed only makes the links writable.
+  // Extracts mutable AvlNode* only for internal link mutation; public const APIs never expose T*.
   [[nodiscard]] static constexpr AvlNode* node_of(const T& item) noexcept {
     if constexpr (AvlMemberNode<Traits, T>) {
       return const_cast<AvlNode*>(&Traits::node(item));
@@ -87,25 +68,43 @@ class AvlTree {
     }
   }
 
-  [[nodiscard]] static constexpr T* item_of(const AvlNode* node) noexcept {
-    if constexpr (AvlMemberNode<Traits, T>) {
-      return node != nullptr ? const_cast<T*>(Traits::item(node)) : nullptr;
-    } else {
-      return const_cast<T*>(static_cast<const T*>(node));
+  [[nodiscard]] static constexpr const T* const_item_of(const AvlNode* node) noexcept {
+    if (node == nullptr) {
+      return nullptr;
     }
+    if constexpr (AvlMemberNode<Traits, T>) {
+      return Traits::item(node);
+    } else {
+      return static_cast<const T*>(node);
+    }
+  }
+
+  [[nodiscard]] static constexpr T* item_of(AvlNode* node) noexcept {
+    return const_cast<T*>(const_item_of(node));
   }
 
   [[nodiscard]] static constexpr int height(const AvlNode* node) noexcept {
     return node != nullptr ? node->m_height : 0;
   }
 
-  static void refresh(AvlNode* node) noexcept {
+  // Returns true if augmented state changed (or may have changed for void update()).
+  static constexpr bool refresh(AvlNode* node) noexcept {
     node->m_height =
         static_cast<std::int8_t>(1 + std::max(height(node->m_left), height(node->m_right)));
-    Traits::update(*item_of(node));
+
+    if constexpr (AvlHasUpdate<Traits, T>) {
+      if constexpr (std::same_as<decltype(Traits::update(*item_of(node))), bool>) {
+        return Traits::update(*item_of(node));
+      } else {
+        Traits::update(*item_of(node));
+        return true;
+      }
+    } else {
+      return false;
+    }
   }
 
-  void replace_child(const AvlNode* old_child, AvlNode* new_child) noexcept {
+  constexpr void replace_child(const AvlNode* old_child, AvlNode* new_child) noexcept {
     AvlNode* parent = old_child->m_parent;
     if (parent == nullptr) {
       m_root = new_child;
@@ -116,7 +115,7 @@ class AvlTree {
     }
   }
 
-  AvlNode* rotate_left(AvlNode* node) noexcept {
+  constexpr AvlNode* rotate_left(AvlNode* node) noexcept {
     AvlNode* pivot = node->m_right;
 
     node->m_right = pivot->m_left;
@@ -134,7 +133,7 @@ class AvlTree {
     return pivot;
   }
 
-  AvlNode* rotate_right(AvlNode* node) noexcept {
+  constexpr AvlNode* rotate_right(AvlNode* node) noexcept {
     AvlNode* pivot = node->m_left;
 
     node->m_left = pivot->m_right;
@@ -152,35 +151,103 @@ class AvlTree {
     return pivot;
   }
 
-  // Always climbs to the root: what update() keeps can change all the way up, unlike the height.
-  void rebalance_upwards(AvlNode* node) noexcept {
+  constexpr void rebalance_upwards(AvlNode* node, AvlNode* must_visit = nullptr) noexcept {
     while (node != nullptr) {
-      refresh(node);
+      if (node == must_visit) {
+        must_visit = nullptr;
+      }
+
+      const std::int8_t old_height = node->m_height;
+      bool aug_changed = refresh(node);
 
       const int balance = height(node->m_left) - height(node->m_right);
       if (balance > 1) {
-        KASSERT(node->m_left != nullptr);  // Taller than the other side, so it is there.
+        if !consteval {
+          KASSERT(node->m_left != nullptr);
+        }
+
         if (height(node->m_left->m_left) < height(node->m_left->m_right)) {
           rotate_left(node->m_left);
         }
 
         node = rotate_right(node);
+        aug_changed = true;
       } else if (balance < -1) {
-        KASSERT(node->m_right != nullptr);
+        if !consteval {
+          KASSERT(node->m_right != nullptr);
+        }
+
         if (height(node->m_right->m_right) < height(node->m_right->m_left)) {
           rotate_right(node->m_right);
         }
 
         node = rotate_left(node);
+        aug_changed = true;
+      }
+
+      if (must_visit == nullptr && !aug_changed && node->m_height == old_height) {
+        break;
       }
 
       node = node->m_parent;
     }
   }
 
-  [[nodiscard]] bool is_subtree_consistent(const AvlNode* node) const noexcept {
+  [[nodiscard]] static constexpr AvlNode* next_node(const AvlNode* node) noexcept {
+    if (node->m_right != nullptr) {
+      AvlNode* lowest = node->m_right;
+      while (lowest->m_left != nullptr) {
+        lowest = lowest->m_left;
+      }
+
+      return lowest;
+    }
+
+    AvlNode* parent = node->m_parent;
+    while (parent != nullptr && parent->m_right == node) {
+      node = parent;
+      parent = parent->m_parent;
+    }
+
+    return parent;
+  }
+
+  [[nodiscard]] static constexpr AvlNode* prev_node(const AvlNode* node) noexcept {
+    if (node->m_left != nullptr) {
+      AvlNode* highest = node->m_left;
+      while (highest->m_right != nullptr) {
+        highest = highest->m_right;
+      }
+
+      return highest;
+    }
+
+    AvlNode* parent = node->m_parent;
+    while (parent != nullptr && parent->m_left == node) {
+      node = parent;
+      parent = parent->m_parent;
+    }
+
+    return parent;
+  }
+
+  [[nodiscard]] constexpr bool is_subtree_consistent(const AvlNode* node, const T* min_item,
+                                                     const T* max_item,
+                                                     const int depth = 0) const noexcept {
     if (node == nullptr) {
       return true;
+    }
+
+    // Bounds recursion against cyclic corruption (max AVL height in 64-bit space is ~92).
+    constexpr int kMaxAvlDepth = 96;
+    if (depth > kMaxAvlDepth) [[unlikely]] {
+      return false;
+    }
+
+    const T* item = const_item_of(node);
+    if ((min_item != nullptr && Traits::less(*item, *min_item)) ||
+        (max_item != nullptr && Traits::less(*max_item, *item))) {
+      return false;
     }
 
     const AvlNode* left = node->m_left;
@@ -188,45 +255,149 @@ class AvlTree {
 
     const bool links_hold = (left == nullptr || left->m_parent == node) &&
                             (right == nullptr || right->m_parent == node);
-    const bool order_holds = (left == nullptr || !Traits::less(*item_of(node), *item_of(left))) &&
-                             (right == nullptr || !Traits::less(*item_of(right), *item_of(node)));
 
-    const int balance = height(left) - height(right);
-    const bool balance_holds = balance >= -1 && balance <= 1 &&
-                               node->m_height == 1 + std::max(height(left), height(right));
+    const int left_h = height(left);
+    const int right_h = height(right);
+    const int balance = left_h - right_h;
+    const bool balance_holds =
+        balance >= -1 && balance <= 1 && node->m_height == 1 + std::max(left_h, right_h);
 
-    return links_hold && order_holds && balance_holds && is_subtree_consistent(left) &&
-           is_subtree_consistent(right);
+    return links_hold && balance_holds && is_subtree_consistent(left, min_item, item, depth + 1) &&
+           is_subtree_consistent(right, item, max_item, depth + 1);
   }
 
  public:
+  template <bool Const>
+  class Iterator {
+    using NodePtr = std::conditional_t<Const, const AvlNode*, AvlNode*>;
+    NodePtr m_curr{nullptr};
+
+   public:
+    using iterator_category = std::forward_iterator_tag;
+    using iterator_concept = std::forward_iterator_tag;
+    using value_type = std::conditional_t<Const, const T, T>;
+    using difference_type = std::ptrdiff_t;
+
+    constexpr Iterator() noexcept = default;
+    constexpr explicit Iterator(NodePtr curr) noexcept : m_curr(curr) {}
+    constexpr Iterator(const Iterator<false>& other) noexcept
+      requires Const
+        : m_curr(other.m_curr) {}
+
+    [[nodiscard]] constexpr value_type& operator*() const noexcept {
+      if !consteval {
+        KASSERT(m_curr != nullptr);
+      }
+
+      if constexpr (Const) {
+        return *const_item_of(m_curr);
+      } else {
+        return *item_of(m_curr);
+      }
+    }
+
+    [[nodiscard]] constexpr value_type* operator->() const noexcept { return &(**this); }
+
+    constexpr Iterator& operator++() noexcept {
+      if !consteval {
+        KASSERT(m_curr != nullptr);
+      }
+
+      m_curr = next_node(m_curr);
+      return *this;
+    }
+
+   private:
+    friend class Iterator<true>;
+    friend class Iterator<false>;
+
+   public:
+    constexpr Iterator operator++(int) noexcept {
+      const Iterator tmp = *this;
+      ++*this;
+      return tmp;
+    }
+
+    [[nodiscard]] constexpr bool operator==(const Iterator& other) const noexcept = default;
+    [[nodiscard]] constexpr bool operator==(std::default_sentinel_t) const noexcept {
+      return m_curr == nullptr;
+    }
+  };
+
   constexpr AvlTree() noexcept = default;
 
-  AvlTree(const AvlTree&) = delete;
-  AvlTree& operator=(const AvlTree&) = delete;
+  AvlTree(const AvlTree&) = delete ("Intrusive AvlTree cannot be copied");
+  AvlTree& operator=(const AvlTree&) = delete ("Intrusive AvlTree cannot be copied");
+
+  constexpr AvlTree(AvlTree&& other) noexcept : m_root(std::exchange(other.m_root, nullptr)) {}
+
+  constexpr AvlTree& operator=(AvlTree&& other) noexcept {
+    if (this != &other) {
+      if !consteval {
+        KASSERT(empty());
+      }
+
+      m_root = std::exchange(other.m_root, nullptr);
+    }
+
+    return *this;
+  }
 
   [[nodiscard]] constexpr bool empty() const noexcept { return m_root == nullptr; }
 
-  /// @brief The item at the top, for walks of your own with left() and right().
-  [[nodiscard]] constexpr T* root() const noexcept { return item_of(m_root); }
+  template <typename Self>
+  [[nodiscard]] constexpr auto* root(this Self& self) noexcept {
+    if constexpr (std::is_const_v<Self>) {
+      return const_item_of(self.m_root);
+    } else {
+      return item_of(self.m_root);
+    }
+  }
 
-  [[nodiscard]] static constexpr T* left(const T& item) noexcept {
+  [[nodiscard]] static constexpr T* left(T& item) noexcept {
     return item_of(node_of(item)->m_left);
   }
 
-  [[nodiscard]] static constexpr T* right(const T& item) noexcept {
+  [[nodiscard]] static constexpr const T* left(const T& item) noexcept {
+    return const_item_of(node_of(item)->m_left);
+  }
+
+  [[nodiscard]] static constexpr T* right(T& item) noexcept {
     return item_of(node_of(item)->m_right);
   }
 
-  /// @brief Puts @p item in the tree, behind any it compares equal to.
-  void insert(T& item) noexcept {
+  [[nodiscard]] static constexpr const T* right(const T& item) noexcept {
+    return const_item_of(node_of(item)->m_right);
+  }
+
+  [[nodiscard]] static constexpr T* next(T& item) noexcept {
+    return item_of(next_node(node_of(item)));
+  }
+
+  [[nodiscard]] static constexpr const T* next(const T& item) noexcept {
+    return const_item_of(next_node(node_of(item)));
+  }
+
+  [[nodiscard]] static constexpr T* prev(T& item) noexcept {
+    return item_of(prev_node(node_of(item)));
+  }
+
+  [[nodiscard]] static constexpr const T* prev(const T& item) noexcept {
+    return const_item_of(prev_node(node_of(item)));
+  }
+
+  constexpr void insert(T& item) noexcept {
     AvlNode* node = node_of(item);
+    if !consteval {
+      KASSERT(!node->in_tree());
+    }
+
     AvlNode* parent = nullptr;
     AvlNode** link = &m_root;
 
     while (*link != nullptr) {
       parent = *link;
-      link = Traits::less(item, *item_of(parent)) ? &parent->m_left : &parent->m_right;
+      link = Traits::less(item, *const_item_of(parent)) ? &parent->m_left : &parent->m_right;
     }
 
     node->m_parent = parent;
@@ -237,10 +408,14 @@ class AvlTree {
     rebalance_upwards(node);
   }
 
-  /// @brief Takes @p item out of the tree.
-  void erase(T& item) noexcept {
+  constexpr void erase(T& item) noexcept {
     AvlNode* node = node_of(item);
-    AvlNode* retrace_from = nullptr;
+    if !consteval {
+      KASSERT(node->in_tree());
+    }
+
+    AvlNode* retrace_from;
+    AvlNode* must_visit = nullptr;
 
     if (node->m_left != nullptr && node->m_right != nullptr) {
       // Two children: the next node in order takes this one's place.
@@ -265,7 +440,9 @@ class AvlTree {
       next->m_left = node->m_left;
       next->m_left->m_parent = next;
       next->m_parent = node->m_parent;
+      next->m_height = node->m_height;
       replace_child(node, next);
+      must_visit = next;
     } else {
       AvlNode* child = node->m_left != nullptr ? node->m_left : node->m_right;
       if (child != nullptr) {
@@ -281,76 +458,89 @@ class AvlTree {
     node->m_right = nullptr;
     node->m_height = 0;
 
-    rebalance_upwards(retrace_from);
+    rebalance_upwards(retrace_from, must_visit);
   }
 
-  /// @brief The lowest item, or null.
-  [[nodiscard]] T* first() const noexcept {
+  template <typename Self>
+  [[nodiscard]] constexpr auto* first(this Self& self) noexcept {
+    AvlNode* node = self.m_root;
+    while (node != nullptr && node->m_left != nullptr) {
+      node = node->m_left;
+    }
+
+    if constexpr (std::is_const_v<Self>) {
+      return const_item_of(node);
+    } else {
+      return item_of(node);
+    }
+  }
+
+  template <typename Self>
+  [[nodiscard]] constexpr auto* last(this Self& self) noexcept {
+    AvlNode* node = self.m_root;
+    while (node != nullptr && node->m_right != nullptr) {
+      node = node->m_right;
+    }
+
+    if constexpr (std::is_const_v<Self>) {
+      return const_item_of(node);
+    } else {
+      return item_of(node);
+    }
+  }
+
+  // First item where !less_fn(item, key). Useful for heterogeneous key lookups (e.g. VMA by addr).
+  template <typename Self, typename Key, typename Less>
+  [[nodiscard]] constexpr auto* lower_bound(this Self& self, const Key& key,
+                                            Less&& less_fn) noexcept {
+    AvlNode* curr = self.m_root;
+    AvlNode* result = nullptr;
+    while (curr != nullptr) {
+      if (less_fn(*const_item_of(curr), key)) {
+        curr = curr->m_right;
+      } else {
+        result = curr;
+        curr = curr->m_left;
+      }
+    }
+
+    if constexpr (std::is_const_v<Self>) {
+      return const_item_of(result);
+    } else {
+      return item_of(result);
+    }
+  }
+
+  [[nodiscard]] constexpr Iterator<false> begin() noexcept {
     AvlNode* node = m_root;
     while (node != nullptr && node->m_left != nullptr) {
       node = node->m_left;
     }
 
-    return item_of(node);
+    return Iterator<false>{node};
   }
 
-  /// @brief The highest item, or null.
-  [[nodiscard]] T* last() const noexcept {
-    AvlNode* node = m_root;
-    while (node != nullptr && node->m_right != nullptr) {
-      node = node->m_right;
+  [[nodiscard]] constexpr Iterator<true> begin() const noexcept {
+    const AvlNode* node = m_root;
+    while (node != nullptr && node->m_left != nullptr) {
+      node = node->m_left;
     }
 
-    return item_of(node);
+    return Iterator<true>{node};
   }
 
-  /// @brief The item right after @p item, or null.
-  [[nodiscard]] static T* next(const T& item) noexcept {
-    const AvlNode* node = node_of(item);
-
-    if (node->m_right != nullptr) {
-      AvlNode* lowest = node->m_right;
-      while (lowest->m_left != nullptr) {
-        lowest = lowest->m_left;
-      }
-
-      return item_of(lowest);
-    }
-
-    AvlNode* parent = node->m_parent;
-    while (parent != nullptr && parent->m_right == node) {
-      node = parent;
-      parent = parent->m_parent;
-    }
-
-    return item_of(parent);
+  [[nodiscard]] constexpr Iterator<true> cbegin() const noexcept { return begin(); }
+  [[nodiscard]] static constexpr std::default_sentinel_t end() noexcept {
+    return std::default_sentinel;
   }
 
-  /// @brief The item right before @p item, or null.
-  [[nodiscard]] static T* prev(const T& item) noexcept {
-    const AvlNode* node = node_of(item);
-
-    if (node->m_left != nullptr) {
-      AvlNode* highest = node->m_left;
-      while (highest->m_right != nullptr) {
-        highest = highest->m_right;
-      }
-
-      return item_of(highest);
-    }
-
-    AvlNode* parent = node->m_parent;
-    while (parent != nullptr && parent->m_left == node) {
-      node = parent;
-      parent = parent->m_parent;
-    }
-
-    return item_of(parent);
+  [[nodiscard]] static constexpr std::default_sentinel_t cend() noexcept {
+    return std::default_sentinel;
   }
 
-  /// @brief Checks every invariant of the tree. O(n), for tests.
-  [[nodiscard]] bool is_consistent() const noexcept {
-    return (m_root == nullptr || m_root->m_parent == nullptr) && is_subtree_consistent(m_root);
+  [[nodiscard]] constexpr bool is_consistent() const noexcept {
+    return (m_root == nullptr || m_root->m_parent == nullptr) &&
+           is_subtree_consistent(m_root, nullptr, nullptr);
   }
 };
 }  // namespace kernel::utils

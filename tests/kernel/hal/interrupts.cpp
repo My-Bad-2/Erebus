@@ -1,5 +1,6 @@
 // The interrupt manager: handlers are found without a lock, in an RCU read section, and a handler
 // that is taken off is waited for on every CPU before the caller gets it back.
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono.hpp>
@@ -17,6 +18,7 @@
 
 namespace kernel::testing {
 namespace {
+using hw::interrupts::DynamicVectors;
 using hw::interrupts::Event;
 using hw::interrupts::InterruptManager;
 using hw::interrupts::InterruptRegistration;
@@ -223,5 +225,140 @@ KTEST_ALL_CPUS(InterruptManager, handlers_come_and_go_while_interrupts_fly, cpu)
   }
 
   sync_cpus();
+}
+
+// Each dynamic vector of a CPU goes to one taker at a time, the lowest free one first, and comes
+// back when given back; a block is in a row and aligned to its size. Whatever else holds some of
+// them right now keeps them.
+KTEST(InterruptManager, hands_out_aligned_blocks_of_a_cpus_own_vectors) {
+  constexpr std::size_t RANGE =
+      InterruptManager::LAST_DYNAMIC_VECTOR - InterruptManager::FIRST_DYNAMIC_VECTOR + 1;
+  const std::uint32_t cpu = percpu::id();
+
+  KEXPECT(!InterruptManager::allocate_vectors(cpu, 0).has_value());
+  KEXPECT(!InterruptManager::allocate_vectors(cpu, 3).has_value());
+  KEXPECT(!InterruptManager::allocate_vectors(cpu, 64).has_value());
+
+  std::array<bool, RANGE> mine{};
+  std::size_t taken = 0;
+  std::uint8_t lowest = 0xFF;
+  while (const auto vector = InterruptManager::allocate_vectors(cpu)) {
+    KREQUIRE(InterruptManager::is_dynamic_vector(*vector));
+    const std::size_t index = *vector - InterruptManager::FIRST_DYNAMIC_VECTOR;
+    KEXPECT(!mine[index]);
+    mine[index] = true;
+    lowest = std::min(lowest, *vector);
+    ++taken;
+  }
+
+  KEXPECT_GT(taken, 0u);
+  KEXPECT_LE(taken, RANGE);
+
+  InterruptManager::free_vectors(cpu, lowest);
+  const auto again = InterruptManager::allocate_vectors(cpu);
+  KEXPECT(again.has_value() && *again == lowest);
+  KEXPECT(!InterruptManager::allocate_vectors(cpu).has_value());
+
+  for (std::size_t i = 0; i < RANGE; ++i) {
+    if (mine[i]) {
+      InterruptManager::free_vectors(
+          cpu, static_cast<std::uint8_t>(InterruptManager::FIRST_DYNAMIC_VECTOR + i));
+    }
+  }
+
+  // Blocks: aligned, and apart from each other.
+  const auto four = InterruptManager::allocate_vectors(cpu, 4);
+  const auto thirty_two = InterruptManager::allocate_vectors(cpu, 32);
+  KREQUIRE(four.has_value() && thirty_two.has_value());
+  KEXPECT_EQ(*four % 4, 0u);
+  KEXPECT_EQ(*thirty_two % 32, 0u);
+  KEXPECT(*four + 4 <= *thirty_two || *thirty_two + 32 <= *four);
+  InterruptManager::free_vectors(cpu, *four, 4);
+  InterruptManager::free_vectors(cpu, *thirty_two, 32);
+
+  // No more blocks of 32 than fit.
+  std::array<std::uint8_t, RANGE / 32> blocks{};
+  std::size_t block_count = 0;
+  while (const auto block = InterruptManager::allocate_vectors(cpu, 32)) {
+    KREQUIRE(block_count < blocks.size());
+    KEXPECT_EQ(*block % 32, 0u);
+    blocks[block_count++] = *block;
+  }
+
+  for (std::size_t i = 0; i < block_count; ++i) {
+    InterruptManager::free_vectors(cpu, blocks[i], 32);
+  }
+
+  const auto after = InterruptManager::allocate_vectors(cpu);
+  KEXPECT(after.has_value());
+  if (after) {
+    InterruptManager::free_vectors(cpu, *after);
+  }
+}
+
+namespace {
+InterruptStatus count_call(const Event&, void* const context) noexcept {
+  static_cast<std::atomic<std::uint32_t>*>(context)->fetch_add(1, std::memory_order_release);
+  return InterruptStatus::Handled;
+}
+}  // namespace
+
+// A dynamic vector is its CPU's own: the same number on two CPUs is two interrupts, each with its
+// own handler, which is what gives a machine 128 of them per CPU.
+KTEST(InterruptManager, a_dynamic_vector_is_its_cpus_own) {
+  const std::uint32_t self = percpu::id();
+  const std::uint32_t other = support::last_cpu();
+  if (other == self) {
+    KTEST_SKIP("needs a second CPU");
+  }
+
+  const auto vector = InterruptManager::allocate_vectors(self);
+  KREQUIRE(vector.has_value());
+
+  // The same number on the other CPU: the lowest free one there, unless something holds it.
+  std::array<std::uint8_t, DynamicVectors::COUNT> extra{};
+  std::size_t extra_count = 0;
+  bool same = false;
+  while (const auto taken = InterruptManager::allocate_vectors(other)) {
+    if (*taken == *vector) {
+      same = true;
+      break;
+    }
+
+    extra[extra_count++] = *taken;
+    if (*taken > *vector) {
+      break;
+    }
+  }
+
+  for (std::size_t i = 0; i < extra_count; ++i) {
+    InterruptManager::free_vectors(other, extra[i]);
+  }
+
+  if (!same) {
+    InterruptManager::free_vectors(self, *vector);
+    KTEST_SKIP("the vector is taken on the other CPU");
+  }
+
+  std::atomic<std::uint32_t> here{0};
+  std::atomic<std::uint32_t> there{0};
+  InterruptRegistration mine{&count_call, &here};
+  InterruptRegistration theirs{&count_call, &there};
+  InterruptManager::register_handler(self, *vector, 1, &mine);
+  InterruptManager::register_handler(other, *vector, 1, &theirs);
+
+  raise(*vector);
+  KEXPECT(
+      wait_for([&] { return here.load(std::memory_order_acquire) == 1; }, Duration::seconds(2)));
+  percpu::lapic().send_ipi(hw::smp::entry(other).apic_id, *vector);
+  KEXPECT(
+      wait_for([&] { return there.load(std::memory_order_acquire) == 1; }, Duration::seconds(2)));
+  KEXPECT_EQ(here.load(), 1u);
+  KEXPECT_EQ(there.load(), 1u);
+
+  InterruptManager::unregister_handler(self, *vector, 1, &mine);
+  InterruptManager::unregister_handler(other, *vector, 1, &theirs);
+  InterruptManager::free_vectors(self, *vector);
+  InterruptManager::free_vectors(other, *vector);
 }
 }  // namespace kernel::testing

@@ -6,8 +6,8 @@
 namespace kernel::core::ipc {
 namespace {
 template <typename T>
-[[nodiscard]] std::expected<Held<T>, Error> find(const ThreadIpcContext& ctx, const CapId id,
-                                                 const CapRights required) noexcept {
+[[nodiscard]] std::expected<Held<T>, Error> find(const ThreadIpcContext& ctx, CapId id,
+                                                 CapRights required) noexcept {
   if (ctx.cspace() == nullptr) [[unlikely]] {
     return std::unexpected(Error::InvalidState);
   }
@@ -89,12 +89,21 @@ std::expected<void, Error> reply_with(const ThreadIpcContext& ctx, CapId reply,
 }
 
 std::expected<void, Error> signal(const ThreadIpcContext& ctx, CapId notification) noexcept {
-  const auto held = find<Notification>(ctx, notification, CapRights::Write);
-  if (!held) [[unlikely]] {
-    return std::unexpected(held.error());
+  if (ctx.cspace() == nullptr) [[unlikely]] {
+    return std::unexpected(Error::InvalidState);
   }
 
-  held->object->signal(held->badge != 0 ? held->badge : 1);
+  const utils::rcu::ReadGuard rcu;
+  const auto entry = ctx.cspace()->lookup(notification, rcu, CapRights::Write);
+  if (!entry) [[unlikely]] {
+    return std::unexpected(entry.error());
+  }
+
+  if (entry->type() != CapType::Notification) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
+  entry->as<Notification>()->signal(entry->badge != 0 ? entry->badge : 1);
   return {};
 }
 
@@ -108,11 +117,20 @@ std::expected<std::uint64_t, Error> wait(const ThreadIpcContext& ctx, CapId noti
 }
 
 std::expected<std::uint64_t, Error> poll(const ThreadIpcContext& ctx, CapId notification) noexcept {
-  const auto held = find<Notification>(ctx, notification, CapRights::Read);
-  if (!held) [[unlikely]] {
-    return std::unexpected(held.error());
+  if (ctx.cspace() == nullptr) [[unlikely]] {
+    return std::unexpected(Error::InvalidState);
   }
 
-  return held->object->poll();
+  const utils::rcu::ReadGuard rcu;
+  const auto entry = ctx.cspace()->lookup(notification, rcu, CapRights::Read);
+  if (!entry) [[unlikely]] {
+    return std::unexpected(entry.error());
+  }
+
+  if (entry->type() != CapType::Notification) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
+  return entry->as<Notification>()->poll();
 }
 }  // namespace kernel::core::ipc

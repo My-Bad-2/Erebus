@@ -14,10 +14,17 @@ constexpr std::uintptr_t KERNEL_HALF = 0xFFFF'8000'0000'0000;
 constexpr std::uintptr_t NOT_CANONICAL = 0x0000'8000'0000'0000;
 
 [[nodiscard]] bool cpu_has_amx() noexcept {
-  std::uint32_t eax = 7;
+  std::uint32_t max_leaf = 0;
   std::uint32_t ebx = 0;
   std::uint32_t ecx = 0;
   std::uint32_t edx = 0;
+  asm volatile("cpuid" : "+a"(max_leaf), "=b"(ebx), "=c"(ecx), "=d"(edx));
+  if (max_leaf < 7) {
+    return false;
+  }
+
+  std::uint32_t eax = 7;
+  ecx = 0;
   asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
   return (edx & (1u << 24)) != 0;  // AMX-TILE
 }

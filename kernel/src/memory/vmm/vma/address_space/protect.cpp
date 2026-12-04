@@ -1,9 +1,8 @@
 #include "memory/vmm/vma/vma.hpp"
 
 namespace kernel::memory::vmm {
-std::expected<void, Error> AddressSpace::protect(const VirtualAddress addr,
-                                                 const std::size_t size_bytes,
-                                                 const AccessFlags new_flags) noexcept {
+std::expected<void, Error> AddressSpace::protect(VirtualAddress addr, std::size_t size_bytes,
+                                                 AccessFlags new_flags) noexcept {
   if (!addr.is_aligned(PAGE_SIZE) || !utils::maths::is_aligned(size_bytes, PAGE_SIZE)) {
     return std::unexpected(Error::InvalidAlignment);
   }
@@ -12,31 +11,39 @@ std::expected<void, Error> AddressSpace::protect(const VirtualAddress addr,
     return {};
   }
 
+  const auto end_opt = addr.checked_add(size_bytes);
+  if (!end_opt) [[unlikely]] {
+    return std::unexpected(Error::OutOfBounds);
+  }
+
   WriteGuard guard{*this};
 
-  const VirtualAddress end_addr = addr + static_cast<VirtualAddress::OffsetType>(size_bytes);
+  const VirtualAddress end_addr = *end_opt;
   const auto first = isolate_range(addr, end_addr);
   if (!first) {
     return std::unexpected(first.error());
   }
 
-  // Memory that is not the address space's own, a shared object or a device, may lose permissions
-  // but never gain them: whoever mapped it decided how far it goes, with a capability that is not
-  // here to be asked again. Checked for the whole range first, so that a refusal changes nothing.
-  VMArea* last = nullptr;
-  bool gains_on_foreign = false;
+  // Shared or device memory may lose permissions but never gain them, and wired non-object VMAs
+  // cannot re-fault translations dropped by PROT_NONE.
+  VMArea* end_vma = nullptr;
+  bool cannot_grant = false;
   for (VMArea* vma = *first; vma && vma->start < end_addr; vma = vma->next_vma) {
     const AccessFlags gained = new_flags & PROTECTION_FLAGS & ~vma->flags.get_access();
-    gains_on_foreign |= gained != AccessFlags::None && vma->flags.get_type() != VMAType::Anonymous;
-    last = vma;
+    const bool wired_unrecoverable =
+        vma->flags.get_is_wired() && !vma->vm_object &&
+        (vma->flags.get_access() & PROTECTION_FLAGS) == AccessFlags::None &&
+        (new_flags & PROTECTION_FLAGS) != AccessFlags::None;
+    cannot_grant |= (gained != AccessFlags::None && vma->flags.get_type() != VMAType::Anonymous) ||
+                    wired_unrecoverable;
+    end_vma = vma;
   }
 
-  if (gains_on_foreign) [[unlikely]] {
-    coalesce_range(last, addr);
+  if (cannot_grant) [[unlikely]] {
+    coalesce_range(end_vma, addr);
     return std::unexpected(Error::AccessDenied);
   }
 
-  last = nullptr;
   std::expected<void, Error> result{};
 
   for (VMArea* vma = *first; vma && vma->start < end_addr; vma = vma->next_vma) {
@@ -52,15 +59,14 @@ std::expected<void, Error> AddressSpace::protect(const VirtualAddress addr,
     }
 
     vma->flags.set_access(updated);
-    last = vma;
   }
 
-  coalesce_range(last, addr);
+  coalesce_range(end_vma, addr);
   return result;
 }
 
-std::expected<void, Error> AddressSpace::lock_memory(const VirtualAddress addr,
-                                                     const std::size_t size_bytes) noexcept {
+std::expected<void, Error> AddressSpace::lock_memory(VirtualAddress addr,
+                                                     std::size_t size_bytes) noexcept {
   if (!addr.is_aligned(PAGE_SIZE) || !utils::maths::is_aligned(size_bytes, PAGE_SIZE)) {
     return std::unexpected(Error::InvalidAlignment);
   }
@@ -69,9 +75,14 @@ std::expected<void, Error> AddressSpace::lock_memory(const VirtualAddress addr,
     return {};
   }
 
+  const auto end_opt = addr.checked_add(size_bytes);
+  if (!end_opt) [[unlikely]] {
+    return std::unexpected(Error::OutOfBounds);
+  }
+
   WriteGuard guard{*this};
 
-  const VirtualAddress end_addr = addr + static_cast<VirtualAddress::OffsetType>(size_bytes);
+  const VirtualAddress end_addr = *end_opt;
   const auto first = isolate_range(addr, end_addr);
   if (!first) {
     return std::unexpected(first.error());
@@ -97,7 +108,7 @@ std::expected<void, Error> AddressSpace::lock_memory(const VirtualAddress addr,
     for (VirtualAddress page = vma->start; page < vma->end;
          page += static_cast<VirtualAddress::OffsetType>(bpp)) {
       if (!m_pagemap.translate(page)) {
-        result = resolve_vma_fault_locked(vma, page, fault_type);
+        result = resolve_vma_fault_waiting(vma, page, fault_type);
         if (!result) [[unlikely]] {
           break;
         }
@@ -109,7 +120,7 @@ std::expected<void, Error> AddressSpace::lock_memory(const VirtualAddress addr,
   return result;
 }
 
-auto AddressSpace::unlock_memory(const VirtualAddress addr, const std::size_t size_bytes) noexcept
+auto AddressSpace::unlock_memory(VirtualAddress addr, std::size_t size_bytes) noexcept
     -> std::expected<void, Error> {
   if (!addr.is_aligned(PAGE_SIZE) || !utils::maths::is_aligned(size_bytes, PAGE_SIZE)) {
     return std::unexpected(Error::InvalidAlignment);
@@ -119,9 +130,14 @@ auto AddressSpace::unlock_memory(const VirtualAddress addr, const std::size_t si
     return {};
   }
 
+  const auto end_opt = addr.checked_add(size_bytes);
+  if (!end_opt) [[unlikely]] {
+    return std::unexpected(Error::OutOfBounds);
+  }
+
   WriteGuard guard{*this};
 
-  const VirtualAddress end_addr = addr + static_cast<VirtualAddress::OffsetType>(size_bytes);
+  const VirtualAddress end_addr = *end_opt;
   const auto first = isolate_range(addr, end_addr);
   if (!first) {
     return std::unexpected(first.error());
@@ -137,7 +153,7 @@ auto AddressSpace::unlock_memory(const VirtualAddress addr, const std::size_t si
   return {};
 }
 
-auto AddressSpace::evict_page(const VirtualAddress addr) noexcept -> std::expected<void, Error> {
+auto AddressSpace::evict_page(VirtualAddress addr) noexcept -> std::expected<void, Error> {
   WriteGuard guard{*this};
 
   const VMArea* vma = find_vma(addr);

@@ -12,6 +12,8 @@
 #                         also registered with CTest as kernel_tests
 #     qemu_stress         boots it again and again across a matrix of machine
 #                         configurations and reports which ones fail
+#     qemu_iommu          boots it behind VT-d and behind AMD-Vi, with an edu
+#                         device; also registered with CTest as kernel_tests_iommu
 #
 # The EREBUS_QEMU_* cache variables set up the machine; EREBUS_QEMU_STRESS_*
 # the stress matrix. Lists are CMake lists, e.g. -DEREBUS_QEMU_STRESS_SMP="1;4;16".
@@ -55,6 +57,10 @@ set(EREBUS_QEMU_STRESS_NUMA_NODES "1;2" CACHE STRING
 set(EREBUS_QEMU_STRESS_CPU_MODELS
     "max,migratable=no;max,migratable=no,-x2apic;max,migratable=no,-tsc-deadline;max,migratable=no,-pcid,-invpcid,-fsgsbase;max,migratable=no,-rdseed,-rdrand;max,migratable=no,-xsaves,-xsavec;max,migratable=no,-xsave"
     CACHE STRING "Guest CPU models: everything the host has, then without x2APIC, without the TSC-deadline timer, without the TLB and GS base extensions, without a hardware RNG, with the plain XSAVE save format, and with FXSAVE alone")
+set(EREBUS_QEMU_STRESS_IOMMUS "none" CACHE STRING
+    "IOMMUs in front of the devices in the stress matrix: none, intel, amd (an edu device is behind each)")
+set(EREBUS_QEMU_IOMMU_SMP "1;2;4" CACHE STRING
+    "Guest CPU counts qemu_iommu boots each IOMMU with")
 set(EREBUS_QEMU_STRESS_EXPECT "" CACHE STRING
     "Extra regexes the console must show for a boot to pass")
 set(EREBUS_QEMU_STRESS_FAIL "\\[FTL\\]" CACHE STRING
@@ -246,6 +252,37 @@ function(add_kernel_test_targets)
   set_tests_properties(kernel_tests PROPERTIES TIMEOUT ${EREBUS_QEMU_STRESS_TIMEOUT})
 
   # ----------------------------------------------------------------------------
+  # qemu_iommu: the machine of check, behind VT-d and behind AMD-Vi, with an edu device for the
+  # IOMMU tests to drive, at a few CPU counts
+  # ----------------------------------------------------------------------------
+  set(iommu_args
+      ${common_args}
+      --log-dir "${CMAKE_CURRENT_BINARY_DIR}/qemu_iommu"
+      "--accel=${accel}"
+      "--cpu=${EREBUS_QEMU_CPU}"
+      "--memory=${EREBUS_QEMU_MEMORY}"
+      --iommu=intel
+      --iommu=amd
+      --jobs ${EREBUS_QEMU_STRESS_JOBS}
+  )
+  foreach (smp IN LISTS EREBUS_QEMU_IOMMU_SMP)
+    list(APPEND iommu_args "--smp=${smp}")
+  endforeach ()
+
+  add_custom_target(qemu_iommu
+      COMMAND ${runner} ${iommu_args}
+      DEPENDS ${ARG_ISO_TARGET}
+      COMMENT "Running the kernel tests in QEMU behind each IOMMU"
+      USES_TERMINAL
+      VERBATIM
+  )
+
+  add_test(NAME kernel_tests_iommu COMMAND ${runner} ${iommu_args})
+  list(LENGTH EREBUS_QEMU_IOMMU_SMP iommu_boots)
+  math(EXPR iommu_timeout "${EREBUS_QEMU_STRESS_TIMEOUT} * ${iommu_boots} * 2")
+  set_tests_properties(kernel_tests_iommu PROPERTIES TIMEOUT ${iommu_timeout})
+
+  # ----------------------------------------------------------------------------
   # qemu_stress
   # ----------------------------------------------------------------------------
   set(stress_accels "${EREBUS_QEMU_STRESS_ACCELERATORS}")
@@ -263,7 +300,8 @@ function(add_kernel_test_targets)
   # One option per value: CPU models contain commas, and CMake lists semicolons.
   foreach (option_and_list
            "accel:stress_accels" "cpu:EREBUS_QEMU_STRESS_CPU_MODELS" "smp:EREBUS_QEMU_STRESS_SMP"
-           "memory:EREBUS_QEMU_STRESS_MEMORY" "numa:EREBUS_QEMU_STRESS_NUMA_NODES")
+           "memory:EREBUS_QEMU_STRESS_MEMORY" "numa:EREBUS_QEMU_STRESS_NUMA_NODES"
+           "iommu:EREBUS_QEMU_STRESS_IOMMUS")
     string(REPLACE ":" ";" pair "${option_and_list}")
     list(GET pair 0 option)
     list(GET pair 1 values)

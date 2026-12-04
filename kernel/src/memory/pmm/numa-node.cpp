@@ -3,8 +3,8 @@
 #include "memory/pmm.hpp"
 
 namespace kernel::memory::pmm {
-Page* NumaNode::alloc_pages(const PageMobility requested_mobility,
-                            const std::uint8_t requested_order) noexcept {
+Page* NumaNode::alloc_pages(PageMobility requested_mobility,
+                            std::uint8_t requested_order) noexcept {
   MobilityZone& primary = get_zone(requested_mobility);
   if (Page* page = primary.alloc_pages(requested_order)) [[likely]] {
     return page;

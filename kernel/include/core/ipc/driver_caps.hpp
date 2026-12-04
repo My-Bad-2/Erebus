@@ -1,8 +1,6 @@
-/// @file driver_caps.hpp
-/// @brief What a driver interacts with hardware through: its interrupt, its registers, memory a
-/// device can reach, and memory it shares with others.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -15,55 +13,84 @@
 #include "core/ipc/notification.hpp"
 #include "hal/apic/ioapic.hpp"
 #include "hal/interrupts/interrupt_manager.hpp"
+#include "hal/iommu/iommu.hpp"
 #include "memory/address.hpp"
 #include "memory/vmm/vma/vm_object.hpp"
 #include "memory/vmm/vma/vma.hpp"
-#include "utils/lock.hpp"
+#include "sched/mutex.hpp"
+#include "sched/workqueue.hpp"
+#include "utils/vector.hpp"
 
 namespace kernel::core::ipc {
-/// @brief A device interrupt, delivered as a signal on a notification.
-///
-/// A level-triggered I/O APIC pin is masked as the interrupt comes in, as it would fire again for
-/// as long as the device holds the line, and acknowledge() unmasks it once the driver has dealt
-/// with the device.
+struct GsiLine;
+
 class alignas(std::hardware_destructive_interference_size) IrqHandler final
     : public TypedCapObject<IrqHandler, CapType::IrqHandler> {
  public:
   static constexpr std::uint8_t FIRST_VECTOR = 32;
   static constexpr std::uint8_t LAST_VECTOR = 0xEF;
+  static constexpr std::uint32_t MAX_MSI_MESSAGES = 32;
 
-  IrqHandler(std::uint8_t vector, std::optional<std::uint32_t> gsi, bool level_triggered) noexcept;
+  struct MsiMessage {
+    std::uint64_t address{0};
+    std::uint32_t data{0};
+  };
 
-  /// @brief Unregisters, which waits for a handler that is running, and masks the pin.
+  // Vectors of IOAPIC pins user code can take (create_shared_gsi()), the same on every CPU.
+  static constexpr std::uint8_t FIRST_LINE_VECTOR = 0xD0;
+  static constexpr std::uint8_t LAST_LINE_VECTOR = 0xEF;
+
+  explicit IrqHandler(std::uint8_t vector) noexcept;
   ~IrqHandler() noexcept;
 
-  /// @brief A handler for interrupts on @p vector, with no pin behind it (MSI, or IPIs in tests).
   [[nodiscard]] static std::expected<CapRef<IrqHandler>, Error> create_vector(
       std::uint8_t vector) noexcept;
 
-  /// @brief A handler for I/O APIC pin @p gsi, routed to @p vector on @p target_apic_id, masked
-  ///        until a notification is set.
+  // An IOAPIC pin for the kernel's own use, at a vector the caller names. Nobody else joins it.
   [[nodiscard]] static std::expected<CapRef<IrqHandler>, Error> create_gsi(
-      std::uint32_t gsi, std::uint8_t vector, std::uint8_t target_apic_id,
+      std::uint32_t gsi, std::uint8_t vector, std::uint32_t target_apic_id,
       hw::apic::PinPolarity polarity = hw::apic::PinPolarity::High,
       hw::apic::TriggerMode trigger = hw::apic::TriggerMode::Edge) noexcept;
 
-  /// @brief Signals @p badge on @p notification for every interrupt from now on. Takes Manage.
+  // A handler on IOAPIC pin gsi, which the first handler routes to CPU at a vector of the
+  // line pool. Pins are shared, as PCI INTx lines are: a later one joins the line if it agrees on
+  // trigger and polarity. See docs/devices.md.
+  [[nodiscard]] static std::expected<CapRef<IrqHandler>, Error> create_shared_gsi(
+      std::uint32_t gsi, std::uint32_t cpu, hw::apic::TriggerMode trigger,
+      hw::apic::PinPolarity polarity, memory::Quota* quota = nullptr) noexcept;
+
+  [[nodiscard]] static std::expected<CapRef<IrqHandler>, Error> create_msi(
+      hw::iommu::Source source, std::uint32_t cpu, std::uint32_t count = 1,
+      memory::Quota* quota = nullptr) noexcept;
+
   [[nodiscard]] std::expected<void, Error> set_notification(CapRights rights,
                                                             Notification& notification,
                                                             std::uint64_t badge) noexcept;
 
-  /// @brief Stops signalling, and masks the pin. Takes Manage.
+  [[nodiscard]] constexpr std::uint64_t default_badge() const noexcept {
+    return m_vector_count == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << m_vector_count) - 1;
+  }
+
   [[nodiscard]] std::expected<void, Error> clear_notification(CapRights rights) noexcept;
-
-  /// @brief Unmasks a level-triggered pin the last interrupt masked. Takes Manage.
   [[nodiscard]] std::expected<void, Error> acknowledge(CapRights rights) noexcept;
+  [[nodiscard]] std::expected<MsiMessage, Error> move_to(CapRights rights,
+                                                         std::uint32_t cpu) noexcept;
+  [[nodiscard]] std::expected<void, Error> finish_move(CapRights rights) noexcept;
 
-  [[nodiscard]] constexpr std::uint8_t vector() const noexcept { return m_vector; }
-  [[nodiscard]] constexpr std::optional<std::uint32_t> gsi() const noexcept { return m_gsi; }
-  [[nodiscard]] constexpr bool is_level_triggered() const noexcept { return m_level_triggered; }
+  [[nodiscard]] bool is_moving() const noexcept { return m_leaving; }
+  [[nodiscard]] constexpr std::uint8_t vector() const noexcept {
+    return m_placements[m_current].first;
+  }
 
-  [[nodiscard]] bool is_masked() const noexcept { return m_masked.load(std::memory_order_acquire); }
+  [[nodiscard]] constexpr std::uint32_t vector_count() const noexcept { return m_vector_count; }
+  [[nodiscard]] constexpr std::optional<std::uint32_t> cpu() const noexcept {
+    return m_dynamic ? std::optional{m_placements[m_current].cpu} : std::nullopt;
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> gsi() const noexcept;
+  [[nodiscard]] bool is_level_triggered() const noexcept;
+  [[nodiscard]] constexpr MsiMessage msi_message() const noexcept { return m_msi; }
+  [[nodiscard]] bool is_masked() const noexcept;
 
   [[nodiscard]] std::uint64_t irq_count() const noexcept {
     return m_count.load(std::memory_order_relaxed);
@@ -73,44 +100,73 @@ class alignas(std::hardware_destructive_interference_size) IrqHandler final
   static hw::interrupts::InterruptStatus on_interrupt(const hw::interrupts::Event& event,
                                                       void* self) noexcept;
 
-  std::uint8_t m_vector;
-  std::optional<std::uint32_t> m_gsi;
-  bool m_level_triggered;
-  std::atomic<bool> m_masked{false};
+  // Where a block of the handler's vectors is, and what an interrupt on it calls. Each is the
+  // context of a registration of its own, so that an interrupt knows which block it came in on.
+  struct Placement {
+    IrqHandler* handler{nullptr};
+    std::uint32_t cpu{0};  // Of dynamic vectors.
+    std::uint8_t first{0};
+    bool registered{false};
+    bool owned{false};  // From InterruptManager::allocate_vectors(), and goes back to it.
+  };
+
+  // One placement, and a second while a move is under way: [m_current] is where the interrupts
+  // go, and the other, if m_leaving, where they went.
+  std::array<Placement, 2> m_placements{};
+  std::uint8_t m_current{0};
+  bool m_leaving{false};
+  bool m_dynamic{false};  // Vectors from allocate_vectors(): an MSI's.
+  std::uint32_t m_vector_count{1};
+  GsiLine* m_line{nullptr};    // An IOAPIC pin's, until the handler goes.
+  bool m_listening{false};     // Under the line's lock: has a notification.
+  bool m_awaiting_ack{false};  // Under the line's lock: the last interrupt waits for acknowledge().
   std::atomic<std::uint64_t> m_count{0};
 
   utils::QSpinlock m_lock{};
-  Notification* m_notification{nullptr};  ///< With a reference.
+  Notification* m_notification{nullptr};  // With a reference.
   std::uint64_t m_badge{0};
 
-  hw::interrupts::InterruptRegistration m_registration;
-  bool m_registered{false};
+  std::array<hw::interrupts::InterruptRegistration, 2> m_registrations;  // One per placement.
 
-  // Hands interrupts on the vector to this, from now until it is destroyed.
-  void register_handler() noexcept;
+  std::optional<hw::iommu::Remapped> m_remapped{};  // The MSI's remapping entries.
+  MsiMessage m_msi{};
+
+  sched::Mutex m_move_lock{};  // Moves, one at a time.
+
+  // A move without remapping ends by itself with the first interrupt through the new message,
+  // which the function only sends once it has it (as Linux's irq_complete_move()). m_finish_on is
+  // (generation << 8) | (placement + 1) of the move waiting for that, or 0; m_finishing the
+  // generation the finisher completes, which a move of its own may have finished already.
+  std::uint32_t m_moves{0};  // Under m_move_lock.
+  std::atomic<std::uint64_t> m_finish_on{0};
+  std::atomic<std::uint32_t> m_finishing{0};
+  sched::WorkItem m_finisher{&finish_later, this};
+
+  static void finish_later(void* self) noexcept;
+
+  // Hands interrupts on the vectors of placement index to this, until retire() takes them away.
+  void register_handler(std::uint8_t index) noexcept;
+
+  // Takes placement index away: unregisters it, and gives back its vectors once nothing waits on
+  // them at their CPU. Requires: the calling thread can sleep.
+  void retire(std::uint8_t index) noexcept;
 };
 
-/// @brief A device's registers: a page-aligned physical range with no RAM in it.
 class alignas(16) MmioRegion final : public TypedCapObject<MmioRegion, CapType::Mmio> {
  public:
   constexpr MmioRegion(const memory::PhysicalAddress base, const std::size_t size,
                        const memory::vmm::CacheMode cache) noexcept
       : m_base(base), m_size(size), m_cache(cache) {}
 
-  /// @return InvalidAlignment for a range that is not page-aligned, SecurityViolation for one with
-  ///         RAM in it, OutOfBounds for one that wraps around.
   [[nodiscard]] static std::expected<CapRef<MmioRegion>, Error> create(
       memory::PhysicalAddress base, std::size_t size,
-      memory::vmm::CacheMode cache = memory::vmm::CacheMode::Uncacheable) noexcept;
+      memory::vmm::CacheMode cache = memory::vmm::CacheMode::Uncacheable,
+      memory::Quota* quota = nullptr) noexcept;
 
-  /// @brief A region for part of this one, @p size bytes from @p offset, counted against
-  ///        @p quota if there is one. Takes Mint.
   [[nodiscard]] std::expected<CapRef<MmioRegion>, Error> derive(
       CapRights rights, std::size_t offset, std::size_t size, memory::vmm::CacheMode cache,
       memory::Quota* quota = nullptr) const noexcept;
 
-  /// @brief Maps @p length bytes from @p offset (0: to the end) into @p space. Takes Read; Write
-  ///        makes it writable.
   [[nodiscard]] std::expected<memory::VirtualAddress, Error> map_into(
       memory::vmm::AddressSpace& space, CapRights rights, std::size_t offset = 0,
       std::size_t length = 0, bool user_accessible = true,
@@ -126,47 +182,35 @@ class alignas(16) MmioRegion final : public TypedCapObject<MmioRegion, CapType::
   memory::vmm::CacheMode m_cache;
 };
 
-/// @brief Where one page of a DMA buffer is, for the device.
 struct DmaSegment {
   memory::PhysicalAddress phys_addr{};
   std::size_t size_bytes{0};
 };
 
-/// @brief A DMA buffer as allocate() made it.
 struct DmaBufferAllocation {
   memory::VirtualAddress virt_addr{};
   memory::PhysicalAddress first_phys_addr{};
   std::size_t size_bytes{0};
 };
 
-/// @brief A quota of memory that devices may read and write, in buffers mapped into a driver.
-///
-/// Each buffer is a VM object of its own, filled at once, whose pages never move or go while it
-/// lives: the pool holds one reference, and the mapping another. Freeing a buffer unmaps it and
-/// gives the quota back; the pool going lets go of whatever buffers are left, whose pages then go
-/// with their mappings.
+class DmaDomain;
+
 class alignas(16) DmaPool final : public TypedCapObject<DmaPool, CapType::DmaPool> {
  public:
   explicit DmaPool(const std::size_t quota) noexcept : m_quota(quota) {}
   ~DmaPool() noexcept;
 
   [[nodiscard]] static std::expected<CapRef<DmaPool>, Error> create(std::size_t quota) noexcept;
-
-  /// @brief A buffer of @p size bytes, mapped into @p space. Takes Read, Write and Manage.
-  /// @param segments Where each page is, as many as fit.
-  /// @return OutOfMemory past the quota.
   [[nodiscard]] std::expected<DmaBufferAllocation, Error> allocate(
       memory::vmm::AddressSpace& space, CapRights rights, std::size_t size,
       bool user_accessible = true, memory::vmm::CacheMode cache = memory::vmm::CacheMode::WriteBack,
-      std::span<DmaSegment> segments = {}) noexcept;
+      std::span<DmaSegment> segments = {}, DmaDomain* domain = nullptr,
+      CapRights domain_rights = CapRights::None) noexcept;
 
-  /// @brief Frees the buffer allocate() mapped at @p virt in @p space. Takes Manage.
-  /// @return NotFound if this pool made no buffer there.
   [[nodiscard]] std::expected<void, Error> free(memory::vmm::AddressSpace& space, CapRights rights,
                                                 memory::VirtualAddress virt) noexcept;
 
   [[nodiscard]] constexpr std::size_t quota() const noexcept { return m_quota; }
-
   [[nodiscard]] std::size_t allocated() const noexcept {
     return m_allocated.load(std::memory_order_acquire);
   }
@@ -174,10 +218,12 @@ class alignas(16) DmaPool final : public TypedCapObject<DmaPool, CapType::DmaPoo
  private:
   struct Buffer {
     Buffer* next;
-    memory::vmm::VMObject* object;  ///< With the pool's reference.
+    memory::vmm::VMObject* object;  // With the pool's reference.
     memory::vmm::AddressSpace* space;
     memory::VirtualAddress virt;
     std::size_t size;
+    DmaDomain* domain;  // Where a device sees it, with a reference, or null.
+    std::uint64_t iova;
   };
 
   std::size_t m_quota;
@@ -186,64 +232,137 @@ class alignas(16) DmaPool final : public TypedCapObject<DmaPool, CapType::DmaPoo
   Buffer* m_buffers{nullptr};
 };
 
-/// @brief Memory to share: a window onto a VM object, which several address spaces can map.
-///
-/// A capability to the whole object can make one to a part of it (derive()), which never reaches
-/// past that part, however it is used, and cannot grow.
 class alignas(16) SharedVmObject final : public TypedCapObject<SharedVmObject, CapType::VmObject> {
  public:
-  /// @pre @p object comes with a reference for this to keep.
+  // Requires: object comes with a reference for this to keep.
   SharedVmObject(memory::vmm::VMObject* object, std::size_t first_page, std::size_t pages,
                  bool is_slice) noexcept;
   ~SharedVmObject() noexcept;
 
-  /// @brief A new object of @p size bytes, rounded up to whole pages.
-  /// @param quota What it counts against, if anything: itself and all of its pages, for as long
-  ///              as anything maps them or has a window onto them.
-  /// @return QuotaExceeded if the quota has no room for that.
   [[nodiscard]] static std::expected<CapRef<SharedVmObject>, Error> create(
       std::size_t size, memory::vmm::PageSize page_size = memory::vmm::PageSize::Size4K,
       memory::Quota* quota = nullptr) noexcept;
 
-  /// @brief A window onto @p pages pages of @p object from @p first_page, which takes a reference
-  ///        of its own.
   [[nodiscard]] static std::expected<CapRef<SharedVmObject>, Error> wrap(
       memory::vmm::VMObject& object, std::size_t first_page, std::size_t pages) noexcept;
 
-  /// @brief A window onto @p pages pages of this one, from @p first_page, counted against
-  ///        @p quota if there is one. The pages count against what they did already. Takes Mint.
   [[nodiscard]] std::expected<CapRef<SharedVmObject>, Error> derive(
       CapRights rights, std::size_t first_page, std::size_t pages,
       memory::Quota* quota = nullptr) const noexcept;
 
-  /// @brief Makes the window @p pages long. Only grows, and not a part of another. The pages added
-  ///        count against the quota the object's pages do. Takes Write and Manage.
-  /// @return QuotaExceeded if there is no room for them.
   [[nodiscard]] std::expected<void, Error> resize(CapRights rights, std::size_t pages) noexcept;
 
-  /// @brief Maps @p pages pages from @p first_page (0 pages: to the end) into @p space, with
-  ///        @p access, which @p rights must allow: Read, Write, Execute.
   [[nodiscard]] std::expected<memory::VirtualAddress, Error> map_into(
       memory::vmm::AddressSpace& space, CapRights rights, memory::vmm::AccessFlags access,
       std::size_t first_page = 0, std::size_t pages = 0,
       memory::VirtualAddress hint = memory::VirtualAddress{}) const noexcept;
 
-  /// @brief Where page @p page of the window is, filling it in first if need be. Takes Read and
-  ///        Manage: a physical address is a driver's business, not that of everyone who maps it.
   [[nodiscard]] std::expected<memory::PhysicalAddress, Error> translate(
       CapRights rights, std::size_t page) const noexcept;
 
   [[nodiscard]] constexpr memory::vmm::VMObject* vm_object() const noexcept { return m_object; }
   [[nodiscard]] constexpr std::size_t first_page() const noexcept { return m_first_page; }
+  [[nodiscard]] constexpr bool is_slice() const noexcept { return m_is_slice; }
   [[nodiscard]] std::size_t pages() const noexcept {
     return m_pages.load(std::memory_order_acquire);
   }
-  [[nodiscard]] constexpr bool is_slice() const noexcept { return m_is_slice; }
 
  private:
   memory::vmm::VMObject* m_object;
   std::size_t m_first_page;
   std::atomic<std::size_t> m_pages;
   bool m_is_slice;
+};
+
+class alignas(16) DmaDomain final : public TypedCapObject<DmaDomain, CapType::DmaDomain> {
+ public:
+  explicit DmaDomain(hw::iommu::Domain* domain) noexcept : m_domain(domain) {}
+  ~DmaDomain() noexcept;
+
+  void on_unreachable() const noexcept { hw::iommu::detach_all(*m_domain); }
+
+  DmaDomain(const DmaDomain&) = delete;
+  DmaDomain& operator=(const DmaDomain&) = delete;
+
+  [[nodiscard]] std::expected<void, Error> map(CapRights rights, const SharedVmObject& object,
+                                               CapRights object_rights, std::size_t first_page,
+                                               std::size_t pages, std::uint64_t iova, bool writable,
+                                               memory::Quota* quota) noexcept;
+
+  [[nodiscard]] std::expected<void, Error> unmap(CapRights rights, std::uint64_t iova) noexcept;
+
+  // For nested attachments, whose first-stage tables the driver changes itself.
+  [[nodiscard]] std::expected<void, Error> flush(CapRights rights) const noexcept;
+
+  [[nodiscard]] std::expected<std::uint64_t, Error> map_anywhere(
+      CapRights rights, std::span<const memory::PhysicalAddress> frames,
+      std::uint8_t order) noexcept;
+
+  [[nodiscard]] hw::iommu::Domain& domain() const noexcept { return *m_domain; }
+
+ private:
+  struct Mapping {
+    std::uint64_t iova;
+    std::size_t bytes;
+    std::uint8_t order;               // Of every frame: the object's page size.
+    memory::PhysicalAddress* frames;  // One per page of the object, each with a reference.
+    std::size_t frame_count;
+    memory::QuotaCharge charge;
+  };
+
+  static void release(Mapping& mapping) noexcept;
+
+  // A mapping of frames at iova, not made yet, with a reference to each frame.
+  [[nodiscard]] static std::expected<Mapping, Error> hold(
+      std::uint64_t iova, std::span<const memory::PhysicalAddress> frames, std::uint8_t order,
+      memory::QuotaCharge charge) noexcept;
+
+  // Maps what hold() made and keeps it, or lets go of it. All or nothing. Requires: m_lock is held.
+  [[nodiscard]] std::expected<void, Error> install(Mapping&& mapping, bool writable) noexcept;
+
+  // The lowest IOVA from 1 MiB on where bytes fit, aligned to alignment. Requires: m_lock is held.
+  [[nodiscard]] std::expected<std::uint64_t, Error> free_iova(std::size_t bytes,
+                                                              std::size_t alignment) const noexcept;
+
+  hw::iommu::Domain* m_domain;
+  sched::Mutex m_lock{};
+  utils::Vector<Mapping> m_mappings{};
+};
+
+class alignas(16) IommuControl final : public TypedCapObject<IommuControl, CapType::Iommu> {
+ public:
+  [[nodiscard]] static std::expected<CapRef<DmaDomain>, Error> create_domain(
+      CapRights rights, memory::Quota* quota, bool first_stage = false) noexcept;
+
+  [[nodiscard]] static std::expected<void, Error> attach(
+      CapRights rights, const DmaDomain& domain, CapRights domain_rights,
+      hw::iommu::Source function, const hw::iommu::AttachOptions& options = {}) noexcept;
+
+  [[nodiscard]] static std::expected<void, Error> detach(
+      CapRights rights, const DmaDomain& domain, CapRights domain_rights,
+      hw::iommu::Source function, std::uint32_t pasid = hw::iommu::NO_PASID) noexcept;
+};
+
+class alignas(16) IrqControl final : public TypedCapObject<IrqControl, CapType::IrqControl> {
+ public:
+  [[nodiscard]] static std::expected<CapRef<IrqHandler>, Error> create_msi(
+      CapRights rights, hw::iommu::Source function, std::uint32_t cpu, std::uint32_t count,
+      memory::Quota* quota) noexcept;
+
+  // IrqHandler::create_shared_gsi(), for a user-space ACPI service that knows from _PRT where a
+  // PCI function's INTx line goes.
+  [[nodiscard]] static std::expected<CapRef<IrqHandler>, Error> create_gsi(
+      CapRights rights, std::uint32_t gsi, std::uint32_t cpu, hw::apic::TriggerMode trigger,
+      hw::apic::PinPolarity polarity, memory::Quota* quota) noexcept;
+};
+
+class alignas(16) DeviceMemory final : public TypedCapObject<DeviceMemory, CapType::DeviceMemory> {
+ public:
+  static constexpr std::uint64_t INTERRUPT_RANGE_START = 0xFEE00000;
+  static constexpr std::uint64_t INTERRUPT_RANGE_END = 0xFEF00000;
+
+  [[nodiscard]] static std::expected<CapRef<MmioRegion>, Error> create_region(
+      CapRights rights, memory::PhysicalAddress base, std::size_t size,
+      memory::vmm::CacheMode cache, memory::Quota* quota) noexcept;
 };
 }  // namespace kernel::core::ipc

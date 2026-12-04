@@ -5,7 +5,6 @@
 namespace klib {
 char* strpbrk(const char* dest, const char* src) noexcept {
   const std::size_t span = strcspn(dest, src);
-
   if (dest[span] == '\0') {
     return nullptr;
   }
@@ -15,7 +14,6 @@ char* strpbrk(const char* dest, const char* src) noexcept {
 
 char* strstr(const char* haystack, const char* needle) noexcept {
   const std::size_t needle_len = strlen(needle);
-
   if (needle_len == 0) [[unlikely]] {
     return const_cast<char*>(haystack);
   }
@@ -45,9 +43,7 @@ char* strstr(const char* haystack, const char* needle) noexcept {
       return nullptr;
     }
 
-    // We check the LAST character of the needle. This check defeats the
-    // worst-case scenarios where the haystack has heavily repeating prefixes
-    // (e.g. "AAAAAB").
+    // Checking the needle's last character first defeats repetitive prefixes ("AAAAAB").
     if (current[needle_len - 1] == last_char) {
       // If the needle is 1 or 2 chars, the first & last checks already proved
       // it! Otherwise, blast the remaining middle bytes with memcmp.

@@ -16,7 +16,7 @@ std::uint64_t EevdfQueue::virtual_time() const noexcept {
 // vruntime <= V with V written out and multiplied through, which needs no division and has no
 // rounding to get wrong: the lowest virtual runtime on a queue is always eligible, exactly.
 bool EevdfQueue::is_eligible_at(std::uint64_t vruntime) const noexcept {
-  return static_cast<unsigned __int128>(m_total_weight) * vruntime <= m_weighted_vruntime;
+  return static_cast<__uint128_t>(m_total_weight) * vruntime <= m_weighted_vruntime;
 }
 
 bool EevdfQueue::is_eligible(const Entity& entity) const noexcept {
@@ -24,49 +24,69 @@ bool EevdfQueue::is_eligible(const Entity& entity) const noexcept {
 }
 
 void EevdfQueue::account_join(const Entity& entity) noexcept {
-  m_weighted_vruntime += static_cast<unsigned __int128>(entity.m_weight) * entity.m_vruntime;
+  m_weighted_vruntime += static_cast<__uint128_t>(entity.m_weight) * entity.m_vruntime;
   m_total_weight += entity.m_weight;
 }
 
 void EevdfQueue::account_leave(Entity& entity) noexcept {
   const std::uint64_t now = virtual_time();
-  const auto limit =
-      static_cast<std::int64_t>(entity.to_virtual(MAX_LAG_SLICES * entity.m_slice_ns));
-  const std::int64_t lag =
-      static_cast<std::int64_t>(now) - static_cast<std::int64_t>(entity.m_vruntime);
+  const __int128 limit = entity.to_virtual(MAX_LAG_SLICES * entity.m_slice_ns);
+  const auto lag = static_cast<__int128>(now) - static_cast<__int128>(entity.m_vruntime);
 
-  entity.m_vlag = std::clamp(lag, -limit, limit);
-  m_weighted_vruntime -= static_cast<unsigned __int128>(entity.m_weight) * entity.m_vruntime;
+  entity.m_vlag = static_cast<std::int64_t>(std::clamp(lag, -limit, limit));
+  m_weighted_vruntime -= static_cast<__uint128_t>(entity.m_weight) * entity.m_vruntime;
   m_total_weight -= entity.m_weight;
   m_last_virtual_time = now;
+}
+
+void EevdfQueue::place(Entity& entity) noexcept {
+  const std::uint64_t now = virtual_time();
+
+  if (m_total_weight == 0) {
+    entity.m_vruntime = now;
+  } else {
+    // Joining drags V towards the newcomer, which would shrink the very lag being restored. Scaling
+    // the lag up by (W + w) / W leaves it with exactly what it had once it is in the average.
+    const std::uint64_t magnitude = entity.m_vlag < 0 ? -static_cast<std::uint64_t>(entity.m_vlag)
+                                                      : static_cast<std::uint64_t>(entity.m_vlag);
+    const auto scaled =
+        static_cast<__uint128_t>(magnitude) * (m_total_weight + entity.m_weight) / m_total_weight;
+    const __uint128_t cap = ~std::uint64_t{0};
+    const std::uint64_t lag = static_cast<std::uint64_t>(std::min(scaled, cap));
+
+    if (entity.m_vlag < 0) {
+      entity.m_vruntime = lag > ~std::uint64_t{0} - now ? ~std::uint64_t{0} : now + lag;
+    } else {
+      entity.m_vruntime = now - std::min(now, lag);
+    }
+  }
+
+  const std::uint64_t slice = entity.to_virtual(entity.m_slice_ns);
+  entity.m_vdeadline =
+      slice > ~std::uint64_t{0} - entity.m_vruntime ? ~std::uint64_t{0} : entity.m_vruntime + slice;
+  account_join(entity);
 }
 
 void EevdfQueue::enqueue(Entity& entity) noexcept {
   KASSERT(!entity.is_queued() && &entity != m_current);
 
-  const std::uint64_t now = virtual_time();
-
-  // Joining drags V towards the newcomer, which would shrink the very lag being restored. Scaling
-  // the lag up by (W + w) / W leaves it with exactly what it had once it is in the average.
-  const std::uint64_t magnitude = entity.m_vlag < 0 ? -static_cast<std::uint64_t>(entity.m_vlag)
-                                                    : static_cast<std::uint64_t>(entity.m_vlag);
-  const std::uint64_t lag =
-      m_total_weight == 0
-          ? magnitude
-          : static_cast<std::uint64_t>(static_cast<unsigned __int128>(magnitude) *
-                                       (m_total_weight + entity.m_weight) / m_total_weight);
-
-  if (entity.m_vlag < 0) {
-    entity.m_vruntime = now + lag;
-  } else {
-    entity.m_vruntime = now - std::min(now, lag);
-  }
-
-  entity.m_vdeadline = entity.m_vruntime + entity.to_virtual(entity.m_slice_ns);
-
-  account_join(entity);
+  place(entity);
   m_tree.insert(entity);
   ++m_queued;
+}
+
+bool EevdfQueue::enqueue_as_current(Entity& entity) noexcept {
+  KASSERT(m_current == nullptr && !entity.is_queued());
+
+  place(entity);
+  if (is_eligible(entity)) {
+    m_current = &entity;
+    return true;
+  }
+
+  m_tree.insert(entity);
+  ++m_queued;
+  return false;
 }
 
 void EevdfQueue::dequeue(Entity& entity) noexcept {
@@ -108,7 +128,7 @@ bool EevdfQueue::charge(std::uint64_t delta_ns) noexcept {
   Entity& entity = *m_current;
   const std::uint64_t delta = entity.to_virtual(delta_ns);
   entity.m_vruntime += delta;
-  m_weighted_vruntime += static_cast<unsigned __int128>(entity.m_weight) * delta;
+  m_weighted_vruntime += static_cast<__uint128_t>(entity.m_weight) * delta;
 
   if (entity.m_vruntime < entity.m_vdeadline) {
     return false;
@@ -124,13 +144,8 @@ void EevdfQueue::yield_current() const noexcept {
   }
 }
 
-// With V fixed, keeping w * (V - v) is keeping what the entity is owed, and the new virtual runtime
-// comes out as V - (V - v) * w / w'. Put that into the average and V does not move:
-//
-//   sum(w * v) + w' * v' - w * v = sum(w * v) + (w' - w) * V   and   W + w' - w
-//
-// are V * W and W with the same (w' - w) * V and (w' - w) added. Nobody on the queue changes from
-// eligible to not or the other way around, up to the rounding of V itself.
+// Keeps w * (V - v), what the entity is owed: v' = V - (V - v) * w / w'. Both sum(w * v) and W
+// then change by (w' - w) * V and (w' - w), so V stays put and nobody's eligibility changes.
 void EevdfQueue::reweight(Entity& entity, const std::uint32_t weight) noexcept {
   KASSERT(entity.is_queued() || &entity == m_current);
 
@@ -142,7 +157,7 @@ void EevdfQueue::reweight(Entity& entity, const std::uint32_t weight) noexcept {
   const std::uint64_t now = virtual_time();
   const std::uint32_t old_weight = entity.m_weight;
 
-  m_weighted_vruntime -= static_cast<unsigned __int128>(old_weight) * entity.m_vruntime;
+  m_weighted_vruntime -= static_cast<__uint128_t>(old_weight) * entity.m_vruntime;
   m_total_weight -= old_weight;
 
   const auto old_lag = static_cast<__int128>(now) - entity.m_vruntime;
@@ -154,8 +169,10 @@ void EevdfQueue::reweight(Entity& entity, const std::uint32_t weight) noexcept {
   const __int128 left = old_left * old_weight / entity.m_weight;
   const __int128 vruntime = static_cast<__int128>(now) - lag;
 
-  entity.m_vruntime = vruntime > 0 ? static_cast<std::uint64_t>(vruntime) : 0;
-  entity.m_vdeadline = static_cast<std::uint64_t>(entity.m_vruntime + left);
+  constexpr __int128 U64_MAX = ~std::uint64_t{0};
+  entity.m_vruntime = static_cast<std::uint64_t>(std::clamp<__int128>(vruntime, 0, U64_MAX));
+  const auto deadline = static_cast<__int128>(entity.m_vruntime) + left;
+  entity.m_vdeadline = static_cast<std::uint64_t>(std::clamp<__int128>(deadline, 0, U64_MAX));
 
   account_join(entity);
   if (queued) {
@@ -163,7 +180,7 @@ void EevdfQueue::reweight(Entity& entity, const std::uint32_t weight) noexcept {
   }
 }
 
-Entity* EevdfQueue::pick() const noexcept {
+Entity* EevdfQueue::pick() noexcept {
   Entity* best = nullptr;
 
   // The leftmost eligible node is the one wanted. A left subtree either has an eligible node, in
@@ -229,7 +246,7 @@ bool EevdfQueue::is_consistent() const noexcept {
   }
 
   std::uint32_t count = 0;
-  unsigned __int128 weighted = 0;
+  __uint128_t weighted = 0;
   std::uint64_t weight = 0;
 
   for (const Entity* entity = m_tree.first(); entity != nullptr; entity = Tree::next(*entity)) {
@@ -245,12 +262,12 @@ bool EevdfQueue::is_consistent() const noexcept {
     }
 
     ++count;
-    weighted += static_cast<unsigned __int128>(entity->m_weight) * entity->m_vruntime;
+    weighted += static_cast<__uint128_t>(entity->m_weight) * entity->m_vruntime;
     weight += entity->m_weight;
   }
 
   if (m_current != nullptr) {
-    weighted += static_cast<unsigned __int128>(m_current->m_weight) * m_current->m_vruntime;
+    weighted += static_cast<__uint128_t>(m_current->m_weight) * m_current->m_vruntime;
     weight += m_current->m_weight;
   }
 

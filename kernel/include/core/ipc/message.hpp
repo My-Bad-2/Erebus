@@ -1,9 +1,3 @@
-/// @file message.hpp
-/// @brief What an IPC message is: a tag, a badge, six words in registers, and more in a buffer.
-///
-/// Six words and no capabilities go straight from one Message to the other. Anything more comes
-/// from the sender's IpcBuffer and goes to the receiver's: up to 57 more words, and up to four
-/// capabilities, which move from one CSpace to the other on the way.
 #pragma once
 
 #include <array>
@@ -16,10 +10,10 @@
 namespace kernel::core::ipc {
 enum class MsgFlags : std::uint8_t {
   None = 0,
-  IsAsyncNotification = 1 << 0,  ///< Not a message: the bits of the receiver's bound notification.
-  DonateSchedContext = 1 << 1,   ///< Reserved for scheduling-context donation, which is not there.
-  KernelError = 1 << 2,          ///< Something went wrong on the way; `status` says what.
-  ReplyRequired = 1 << 3,        ///< From call(): the sender waits for a reply.
+  IsAsyncNotification = 1 << 0,  // Not a message: the bits of the receiver's bound notification.
+  DonateSchedContext = 1 << 1,   // Reserved for scheduling-context donation, which is not there.
+  KernelError = 1 << 2,          // Something went wrong on the way; `status` says what.
+  ReplyRequired = 1 << 3,        // From call(): the sender waits for a reply.
 };
 
 [[nodiscard]] constexpr MsgFlags operator|(const MsgFlags a, const MsgFlags b) noexcept {
@@ -70,7 +64,6 @@ class MsgTag {
 
   [[nodiscard]] constexpr Error error() const noexcept { return static_cast<Error>(get_status()); }
 
-  /// @brief Marks the message as one that went wrong on the way, with @p status.
   constexpr void fail(const Error status) noexcept {
     set_flags(get_flags() | MsgFlags::KernelError);
     set_status(static_cast<std::uint16_t>(std::to_underlying(status)));
@@ -86,16 +79,17 @@ static_assert(sizeof(MsgTag) == sizeof(std::uint64_t));
 static_assert(MsgTag::MAX_TOTAL_WORDS < (1u << 7), "the length field holds every length");
 
 struct CapTransferItem {
-  CapId src_cap{INVALID_CAP_ID};          ///< Capability in sender's `CSpace` to transfer
-  CapRights rights_mask{CapRights::All};  ///< Rights attenuation mask applied during transfer
-  std::uint8_t move_cap{0};               ///< 1 = move (delete from sender), 0 = copy/mint
-  std::uint64_t new_badge{0};             ///< Optional badge to stamp if minting (0 = preserve)
+  CapId src_cap{INVALID_CAP_ID};          // Capability in sender's `CSpace` to transfer
+  CapRights rights_mask{CapRights::All};  // Rights attenuation mask applied during transfer
+  std::uint8_t move_cap{0};               // 1 = move (delete from sender), 0 = copy/mint
+  std::uint16_t reserved{0};
+  std::uint64_t new_badge{0};  // Optional badge to stamp if minting (0 = preserve)
 };
 static_assert(sizeof(CapTransferItem) == 16);
 
 struct alignas(64) Message {
   MsgTag tag{};
-  std::uint64_t badge{0};  ///< Populated by kernel on receive with `ep_cap.badge` or IRQ bits
+  std::uint64_t badge{0};  // Populated by kernel on receive with `ep_cap.badge` or IRQ bits
   std::array<std::uint64_t, MsgTag::MAX_INLINE_WORDS> regs{};
 
   constexpr Message() noexcept = default;
@@ -106,16 +100,17 @@ struct alignas(64) Message {
                              const std::uint64_t r5 = 0) noexcept
       : tag(MsgTag::make(label, MsgTag::MAX_INLINE_WORDS)), regs{r0, r1, r2, r3, r4, r5} {}
 };
-
 static_assert(sizeof(Message) == 64);
 
-/// @brief A thread's place for what does not fit in a Message. The one IPC uses is kernel memory;
-///        user code keeps one laid out the same way, and system calls copy the part a message
-///        uses between the two (see ThreadIpcContext::user_buffer()).
 struct alignas(64) IpcBuffer {
   std::array<std::uint64_t, MsgTag::MAX_OVERFLOW_WORDS> overflow_words{};
   std::array<CapTransferItem, MsgTag::MAX_EXTRA_CAPS> send_caps{};
   std::array<CapId, MsgTag::MAX_EXTRA_CAPS> recv_caps{};
   std::uint8_t received_cap_count{0};
 };
+static_assert(offsetof(IpcBuffer, overflow_words) == 0);
+static_assert(offsetof(IpcBuffer, send_caps) == 456);
+static_assert(offsetof(IpcBuffer, recv_caps) == 520);
+static_assert(offsetof(IpcBuffer, received_cap_count) == 536);
+static_assert(sizeof(IpcBuffer) == 576);
 }  // namespace kernel::core::ipc

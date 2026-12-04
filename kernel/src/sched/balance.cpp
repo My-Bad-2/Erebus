@@ -43,7 +43,7 @@ struct CpuRecord {
   return cpu != NumaDomain::NO_CPU ? cpu : domain.claim_idle_cpu();
 }
 
-// The less busy of two samples of @p home, where @p favorite gets to be one of them if it can.
+// The less busy of two samples of home, where favorite gets to be one of them if it can.
 [[nodiscard]] std::uint32_t less_busy_cpu(const NumaDomain& home, std::uint32_t favorite) noexcept {
   RunQueue& self = hw::percpu::runqueue();
 
@@ -69,7 +69,7 @@ struct CpuRecord {
   return is_less_busy(b.load(), b.capacity(), a.load(), a.capacity()) ? second : first;
 }
 
-// Tries the overloaded CPUs near @p slot, as long as @p attempts lasts.
+// Tries the overloaded CPUs near slot, as long as attempts lasts.
 [[nodiscard]] Thread* steal_near(const NumaDomain& domain, std::uint32_t slot, std::uint32_t self,
                                  std::uint32_t& attempts) noexcept {
   Thread* stolen = nullptr;
@@ -130,7 +130,9 @@ SharingShifts sharing_shifts(const std::span<const hw::TopologyInfo> levels,
       continue;
     }
 
-    const auto shift = static_cast<std::uint32_t>(std::bit_width(cache.threads_sharing - 1));
+    const auto shift = cache.threads_sharing > 1
+                           ? static_cast<std::uint32_t>(std::bit_width(cache.threads_sharing - 1))
+                           : 0u;
     if (cache.level == 2) {
       mid_level_shift = shift;
     }
@@ -295,18 +297,17 @@ std::uint32_t select_cpu(const Thread& thread) noexcept {
   return less_busy_cpu(home, last_is_home ? last : smp::INVALID_CPU);
 }
 
-// A CPU only goes looking for work on its way to sleep, so one that is asleep already has to be
-// told. That goes for every way a queue can grow: a new thread, one that lost the CPU to a
-// real-time thread, or one that picked its CPU just before another one went idle.
-//
-// This takes a real IPI wherever the CPU sleeps, as opposed to hw::kick_idle_cpu(). A CPU in MWAIT
-// is watching its own queue, and nothing is changing that here: the work is on somebody else's.
+// A CPU only looks for work on its way to sleep, so a sleeping one must be told. This needs a
+// real IPI even under MWAIT: the work is on another CPU's queue, not the one it watches.
 void offer_spare_work(RunQueue& rq) noexcept {
   const std::uint32_t spare = rq.spare();
   NumaDomain* home = rq.domain();
   if (spare == 0 || home == nullptr) {
     return;
   }
+
+  // Pair with publish_idle() so queue visibility and idle-bitmap scans obey Dekker ordering.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
 
   std::uint32_t helper = home->claim_near(rq.slot());
 

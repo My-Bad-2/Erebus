@@ -16,9 +16,6 @@ concept HasRawMethod = requires(const std::remove_cvref_t<T>& val) {
 };
 }  // namespace detail
 
-/// @brief Constrains types that can be passed directly in a 64-bit syscall argument register:
-///        integers, pointers (including function pointers), enums, `nullptr`, and strong ABI
-///        wrappers with `.raw()` (`CapId`, `MsgTag`).
 template <typename T>
 concept SyscallArg =
     (std::integral<std::remove_cvref_t<T>> || std::is_pointer_v<std::remove_cvref_t<T>> ||
@@ -26,7 +23,6 @@ concept SyscallArg =
      std::same_as<std::remove_cvref_t<T>, std::nullptr_t> || detail::HasRawMethod<T>) &&
     (sizeof(std::remove_cvref_t<T>) <= sizeof(std::uintptr_t));
 
-/// @brief Raw two-register output for syscalls that also return a value in `RDI`.
 struct DualReturn {
   long rax{0};
   std::uint64_t rdi{0};
@@ -76,78 +72,49 @@ class SyscallInvoker {
     if constexpr (N == 0) {
       asm volatile("syscall" : "+a"(ret) : : "rcx", "r11", "memory");
     } else if constexpr (N == 1) {
-      const std::uint64_t a0 = to_reg(args...[0]);
-      register std::uint64_t rdi asm("rdi") = a0;
-
-      asm volatile("syscall" : "+a"(ret) : "r"(rdi) : "rcx", "r11", "memory");
+      const std::uint64_t rdi = to_reg(args...[0]);
+      asm volatile("syscall" : "+a"(ret) : "D"(rdi) : "rcx", "r11", "memory");
     } else if constexpr (N == 2) {
-      const std::uint64_t a0 = to_reg(args...[0]);
-      const std::uint64_t a1 = to_reg(args...[1]);
-
-      register std::uint64_t rdi asm("rdi") = a0;
-      register std::uint64_t rsi asm("rsi") = a1;
-
-      asm volatile("syscall" : "+a"(ret) : "r"(rdi), "r"(rsi) : "rcx", "r11", "memory");
+      const std::uint64_t rdi = to_reg(args...[0]);
+      const std::uint64_t rsi = to_reg(args...[1]);
+      asm volatile("syscall" : "+a"(ret) : "D"(rdi), "S"(rsi) : "rcx", "r11", "memory");
     } else if constexpr (N == 3) {
-      const std::uint64_t a0 = to_reg(args...[0]);
-      const std::uint64_t a1 = to_reg(args...[1]);
-      const std::uint64_t a2 = to_reg(args...[2]);
-
-      register std::uint64_t rdi asm("rdi") = a0;
-      register std::uint64_t rsi asm("rsi") = a1;
-      register std::uint64_t rdx asm("rdx") = a2;
-
-      asm volatile("syscall" : "+a"(ret) : "r"(rdi), "r"(rsi), "d"(rdx) : "rcx", "r11", "memory");
+      const std::uint64_t rdi = to_reg(args...[0]);
+      const std::uint64_t rsi = to_reg(args...[1]);
+      const std::uint64_t rdx = to_reg(args...[2]);
+      asm volatile("syscall" : "+a"(ret) : "D"(rdi), "S"(rsi), "d"(rdx) : "rcx", "r11", "memory");
     } else if constexpr (N == 4) {
-      const std::uint64_t a0 = to_reg(args...[0]);
-      const std::uint64_t a1 = to_reg(args...[1]);
-      const std::uint64_t a2 = to_reg(args...[2]);
-      const std::uint64_t a3 = to_reg(args...[3]);
-
-      register std::uint64_t rdi asm("rdi") = a0;
-      register std::uint64_t rsi asm("rsi") = a1;
-      register std::uint64_t rdx asm("rdx") = a2;
-      register std::uint64_t r10 asm("r10") = a3;
+      const std::uint64_t rdi = to_reg(args...[0]);
+      const std::uint64_t rsi = to_reg(args...[1]);
+      const std::uint64_t rdx = to_reg(args...[2]);
+      register std::uint64_t r10 asm("r10") = to_reg(args...[3]);
 
       asm volatile("syscall"
                    : "+a"(ret)
-                   : "r"(rdi), "r"(rsi), "d"(rdx), "r"(r10)
+                   : "D"(rdi), "S"(rsi), "d"(rdx), "r"(r10)
                    : "rcx", "r11", "memory");
     } else if constexpr (N == 5) {
-      const std::uint64_t a0 = to_reg(args...[0]);
-      const std::uint64_t a1 = to_reg(args...[1]);
-      const std::uint64_t a2 = to_reg(args...[2]);
-      const std::uint64_t a3 = to_reg(args...[3]);
-      const std::uint64_t a4 = to_reg(args...[4]);
-
-      register std::uint64_t rdi asm("rdi") = a0;
-      register std::uint64_t rsi asm("rsi") = a1;
-      register std::uint64_t rdx asm("rdx") = a2;
-      register std::uint64_t r10 asm("r10") = a3;
-      register std::uint64_t r8 asm("r8") = a4;
+      const std::uint64_t rdi = to_reg(args...[0]);
+      const std::uint64_t rsi = to_reg(args...[1]);
+      const std::uint64_t rdx = to_reg(args...[2]);
+      register std::uint64_t r10 asm("r10") = to_reg(args...[3]);
+      register std::uint64_t r8 asm("r8") = to_reg(args...[4]);
 
       asm volatile("syscall"
                    : "+a"(ret)
-                   : "r"(rdi), "r"(rsi), "d"(rdx), "r"(r10), "r"(r8)
+                   : "D"(rdi), "S"(rsi), "d"(rdx), "r"(r10), "r"(r8)
                    : "rcx", "r11", "memory");
     } else if constexpr (N == 6) {
-      const std::uint64_t a0 = to_reg(args...[0]);
-      const std::uint64_t a1 = to_reg(args...[1]);
-      const std::uint64_t a2 = to_reg(args...[2]);
-      const std::uint64_t a3 = to_reg(args...[3]);
-      const std::uint64_t a4 = to_reg(args...[4]);
-      const std::uint64_t a5 = to_reg(args...[5]);
-
-      register std::uint64_t rdi asm("rdi") = a0;
-      register std::uint64_t rsi asm("rsi") = a1;
-      register std::uint64_t rdx asm("rdx") = a2;
-      register std::uint64_t r10 asm("r10") = a3;
-      register std::uint64_t r8 asm("r8") = a4;
-      register std::uint64_t r9 asm("r9") = a5;
+      const std::uint64_t rdi = to_reg(args...[0]);
+      const std::uint64_t rsi = to_reg(args...[1]);
+      const std::uint64_t rdx = to_reg(args...[2]);
+      register std::uint64_t r10 asm("r10") = to_reg(args...[3]);
+      register std::uint64_t r8 asm("r8") = to_reg(args...[4]);
+      register std::uint64_t r9 asm("r9") = to_reg(args...[5]);
 
       asm volatile("syscall"
                    : "+a"(ret)
-                   : "r"(rdi), "r"(rsi), "d"(rdx), "r"(r10), "r"(r8), "r"(r9)
+                   : "D"(rdi), "S"(rsi), "d"(rdx), "r"(r10), "r"(r8), "r"(r9)
                    : "rcx", "r11", "memory");
     }
 
@@ -155,83 +122,68 @@ class SyscallInvoker {
   }
 
   template <SyscallArg... Args>
-    requires(sizeof...(Args) >= 1 && sizeof...(Args) <= 6)
+    requires(sizeof...(Args) <= 6)
   [[nodiscard, gnu::always_inline]] static auto invoke_dual_raw(const Syscall sysno,
                                                                 const Args... args) noexcept
       -> DualReturn {
     constexpr std::size_t N = sizeof...(Args);
     long ret = std::to_underlying(sysno);
-    std::uint64_t rdi_io = to_reg(args...[0]);
 
-    if constexpr (N == 1) {
-      asm volatile("syscall" : "+a"(ret), "+D"(rdi_io) : : "rcx", "r11", "memory");
-    } else if constexpr (N == 2) {
-      const std::uint64_t a1 = to_reg(args...[1]);
-      register std::uint64_t rsi asm("rsi") = a1;
+    if constexpr (N == 0) {
+      std::uint64_t rdi_out = 0;
+      asm volatile("syscall" : "+a"(ret), "=D"(rdi_out) : : "rcx", "r11", "memory");
+      return {.rax = ret, .rdi = rdi_out};
+    } else {
+      std::uint64_t rdi_io = to_reg(args...[0]);
 
-      asm volatile("syscall" : "+a"(ret), "+D"(rdi_io) : "r"(rsi) : "rcx", "r11", "memory");
-    } else if constexpr (N == 3) {
-      const std::uint64_t a1 = to_reg(args...[1]);
-      const std::uint64_t a2 = to_reg(args...[2]);
+      if constexpr (N == 1) {
+        asm volatile("syscall" : "+a"(ret), "+D"(rdi_io) : : "rcx", "r11", "memory");
+      } else if constexpr (N == 2) {
+        const std::uint64_t rsi = to_reg(args...[1]);
+        asm volatile("syscall" : "+a"(ret), "+D"(rdi_io) : "S"(rsi) : "rcx", "r11", "memory");
+      } else if constexpr (N == 3) {
+        const std::uint64_t rsi = to_reg(args...[1]);
+        const std::uint64_t rdx = to_reg(args...[2]);
+        asm volatile("syscall"
+                     : "+a"(ret), "+D"(rdi_io)
+                     : "S"(rsi), "d"(rdx)
+                     : "rcx", "r11", "memory");
+      } else if constexpr (N == 4) {
+        const std::uint64_t rsi = to_reg(args...[1]);
+        const std::uint64_t rdx = to_reg(args...[2]);
+        register std::uint64_t r10 asm("r10") = to_reg(args...[3]);
 
-      register std::uint64_t rsi asm("rsi") = a1;
-      register std::uint64_t rdx asm("rdx") = a2;
+        asm volatile("syscall"
+                     : "+a"(ret), "+D"(rdi_io)
+                     : "S"(rsi), "d"(rdx), "r"(r10)
+                     : "rcx", "r11", "memory");
+      } else if constexpr (N == 5) {
+        const std::uint64_t rsi = to_reg(args...[1]);
+        const std::uint64_t rdx = to_reg(args...[2]);
+        register std::uint64_t r10 asm("r10") = to_reg(args...[3]);
+        register std::uint64_t r8 asm("r8") = to_reg(args...[4]);
 
-      asm volatile("syscall"
-                   : "+a"(ret), "+D"(rdi_io)
-                   : "r"(rsi), "d"(rdx)
-                   : "rcx", "r11", "memory");
-    } else if constexpr (N == 4) {
-      const std::uint64_t a1 = to_reg(args...[1]);
-      const std::uint64_t a2 = to_reg(args...[2]);
-      const std::uint64_t a3 = to_reg(args...[3]);
+        asm volatile("syscall"
+                     : "+a"(ret), "+D"(rdi_io)
+                     : "S"(rsi), "d"(rdx), "r"(r10), "r"(r8)
+                     : "rcx", "r11", "memory");
+      } else if constexpr (N == 6) {
+        const std::uint64_t rsi = to_reg(args...[1]);
+        const std::uint64_t rdx = to_reg(args...[2]);
+        register std::uint64_t r10 asm("r10") = to_reg(args...[3]);
+        register std::uint64_t r8 asm("r8") = to_reg(args...[4]);
+        register std::uint64_t r9 asm("r9") = to_reg(args...[5]);
 
-      register std::uint64_t rsi asm("rsi") = a1;
-      register std::uint64_t rdx asm("rdx") = a2;
-      register std::uint64_t r10 asm("r10") = a3;
+        asm volatile("syscall"
+                     : "+a"(ret), "+D"(rdi_io)
+                     : "S"(rsi), "d"(rdx), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+      }
 
-      asm volatile("syscall"
-                   : "+a"(ret), "+D"(rdi_io)
-                   : "r"(rsi), "d"(rdx), "r"(r10)
-                   : "rcx", "r11", "memory");
-    } else if constexpr (N == 5) {
-      const std::uint64_t a1 = to_reg(args...[1]);
-      const std::uint64_t a2 = to_reg(args...[2]);
-      const std::uint64_t a3 = to_reg(args...[3]);
-      const std::uint64_t a4 = to_reg(args...[4]);
-
-      register std::uint64_t rsi asm("rsi") = a1;
-      register std::uint64_t rdx asm("rdx") = a2;
-      register std::uint64_t r10 asm("r10") = a3;
-      register std::uint64_t r8 asm("r8") = a4;
-
-      asm volatile("syscall"
-                   : "+a"(ret), "+D"(rdi_io)
-                   : "r"(rsi), "d"(rdx), "r"(r10), "r"(r8)
-                   : "rcx", "r11", "memory");
-    } else if constexpr (N == 6) {
-      const std::uint64_t a1 = to_reg(args...[1]);
-      const std::uint64_t a2 = to_reg(args...[2]);
-      const std::uint64_t a3 = to_reg(args...[3]);
-      const std::uint64_t a4 = to_reg(args...[4]);
-      const std::uint64_t a5 = to_reg(args...[5]);
-
-      register std::uint64_t rsi asm("rsi") = a1;
-      register std::uint64_t rdx asm("rdx") = a2;
-      register std::uint64_t r10 asm("r10") = a3;
-      register std::uint64_t r8 asm("r8") = a4;
-      register std::uint64_t r9 asm("r9") = a5;
-
-      asm volatile("syscall"
-                   : "+a"(ret), "+D"(rdi_io)
-                   : "r"(rsi), "d"(rdx), "r"(r10), "r"(r8), "r"(r9)
-                   : "rcx", "r11", "memory");
+      return {.rax = ret, .rdi = rdi_io};
     }
-
-    return {.rax = ret, .rdi = rdi_io};
   }
 
-  /// @brief Invokes a syscall and returns `Result<long>`.
   template <SyscallArg... Args>
     requires(sizeof...(Args) <= 6)
   [[nodiscard, gnu::always_inline]] static auto invoke(const Syscall sysno,
@@ -244,8 +196,6 @@ class SyscallInvoker {
     return ret;
   }
 
-  /// @brief Invokes a syscall and converts a non-negative return value directly to `Result<R>`
-  ///        (`void`, `CapId`, pointer, or integer).
   template <typename R, SyscallArg... Args>
     requires(sizeof...(Args) <= 6)
   [[nodiscard, gnu::always_inline]] static auto invoke_as(const Syscall sysno,
@@ -262,9 +212,8 @@ class SyscallInvoker {
     }
   }
 
-  /// @brief Invokes a dual-return syscall (`RAX` + `RDI`) and returns `Result<DualReturn>`.
   template <SyscallArg... Args>
-    requires(sizeof...(Args) >= 1 && sizeof...(Args) <= 6)
+    requires(sizeof...(Args) <= 6)
   [[nodiscard, gnu::always_inline]] static auto invoke_dual(const Syscall sysno,
                                                             const Args... args) noexcept
       -> Result<DualReturn> {
@@ -276,7 +225,6 @@ class SyscallInvoker {
     return res;
   }
 
-  /// @brief Sends a register-packed `Message` (`IpcSend`, `IpcTrySend`, `IpcReply`).
   [[nodiscard, gnu::always_inline]] static auto invoke_ipc_send(const Syscall sysno,
                                                                 const CapId target,
                                                                 const Message& msg) noexcept
@@ -301,20 +249,19 @@ class SyscallInvoker {
     return {};
   }
 
-  /// @brief Receives a register-packed `Message` (`IpcRecv`, `IpcTryRecv`).
   [[nodiscard, gnu::always_inline]] static auto invoke_ipc_recv(const Syscall sysno,
                                                                 const CapId endpoint) noexcept
       -> Result<Message> {
     long rax = std::to_underlying(sysno);
     std::uint64_t rdi = endpoint.raw();
-    std::uint64_t rsi = 0;
-    std::uint64_t rdx = 0;
+    std::uint64_t rsi;
+    std::uint64_t rdx;
 
-    register std::uint64_t r10 asm("r10") = 0;
-    register std::uint64_t r8 asm("r8") = 0;
-    register std::uint64_t r9 asm("r9") = 0;
-    register std::uint64_t r12 asm("r12") = 0;
-    register std::uint64_t r13 asm("r13") = 0;
+    register std::uint64_t r10 asm("r10");
+    register std::uint64_t r8 asm("r8");
+    register std::uint64_t r9 asm("r9");
+    register std::uint64_t r12 asm("r12");
+    register std::uint64_t r13 asm("r13");
 
     asm volatile("syscall"
                  : "+a"(rax), "+D"(rdi), "=S"(rsi), "=d"(rdx), "=r"(r10), "=r"(r8), "=r"(r9),
@@ -332,7 +279,6 @@ class SyscallInvoker {
     return out;
   }
 
-  /// @brief Sends @p outgoing and receives @p incoming in registers (`IpcCall`, `IpcReplyRecv`).
   [[nodiscard, gnu::always_inline]] static auto invoke_ipc_call(const Syscall sysno,
                                                                 const CapId endpoint,
                                                                 const Message& outgoing) noexcept

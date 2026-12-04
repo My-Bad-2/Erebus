@@ -1,11 +1,9 @@
 #include "sched/thread.hpp"
 
 #include <memory>
-#include <span>
 
 #include "crypto/random.hpp"
 #include "drivers/clock.hpp"
-#include "hal/interrupts/interrupts.hpp"
 #include "hal/smp/percpu.hpp"
 #include "hal/user.hpp"
 #include "memory/heap.hpp"
@@ -34,7 +32,6 @@ class StackCache {
   static constexpr std::uint32_t CAPACITY = Thread::STACK_CACHE_SIZE;
   static constexpr std::size_t STACK_PAGES = DEFAULT_KSTACK_SIZE / memory::PAGE_SIZE;
 
-  /// @return false if it is full, in which case the stack is still the caller's.
   [[nodiscard]] bool put(const memory::VirtualAddress base) noexcept {
     const std::uint32_t node = node_of(base);
 
@@ -47,7 +44,6 @@ class StackCache {
     return true;
   }
 
-  /// @return A stack, from the caller's node if there is one, or null.
   [[nodiscard]] memory::VirtualAddress take() noexcept {
     utils::IrqSaveGuard guard{m_lock};
     if (m_count == 0) {
@@ -69,7 +65,6 @@ class StackCache {
     return base;
   }
 
-  /// @brief Gives the stacks of @p node back to the VMM. @return How many pages that was.
   std::size_t release(const std::uint32_t node) noexcept {
     std::array<memory::VirtualAddress, CAPACITY> going{};
     std::uint32_t count = 0;
@@ -202,6 +197,18 @@ void switch_pkru(const std::uint32_t pkru) noexcept {
       : "a"(pkru)
       : "ecx", "edx", "memory");
 }
+
+void save_user_bases_fsgs(ArchitecturalState& arch) noexcept {
+  arch.fs_base = hw::read::fs_base();
+  arch.user_gs_base = hw::user::read_gs_base();
+  hw::PerCpu* const cpu = hw::percpu::self();
+  cpu->fs_base = arch.fs_base;
+  cpu->user_gs_base = arch.user_gs_base;
+}
+
+void save_user_pkru_hw(ArchitecturalState& arch) noexcept { arch.pkru = hw::user::read_pkru(); }
+
+void clear_avx_upper_hw() noexcept { asm volatile("vzeroupper" ::: "memory"); }
 }  // namespace details
 
 DECLARE_STATIC_CALL(void, update_ring0_stack, memory::VirtualAddress);
@@ -216,22 +223,39 @@ DECLARE_STATIC_CALL(void, switch_pkru, std::uint32_t);
 DEFINE_STATIC_CALL_NOP(switch_pkru);
 REGISTER_STATIC_CALL_ALT(switch_pkru, details::switch_pkru, hw::Feature::PKU);
 
+DECLARE_STATIC_CALL(void, save_user_bases, ArchitecturalState&);
+DEFINE_STATIC_CALL_NOP(save_user_bases);
+REGISTER_STATIC_CALL_ALT(save_user_bases, details::save_user_bases_fsgs, hw::Feature::FSGSBASE);
+
+DECLARE_STATIC_CALL(void, save_user_pkru, ArchitecturalState&);
+DEFINE_STATIC_CALL_NOP(save_user_pkru);
+REGISTER_STATIC_CALL_ALT(save_user_pkru, details::save_user_pkru_hw, hw::Feature::PKU);
+
+DECLARE_STATIC_CALL(void, clear_avx_upper);
+DEFINE_STATIC_CALL_NOP(clear_avx_upper);
+REGISTER_STATIC_CALL_ALT(clear_avx_upper, details::clear_avx_upper_hw, hw::Feature::AVX);
+
 namespace {
+void sanitize_kernel_fpu() noexcept {
+  constexpr std::uint32_t default_mxcsr = hw::fpu::DEFAULT_MXCSR;
+  asm volatile(
+      "fninit\n\t"
+      "ldmxcsr %0"
+      :
+      : "m"(default_mxcsr)
+      : "memory");
+  clear_avx_upper();
+}
+
 // User code changes some of its state without the kernel hearing of it, so until a switch reads
 // it back, what the CPU holds is the only copy.
 void save_user_state(ArchitecturalState& arch) noexcept {
-  if (hw::user::can_change_bases()) {
-    arch.fs_base = hw::read::fs_base();
-    arch.user_gs_base = hw::user::read_gs_base();
-    hw::percpu::self()->user_gs_base = arch.user_gs_base;
-  }
-
-  arch.pkru = hw::user::read_pkru();
+  save_user_bases(arch);
+  save_user_pkru(arch);
 }
 
-// What only a user thread needs from the CPU. Kernel threads run on the kernel half of whatever
-// address space was loaded before them and never come in from ring 3, so a CPU that goes from a
-// user thread to a kernel thread and back to the same user thread changes none of this.
+// Only user threads need this. Kernel threads borrow whatever address space was loaded, so going
+// user, kernel, same user again changes nothing here.
 void load_user_context(const Thread& next) noexcept {
   hw::PerCpu* cpu = hw::percpu::self();
 
@@ -242,6 +266,12 @@ void load_user_context(const Thread& next) noexcept {
   memory::vmm::PageMap* map = &next.process()->address_space()->pagemap();
   if (cpu->pcid_manager.active() != map) {
     cpu->pcid_manager.load(map);
+  }
+
+  const std::uint64_t fs_base = next.arch_state().fs_base;
+  if (cpu->fs_base != fs_base) {
+    hw::write::fs_base(fs_base);
+    cpu->fs_base = fs_base;
   }
 
   const std::uint64_t gs_base = next.arch_state().user_gs_base;
@@ -340,12 +370,19 @@ Thread::~Thread() noexcept {
 auto Thread::create_kernel(std::string_view name, RawEntryFn entry, void* arg,
                            const ThreadCreateOptions& opts) noexcept
     -> std::expected<Thread*, Error> {
-  if (!entry || opts.stack_size < MIN_KSTACK_SIZE) {
+  if (!entry || opts.stack_size < MIN_KSTACK_SIZE ||
+      (opts.pinned && opts.preferred_cpu == NO_PREFERENCE)) {
     return std::unexpected(Error::InvalidArgument);
   }
 
   if (!utils::maths::is_aligned(opts.stack_size, STACK_ALIGNMENT)) {
     return std::unexpected(Error::InvalidAlignment);
+  }
+
+  const auto stack_size_checked =
+      utils::maths::align_up_checked(opts.stack_size, memory::PAGE_SIZE);
+  if (!stack_size_checked) {
+    return std::unexpected(Error::InvalidArgument);
   }
 
   auto* thread = allocate_thread();
@@ -354,7 +391,7 @@ auto Thread::create_kernel(std::string_view name, RawEntryFn entry, void* arg,
   }
 
   // The VMM would round the size up all the same. This way, the top of the stack is at the top.
-  const std::size_t stack_size = utils::maths::align_up(opts.stack_size, memory::PAGE_SIZE);
+  const std::size_t stack_size = *stack_size_checked;
 
   memory::VirtualAddress stack_base =
       stack_size == DEFAULT_KSTACK_SIZE ? g_stacks.take() : memory::VirtualAddress{};
@@ -417,11 +454,15 @@ auto Thread::create_user_half(const std::string_view name, proc::Process* proces
     -> std::expected<Thread*, Error> {
   // What the kernel holds for the thread counts against its process's tree, and is refused before
   // anything is allocated. Its user stack is memory of the address space, which counts that.
-  const std::size_t kernel_stack =
-      utils::maths::align_up(opts.kernel_stack_size, memory::PAGE_SIZE);
+  const auto kernel_stack =
+      utils::maths::align_up_checked(opts.kernel_stack_size, memory::PAGE_SIZE);
+  if (!kernel_stack) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
   auto charge = memory::QuotaCharge::take(
       process->quota(),
-      sizeof(Thread) + kernel_stack + hw::fpu::area_size(opts.allocate_amx) + extra_charge);
+      sizeof(Thread) + *kernel_stack + hw::fpu::area_size(opts.allocate_amx) + extra_charge);
   if (!charge) [[unlikely]] {
     return std::unexpected(charge.error());
   }
@@ -459,17 +500,21 @@ auto Thread::create_user(const std::string_view name, proc::Process* process,
     return std::unexpected(Error::InvalidArgument);
   }
 
+  const auto stack_size = utils::maths::align_up_checked(opts.user_stack_size, memory::PAGE_SIZE);
+  if (!stack_size) {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
   const auto created = create_user_half(name, process, opts, 0);
   if (!created) {
     return created;
   }
 
   Thread* thread = *created;
-  const std::size_t stack_size = utils::maths::align_up(opts.user_stack_size, memory::PAGE_SIZE);
 
   using memory::vmm::AccessFlags;
   const auto stack = process->address_space()->alloc(
-      stack_size, AccessFlags::Read | AccessFlags::Write | AccessFlags::User | AccessFlags::Stack);
+      *stack_size, AccessFlags::Read | AccessFlags::Write | AccessFlags::User | AccessFlags::Stack);
   if (!stack) {
     (void)destroy(thread);
     return std::unexpected(stack.error());
@@ -478,7 +523,7 @@ auto Thread::create_user(const std::string_view name, proc::Process* process,
   thread->m_user_entry = entry;
   thread->m_user_arg = arg;
   thread->m_user_stack_base = *stack;
-  thread->m_user_stack_top = *stack + static_cast<memory::VirtualAddress::OffsetType>(stack_size);
+  thread->m_user_stack_top = *stack + static_cast<memory::VirtualAddress::OffsetType>(*stack_size);
   thread->m_arch.user_gs_base = opts.initial_gs_base;
   thread->update_flags([](ThreadFlags f) { return f.without_is_kthread(); });
 
@@ -522,9 +567,8 @@ auto Thread::create_user_copy(const std::string_view name, proc::Process* proces
   Thread* thread = *created;
   thread->m_resume = resume;
 
-  // What the CPU holds for the caller, as it is right now. A switch in between would read the
-  // bases back from another thread, so there is none. The caller's FPU registers are its own here,
-  // outside a kernel FPU section, and XSAVES leaves them as they are.
+  // The CPU's state for the caller, right now: no switch in between, or the bases would be read
+  // back from another thread. XSAVES leaves the FPU registers as they are.
   {
     hw::percpu::preempt_disable();
     const ArchitecturalState& from = original->m_arch;
@@ -556,8 +600,9 @@ void Thread::user_thread_start(void* self) noexcept {
   // A copy of another thread carries on where that one was. The frame goes off the heap first,
   // with interrupts still on, and onto this stack, which is about to be given up for ring 3.
   hw::user::ResumeFrame* const resume = std::exchange(thread->m_resume, nullptr);
+  const bool has_resume = resume != nullptr;
   hw::user::ResumeFrame frame{};
-  if (resume != nullptr) {
+  if (has_resume) {
     frame = *resume;
     memory::heap::kfree(resume);
     thread->m_charge.shrink(sizeof(hw::user::ResumeFrame));
@@ -567,7 +612,7 @@ void Thread::user_thread_start(void* self) noexcept {
   hw::irq::disable();
   Scheduler::return_to_user();
 
-  if (resume != nullptr) {
+  if (has_resume) {
     hw::user::resume(frame);
   }
 
@@ -635,10 +680,10 @@ auto Thread::destroy(Thread* thread) noexcept -> std::expected<void, Error> {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const ThreadState state = thread->state();
+  const ThreadFlags flags = thread->flags();
+  const ThreadState state = flags.get_state();
   const bool never_ran = state == ThreadState::Created ||
                          (state == ThreadState::Ready && thread->m_stats.switch_count == 0);
-  const ThreadFlags flags = thread->flags();
   const bool scheduler_has_it = flags.get_on_runqueue() || flags.get_scheduled();
   if (thread == current() || (state != ThreadState::Dead && (!never_ran || scheduler_has_it))) {
     return std::unexpected(Error::InvalidState);
@@ -646,7 +691,11 @@ auto Thread::destroy(Thread* thread) noexcept -> std::expected<void, Error> {
 
   // Someone who found it just before it finished may not have got round to letting go yet.
   while (thread->m_retained.load(std::memory_order_acquire) != 0) {
-    hw::cpu_relax();
+    if (hw::percpu::can_sleep() && hw::irq::is_enabled()) {
+      sched::Scheduler::yield();
+    } else {
+      hw::cpu_relax();
+    }
   }
 
   // Before the hook: a process may let go of its address space there, when its last thread goes.
@@ -684,6 +733,7 @@ auto Thread::enable_fpu_context() noexcept -> std::expected<void, Error> {
 }
 
 auto Thread::request_amx_context() noexcept -> std::expected<void, Error> {
+  KASSERT(current() == this || state() == ThreadState::Created);
   if (!hw::fpu::amx_available()) {
     return std::unexpected(Error::NotImplemented);
   }
@@ -755,6 +805,9 @@ KernelFpuSection Thread::begin_kernel_fpu() noexcept {
   const bool save = before.get_uses_fpu() && !before.get_is_kthread();
   if (save) {
     hw::fpu::saves(m_arch.fpu_storage, m_arch.xsave_mask);
+    // Run kernel FPU code with default MXCSR, clean x87 stack, and zeroed upper AVX lanes
+    // rather than inheriting user exception masks, rounding modes, or x87 state.
+    sanitize_kernel_fpu();
   }
 
   update_flags([](ThreadFlags f) { return f.with_in_kernel_fpu(); });
@@ -805,11 +858,14 @@ void Thread::set_name(std::string_view name) noexcept {
 }
 
 [[noreturn]] void Thread::entry_launchpad(Thread* self) noexcept {
-  // switch_to() disabled both of these for a return that a new thread does not make, and so did
-  // the scheduler if it is the one that got here, along with leaving the run queue locked.
-  Scheduler::finish_switch();
+  // switch_to() disabled preemption for a return that a new thread does not make; if a scheduler
+  // handover brought us here, finish_switch() reports that extra preempt_disable() too.
+  const bool from_scheduler = Scheduler::finish_switch();
   hw::irq::enable();
   hw::percpu::preempt_enable();
+  if (from_scheduler) {
+    hw::percpu::preempt_enable();
+  }
 
   self->m_entry(self->m_arg);
 
@@ -885,10 +941,12 @@ void switch_to(Thread* prev, Thread* next, const SwitchReason reason) noexcept {
 
   if (next->is_user()) {
     load_user_context(*next);
-  }
-
-  if (prev_arch.fs_base != next_arch.fs_base) {
-    hw::write::fs_base(next_arch.fs_base);
+  } else {
+    hw::PerCpu* const cpu = hw::percpu::self();
+    if (cpu->fs_base != next_arch.fs_base) {
+      hw::write::fs_base(next_arch.fs_base);
+      cpu->fs_base = next_arch.fs_base;
+    }
   }
 
   if (prev_arch.pkru != next_arch.pkru) {

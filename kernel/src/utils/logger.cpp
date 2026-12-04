@@ -10,12 +10,30 @@ TicketSpinlock console_lock;
 
 class [[nodiscard]] ConsoleGuard {
   hw::RFlags m_flags;
+  bool m_locked{false};
 
  public:
-  ConsoleGuard() noexcept : m_flags(hw::irq::save()) { console_lock.lock(); }
+  explicit ConsoleGuard(const bool urgent = false) noexcept : m_flags(hw::irq::save()) {
+    if (!urgent) {
+      console_lock.lock();
+      m_locked = true;
+      return;
+    }
+
+    for (std::uint32_t i = 0; i < 1'000'000; ++i) {
+      if (console_lock.try_lock()) {
+        m_locked = true;
+        return;
+      }
+
+      hw::pause();
+    }
+  }
 
   ~ConsoleGuard() noexcept {
-    console_lock.unlock();
+    if (m_locked) {
+      console_lock.unlock();
+    }
     hw::irq::restore(m_flags);
   }
 
@@ -52,8 +70,8 @@ void initialize(const drivers::uart::SerialPort& port) noexcept {
   console->append("[CONSOLE] Switched to the ACPI SPCR console.\n");
 }
 
-void write_console(const std::string_view msg) noexcept {
-  ConsoleGuard guard;
+void write_console(const std::string_view msg, const bool urgent) noexcept {
+  ConsoleGuard guard{urgent};
   ensure_console_init();
 
   if (console) {
