@@ -34,6 +34,16 @@ std::expected<void, Error> configure_thread(ipc::ThreadCap& thread, ipc::CapRigh
 
   return thread.set_fault_endpoint(rights, fault_endpoint, fault_badge);
 }
+
+[[nodiscard]] std::expected<sched::PriorityClass, Error> parse_user_priority(
+    std::uint64_t raw) noexcept {
+  if (raw < std::to_underlying(sched::PriorityClass::Background) ||
+      raw > std::to_underlying(sched::PriorityClass::RealTime)) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
+  return static_cast<sched::PriorityClass>(raw);
+}
 }  // namespace
 
 std::int64_t thread_spawn(const Frame& frame) noexcept {
@@ -193,5 +203,23 @@ std::int64_t thread_stats(const Frame& frame) noexcept {
 
   return to_rax(
       stats.and_then([out](const sched::ThreadStats& value) { return copy_to_user(out, value); }));
+}
+
+std::int64_t thread_set_priority(Frame& frame) noexcept {
+  const auto thread_id = frame.cap_arg<0>();
+  const auto prio = parse_user_priority(frame.arg<1>());
+  const Error error = first_error(thread_id, prio);
+  if (error != Error::Success) [[unlikely]] {
+    return encode_error(error);
+  }
+
+  if (thread_id->is_null()) [[likely]] {
+    sched::Mutex::set_base_priority(*sched::current(), sched::Priority::of(*prio));
+    return 0;
+  }
+
+  return to_rax(acquire_cap<ipc::ThreadCap>(*thread_id).and_then([prio](const auto& thread) {
+    return thread.object->set_priority(thread.rights, *prio);
+  }));
 }
 }  // namespace kernel::core::syscall::handlers

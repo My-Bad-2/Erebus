@@ -3,7 +3,13 @@
 #include <exception>
 
 #include "rt/runtime.hpp"
+#include "rt/sync.hpp"
 #include "sys/syscalls.hpp"
+
+namespace {
+user::rt::Mutex g_guard_mutex{};
+user::rt::CondVar g_guard_cv{};
+}  // namespace
 
 extern "C" {
 [[noreturn]] void abort() noexcept { user::rt::abort(); }
@@ -24,34 +30,46 @@ extern "C" {
   user::rt::abort();
 }
 
-int __cxa_guard_acquire(std::uint64_t* const guard) noexcept {
+int __cxa_guard_acquire(std::uint64_t* guard) noexcept {
   const std::atomic_ref state(*guard);
-  for (;;) {
+  if ((state.load(std::memory_order_acquire) & 0xFF) != 0) {
+    return 0;
+  }
+
+  user::rt::LockGuard lock{g_guard_mutex};
+  while (true) {
     std::uint64_t cur = state.load(std::memory_order_acquire);
     if ((cur & 0xFF) != 0) {
       return 0;
     }
 
     if ((cur & 0x100) == 0) {
-      if (state.compare_exchange_weak(cur, cur | 0x100, std::memory_order_acq_rel,
-                                      std::memory_order_acquire)) {
-        return 1;
-      }
-      continue;
+      state.store(cur | 0x100, std::memory_order_relaxed);
+      return 1;
     }
 
-    user::sys::thread::yield();
+    g_guard_cv.wait(g_guard_mutex);
   }
 }
 
 void __cxa_guard_release(std::uint64_t* const guard) noexcept {
-  const std::atomic_ref state(*guard);
-  state.store(1u, std::memory_order_release);
+  {
+    user::rt::LockGuard lock{g_guard_mutex};
+    const std::atomic_ref state(*guard);
+    state.store(1, std::memory_order_release);
+  }
+
+  g_guard_cv.notify_all();
 }
 
 void __cxa_guard_abort(std::uint64_t* const guard) noexcept {
-  const std::atomic_ref state(*guard);
-  state.store(0u, std::memory_order_release);
+  {
+    user::rt::LockGuard lock{g_guard_mutex};
+    const std::atomic_ref state(*guard);
+    state.store(0, std::memory_order_release);
+  }
+
+  g_guard_cv.notify_all();
 }
 }
 

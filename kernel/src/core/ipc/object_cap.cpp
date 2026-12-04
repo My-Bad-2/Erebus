@@ -619,4 +619,32 @@ std::expected<CapId, Error> ProcessCap::grant(CapRights rights, const CSpace& so
 
   return source.mint(cap, *m_cspace, minted, badge);
 }
+
+std::expected<void, Error> ThreadCap::set_priority(CapRights rights,
+                                                   sched::PriorityClass prio) noexcept {
+  if (!has_rights(rights, CapRights::Manage)) [[unlikely]] {
+    return std::unexpected(Error::AccessDenied);
+  }
+
+  sched::Thread* thread;
+  {
+    Guard guard{m_lock};
+    if (m_thread == nullptr) [[unlikely]] {
+      return std::unexpected(Error::InvalidState);
+    }
+
+    m_thread->retain();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (m_thread->state() == sched::ThreadState::Dead) [[unlikely]] {
+      m_thread->release();
+      return std::unexpected(Error::InvalidState);
+    }
+
+    thread = m_thread;
+  }
+
+  sched::Mutex::set_base_priority(*thread, sched::Priority::of(prio));
+  thread->release();
+  return {};
+}
 }  // namespace kernel::core::ipc

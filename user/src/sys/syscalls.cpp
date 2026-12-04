@@ -405,6 +405,10 @@ Result<ThreadStats> stats(const CapId thread) noexcept {
     return out;
   });
 }
+
+Result<void> set_priority(PriorityClass priority, CapId thread) noexcept {
+  return SyscallInvoker::invoke_as<void>(Syscall::ThreadSetPriority, thread, priority);
+}
 }  // namespace thread
 
 namespace time {

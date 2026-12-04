@@ -18,9 +18,11 @@ struct Tcb {
   void* context;
   sys::CapId thread;   // The thread's capability.
   sys::CapId done;     // The notification the thread signals when the entry has returned.
+  sys::CapId park;     // Lazy per-thread Notification for blocking sync primitives.
   sys::Error failure;  // Why the entry never ran, or Success.
 };
 
+[[nodiscard]] sys::CapId park_notification() noexcept;
 [[nodiscard]] sys::Result<Tcb*> create() noexcept;
 
 // Requires: no thread uses it anymore, or will.

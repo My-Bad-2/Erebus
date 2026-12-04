@@ -3,7 +3,9 @@
 #include <array>
 #include <cstdint>
 
+#include "chrono.hpp"
 #include "ktest.hpp"
+#include "rt/thread.hpp"
 #include "support.hpp"
 #include "sys/abi.hpp"
 #include "sys/syscalls.hpp"
@@ -34,10 +36,6 @@ KTEST(Syscall, a_number_nothing_answers_to_is_not_implemented) {
   for (const std::uint64_t number : NUMBERS) {
     KEXPECT_EQ(raw_syscall(number), NOT_IMPLEMENTED);
   }
-}
-
-KTEST(Syscall, reserved_calls_say_so) {
-  KEXPECT_ERROR(sys::thread::set_priority(), sys::Error::NotImplemented);
 }
 
 // RAX has the result, and RCX and R11 are SYSCALL's own. Every other register comes back as it
@@ -121,5 +119,39 @@ KTEST_ALL_CPUS(Syscall, keeps_the_vector_registers_across_a_sleep, cpu) {
     KEXPECT(x8[0] == mark(4) && x8[1] == mark(5));
     KEXPECT(x15[0] == mark(6) && x15[1] == mark(7));
   }
+}
+
+KTEST(Threads, set_priority_updates_self_and_other_threads) {
+  KEXPECT_OK(sys::thread::set_priority(sys::PriorityClass::High));
+  KEXPECT_OK(sys::thread::set_priority(sys::PriorityClass::Background));
+  KEXPECT_OK(sys::thread::set_priority(sys::PriorityClass::Normal));
+
+  // Idle (0), TestRunner (5), and out-of-range values are rejected.
+  KEXPECT_ERROR(sys::thread::set_priority(static_cast<sys::PriorityClass>(0)),
+                sys::Error::InvalidArgument);
+  KEXPECT_ERROR(sys::thread::set_priority(static_cast<sys::PriorityClass>(5)),
+                sys::Error::InvalidArgument);
+
+  using namespace klib::literals;
+  auto thread = rt::Thread::spawn(
+      "prio", [](void*) noexcept { (void)sys::time::sleep_for((10_ms).to_ms()); }, nullptr);
+  KREQUIRE_OK(thread);
+
+  KEXPECT_OK(sys::thread::set_priority(sys::PriorityClass::High, thread->cap()));
+
+  const auto handle =
+      sys::cap::copy(sys::NULL_CAP, thread->cap(), sys::NULL_CAP, sys::CapRights::All);
+  KREQUIRE_OK(handle);
+
+  KEXPECT_OK(thread->join());
+
+  const std::uint64_t deadline = sys::time::now() + (500_ms).to_ms();
+  while (sys::thread::stats(*handle) && sys::time::now() < deadline) {
+    sys::thread::yield();
+  }
+
+  KEXPECT_ERROR(sys::thread::set_priority(sys::PriorityClass::Normal, *handle),
+                sys::Error::InvalidState);
+  KEXPECT_OK(sys::cap::remove(sys::NULL_CAP, *handle));
 }
 }  // namespace user::testing

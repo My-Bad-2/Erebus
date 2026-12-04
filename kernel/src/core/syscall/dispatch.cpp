@@ -101,7 +101,7 @@ constexpr Route ROUTES[] = {
     route<Syscall::ThreadExit, &handlers::thread_exit>(),
     route<Syscall::ThreadConfigure, &handlers::thread_configure>(),
     route<Syscall::ThreadYield, &handlers::thread_yield>(),
-    route<Syscall::ThreadSetPriority, &handlers::not_implemented>(),
+    route<Syscall::ThreadSetPriority, &handlers::thread_set_priority>(),
     route<Syscall::ThreadId, &handlers::thread_id>(),
     route<Syscall::ThreadStats, &handlers::thread_stats>(),
     route<Syscall::ThreadCpus, &handlers::thread_cpus>(),

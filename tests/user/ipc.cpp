@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "ktest.hpp"
+#include "rt/io_ring.hpp"
 #include "rt/thread.hpp"
 #include "support.hpp"
 #include "sys/syscalls.hpp"
@@ -332,5 +333,81 @@ KTEST(Endpoint, messages_go_between_processes) {
   KEXPECT_EQ(status, 21);
   KEXPECT_OK(sys::cap::remove(NULL_CAP, forked->child_process));
   KEXPECT_OK(sys::cap::remove(NULL_CAP, *endpoint));
+}
+
+KTEST(Ipc, io_ring_round_trip_and_rejects_corrupted_peer_indices) {
+  using Layout = rt::IoRingLayout<std::uint64_t, std::uint64_t, 16>;
+
+  const auto vmo = sys::cap::create_vmo(sizeof(Layout));
+  const auto driver_bell = sys::cap::create_notification();
+  const auto client_bell = sys::cap::create_notification();
+  KREQUIRE(vmo && driver_bell && client_bell);
+
+  const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite);
+  KREQUIRE_OK(mapped);
+  auto* const layout = new (*mapped) Layout{};
+
+  struct Ctx {
+    Layout* layout;
+    sys::CapId driver_bell;
+    sys::CapId client_bell;
+  } ctx{layout, *driver_bell, *client_bell};
+
+  auto worker = rt::Thread::spawn(
+      "io-ring-drv",
+      [](void* raw) noexcept {
+        const auto& c = *static_cast<const Ctx*>(raw);
+        rt::IoRingDriver<std::uint64_t, std::uint64_t, 16> drv{c.layout, c.driver_bell,
+                                                               c.client_bell};
+        std::uint64_t req = 0;
+        while (drv.next_request(req) && req != 0) {
+          while (true) {
+            const auto pushed = drv.complete(req * 3);
+            if (!pushed || *pushed) {
+              break;
+            }
+            sys::thread::yield();
+          }
+        }
+      },
+      &ctx);
+  KREQUIRE_OK(worker);
+
+  rt::IoRingClient<std::uint64_t, std::uint64_t, 16> client{layout, *driver_bell, *client_bell};
+  for (std::uint64_t i = 1; i <= 64; ++i) {
+    while (true) {
+      const auto sent = client.submit(i, /*ring=*/(i % 4) == 0);
+      KREQUIRE_OK(sent);
+      if (*sent) {
+        break;
+      }
+      client.flush();
+      sys::thread::yield();
+    }
+
+    if ((i % 4) == 0) {
+      for (std::uint64_t j = i - 3; j <= i; ++j) {
+        std::uint64_t resp = 0;
+        KREQUIRE_OK(client.next_response(resp));
+        KEXPECT_EQ(resp, j * 3);
+      }
+    }
+  }
+
+  KREQUIRE_OK(client.submit(0));
+  KEXPECT_OK(worker->join());
+
+  // Simulate a malicious peer writing an out-of-range tail / head.
+  layout->cq.tail.store(1000, std::memory_order_release);
+  std::uint64_t out = 0;
+  KEXPECT_ERROR(client.try_next_response(out), sys::Error::InvalidState);
+
+  layout->sq.head.store(1000, std::memory_order_release);
+  KEXPECT_ERROR(client.submit(1), sys::Error::InvalidState);
+
+  KEXPECT_OK(sys::mem::unmap(*mapped));
+  KEXPECT_OK(sys::cap::remove(sys::NULL_CAP, *client_bell));
+  KEXPECT_OK(sys::cap::remove(sys::NULL_CAP, *driver_bell));
+  KEXPECT_OK(sys::cap::remove(sys::NULL_CAP, *vmo));
 }
 }  // namespace user::testing

@@ -186,6 +186,7 @@ void yield() noexcept;
 [[nodiscard]] ThreadId id() noexcept;
 [[nodiscard]] Result<ThreadStats> stats(CapId thread = SELF_CAP) noexcept;
 [[nodiscard]] std::uint32_t cpu_count() noexcept;
+[[nodiscard]] Result<void> set_priority(PriorityClass priority, CapId thread = SELF_CAP) noexcept;
 }  // namespace thread
 
 // Family 0x6: Time (`sys::time`)

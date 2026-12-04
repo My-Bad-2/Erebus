@@ -426,4 +426,45 @@ bool Mutex::try_lock_for(const klib::Duration timeout) noexcept {
                                        : drivers::SystemClock::now().saturating_add(timeout);
   return lock_slow(&deadline);
 }
+
+void Mutex::set_base_priority(Thread& thread, Priority priority) noexcept {
+  if (thread.is_idle()) {
+    return;
+  }
+
+  hw::percpu::preempt_disable();
+
+  thread.m_pi_lock.lock();
+  thread.m_base_priority = priority;
+  const bool changed = refresh_priority(thread);
+  if (!changed) {
+    thread.m_pi_lock.unlock();
+    hw::percpu::preempt_enable();
+    return;
+  }
+
+  Thread* retained = nullptr;
+  const auto retain = [&retained](Thread* t) {
+    if (retained != t) {
+      if (retained != nullptr) {
+        retained->release();
+      }
+
+      t->retain();
+      retained = t;
+    }
+  };
+
+  const Thread* deadlock_on = nullptr;
+  Mutex* next = next_in_chain(&thread, deadlock_on, retain);
+  if (retained != nullptr) {
+    retained->release();
+  }
+
+  if (next != nullptr) {
+    propagate(next, nullptr);
+  }
+
+  hw::percpu::preempt_enable();
+}
 }  // namespace kernel::sched

@@ -83,7 +83,26 @@ sys::Result<Tcb*> create() noexcept {
   return tcb;
 }
 
-void destroy(Tcb* const tcb) noexcept { (void)sys::mem::unmap(tcb->block); }
+void destroy(Tcb* const tcb) noexcept {
+  if (!tcb->park.is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, tcb->park);
+  }
+
+  (void)sys::mem::unmap(tcb->block);
+}
 
 sys::Result<void> install(Tcb* const tcb) noexcept { return sys::arch::set_fs_base(tcb); }
+
+sys::CapId park_notification() noexcept {
+  Tcb* tcb = nullptr;
+  asm("movq %%fs:0, %0" : "=r"(tcb));
+
+  if (tcb->park.is_null()) [[unlikely]] {
+    if (const auto created = sys::cap::create_notification()) {
+      tcb->park = *created;
+    }
+  }
+
+  return tcb->park;
+}
 }  // namespace user::rt::tls

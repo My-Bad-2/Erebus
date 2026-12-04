@@ -233,6 +233,7 @@ enum class AccessFlags : std::uint16_t {
 [[nodiscard]] constexpr AccessFlags operator|(const AccessFlags a, const AccessFlags b) noexcept {
   return static_cast<AccessFlags>(std::to_underlying(a) | std::to_underlying(b));
 }
+
 [[nodiscard]] constexpr AccessFlags operator&(const AccessFlags a, const AccessFlags b) noexcept {
   return static_cast<AccessFlags>(std::to_underlying(a) & std::to_underlying(b));
 }
@@ -464,5 +465,12 @@ enum class FaultLabel : std::uint32_t {
   PageFault = 0xFA01u,      // words: [0]=fault_addr, [1]=access_flags, [2]=rip, [3]=tid
   UserException = 0xFA02u,  // words: [0]=vector, [1]=error_code, [2]=rip, [3]=tid
   CapFault = 0xFA03u,       // words: [0]=cap_id, [1]=error_code, [2]=rip, [3]=tid
+};
+
+enum class PriorityClass : std::uint8_t {
+  Background = 1,
+  Normal = 2,
+  High = 3,
+  RealTime = 4,
 };
 }  // namespace user::sys

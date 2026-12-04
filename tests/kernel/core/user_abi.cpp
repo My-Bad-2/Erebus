@@ -347,4 +347,13 @@ static_assert(offsetof(kipc::DmaSegment, size_bytes) == offsetof(usys::DmaSegmen
 static_assert(sizeof(kernel::proc::ProcessId) == sizeof(usys::ProcessId));
 static_assert(kernel::proc::ANY_CHILD == usys::ANY_CHILD);
 static_assert(sizeof(kernel::sched::ThreadId) == sizeof(usys::ThreadId));
+
+#define SAME_CACHE(name) static_assert(same(kvmm::CacheMode::name, usys::CacheMode::name), #name);
+SAME_CACHE(WriteBack)
+SAME_CACHE(WriteThrough)
+SAME_CACHE(UncacheableMinus)
+SAME_CACHE(Uncacheable)
+SAME_CACHE(WriteCombining)
+SAME_CACHE(WriteProtected)
+#undef SAME_CACHE
 }  // namespace

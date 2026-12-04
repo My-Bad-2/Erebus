@@ -44,6 +44,27 @@ struct alignas(std::hardware_destructive_interference_size) SharedIoRing {
     return take(cq, out, client_needs_wakeup, doorbell);
   }
 
+  [[nodiscard]] bool try_next_request(Req& out) noexcept { return sq.try_dequeue(out); }
+  [[nodiscard]] bool try_next_response(Resp& out) noexcept { return cq.try_dequeue(out); }
+
+  // Arms the wakeup flag for a caller that will wait on a multiplexed Notification.
+  // Returns true if an item arrived while arming (so the caller should drain instead of sleeping).
+  [[nodiscard]] bool arm_driver_wakeup(Req& out) noexcept {
+    return arm(sq, out, driver_needs_wakeup);
+  }
+
+  [[nodiscard]] bool arm_client_wakeup(Resp& out) noexcept {
+    return arm(cq, out, client_needs_wakeup);
+  }
+
+  void disarm_driver_wakeup() noexcept {
+    driver_needs_wakeup.store(false, std::memory_order_relaxed);
+  }
+
+  void disarm_client_wakeup() noexcept {
+    client_needs_wakeup.store(false, std::memory_order_relaxed);
+  }
+
  private:
   template <typename Queue, typename T>
   [[nodiscard]] static bool put(Queue& queue, const T& item, std::atomic<bool>& sleeper,
@@ -82,6 +103,18 @@ struct alignas(std::hardware_destructive_interference_size) SharedIoRing {
     }
 
     return {};
+  }
+
+  template <typename Queue, typename T>
+  [[nodiscard]] static bool arm(Queue& queue, T& out, std::atomic<bool>& sleeper) noexcept {
+    sleeper.store(true, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (queue.try_dequeue(out)) {
+      sleeper.store(false, std::memory_order_relaxed);
+      return true;
+    }
+
+    return false;
   }
 };
 }  // namespace kernel::core::ipc

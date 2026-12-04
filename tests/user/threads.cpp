@@ -6,6 +6,7 @@
 #include <span>
 
 #include "ktest.hpp"
+#include "rt/sync.hpp"
 #include "rt/thread.hpp"
 #include "support.hpp"
 #include "sys/syscalls.hpp"
@@ -138,8 +139,65 @@ KTEST_ALL_CPUS(Threads, run_at_once_on_shared_memory, cpu) {
       sys::thread::yield();
     }
   }
+
   sync_cpus();
 
   KEXPECT_EQ(g_counter.load(), ROUNDS * cpu_count());
+}
+
+KTEST(Threads, mutex_condvar_and_semaphore_coordinate_workers) {
+  constexpr std::uint32_t WORKERS = 4;
+  constexpr std::uint32_t ITERS = 2000;
+
+  struct Shared {
+    rt::Mutex mutex{};
+    rt::CondVar cv{};
+    rt::Semaphore sem{0};
+    std::uint32_t ready{0};
+    bool go{false};
+    std::uint64_t total{0};
+  } shared{};
+
+  std::array<rt::Thread, WORKERS> workers{};
+  for (std::uint32_t i = 0; i < WORKERS; ++i) {
+    auto t = rt::Thread::spawn(
+        "sync-worker",
+        [](void* raw) noexcept {
+          auto& s = *static_cast<Shared*>(raw);
+          {
+            rt::LockGuard guard{s.mutex};
+            ++s.ready;
+            s.cv.notify_all();
+            s.cv.wait(s.mutex, [&] { return s.go; });
+          }
+
+          for (std::uint32_t j = 0; j < ITERS; ++j) {
+            rt::LockGuard guard{s.mutex};
+            ++s.total;
+          }
+
+          s.sem.release();
+        },
+        &shared);
+    KREQUIRE_OK(t);
+    workers[i] = std::move(*t);
+  }
+
+  {
+    rt::LockGuard guard{shared.mutex};
+    shared.cv.wait(shared.mutex, [&] { return shared.ready == WORKERS; });
+    shared.go = true;
+    shared.cv.notify_all();
+  }
+
+  for (std::uint32_t i = 0; i < WORKERS; ++i) {
+    shared.sem.acquire();
+  }
+
+  for (auto& w : workers) {
+    KEXPECT_OK(w.join());
+  }
+
+  KEXPECT_EQ(shared.total, std::uint64_t{WORKERS} * ITERS);
 }
 }  // namespace user::testing

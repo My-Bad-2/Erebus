@@ -4,6 +4,7 @@
 #include <cstddef>
 
 #include "rt/runtime.hpp"
+#include "rt/sync.hpp"
 #include "sys/syscalls.hpp"
 #include "tls.hpp"
 
@@ -23,22 +24,7 @@ namespace {
 constexpr std::size_t MAX_EXIT_HANDLERS = 64;
 constexpr sys::ThreadId NO_EXIT_OWNER = ~sys::ThreadId{0};
 
-class ExitLock {
-  std::atomic<bool> m_locked{false};
-
- public:
-  void lock() noexcept {
-    while (m_locked.exchange(true, std::memory_order_acquire)) {
-      while (m_locked.load(std::memory_order_relaxed)) {
-        sys::thread::yield();
-      }
-    }
-  }
-
-  void unlock() noexcept { m_locked.store(false, std::memory_order_release); }
-};
-
-ExitLock g_exit_lock;
+Mutex g_exit_lock;
 std::array<Hook, MAX_EXIT_HANDLERS> g_exit_handlers{};
 std::size_t g_exit_handler_count = 0;
 std::atomic g_exit_owner_tid{NO_EXIT_OWNER};
@@ -68,10 +54,12 @@ void exit(const int status) noexcept {
       if (g_exit_handler_count > 0) {
         handler = g_exit_handlers[--g_exit_handler_count];
       }
+
       g_exit_lock.unlock();
       if (handler == nullptr) {
         break;
       }
+
       handler();
     }
 

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28...4.4)
 
 project(Erebus
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "An x86-64 kernel"
     LANGUAGES C CXX ASM
 )

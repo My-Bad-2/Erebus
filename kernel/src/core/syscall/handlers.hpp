@@ -73,6 +73,7 @@ std::int64_t thread_yield(Frame& frame) noexcept;
 std::int64_t thread_id(Frame& frame) noexcept;
 std::int64_t thread_stats(const Frame& frame) noexcept;
 std::int64_t thread_cpus(Frame& frame) noexcept;
+std::int64_t thread_set_priority(Frame& frame) noexcept;
 
 // system.cpp: the Time, Arch and Debug families.
 std::int64_t time_now(Frame& frame) noexcept;

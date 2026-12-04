@@ -16,11 +16,11 @@ something real, so their capabilities only come from whoever already has them.
 
 A system call is a `SYSCALL` instruction.
 
-| Register | Entry | Exit |
-|---|---|---|
-| RAX | Call number | Result, or `-error` |
-| RDI, RSI, RDX, R10, R8, R9 | Arguments `a0` to `a5` | Kept, unless the call returns something there |
-| R12, R13 | Message words 4 and 5 (IPC only) | Kept, unless the call returns a message |
+| Register                   | Entry                            | Exit                                          |
+|----------------------------|----------------------------------|-----------------------------------------------|
+| RAX                        | Call number                      | Result, or `-error`                           |
+| RDI, RSI, RDX, R10, R8, R9 | Arguments `a0` to `a5`           | Kept, unless the call returns something there |
+| R12, R13                   | Message words 4 and 5 (IPC only) | Kept, unless the call returns a message       |
 
 A failed call returns its `Error` code, negated, in RAX. A call that succeeds never returns a
 negative value. The prototypes below show the result on success; any call can return `-error`
@@ -196,8 +196,8 @@ struct memory_info {        // 40 bytes
   when the quota is full.
 - `cap_mint` sets `badge` unless it is 0. Setting a badge needs `RIGHT_MINT`.
 - `cap_revoke` returns the number of capabilities it revoked.
-- Using a CSpace other than your own needs rights on it: `RIGHT_READ` to take from it
-  (`RIGHT_WRITE` for `cap_move`), `RIGHT_WRITE` to put into it or delete from it, and
+- Using a CSpace other than your own needs rights on it: `RIGHT_READ` to take from it (`RIGHT_WRITE` for `cap_move`),
+  `RIGHT_WRITE` to put into it or delete from it, and
   `RIGHT_REVOKE` to revoke in it.
 
 ## Memory (family `0x2`)
@@ -269,8 +269,8 @@ struct memory_info {        // 40 bytes
   `max_segments` (32 at most), and returns the first page's physical address in RDI. With a
   `domain` (0 for none), the buffer is also mapped into that DMA domain, and the addresses are
   IOVAs there, which is what a device behind an IOMMU needs.
-- The root task gets the IOMMU, IrqControl and DeviceMemory capabilities in its boot information
-  (below). The `dev_domain_*` calls need `RIGHT_MANAGE` on the IOMMU capability, and attach and
+- The root task gets the IOMMU, IrqControl and DeviceMemory capabilities in its boot information (below). The
+  `dev_domain_*` calls need `RIGHT_MANAGE` on the IOMMU capability, and attach and
   detach need it on the domain as well. A `function` is
   `segment << 16 | bus << 8 | device << 3 | function`. An IOMMU must cover it (`-NotFound`
   otherwise), but the kernel doesn't check that the function exists: finding devices is the
@@ -279,20 +279,20 @@ struct memory_info {        // 40 bytes
   format and IOVAs below 2^47 (`-NotImplemented` where the IOMMU has none). On AMD-Vi only those
   take PASIDs. Any other bit gets `-InvalidFlags`.
 - `dev_domain_attach` takes `flags`:
-  - Bit 0: the function caches translations (ATS). Bits 8 to 12 hold the Invalidate Queue Depth
-    from its ATS capability (0 means 32). Every unmap and detach then also invalidates the
-    function's own cache before returning, PASID by PASID for tagged attachments. Every attachment
-    of a function has to agree on bit 0 (`-InvalidState` otherwise).
-  - Bit 1: attach only the requests tagged with `pasid`, which runs from 1 up to the IOMMU's limit
-    (`-InvalidArgument` outside it). Without bit 1, `pasid` is ignored and the untagged requests are
-    attached. `dev_domain_detach` takes the same bit and `pasid`.
-  - Bit 2: nested translation. The function's own first-stage tables, rooted at the page-aligned
-    IOVA `first_stage_root` in the domain, translate first, and the domain translates what they say.
-    The domain has to be a second-stage one (`-InvalidArgument`). Call `dev_domain_flush` after
-    changing the tables. On AMD-Vi the root is the guest's GCR3 table, bits 16 and 17 hold its
-    levels (GLX, at most what the units take), bit 18 sends the untagged requests through the
-    guest's PASID 0 too (GIoV), and the attach has to be the untagged one; these bits without bit 2
-    get `-InvalidFlags`, and on VT-d `-InvalidArgument`.
+    - Bit 0: the function caches translations (ATS). Bits 8 to 12 hold the Invalidate Queue Depth
+      from its ATS capability (0 means 32). Every unmap and detach then also invalidates the
+      function's own cache before returning, PASID by PASID for tagged attachments. Every attachment
+      of a function has to agree on bit 0 (`-InvalidState` otherwise).
+    - Bit 1: attach only the requests tagged with `pasid`, which runs from 1 up to the IOMMU's limit (`-InvalidArgument`
+      outside it). Without bit 1, `pasid` is ignored and the untagged requests are
+      attached. `dev_domain_detach` takes the same bit and `pasid`.
+    - Bit 2: nested translation. The function's own first-stage tables, rooted at the page-aligned
+      IOVA `first_stage_root` in the domain, translate first, and the domain translates what they say.
+      The domain has to be a second-stage one (`-InvalidArgument`). Call `dev_domain_flush` after
+      changing the tables. On AMD-Vi the root is the guest's GCR3 table, bits 16 and 17 hold its
+      levels (GLX, at most what the units take), bit 18 sends the untagged requests through the
+      guest's PASID 0 too (GIoV), and the attach has to be the untagged one; these bits without bit 2
+      get `-InvalidFlags`, and on VT-d `-InvalidArgument`.
 
   Any other bit gets `-InvalidFlags`. `user::sys::dev::domain_attach` also checks
   `queue_depth <= 31` and `gcr3_levels <= 3` before packing flags (`-InvalidArgument` otherwise). An
@@ -406,8 +406,8 @@ covers belongs to the kernel. `dev_mmio_derive` cuts a function's 4 KiB out for 
   unless that is 0, and returns its ID there.
 - `proc_fork_here` returns twice. The caller gets a capability to the child, with the child's ID
   in RDI. In the child, whose only thread carries on from the call, it returns 0 with 0 in RDI
-  and every other register unchanged. The child gets copies of the caller's memory, its CSpace
-  (under the same IDs), and the calling thread's IPC buffer, FPU state, FS and GS bases and PKRU.
+  and every other register unchanged. The child gets copies of the caller's memory, its CSpace (under the same IDs), and
+  the calling thread's IPC buffer, FPU state, FS and GS bases and PKRU.
 - If the caller can't be given the child's capability, the child is ended and the call fails.
 
 ## Threads (family `0x5`)
@@ -419,7 +419,7 @@ covers belongs to the kernel. `dev_mmio_derive` cuts a function's 4 KiB out for 
 /* 0x502 */ long  thread_configure(cap_t thread_or_process, cap_t notification,
                                    cap_t fault_endpoint, uint64_t fault_badge);
 /* 0x503 */ long  thread_yield(void);
-/* 0x504 */ long  thread_set_priority(void);
+/* 0x504 */ long  thread_set_priority(cap_t thread, uint32_t priority);
 /* 0x505 */ tid_t thread_id(void);
 /* 0x506 */ long  thread_stats(cap_t thread, struct thread_stats* out);
 /* 0x507 */ uint32_t thread_cpus(void);
@@ -435,7 +435,9 @@ covers belongs to the kernel. `dev_mmio_derive` cuts a function's 4 KiB out for 
   faults to `fault_endpoint` with `fault_badge` (nowhere if 0). A `thread_or_process` of 0 is the
   calling thread. Given a process, it sets where the faults of the threads it starts from now on
   go, and `notification` must be 0.
-- `thread_set_priority` is reserved and returns `-NotImplemented`.
+- `thread_set_priority` sets the base priority of `thread` (0 for the calling thread) to `Background` (1), `Normal` (2),
+  `High` (3), or `RealTime` (4). Setting another thread's priority requires `Manage`. Any boost the thread currently
+  holds from priority inheritance stays in effect until it drops the lock.
 - `thread_cpus` returns how many CPUs are online. The user test runner starts one thread per CPU
   for `KTEST_ALL_CPUS` from it.
 
@@ -445,12 +447,12 @@ A fault the kernel can't resolve (an access to memory that isn't there, an inval
 `#GP`, and so on) goes to the faulting thread's fault endpoint as a call, with the badge from
 `thread_configure`. The thread waits for the answer.
 
-| Word | Page fault, label `0xFA01` | Other exception, label `0xFA02` |
-|---|---|---|
-| 0 | the address | the vector |
-| 1 | the access: `ACCESS_READ`, `ACCESS_WRITE` or `ACCESS_EXECUTE` | the error code |
-| 2 | where the thread was (RIP) | the same |
-| 3 | the thread's ID | the same |
+| Word | Page fault, label `0xFA01`                                    | Other exception, label `0xFA02` |
+|------|---------------------------------------------------------------|---------------------------------|
+| 0    | the address                                                   | the vector                      |
+| 1    | the access: `ACCESS_READ`, `ACCESS_WRITE` or `ACCESS_EXECUTE` | the error code                  |
+| 2    | where the thread was (RIP)                                    | the same                        |
+| 3    | the thread's ID                                               | the same                        |
 
 - An answer sends the thread back to try the instruction again, so fix what made it fault first:
   map the memory with `mem_allocate` and a hint, say. Answer with an empty message. A capability
@@ -504,27 +506,27 @@ A fault the kernel can't resolve (an access to memory that isn't there, an inval
 
 A failed call returns one of these codes, negated.
 
-| Error | Code | Usually means |
-|---|---|---|
-| `NotImplemented` | `0x1001` | No such call, or nothing behind it yet |
-| `InvalidState` | `0x1002` | Not now: no IPC context, a process that is exiting, a cleared CSpace |
-| `InvalidFlags` | `0x1003` | A flag or right the call does not know |
-| `InvalidArgument` | `0x1004` | A bad value, a capability of the wrong type, or an address outside user space |
-| `Timeout` | `0x1005` | Waited as long as asked |
-| `NotFound` | `0x1006` | An empty, stale or revoked capability, or no such child |
-| `OutOfMemory` | `0x2001` | The kernel has no memory for it |
-| `OutOfBounds` | `0x2002` | Past the end of an object or region |
-| `InvalidAlignment` | `0x2003` | An address or size that is not aligned the way it has to be |
-| `AlreadyMapped` | `0x2004` | Something is mapped at the hint already |
-| `NotMapped` | `0x2005` | Nothing is mapped there |
-| `StackOverflow` | `0x2006` | A stack that cannot grow any further |
-| `MemoryProtectionFault` | `0x2008` | User memory the kernel could not read or write |
-| `QuotaExceeded` | `0x2009` | More than the caller's quota has room for |
-| `DeadlockDetected` | `0x3002` | Self-deadlock detected (e.g. a user thread joining itself) |
-| `WouldBlock` | `0x3003` | A call that does not wait would have had to |
-| `SecurityViolation` | `0x4001` | A badge that may not be changed, or memory a driver may not map |
-| `AccessDenied` | `0x4002` | A capability without the rights the call takes |
-| `PrivilegeEscalationDetected` | `0x4004` | Asked for rights the source does not have |
+| Error                         | Code     | Usually means                                                                 |
+|-------------------------------|----------|-------------------------------------------------------------------------------|
+| `NotImplemented`              | `0x1001` | No such call, or nothing behind it yet                                        |
+| `InvalidState`                | `0x1002` | Not now: no IPC context, a process that is exiting, a cleared CSpace          |
+| `InvalidFlags`                | `0x1003` | A flag or right the call does not know                                        |
+| `InvalidArgument`             | `0x1004` | A bad value, a capability of the wrong type, or an address outside user space |
+| `Timeout`                     | `0x1005` | Waited as long as asked                                                       |
+| `NotFound`                    | `0x1006` | An empty, stale or revoked capability, or no such child                       |
+| `OutOfMemory`                 | `0x2001` | The kernel has no memory for it                                               |
+| `OutOfBounds`                 | `0x2002` | Past the end of an object or region                                           |
+| `InvalidAlignment`            | `0x2003` | An address or size that is not aligned the way it has to be                   |
+| `AlreadyMapped`               | `0x2004` | Something is mapped at the hint already                                       |
+| `NotMapped`                   | `0x2005` | Nothing is mapped there                                                       |
+| `StackOverflow`               | `0x2006` | A stack that cannot grow any further                                          |
+| `MemoryProtectionFault`       | `0x2008` | User memory the kernel could not read or write                                |
+| `QuotaExceeded`               | `0x2009` | More than the caller's quota has room for                                     |
+| `DeadlockDetected`            | `0x3002` | Self-deadlock detected (e.g. a user thread joining itself)                    |
+| `WouldBlock`                  | `0x3003` | A call that does not wait would have had to                                   |
+| `SecurityViolation`           | `0x4001` | A badge that may not be changed, or memory a driver may not map               |
+| `AccessDenied`                | `0x4002` | A capability without the rights the call takes                                |
+| `PrivilegeEscalationDetected` | `0x4004` | Asked for rights the source does not have                                     |
 
 ## Inside the kernel
 
@@ -559,8 +561,8 @@ guess past.
 
 Every object a call creates is charged to the caller's process tree quota (see
 [memory.md](memory.md)). User memory is read and written through the caller's address space, page
-by page, never through raw pointers. Calls with several arguments check them all first
-(`first_error()`), so a call with one bad argument fails before it has changed anything.
+by page, never through raw pointers. Calls with several arguments check them all first (`first_error()`), so a call with
+one bad argument fails before it has changed anything.
 
 Messages with more than six words go through the thread's IPC buffer. The kernel copies what a
 message needs from the user's buffer into a kernel one before the send, and back after the
@@ -588,11 +590,11 @@ entry just returns `-NotImplemented` without touching the stack or GS.
 
 ### Where to find it
 
-| File | What's in it |
-|---|---|
-| `kernel/include/core/syscall/abi.hpp` | numbers, registers, `BootInfo` |
-| `kernel/include/core/syscall/syscall.hpp` | `handle()` |
-| `kernel/src/core/syscall/dispatch.cpp` | the handler table |
-| `kernel/src/core/syscall/common.hpp` | argument checks, user copies, the caller's quota |
-| `kernel/src/hal/syscall.cpp` | the `SYSCALL` entry and `SYSRET` |
-| `user/include/sys/syscalls.hpp` | the user-side wrappers |
+| File                                      | What's in it                                     |
+|-------------------------------------------|--------------------------------------------------|
+| `kernel/include/core/syscall/abi.hpp`     | numbers, registers, `BootInfo`                   |
+| `kernel/include/core/syscall/syscall.hpp` | `handle()`                                       |
+| `kernel/src/core/syscall/dispatch.cpp`    | the handler table                                |
+| `kernel/src/core/syscall/common.hpp`      | argument checks, user copies, the caller's quota |
+| `kernel/src/hal/syscall.cpp`              | the `SYSCALL` entry and `SYSRET`                 |
+| `user/include/sys/syscalls.hpp`           | the user-side wrappers                           |

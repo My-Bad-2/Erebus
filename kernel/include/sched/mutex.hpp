@@ -120,6 +120,11 @@ class Mutex : public utils::SListNode<Mutex, HeldMutexTag> {
     }
   }
 
+  // Updates a live thread's base priority, recomputes its effective priority with PI donations, and
+  // propagates any change if the thread is currently waiting on a Mutex. Requires: thread stays
+  // alive for the duration of the call, and interrupts are enabled.
+  static void set_base_priority(Thread& thread, Priority priority) noexcept;
+
   [[nodiscard]] Thread* owner() const noexcept {
     return owner_of(m_state.load(std::memory_order_relaxed));
   }
