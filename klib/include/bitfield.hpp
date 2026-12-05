@@ -4,13 +4,15 @@
 #include <cstddef>
 #include <limits>
 
+#include "internal/compiler.h"
+
 #define BF_RO(Type, Name, Offset, Width)                                                \
   [[nodiscard]] constexpr Type get_##Name() const noexcept {                            \
     using BT = decltype(m_data);                                                        \
     static_assert(std::unsigned_integral<BT>, "Bitfield storage must be unsigned");     \
     static_assert((Offset) >= 0 && (Width) > 0 && (Offset) + (Width) <= sizeof(BT) * 8, \
                   "Bitfield [" #Name "] exceeds storage width");                        \
-    constexpr BT mask = klib::bitfield::make_mask<(Width), BT>();                       \
+    constexpr BT mask = KLIB_NAMESPACE::bitfield::make_mask<(Width), BT>();             \
     return static_cast<Type>((m_data >> (Offset)) & mask);                              \
   }
 
@@ -20,7 +22,7 @@
     static_assert(std::unsigned_integral<BT>, "Bitfield storage must be unsigned");     \
     static_assert((Offset) >= 0 && (Width) > 0 && (Offset) + (Width) <= sizeof(BT) * 8, \
                   "Bitfield [" #Name "] exceeds storage width");                        \
-    constexpr BT mask = klib::bitfield::make_mask<(Width), BT>();                       \
+    constexpr BT mask = KLIB_NAMESPACE::bitfield::make_mask<(Width), BT>();             \
     const auto raw_val = static_cast<BT>(value);                                        \
     m_data = static_cast<BT>((m_data & static_cast<BT>(~(mask << (Offset)))) |          \
                              static_cast<BT>((raw_val & mask) << (Offset)));            \
@@ -89,28 +91,31 @@
   BF_RO(Type, Name, Offset, Width)       \
   BF_WO(Type, Name, Offset, Width)
 
-#define REG_RW(Name, Offset, Schema)                                             \
-  struct Name {                                                                  \
-    static constexpr std::size_t offset = Offset;                                \
-    using Type = Schema;                                                         \
-    static constexpr klib::bitfield::Access access = klib::bitfield::Access::RW; \
+#define REG_RW(Name, Offset, Schema)                           \
+  struct Name {                                                \
+    static constexpr std::size_t offset = Offset;              \
+    using Type = Schema;                                       \
+    static constexpr KLIB_NAMESPACE::bitfield::Access access = \
+        KLIB_NAMESPACE::bitfield::Access::RW;                  \
   };
 
-#define REG_RO(Name, Offset, Schema)                                             \
-  struct Name {                                                                  \
-    static constexpr std::size_t offset = Offset;                                \
-    using Type = Schema;                                                         \
-    static constexpr klib::bitfield::Access access = klib::bitfield::Access::RO; \
+#define REG_RO(Name, Offset, Schema)                           \
+  struct Name {                                                \
+    static constexpr std::size_t offset = Offset;              \
+    using Type = Schema;                                       \
+    static constexpr KLIB_NAMESPACE::bitfield::Access access = \
+        KLIB_NAMESPACE::bitfield::Access::RO;                  \
   };
 
-#define REG_WO(Name, Offset, Schema)                                             \
-  struct Name {                                                                  \
-    static constexpr std::size_t offset = Offset;                                \
-    using Type = Schema;                                                         \
-    static constexpr klib::bitfield::Access access = klib::bitfield::Access::WO; \
+#define REG_WO(Name, Offset, Schema)                           \
+  struct Name {                                                \
+    static constexpr std::size_t offset = Offset;              \
+    using Type = Schema;                                       \
+    static constexpr KLIB_NAMESPACE::bitfield::Access access = \
+        KLIB_NAMESPACE::bitfield::Access::WO;                  \
   };
 
-namespace klib::bitfield {
+namespace KLIB_NAMESPACE::bitfield {
 template <std::size_t Width, std::unsigned_integral T>
 consteval T make_mask() {
   if constexpr (Width >= sizeof(T) * 8) {
@@ -127,4 +132,4 @@ concept ReadableReg = (T::access == Access::RW || T::access == Access::RO);
 
 template <typename T>
 concept WritableReg = (T::access == Access::RW || T::access == Access::WO);
-}  // namespace klib::bitfield
+}  // namespace KLIB_NAMESPACE::bitfield

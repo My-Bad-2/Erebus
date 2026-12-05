@@ -2,7 +2,7 @@
 
 #include "string.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 char* strtok_r(char* __restrict str, const char* __restrict delim,
                char** __restrict saveptr) noexcept {
   if (str == nullptr) {
@@ -41,4 +41,4 @@ char* strtok(char* __restrict str, const char* __restrict delim) noexcept {
 #endif
   return strtok_r(str, delim, &saved_ptr);
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

@@ -1,13 +1,12 @@
-#include "utils/avl_tree.hpp"
-
 #include <array>
+#include <avl_tree.hpp>
 #include <cstdint>
 
 #include "ktest.hpp"
 
-namespace kernel::testing {
+namespace ktest {
 namespace {
-struct Item : utils::AvlNode {
+struct Item : KLIB_NAMESPACE::AvlNode {
   std::uint32_t key{0};
   std::uint32_t order{0};
   std::uint32_t subtree_size{0};
@@ -18,7 +17,7 @@ struct Traits {
   static void update(Item& item) noexcept;
 };
 
-using Tree = utils::AvlTree<Item, Traits>;
+using Tree = KLIB_NAMESPACE::AvlTree<Item, Traits>;
 
 void Traits::update(Item& item) noexcept {
   const Item* left = Tree::left(item);
@@ -191,4 +190,4 @@ KTEST(AvlTree, keeps_subtree_data_up_to_date_through_any_churn) {
 
   KEXPECT(tree.empty());
 }
-}  // namespace kernel::testing
+}  // namespace ktest

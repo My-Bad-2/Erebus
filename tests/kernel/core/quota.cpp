@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstddef>
+#include <maths.hpp>
 #include <utility>
 
 #include "../sched/support.hpp"
@@ -20,7 +21,6 @@
 #include "memory/vmm/vma/vma.hpp"
 #include "proc/process.hpp"
 #include "sched/thread.hpp"
-#include "utils/maths.hpp"
 #include "utils/rcu/rcu.hpp"
 
 namespace kernel::testing {
@@ -381,9 +381,9 @@ KTEST(Quota, a_process_and_its_threads_count_against_their_tree) {
       sched::Thread::create_user("quota-thread", &process, VirtualAddress{0x400000}, 0, opts);
   KREQUIRE(thread.has_value());
   const std::size_t kernel_part = sizeof(sched::Thread) +
-                                  utils::maths::align_up(opts.kernel_stack_size, PAGE_SIZE) +
+                                  klib::maths::align_up(opts.kernel_stack_size, PAGE_SIZE) +
                                   hw::fpu::area_size(false);
-  const std::size_t user_stack = utils::maths::align_up(opts.user_stack_size, PAGE_SIZE);
+  const std::size_t user_stack = klib::maths::align_up(opts.user_stack_size, PAGE_SIZE);
   KEXPECT_EQ(tree->used(), FOOTPRINT + kernel_part + user_stack);
 
   KEXPECT(sched::Thread::destroy(*thread).has_value());

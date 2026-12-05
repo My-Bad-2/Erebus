@@ -5,18 +5,18 @@
 
 #include "ktest.hpp"
 
-using namespace klib::literals;
+using namespace KLIB_NAMESPACE::literals;
 
 KTEST(Duration, units_and_conversions) {
   KEXPECT_EQ((1_s).to_ns(), 1'000'000'000);
   KEXPECT_EQ((3_ms).to_us(), 3'000);
   KEXPECT_EQ((1500_us).to_ms(), 1);
   KEXPECT_EQ((2'999_ms).to_secs(), 2);
-  KEXPECT_EQ(klib::Duration::microseconds(-1500).to_ms(), -1);
+  KEXPECT_EQ(KLIB_NAMESPACE::Duration::microseconds(-1500).to_ms(), -1);
 }
 
 KTEST(Duration, arithmetic) {
-  klib::Duration d = 1_s;
+  KLIB_NAMESPACE::Duration d = 1_s;
   d += 500_ms;
   d -= 250_ms;
   KEXPECT_EQ(d.to_ms(), 1250);
@@ -28,8 +28,8 @@ KTEST(Duration, arithmetic) {
 }
 
 KTEST(TimePoint, add_and_subtract) {
-  const klib::TimePoint start{1'000};
-  const klib::TimePoint later = start + 5_us;
+  const KLIB_NAMESPACE::TimePoint start{1'000};
+  const KLIB_NAMESPACE::TimePoint later = start + 5_us;
   KEXPECT_EQ(later.raw_ns(), 6'000u);
   KEXPECT_EQ((later - start).to_ns(), 5'000);
   KEXPECT_EQ((start - later).to_ns(), -5'000);
@@ -38,8 +38,8 @@ KTEST(TimePoint, add_and_subtract) {
 }
 
 KTEST(TimePoint, difference_survives_wrap_around) {
-  const klib::TimePoint before{std::numeric_limits<std::uint64_t>::max() - 10};
-  const klib::TimePoint after = before + 20_ns;
+  const KLIB_NAMESPACE::TimePoint before{std::numeric_limits<std::uint64_t>::max() - 10};
+  const KLIB_NAMESPACE::TimePoint after = before + 20_ns;
   KEXPECT_EQ(after.raw_ns(), 9u);
   KEXPECT_EQ((after - before).to_ns(), 20);
 }

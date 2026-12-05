@@ -1,13 +1,13 @@
 #include "memory/vmm/io_pagetable.hpp"
 
 #include <algorithm>
+#include <maths.hpp>
 #include <new>
 #include <utility>
 
 #include "hal/hal.hpp"
 #include "memory/memory.hpp"
 #include "memory/pmm.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::memory::vmm {
 namespace {
@@ -107,7 +107,7 @@ class FlushBatch {
   void add(const void* entry) noexcept {
     if constexpr (!Coherent) {
       const auto addr = reinterpret_cast<std::uintptr_t>(entry);
-      const auto page = utils::maths::align_down(addr, std::uintptr_t{PAGE_SIZE});
+      const auto page = klib::maths::align_down(addr, std::uintptr_t{PAGE_SIZE});
 
       if (m_min == 0 || page != m_page) {
         commit();
@@ -321,9 +321,9 @@ std::size_t IoPageTable::unmap(std::uint64_t iova, std::size_t bytes) noexcept {
     return 0;
   }
 
-  const std::uint64_t start = utils::maths::align_down(iova, PAGE_SIZE);
-  const auto sum = utils::maths::checked_add<std::uint64_t>(iova, bytes);
-  const auto aligned_end = sum ? utils::maths::align_up_checked(*sum, PAGE_SIZE) : std::nullopt;
+  const std::uint64_t start = klib::maths::align_down(iova, PAGE_SIZE);
+  const auto sum = klib::maths::checked_add<std::uint64_t>(iova, bytes);
+  const auto aligned_end = sum ? klib::maths::align_up_checked(*sum, PAGE_SIZE) : std::nullopt;
   const std::uint64_t end = aligned_end ? std::min(*aligned_end, lim) : lim;
 
   return dispatch(m_format, m_coherent, [&]<typename Ops>(std::type_identity<Ops>) {

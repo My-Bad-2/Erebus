@@ -2,12 +2,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <ring_buffer.hpp>
 #include <span>
 
 #include "free_area.hpp"
 #include "memory/pmm/pcp_cache.hpp"
 #include "utils/lock.hpp"
-#include "utils/ring_buffer.hpp"
 
 namespace kernel::memory::pmm {
 struct ZoneWatermarks {
@@ -35,7 +35,7 @@ class alignas(std::hardware_destructive_interference_size) MobilityZone {
   PcpCache* m_pcp_cache{nullptr};
 
   alignas(std::hardware_destructive_interference_size)
-      utils::MpscRingBuffer<Page*, 512> m_deferred_frees;
+      klib::MpscRingBuffer<Page*, 512> m_deferred_frees;
 
   [[nodiscard]] Page* extract_block_internal(std::uint8_t requested_order) noexcept;
   void buddy_merge_internal(Page* page, std::uint8_t order) noexcept;

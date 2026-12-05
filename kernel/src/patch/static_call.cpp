@@ -1,6 +1,7 @@
 #include "patch/static_call.hpp"
 
 #include <atomic>
+#include <maths.hpp>
 #include <span>
 
 #include "hal/hal.hpp"
@@ -9,7 +10,6 @@
 #include "hal/smp/smp.hpp"
 #include "memory/vmm/vma/vma.hpp"
 #include "utils/logger.hpp"
-#include "utils/maths.hpp"
 
 extern "C" {
 [[gnu::visibility("hidden")]] extern const std::uint8_t __text_start[];
@@ -47,7 +47,7 @@ constexpr std::size_t TRAMPOLINE_ALIGN = 16;
 std::expected<std::uint64_t, Error> encode(const std::uintptr_t site,
                                            const std::uintptr_t target) noexcept {
   if (!in_range(site, __static_call_tramps_start, __static_call_tramps_end) ||
-      !utils::maths::is_aligned(site, TRAMPOLINE_ALIGN)) [[unlikely]] {
+      !klib::maths::is_aligned(site, TRAMPOLINE_ALIGN)) [[unlikely]] {
     return std::unexpected(Error::SiteOutOfTextBounds);
   }
 

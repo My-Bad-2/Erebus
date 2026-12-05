@@ -1,5 +1,6 @@
 #include "sched/thread.hpp"
 
+#include <maths.hpp>
 #include <memory>
 
 #include "crypto/random.hpp"
@@ -16,7 +17,6 @@
 #include "utils/assert.hpp"
 #include "utils/lock.hpp"
 #include "utils/logger.hpp"
-#include "utils/maths.hpp"
 #include "utils/rcu/rcu.hpp"
 
 namespace kernel::sched {
@@ -375,12 +375,11 @@ auto Thread::create_kernel(std::string_view name, RawEntryFn entry, void* arg,
     return std::unexpected(Error::InvalidArgument);
   }
 
-  if (!utils::maths::is_aligned(opts.stack_size, STACK_ALIGNMENT)) {
+  if (!klib::maths::is_aligned(opts.stack_size, STACK_ALIGNMENT)) {
     return std::unexpected(Error::InvalidAlignment);
   }
 
-  const auto stack_size_checked =
-      utils::maths::align_up_checked(opts.stack_size, memory::PAGE_SIZE);
+  const auto stack_size_checked = klib::maths::align_up_checked(opts.stack_size, memory::PAGE_SIZE);
   if (!stack_size_checked) {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -455,7 +454,7 @@ auto Thread::create_user_half(const std::string_view name, proc::Process* proces
   // What the kernel holds for the thread counts against its process's tree, and is refused before
   // anything is allocated. Its user stack is memory of the address space, which counts that.
   const auto kernel_stack =
-      utils::maths::align_up_checked(opts.kernel_stack_size, memory::PAGE_SIZE);
+      klib::maths::align_up_checked(opts.kernel_stack_size, memory::PAGE_SIZE);
   if (!kernel_stack) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -500,7 +499,7 @@ auto Thread::create_user(const std::string_view name, proc::Process* process,
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const auto stack_size = utils::maths::align_up_checked(opts.user_stack_size, memory::PAGE_SIZE);
+  const auto stack_size = klib::maths::align_up_checked(opts.user_stack_size, memory::PAGE_SIZE);
   if (!stack_size) {
     return std::unexpected(Error::InvalidArgument);
   }

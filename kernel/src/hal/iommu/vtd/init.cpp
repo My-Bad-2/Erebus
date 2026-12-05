@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <maths.hpp>
 #include <memory>
 
 #include "drivers/acpi.hpp"
@@ -9,7 +10,6 @@
 #include "internal.hpp"
 #include "memory/vmm/vma/vma.hpp"
 #include "utils/logger.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::hw::iommu::vtd {
 namespace detail {
@@ -81,7 +81,7 @@ namespace {
       unit.caps.fault_records() + std::size_t{unit.caps.fault_record_count()} * 16;
   const std::size_t iro_end = unit.caps.iotlb_offset() + 16;
   const std::size_t needed =
-      utils::maths::align_up(std::max({reg_bytes, fro_end, iro_end}), memory::PAGE_SIZE);
+      klib::maths::align_up(std::max({reg_bytes, fro_end, iro_end}), memory::PAGE_SIZE);
   if (needed > reg_bytes) {
     if (const auto grown = memory::vmm::map_device_registers(registers, needed)) {
       unit.regs = MmioResource{*grown};

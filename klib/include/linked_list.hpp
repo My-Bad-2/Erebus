@@ -1,14 +1,16 @@
 #pragma once
 
+#include <assert.h>
+
 #include <concepts>
 #include <cstddef>
 #include <iterator>
 #include <type_traits>
 #include <utility>
 
-#include "utils/assert.hpp"
+#include "internal/compiler.h"
 
-namespace kernel::utils {
+namespace KLIB_NAMESPACE {
 template <typename T, typename Tag = void>
 class SList;
 
@@ -76,7 +78,7 @@ class SListIterator {
 
   [[nodiscard]] constexpr reference operator*() const noexcept {
     if !consteval {
-      KASSERT((m_current != nullptr && m_current != &detail::slist_end<T, Tag>));
+      assert((m_current != nullptr && m_current != &detail::slist_end<T, Tag>));
     }
 
     return *m_current->as_item();
@@ -84,7 +86,7 @@ class SListIterator {
 
   [[nodiscard]] constexpr pointer operator->() const noexcept {
     if !consteval {
-      KASSERT((m_current != nullptr && m_current != &detail::slist_end<T, Tag>));
+      assert((m_current != nullptr && m_current != &detail::slist_end<T, Tag>));
     }
 
     return m_current->as_item();
@@ -92,7 +94,7 @@ class SListIterator {
 
   constexpr SListIterator& operator++() noexcept {
     if !consteval {
-      KASSERT((m_current != nullptr && m_current != &detail::slist_end<T, Tag>));
+      assert((m_current != nullptr && m_current != &detail::slist_end<T, Tag>));
     }
 
     m_current = m_current->m_next;
@@ -183,7 +185,7 @@ class SList {
   template <class Self>
   [[nodiscard]] constexpr decltype(auto) front(this Self& self) noexcept {
     if !consteval {
-      KASSERT(!self.empty());
+      assert(!self.empty());
     }
 
     return *iterator_for<Self>(self.m_head.m_next);
@@ -192,7 +194,7 @@ class SList {
   [[nodiscard]] constexpr iterator iterator_to(T& item) noexcept {
     node_type* node = node_of(item);
     if !consteval {
-      KASSERT(node->is_linked());
+      assert(node->is_linked());
     }
 
     return iterator(node);
@@ -201,7 +203,7 @@ class SList {
   [[nodiscard]] constexpr const_iterator iterator_to(const T& item) const noexcept {
     const node_type* node = node_of(item);
     if !consteval {
-      KASSERT(node->is_linked());
+      assert(node->is_linked());
     }
 
     return const_iterator(node);
@@ -212,7 +214,7 @@ class SList {
   constexpr void push_front(T& item) noexcept {
     node_type* node = node_of(item);
     if !consteval {
-      KASSERT(!node->is_linked());
+      assert(!node->is_linked());
     }
 
     node->m_next = m_head.m_next;
@@ -222,7 +224,7 @@ class SList {
   // Requires: the list is not empty.
   constexpr T* pop_front() noexcept {
     if !consteval {
-      KASSERT(!empty());
+      assert(!empty());
     }
 
     node_type* front_node = m_head.m_next;
@@ -236,7 +238,7 @@ class SList {
     node_type* pos_node = const_cast<node_type*>(pos.m_current);
     node_type* new_node = node_of(item);
     if !consteval {
-      KASSERT(pos_node != nullptr && pos_node != sentinel() && !new_node->is_linked());
+      assert(pos_node != nullptr && pos_node != sentinel() && !new_node->is_linked());
     }
 
     new_node->m_next = pos_node->m_next;
@@ -249,7 +251,7 @@ class SList {
   constexpr T* erase_after(const_iterator pos) noexcept {
     node_type* pos_node = const_cast<node_type*>(pos.m_current);
     if !consteval {
-      KASSERT(pos_node != nullptr && pos_node != sentinel() && pos_node->m_next != sentinel());
+      assert(pos_node != nullptr && pos_node != sentinel() && pos_node->m_next != sentinel());
     }
 
     node_type* target_node = pos_node->m_next;
@@ -299,4 +301,4 @@ class SList {
     m_head.m_next = sentinel();
   }
 };
-}  // namespace kernel::utils
+}  // namespace KLIB_NAMESPACE

@@ -1,16 +1,15 @@
-#include "utils/linked_list.hpp"
-
 #include <initializer_list>
+#include <linked_list.hpp>
 
 #include "ktest.hpp"
 
-namespace kernel::testing {
+namespace ktest {
 namespace {
-struct Item : utils::SListNode<Item> {
+struct Item : KLIB_NAMESPACE::SListNode<Item> {
   int value = 0;
 };
 
-using List = utils::SList<Item, void>;
+using List = KLIB_NAMESPACE::SList<Item, void>;
 
 // Whether the list holds exactly `expected`, in that order.
 [[nodiscard]] bool holds(const List& list, const std::initializer_list<int> expected) noexcept {
@@ -118,4 +117,4 @@ KTEST(SList, moves_its_items) {
   KEXPECT(holds(first, {1, 2}));
   first.clear();
 }
-}  // namespace kernel::testing
+}  // namespace ktest

@@ -11,6 +11,7 @@
 #include <bit>
 #include <cstdint>
 #include <span>
+#include <vector.hpp>
 
 #include "core/errors.hpp"
 #include "hal/hal.hpp"
@@ -23,7 +24,6 @@
 #include "memory/vmm/vma/vm_object.hpp"
 #include "memory/vmm/vma/vma.hpp"
 #include "utils/logger.hpp"
-#include "utils/vector.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -114,7 +114,7 @@ class Hoard {
     std::uint8_t order;
   };
 
-  utils::Vector<Held> m_held;
+  klib::Vector<Held> m_held;
 
  public:
   Hoard() = default;

@@ -10,7 +10,7 @@ std::expected<void, Error> PageMap::alias_virtual_range(VirtualAddress src_virt,
   }
 
   if (!src_virt.is_aligned(PAGE_SIZE) || !dest_virt.is_aligned(PAGE_SIZE) ||
-      !utils::maths::is_aligned(size_bytes, PAGE_SIZE)) {
+      !klib::maths::is_aligned(size_bytes, PAGE_SIZE)) {
     return std::unexpected(Error::InvalidAlignment);
   }
 
@@ -65,7 +65,7 @@ std::expected<void, Error> PageMap::move_virtual_range(VirtualAddress src_virt,
   }
 
   if (!src_virt.is_aligned(PAGE_SIZE) || !dest_virt.is_aligned(PAGE_SIZE) ||
-      !utils::maths::is_aligned(size_bytes, PAGE_SIZE)) {
+      !klib::maths::is_aligned(size_bytes, PAGE_SIZE)) {
     return std::unexpected(Error::InvalidAlignment);
   }
 

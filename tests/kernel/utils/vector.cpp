@@ -1,4 +1,4 @@
-#include "utils/vector.hpp"
+#include <vector.hpp>
 
 #include "ktest.hpp"
 
@@ -20,7 +20,7 @@ struct Tracked {
 }  // namespace
 
 KTEST(Vector, grows_inserts_and_erases_in_order) {
-  utils::Vector<std::uint64_t> v;
+  klib::Vector<std::uint64_t> v;
   KEXPECT(v.empty());
   KEXPECT_EQ(v.data(), nullptr);
 
@@ -45,7 +45,7 @@ KTEST(Vector, grows_inserts_and_erases_in_order) {
 
 // An argument that refers into the vector must survive the reallocation it triggers.
 KTEST(Vector, emplaces_a_reference_to_its_own_element) {
-  utils::Vector<std::uint64_t> v;
+  klib::Vector<std::uint64_t> v;
   for (std::uint64_t i = 0; i < 100; ++i) {
     KREQUIRE(v.push_back(i + 1).has_value());
   }
@@ -57,7 +57,7 @@ KTEST(Vector, emplaces_a_reference_to_its_own_element) {
 }
 
 KTEST(Vector, resizes_both_ways) {
-  utils::Vector<std::uint64_t> v;
+  klib::Vector<std::uint64_t> v;
   for (std::uint64_t i = 0; i < 50; ++i) {
     KREQUIRE(v.push_back(i + 1).has_value());
   }
@@ -71,7 +71,7 @@ KTEST(Vector, resizes_both_ways) {
 
 KTEST(Vector, constructs_and_destroys_each_element_once) {
   {
-    utils::Vector<Tracked> t;
+    klib::Vector<Tracked> t;
     for (std::uint64_t i = 0; i < 300; ++i) {
       KREQUIRE(t.emplace_back(i).has_value());
     }

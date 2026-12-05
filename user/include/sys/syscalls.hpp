@@ -214,10 +214,10 @@ namespace debug {
 Result<void> log(std::string_view text) noexcept;
 
 template <typename... Args>
-void print(const klib::format_string<Args...> fmt, Args&&... args) noexcept {
+void print(const ulib::format_string<Args...> fmt, Args&&... args) noexcept {
   char line[MAX_LOG_BYTES + 1];
-  klib::StringBuffer sink{line, sizeof(line)};
-  klib::format_to(sink, fmt, std::forward<Args>(args)...);
+  ulib::StringBuffer sink{line, sizeof(line)};
+  ulib::format_to(sink, fmt, std::forward<Args>(args)...);
   (void)log(sink.view());
 }
 }  // namespace debug

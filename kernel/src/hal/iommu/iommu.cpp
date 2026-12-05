@@ -5,6 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <limits>
+#include <maths.hpp>
 #include <new>
 
 #include "hal/interrupts/interrupt_manager.hpp"
@@ -12,7 +13,6 @@
 #include "internal.hpp"
 #include "patch/static_call.hpp"
 #include "utils/logger.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::hw::iommu {
 using memory::PhysicalAddress;
@@ -155,17 +155,17 @@ void patch_backend_calls(const Kind kind) noexcept {
       continue;
     }
 
-    const std::uint64_t base = utils::maths::align_down(region.base, memory::PAGE_SIZE);
+    const std::uint64_t base = klib::maths::align_down(region.base, memory::PAGE_SIZE);
     if (base >= dom_limit) [[unlikely]] {
       complete = false;
       continue;
     }
 
-    const auto aligned_end = utils::maths::align_up_checked(region.limit, memory::PAGE_SIZE);
+    const auto aligned_end = klib::maths::align_up_checked(region.limit, memory::PAGE_SIZE);
     std::uint64_t end = dom_limit;
     if (aligned_end) {
       if (*aligned_end == region.limit) {
-        end = utils::maths::checked_add<std::uint64_t>(*aligned_end, memory::PAGE_SIZE)
+        end = klib::maths::checked_add<std::uint64_t>(*aligned_end, memory::PAGE_SIZE)
                   .value_or(dom_limit);
       } else {
         end = *aligned_end;

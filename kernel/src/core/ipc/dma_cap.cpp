@@ -2,8 +2,10 @@
 #include <bit>
 #include <cstdint>
 #include <expected>
+#include <maths.hpp>
 #include <span>
 #include <utility>
+#include <vector.hpp>
 
 #include "core/ipc/driver_caps.hpp"
 #include "driver_caps_internal.hpp"
@@ -13,8 +15,6 @@
 #include "memory/memory.hpp"
 #include "memory/pmm.hpp"
 #include "utils/assert.hpp"
-#include "utils/maths.hpp"
-#include "utils/vector.hpp"
 
 namespace kernel::core::ipc {
 DmaPool::~DmaPool() noexcept {
@@ -34,7 +34,7 @@ std::expected<CapRef<DmaPool>, Error> DmaPool::create(std::size_t quota) noexcep
     return std::unexpected(Error::InvalidArgument);
   }
 
-  return TypedCapObject::create(utils::maths::align_up(quota, memory::PAGE_SIZE));
+  return TypedCapObject::create(klib::maths::align_up(quota, memory::PAGE_SIZE));
 }
 
 std::expected<DmaBufferAllocation, Error> DmaPool::allocate(
@@ -50,7 +50,7 @@ std::expected<DmaBufferAllocation, Error> DmaPool::allocate(
     return std::unexpected(size == 0 ? Error::InvalidArgument : Error::OutOfMemory);
   }
 
-  const std::size_t bytes = utils::maths::align_up(size, memory::PAGE_SIZE);
+  const std::size_t bytes = klib::maths::align_up(size, memory::PAGE_SIZE);
   const std::size_t pages = bytes / memory::PAGE_SIZE;
 
   std::size_t taken = m_allocated.load(std::memory_order_relaxed);
@@ -75,7 +75,7 @@ std::expected<DmaBufferAllocation, Error> DmaPool::allocate(
     return std::unexpected(Error::OutOfMemory);
   }
 
-  utils::Vector<memory::PhysicalAddress> frames;
+  klib::Vector<memory::PhysicalAddress> frames;
   if (!frames.reserve(pages)) [[unlikely]] {
     object->drop_ref();
     memory::heap::kfree(buffer);
@@ -287,7 +287,7 @@ std::expected<std::uint64_t, Error> DmaDomain::free_iova(std::size_t bytes,
     for (std::size_t i = 0; i < m_mappings.size(); ++i) {
       const Mapping& mapping = m_mappings[i];
       if (candidate < mapping.iova + mapping.bytes && mapping.iova < candidate + bytes) {
-        const auto next = utils::maths::align_up_checked(mapping.iova + mapping.bytes, alignment);
+        const auto next = klib::maths::align_up_checked(mapping.iova + mapping.bytes, alignment);
         if (!next) [[unlikely]] {
           return std::unexpected(Error::OutOfMemory);
         }
@@ -329,7 +329,7 @@ std::expected<void, Error> DmaDomain::map(CapRights rights, const SharedVmObject
   const memory::vmm::PageSize size = vm_obj->page_size();
   const std::size_t page_bytes = memory::vmm::get_page_bytes(size);
   const std::uint8_t order = memory::vmm::get_page_order(size);
-  if (!utils::maths::is_aligned(iova, page_bytes)) [[unlikely]] {
+  if (!klib::maths::is_aligned(iova, page_bytes)) [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }
 
@@ -349,7 +349,7 @@ std::expected<void, Error> DmaDomain::map(CapRights rights, const SharedVmObject
     return std::unexpected(charge.error());
   }
 
-  utils::Vector<memory::PhysicalAddress> frames;
+  klib::Vector<memory::PhysicalAddress> frames;
   if (!frames.reserve(pages)) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }

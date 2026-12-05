@@ -255,7 +255,7 @@ std::expected<void, Error> PageMap::unmap_range(VirtualAddress start_virt,
     return std::unexpected(Error::InvalidArgument);
   }
 
-  if (!start_virt.is_aligned(PAGE_SIZE) || !utils::maths::is_aligned(size_bytes, PAGE_SIZE))
+  if (!start_virt.is_aligned(PAGE_SIZE) || !klib::maths::is_aligned(size_bytes, PAGE_SIZE))
       [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }

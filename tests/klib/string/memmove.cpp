@@ -43,7 +43,7 @@ KTEST(Memmove, handles_every_overlap) {
           fill_pattern(g_expected, MOVE_BYTES, 3);
           reference_move(g_expected, dest, src, count);
 
-          void* ret = klib::memmove(g_buffer + dest, g_buffer + src, count);
+          void* ret = KLIB_NAMESPACE::memmove(g_buffer + dest, g_buffer + src, count);
           KREQUIRE_EQ(ret, static_cast<void*>(g_buffer + dest));
           KREQUIRE(same(g_buffer, g_expected, MOVE_BYTES));
         }
@@ -56,8 +56,10 @@ KTEST(Memmove, same_pointer_and_zero_bytes_change_nothing) {
   fill_pattern(g_buffer, 256, 5);
   fill_pattern(g_expected, 256, 5);
 
-  KEXPECT_EQ(klib::memmove(g_buffer + 100, g_buffer + 100, 64), static_cast<void*>(g_buffer + 100));
-  KEXPECT_EQ(klib::memmove(g_buffer + 10, g_buffer + 20, 0), static_cast<void*>(g_buffer + 10));
+  KEXPECT_EQ(KLIB_NAMESPACE::memmove(g_buffer + 100, g_buffer + 100, 64),
+             static_cast<void*>(g_buffer + 100));
+  KEXPECT_EQ(KLIB_NAMESPACE::memmove(g_buffer + 10, g_buffer + 20, 0),
+             static_cast<void*>(g_buffer + 10));
   KEXPECT(same(g_buffer, g_expected, 256));
 }
 }  // namespace ktest::strings

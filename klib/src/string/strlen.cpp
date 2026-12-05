@@ -3,7 +3,7 @@
 #include "../include/string.hpp"
 #include "string.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 std::size_t strlen(const char* str) noexcept {
   return strnlen(str, std::numeric_limits<std::size_t>::max());
 }
@@ -49,4 +49,4 @@ std::size_t strnlen(const char* str, const std::size_t maxlen) noexcept {
 
   return maxlen;
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

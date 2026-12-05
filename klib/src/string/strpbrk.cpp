@@ -2,7 +2,7 @@
 
 #include "string.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 char* strpbrk(const char* dest, const char* src) noexcept {
   const std::size_t span = strcspn(dest, src);
   if (dest[span] == '\0') {
@@ -57,4 +57,4 @@ char* strstr(const char* haystack, const char* needle) noexcept {
 
   return nullptr;
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

@@ -1,7 +1,7 @@
 #include "../include/string.hpp"
 #include "string.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 namespace {
 // Pointer to the byte that bit 7 of byte `bit / 8` of the word at `word` flags.
 [[gnu::always_inline]] char* byte_at(std::uintptr_t word, int bit) noexcept {
@@ -66,4 +66,4 @@ char* strrchr(const char* str, int ch) noexcept {
   hit &= lowest_end | (lowest_end - 1);
   return hit != 0 ? byte_at(word, 63 - std::countl_zero(hit)) : last;
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

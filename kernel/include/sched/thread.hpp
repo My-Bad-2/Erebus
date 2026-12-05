@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <linked_list.hpp>
 #include <new>
 #include <string_view>
 #include <type_traits>
@@ -18,7 +19,6 @@
 #include "memory/quota.hpp"
 #include "sched/eevdf.hpp"
 #include "sched/priority.hpp"
-#include "utils/linked_list.hpp"
 #include "utils/locks/locks.hpp"
 
 namespace kernel::core::ipc {
@@ -188,9 +188,9 @@ void switch_to(Thread* prev, Thread* next, SwitchReason reason = SwitchReason::V
 
 class alignas(std::hardware_destructive_interference_size) Thread
     : public Entity,
-      public utils::SListNode<Thread, RunQueueTag>,
-      public utils::SListNode<Thread, ReapQueueTag>,
-      public utils::SListNode<Thread, ProcessThreadTag> {
+      public klib::SListNode<Thread, RunQueueTag>,
+      public klib::SListNode<Thread, ReapQueueTag>,
+      public klib::SListNode<Thread, ProcessThreadTag> {
  public:
   using RawEntryFn = void (*)(void* arg) noexcept;
   using ExitHookFn = void (*)(Thread* self, void* cookie) noexcept;
@@ -247,7 +247,7 @@ class alignas(std::hardware_destructive_interference_size) Thread
   Priority m_base_priority{};          // What the thread is by itself.
   Priority m_effective_priority{};     // That, or what it inherited if that is more.
   MutexWaiter* m_blocked_on{nullptr};  // Its place in line for a Mutex, if it is in one.
-  utils::SList<Mutex, HeldMutexTag> m_contended_mutexes{};  // Held, and someone is in line.
+  klib::SList<Mutex, HeldMutexTag> m_contended_mutexes{};  // Held, and someone is in line.
 
   friend void switch_to(Thread* prev, Thread* next, SwitchReason reason) noexcept;
   friend class Mutex;

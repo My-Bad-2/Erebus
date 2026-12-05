@@ -29,7 +29,7 @@
 ///
 /// @code
 /// KTEST(Maths, align_up_rounds_up) {
-///   KEXPECT_EQ(utils::maths::align_up(0x1234u, 0x1000u), 0x2000u);
+///   KEXPECT_EQ(klib::maths::align_up(0x1234u, 0x1000u), 0x2000u);
 /// }
 ///
 /// // The body runs on every participant at once; `cpu` is the one running it, the BSP or the
@@ -215,10 +215,10 @@ void skip(const char* reason) noexcept;
 
 /// @brief Formats a failure message into a buffer of its own, then fail()s with it.
 template <typename... Args>
-void fail_with(const std::source_location where, klib::format_string<Args...> fmt,
+void fail_with(const std::source_location where, KLIB_NAMESPACE::format_string<Args...> fmt,
                Args&&... args) noexcept {
   char text[384];
-  klib::kprint(text, sizeof(text), fmt, std::forward<Args>(args)...);
+  KLIB_NAMESPACE::kprint(text, sizeof(text), fmt, std::forward<Args>(args)...);
   fail(where, text);
 }
 

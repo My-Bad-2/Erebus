@@ -3,7 +3,7 @@
 
 #include "string.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 namespace {
 // A 256-bit set of byte values, built once per call so the scan costs one bit test per byte.
 class ByteSet {
@@ -47,4 +47,4 @@ std::size_t strspn(const char* str, const char* accept) noexcept { return span<t
 std::size_t strcspn(const char* str, const char* reject) noexcept {
   return span<false>(str, reject);
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

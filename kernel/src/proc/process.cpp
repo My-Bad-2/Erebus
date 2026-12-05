@@ -395,7 +395,7 @@ void Process::finish() noexcept {
   // can come along and start a new one.
   destroy_address_space();
 
-  utils::SList<Process, ProcessChildTag> orphans_done;
+  klib::SList<Process, ProcessChildTag> orphans_done;
   bool free_self = false;
   {
     utils::IrqSaveGuard guard{g_family_lock};

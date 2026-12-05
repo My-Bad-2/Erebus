@@ -5,6 +5,7 @@
 #include <chrono.hpp>
 #include <cstdint>
 #include <expected>
+#include <linked_list.hpp>
 #include <string_view>
 
 #include "core/errors.hpp"
@@ -13,7 +14,6 @@
 #include "sched/thread.hpp"
 #include "sched/wait_queue.hpp"
 #include "sched/workqueue.hpp"
-#include "utils/linked_list.hpp"
 #include "utils/lock.hpp"
 
 namespace kernel::memory::vmm {
@@ -50,7 +50,7 @@ enum class ProcessState : std::uint8_t {
 struct ProcessChildTag {};
 
 class alignas(std::hardware_destructive_interference_size) Process
-    : public utils::SListNode<Process, ProcessChildTag> {
+    : public klib::SListNode<Process, ProcessChildTag> {
  public:
   static constexpr std::size_t MAX_NAME_LEN = 24;
 
@@ -169,12 +169,12 @@ class alignas(std::hardware_destructive_interference_size) Process
 
   // Threads, and the state changes that have to agree with them, under m_lock.
   utils::QSpinlock m_lock{};
-  utils::SList<sched::Thread, sched::ProcessThreadTag> m_threads{};
+  klib::SList<sched::Thread, sched::ProcessThreadTag> m_threads{};
   std::atomic<std::uint32_t> m_live_threads{0};
 
   // The tree, under the lock for all of it (see docs/processes.md).
   Process* m_parent{nullptr};
-  utils::SList<Process, ProcessChildTag> m_children{};
+  klib::SList<Process, ProcessChildTag> m_children{};
   bool m_detached{false};  // Nobody waits for it, so it goes as soon as it is done.
 
   sched::WaitQueue m_child_exit_wq{};  // Waiting for a child to be done.

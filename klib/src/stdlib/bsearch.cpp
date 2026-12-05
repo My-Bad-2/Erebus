@@ -2,7 +2,7 @@
 
 #include "stdlib.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 namespace {
 using cmp_func_t = int (*)(const void*, const void*);
 }
@@ -66,4 +66,4 @@ void* bsearch(const void* key, const void* ptr, std::size_t count, std::size_t s
 
   return nullptr;
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

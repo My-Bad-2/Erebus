@@ -3,7 +3,7 @@
 
 #include "stdlib.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 namespace {
 template <typename T>
   requires std::is_integral_v<T> && std::is_signed_v<T>
@@ -50,4 +50,4 @@ lldiv_t lldiv(long long numer, long long denom) noexcept {
 imaxdiv_t imaxdiv(std::intmax_t numer, std::intmax_t denom) noexcept {
   return div_impl<imaxdiv_t, std::intmax_t>(numer, denom);
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

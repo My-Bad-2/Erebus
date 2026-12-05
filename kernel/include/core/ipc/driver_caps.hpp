@@ -7,6 +7,7 @@
 #include <expected>
 #include <optional>
 #include <span>
+#include <vector.hpp>
 
 #include "core/cap.hpp"
 #include "core/errors.hpp"
@@ -19,7 +20,6 @@
 #include "memory/vmm/vma/vma.hpp"
 #include "sched/mutex.hpp"
 #include "sched/workqueue.hpp"
-#include "utils/vector.hpp"
 
 namespace kernel::core::ipc {
 struct GsiLine;
@@ -326,7 +326,7 @@ class alignas(16) DmaDomain final : public TypedCapObject<DmaDomain, CapType::Dm
 
   hw::iommu::Domain* m_domain;
   sched::Mutex m_lock{};
-  utils::Vector<Mapping> m_mappings{};
+  klib::Vector<Mapping> m_mappings{};
 };
 
 class alignas(16) IommuControl final : public TypedCapObject<IommuControl, CapType::Iommu> {

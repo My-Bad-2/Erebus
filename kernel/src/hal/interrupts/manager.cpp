@@ -1,5 +1,6 @@
 #include <bit>
 #include <cstddef>
+#include <maths.hpp>
 
 #include "core/syscall/syscall.hpp"
 #include "hal/apic/ioapic.hpp"
@@ -10,7 +11,6 @@
 #include "utils/assert.hpp"
 #include "utils/lock.hpp"
 #include "utils/logger.hpp"
-#include "utils/maths.hpp"
 #include "utils/rcu/rcu.hpp"
 
 namespace kernel::hw::interrupts {
@@ -128,7 +128,7 @@ std::optional<std::uint8_t> InterruptManager::allocate_vectors(std::uint32_t cpu
   }
 
   DynamicVectors& vectors = vectors_of(cpu);
-  const std::uint64_t block = utils::maths::bit_mask<std::uint64_t>(count);
+  const std::uint64_t block = klib::maths::bit_mask<std::uint64_t>(count);
   for (std::size_t word = 0; word < vectors.taken.size(); ++word) {
     std::uint64_t taken = vectors.taken[word].load(std::memory_order_relaxed);
     while (true) {
@@ -164,7 +164,7 @@ void InterruptManager::free_vectors(std::uint32_t cpu, std::uint8_t first,
     KASSERT(vectors.handlers[index + i].load(std::memory_order_relaxed) == nullptr);
   }
 
-  const std::uint64_t block = utils::maths::bit_mask<std::uint64_t>(count) << (index % 64);
+  const std::uint64_t block = klib::maths::bit_mask<std::uint64_t>(count) << (index % 64);
   [[maybe_unused]] const std::uint64_t was =
       vectors.taken[index / 64].fetch_and(~block, std::memory_order_release);
   KASSERT((was & block) == block);

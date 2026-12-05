@@ -341,7 +341,7 @@ bool Scheduler::finish_switch() noexcept {
   if (rq.take_lock_handover()) {
     // The lock was held all the way through the switch, so a thread that died on its way here has
     // left the CPU by now, and nothing will touch its stack again.
-    utils::SList<Thread, ReapQueueTag> dead = rq.take_dead_locked();
+    klib::SList<Thread, ReapQueueTag> dead = rq.take_dead_locked();
     rq.unlock();
 
     reaper::enqueue_dead(dead);

@@ -1,7 +1,7 @@
 #include "../include/string.hpp"
 #include "string.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 // Up to 64 bytes: overlapping loads and stores from both ends, no loop. Beyond that rep movsb,
 // the fastest copy on CPUs with ERMS/FSRM.
 void* memcpy(void* __restrict dest, const void* __restrict src, const std::size_t count) noexcept {
@@ -50,4 +50,4 @@ void* memcpy(void* __restrict dest, const void* __restrict src, const std::size_
   string::rep_movsb(dest, src, count);
   return dest;
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

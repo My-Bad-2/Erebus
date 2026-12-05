@@ -21,7 +21,7 @@ KTEST(Strlen, measures_every_length_and_alignment) {
       char* str = g_buffer + 64 + align;
       fill_chars(str, length, 'a');
       str[length] = '\0';
-      KREQUIRE_EQ(klib::strlen(str), length);
+      KREQUIRE_EQ(KLIB_NAMESPACE::strlen(str), length);
     }
   }
 }
@@ -40,8 +40,8 @@ KTEST(Strlen, ignores_the_bytes_before_the_string) {
     str[3] = '\0';
     base[offset - 1] = '\0';
 
-    KEXPECT_EQ(klib::strlen(str), 3u);
-    KEXPECT_EQ(klib::strnlen(str, 2), 2u);
+    KEXPECT_EQ(KLIB_NAMESPACE::strlen(str), 3u);
+    KEXPECT_EQ(KLIB_NAMESPACE::strnlen(str, 2), 2u);
   }
 }
 
@@ -54,7 +54,7 @@ KTEST(Strnlen, stops_at_the_limit) {
       str[length] = '\0';
 
       for (const std::size_t limit : {std::size_t{0}, length / 2, length, length + 1, length + 9}) {
-        KREQUIRE_EQ(klib::strnlen(str, limit), limit < length ? limit : length);
+        KREQUIRE_EQ(KLIB_NAMESPACE::strnlen(str, limit), limit < length ? limit : length);
       }
     }
   }

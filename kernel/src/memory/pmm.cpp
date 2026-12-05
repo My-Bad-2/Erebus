@@ -116,7 +116,7 @@ void mark_region(PhysicalAddress start, PhysicalAddress end, std::uint32_t node_
     }
   }
 
-  return utils::maths::align_up(max_phys_addr, PAGE_SIZE);
+  return klib::maths::align_up(max_phys_addr, PAGE_SIZE);
 }
 
 // Picks the highest usable region that can hold the boot metadata.
@@ -129,8 +129,8 @@ void setup_early_allocator(std::span<limine_memmap_entry*> memmap,
       continue;
     }
 
-    const PhysicalAddress bottom{utils::maths::align_up(entry->base, PAGE_SIZE)};
-    const PhysicalAddress top{utils::maths::align_down(entry->base + entry->length, PAGE_SIZE)};
+    const PhysicalAddress bottom{klib::maths::align_up(entry->base, PAGE_SIZE)};
+    const PhysicalAddress top{klib::maths::align_down(entry->base + entry->length, PAGE_SIZE)};
     if (bottom < top && static_cast<std::size_t>(top - bottom) >= required_bytes) {
       s_early_alloc.bottom = bottom;
       s_early_alloc.top = top;
@@ -193,11 +193,11 @@ void for_each_chunk(std::span<limine_memmap_entry*> memmap, PhysicalAddress max_
     const bool trim_inward = entry->type == LIMINE_MEMMAP_USABLE ||
                              entry->type == LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE ||
                              entry->type == LIMINE_MEMMAP_ACPI_RECLAIMABLE;
-    PhysicalAddress curr{trim_inward ? utils::maths::align_up(entry->base, PAGE_SIZE)
-                                     : utils::maths::align_down(entry->base, PAGE_SIZE)};
+    PhysicalAddress curr{trim_inward ? klib::maths::align_up(entry->base, PAGE_SIZE)
+                                     : klib::maths::align_down(entry->base, PAGE_SIZE)};
     const PhysicalAddress raw_end{
-        trim_inward ? utils::maths::align_down(entry->base + entry->length, PAGE_SIZE)
-                    : utils::maths::align_up(entry->base + entry->length, PAGE_SIZE)};
+        trim_inward ? klib::maths::align_down(entry->base + entry->length, PAGE_SIZE)
+                    : klib::maths::align_up(entry->base + entry->length, PAGE_SIZE)};
     const PhysicalAddress end = std::min(raw_end, max_phys);
 
     while (curr < end) {
@@ -247,7 +247,7 @@ void inject_free_range(PhysicalAddress curr, PhysicalAddress end, std::uint32_t 
 
       // Do not let a single 1 GiB block blow straight through the quota.
       const std::uint64_t missing_pages =
-          utils::maths::div_round_up(quota.unmovable_quota - quota.unmovable_injected, PAGE_SIZE);
+          klib::maths::div_round_up(quota.unmovable_quota - quota.unmovable_injected, PAGE_SIZE);
       order = std::min(order, static_cast<std::uint8_t>(std::bit_width(missing_pages) - 1));
       quota.unmovable_injected += PAGE_SIZE << order;
     }
@@ -498,7 +498,7 @@ void initialize(std::span<limine_memmap_entry*> memmap, std::uint32_t total_cpus
   const std::size_t per_node = static_cast<std::size_t>(total_cpus) * sizeof(PcpCache) * 3 +
                                sizeof(NumaNode) + sizeof(NodeQuota) + sizeof(NumaNode*);
   const std::size_t matrix_bytes = est_nodes * est_nodes * sizeof(std::uint32_t) * 2;
-  const std::size_t topology_headroom = utils::maths::align_up(
+  const std::size_t topology_headroom = klib::maths::align_up(
       per_node * est_nodes + matrix_bytes + (4 * PAGE_SIZE_2MB), PAGE_SIZE_2MB);
   setup_early_allocator(memmap, vmemmap_size + std::max(topology_headroom, 8 * PAGE_SIZE_2MB));
 

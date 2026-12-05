@@ -32,7 +32,7 @@ target_link_libraries(klib PRIVATE erebus::kernel_abi erebus::warnings erebus::c
 target_precompile_headers(klib PUBLIC include/kformat.hpp)
 
 target_link_libraries(ulib PRIVATE erebus::user_abi erebus::warnings erebus::cxx_headers)
-target_compile_definitions(ulib PRIVATE KLIB_THREAD_LOCAL_STRTOK)
+target_compile_definitions(ulib PUBLIC KLIB_USER PRIVATE KLIB_THREAD_LOCAL_STRTOK)
 target_precompile_headers(ulib PUBLIC include/kformat.hpp)
 
 erebus_code_quality(klib)

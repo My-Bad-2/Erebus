@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <maths.hpp>
 #include <memory>
 
 #include "memory/address.hpp"
@@ -9,14 +10,13 @@
 #include "memory/pmm.hpp"
 #include "sched/balance.hpp"
 #include "utils/assert.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::sched {
 namespace {
 template <typename T, std::size_t Align = alignof(T)>
 [[nodiscard]] std::size_t reserve(std::size_t& offset, const std::size_t count) noexcept {
   const std::size_t align = std::max(Align, alignof(T));
-  const std::size_t start = utils::maths::align_up(offset, align);
+  const std::size_t start = klib::maths::align_up(offset, align);
   offset = start + sizeof(T) * count;
   return start;
 }
@@ -42,7 +42,7 @@ auto NumaDomain::initialize(const std::uint32_t node_id, const std::span<const C
                             const std::span<const std::uint32_t> neighbors) noexcept
     -> std::expected<void, Error> {
   const auto cpu_count = static_cast<std::uint32_t>(cpus.size());
-  const std::uint32_t words = utils::maths::div_round_up(cpu_count, BITS_PER_WORD);
+  const std::uint32_t words = klib::maths::div_round_up(cpu_count, BITS_PER_WORD);
 
   std::uint32_t core_count = 0;
   for (std::uint32_t slot = 0; slot < cpu_count; ++slot) {
@@ -60,7 +60,7 @@ auto NumaDomain::initialize(const std::uint32_t node_id, const std::span<const C
   const std::size_t neighbors_at = reserve<std::uint32_t>(offset, neighbors.size());
 
   const std::size_t pages =
-      utils::maths::div_round_up(std::max(offset, std::size_t{1}), memory::PAGE_SIZE);
+      klib::maths::div_round_up(std::max(offset, std::size_t{1}), memory::PAGE_SIZE);
   const auto order = static_cast<std::uint8_t>(std::bit_width(pages - 1));
 
   const auto block =

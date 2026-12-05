@@ -2,12 +2,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <linked_list.hpp>
 
 #include "hal/timer/timer.hpp"
-#include "utils/linked_list.hpp"
 
 namespace kernel::sched {
-class Dpc : public utils::SListNode<Dpc> {
+class Dpc : public klib::SListNode<Dpc> {
  public:
   using Callback = void (*)(void* context);
 
@@ -44,7 +44,7 @@ class DpcQueue {
   // goes through a timer. Something that keeps queueing itself must not keep threads off the CPU.
   static constexpr std::uint32_t MAX_PASSES = 4;
 
-  utils::SList<Dpc> m_pending{};
+  klib::SList<Dpc> m_pending{};
   Dpc* m_last{nullptr};
   hw::timer::Timer m_retry{};
   std::uint64_t m_calls{0};

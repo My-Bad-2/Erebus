@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <maths.hpp>
 #include <memory>
 #include <optional>
 
@@ -10,7 +11,6 @@
 #include "memory/heap.hpp"
 #include "memory/vmm/vma/vma.hpp"
 #include "utils/logger.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::drivers::pci {
 namespace {
@@ -108,9 +108,9 @@ void initialize() noexcept {
       continue;
     }
 
-    const auto start_offset = utils::maths::checked_mul<std::uint64_t>(entry.start_bus, 1ull << 20);
+    const auto start_offset = klib::maths::checked_mul<std::uint64_t>(entry.start_bus, 1ull << 20);
     const auto base_addr =
-        start_offset ? utils::maths::checked_add<std::uint64_t>(entry.address, *start_offset)
+        start_offset ? klib::maths::checked_add<std::uint64_t>(entry.address, *start_offset)
                      : std::nullopt;
     if (!base_addr) [[unlikely]] {
       utils::logger::error("PCI: ECAM window address overflow at {:#x} (start bus {})\n",

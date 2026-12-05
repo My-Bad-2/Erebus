@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace klib::string {
+#include "internal/compiler.h"
+
+namespace KLIB_NAMESPACE::string {
 template <typename T>
 struct [[gnu::packed, gnu::may_alias]] Unaligned {
   T val;
@@ -99,4 +101,4 @@ template <std::unsigned_integral T>
   const auto v2 = unaligned_load<T>(reinterpret_cast<const void*>(p2 + offset));
   return v1 == v2 ? 0 : diff_bytes(v1, v2);
 }
-}  // namespace klib::string
+}  // namespace KLIB_NAMESPACE::string

@@ -3,7 +3,7 @@
 #include "../include/string.hpp"
 #include "string.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 // Compares a word at a time while neither string is near the end of a page, so that a word read
 // past a terminator cannot fault; byte by byte across page ends and for the last few bytes.
 int strncmp(const char* s1, const char* s2, std::size_t count) noexcept {
@@ -79,4 +79,4 @@ int strncmp(const char* s1, const char* s2, std::size_t count) noexcept {
 int strcmp(const char* s1, const char* s2) noexcept {
   return strncmp(s1, s2, std::numeric_limits<std::size_t>::max());
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

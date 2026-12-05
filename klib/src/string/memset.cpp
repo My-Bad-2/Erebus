@@ -1,7 +1,7 @@
 #include "../include/string.hpp"
 #include "string.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 // The same overlapping-stores scheme as memcpy(), then `rep stosb` beyond 64 bytes.
 void* memset(void* dest, const int ch, std::size_t count) noexcept {
   using string::unaligned_store;
@@ -54,4 +54,4 @@ void* memset(void* dest, const int ch, std::size_t count) noexcept {
   string::rep_stosb(dest, byte, count);
   return dest;
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

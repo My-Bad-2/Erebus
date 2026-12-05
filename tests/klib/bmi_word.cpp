@@ -8,20 +8,20 @@
 
 namespace {
 // Shared by the CPUs of the multi-CPU test below.
-constinit klib::BmiWord g_word{0};
+constinit KLIB_NAMESPACE::BmiWord g_word{0};
 std::atomic<std::uint64_t> g_seen{0};
 std::atomic<std::uint32_t> g_duplicates{0};
 }  // namespace
 
 KTEST(BmiWord, starts_all_free) {
-  klib::BmiWord word;
+  KLIB_NAMESPACE::BmiWord word;
   KEXPECT(word.is_empty());
   KEXPECT(!(word.is_full()));
   KEXPECT_EQ(word.free_count(), 64u);
 }
 
 KTEST(BmiWord, acquire_first_free_takes_lowest_slots) {
-  klib::BmiWord word;
+  KLIB_NAMESPACE::BmiWord word;
   for (std::uint32_t i = 0; i < 64; ++i) {
     KEXPECT_EQ(word.acquire_first_free(), i);
   }
@@ -34,7 +34,7 @@ KTEST(BmiWord, acquire_first_free_takes_lowest_slots) {
 }
 
 KTEST(BmiWord, acquire_specific) {
-  klib::BmiWord word;
+  KLIB_NAMESPACE::BmiWord word;
   KEXPECT(word.acquire_specific(5));
   KEXPECT(!(word.acquire_specific(5)));
   KEXPECT_EQ(word.snapshot(), ~(std::uint64_t{1} << 5));
@@ -42,7 +42,7 @@ KTEST(BmiWord, acquire_specific) {
 
 KTEST(BmiWord, acquire_contiguous_finds_the_lowest_run) {
   // Free: bits 2-3, 10-14, 40-63.
-  klib::BmiWord word{0b11ul << 2 | 0b11111ul << 10 | (~0ul << 40)};
+  KLIB_NAMESPACE::BmiWord word{0b11ul << 2 | 0b11111ul << 10 | (~0ul << 40)};
 
   KEXPECT_EQ(word.acquire_contiguous(2), 2u);
   KEXPECT_EQ(word.acquire_contiguous(5), 10u);
@@ -53,7 +53,7 @@ KTEST(BmiWord, acquire_contiguous_finds_the_lowest_run) {
 
 KTEST(BmiWord, acquire_contiguous_every_length) {
   for (std::uint32_t count = 1; count <= 64; ++count) {
-    klib::BmiWord word;
+    KLIB_NAMESPACE::BmiWord word;
     KEXPECT_EQ(word.acquire_contiguous(count), 0u);
     KEXPECT_EQ(std::popcount(~word.snapshot()), static_cast<int>(count));
 
@@ -69,7 +69,7 @@ KTEST(BmiWord, acquire_contiguous_skips_short_runs) {
     mask |= 0b111ul << i;
   }
 
-  klib::BmiWord word{mask};
+  KLIB_NAMESPACE::BmiWord word{mask};
   KEXPECT_EQ(word.acquire_contiguous(4), 64u);
   KEXPECT_EQ(word.acquire_contiguous(3), 0u);
   KEXPECT_EQ(word.acquire_contiguous(3), 4u);

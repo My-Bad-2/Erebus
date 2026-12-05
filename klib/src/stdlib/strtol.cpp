@@ -6,7 +6,7 @@
 #include "ctype.h"
 #include "stdlib.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 namespace {
 // The value of digit `c` in bases up to 36, or 255 if it is not one.
 [[gnu::always_inline]] constexpr unsigned digit_value(const unsigned char c) noexcept {
@@ -145,4 +145,4 @@ unsigned long long strtoull(const char* __restrict str, char** __restrict endptr
                             int base) noexcept {
   return strtoX<unsigned long long>(str, endptr, base);
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

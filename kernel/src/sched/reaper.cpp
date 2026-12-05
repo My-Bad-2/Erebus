@@ -10,7 +10,7 @@
 namespace kernel::sched::reaper {
 namespace {
 utils::QSpinlock g_lock{};
-utils::SList<Thread, ReapQueueTag> g_zombies{};
+klib::SList<Thread, ReapQueueTag> g_zombies{};
 WaitQueue g_reap_wq{};
 std::atomic<std::uint32_t> g_pending{0};
 std::atomic<std::uint64_t> g_reaped{0};
@@ -19,7 +19,7 @@ void reaper_loop() noexcept {
   while (true) {
     g_reap_wq.wait([] { return g_pending.load(std::memory_order_acquire) != 0; });
 
-    utils::SList<Thread, ReapQueueTag> dead;
+    klib::SList<Thread, ReapQueueTag> dead;
     {
       utils::IrqSaveGuard guard{g_lock};
       dead = std::move(g_zombies);
@@ -56,7 +56,7 @@ void initialize() noexcept {
   }
 }
 
-void enqueue_dead(utils::SList<Thread, ReapQueueTag>& dead) noexcept {
+void enqueue_dead(klib::SList<Thread, ReapQueueTag>& dead) noexcept {
   if (dead.empty()) {
     return;
   }
@@ -84,7 +84,7 @@ void enqueue_dead(Thread* thread) noexcept {
     return;
   }
 
-  utils::SList<Thread, ReapQueueTag> one;
+  klib::SList<Thread, ReapQueueTag> one;
   one.push_front(*thread);
   enqueue_dead(one);
 }

@@ -7,7 +7,9 @@
 #include <limits>
 #include <type_traits>
 
-namespace klib {
+#include "internal/compiler.h"
+
+namespace KLIB_NAMESPACE {
 class Duration {
   std::int64_t m_ns{0};
 
@@ -137,4 +139,4 @@ namespace literals {
   return Duration::seconds(static_cast<std::int64_t>(s));
 }
 }  // namespace literals
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

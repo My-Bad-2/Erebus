@@ -5,7 +5,9 @@
 #include <span>
 #include <string_view>
 
-namespace klib {
+#include "internal/compiler.h"
+
+namespace KLIB_NAMESPACE {
 class WriteTracker {
   std::size_t m_capacity;
   std::size_t m_total_written{0};
@@ -98,4 +100,4 @@ class StringBuffer {
     return {m_buffer.data(), m_tracker.current_offset()};
   }
 };
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

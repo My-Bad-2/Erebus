@@ -1,7 +1,7 @@
 #include "../include/string.hpp"
 #include "string.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 // Reads aligned 8-byte words only so a match never causes a read into an unmapped page past it.
 void* memchr(const void* ptr, int ch, std::size_t count) noexcept {
   using string::has_zero_byte;
@@ -58,4 +58,4 @@ void* memchr(const void* ptr, int ch, std::size_t count) noexcept {
 
   return nullptr;
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

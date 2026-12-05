@@ -21,30 +21,31 @@ constexpr int EOF_VALUE = -1;
 
 KTEST(Ctype, classifies_every_byte_like_the_c_locale) {
   for (int c = EOF_VALUE; c <= 255; ++c) {
-    KREQUIRE_EQ(klib::islower(c), lower(c));
-    KREQUIRE_EQ(klib::isupper(c), upper(c));
-    KREQUIRE_EQ(klib::isdigit(c), digit(c));
-    KREQUIRE_EQ(klib::isalpha(c), alpha(c));
-    KREQUIRE_EQ(klib::isalnum(c), alpha(c) || digit(c));
-    KREQUIRE_EQ(klib::isxdigit(c), digit(c) || in(c, 'a', 'f') || in(c, 'A', 'F'));
-    KREQUIRE_EQ(klib::isspace(c), c == ' ' || in(c, '\t', '\r'));
-    KREQUIRE_EQ(klib::isblank(c), c == ' ' || c == '\t');
-    KREQUIRE_EQ(klib::isprint(c), in(c, ' ', '~'));
-    KREQUIRE_EQ(klib::isgraph(c), graph(c));
-    KREQUIRE_EQ(klib::iscntrl(c), in(c, 0, 0x1F) || c == 0x7F);
-    KREQUIRE_EQ(klib::ispunct(c), graph(c) && !alpha(c) && !digit(c));
+    KREQUIRE_EQ(KLIB_NAMESPACE::islower(c), lower(c));
+    KREQUIRE_EQ(KLIB_NAMESPACE::isupper(c), upper(c));
+    KREQUIRE_EQ(KLIB_NAMESPACE::isdigit(c), digit(c));
+    KREQUIRE_EQ(KLIB_NAMESPACE::isalpha(c), alpha(c));
+    KREQUIRE_EQ(KLIB_NAMESPACE::isalnum(c), alpha(c) || digit(c));
+    KREQUIRE_EQ(KLIB_NAMESPACE::isxdigit(c), digit(c) || in(c, 'a', 'f') || in(c, 'A', 'F'));
+    KREQUIRE_EQ(KLIB_NAMESPACE::isspace(c), c == ' ' || in(c, '\t', '\r'));
+    KREQUIRE_EQ(KLIB_NAMESPACE::isblank(c), c == ' ' || c == '\t');
+    KREQUIRE_EQ(KLIB_NAMESPACE::isprint(c), in(c, ' ', '~'));
+    KREQUIRE_EQ(KLIB_NAMESPACE::isgraph(c), graph(c));
+    KREQUIRE_EQ(KLIB_NAMESPACE::iscntrl(c), in(c, 0, 0x1F) || c == 0x7F);
+    KREQUIRE_EQ(KLIB_NAMESPACE::ispunct(c), graph(c) && !alpha(c) && !digit(c));
   }
 }
 
 KTEST(Ctype, converts_case_of_letters_only) {
   for (int c = EOF_VALUE; c <= 255; ++c) {
-    KREQUIRE_EQ(klib::tolower(c), upper(c) ? c + ('a' - 'A') : c);
-    KREQUIRE_EQ(klib::toupper(c), lower(c) ? c - ('a' - 'A') : c);
+    KREQUIRE_EQ(KLIB_NAMESPACE::tolower(c), upper(c) ? c + ('a' - 'A') : c);
+    KREQUIRE_EQ(KLIB_NAMESPACE::toupper(c), lower(c) ? c - ('a' - 'A') : c);
   }
 }
 
 KTEST(Ctype, works_in_constant_expressions) {
-  static_assert(klib::isalpha('q') && !klib::isalpha('7') && klib::toupper('q') == 'Q');
+  static_assert(KLIB_NAMESPACE::isalpha('q') && !KLIB_NAMESPACE::isalpha('7') &&
+                KLIB_NAMESPACE::toupper('q') == 'Q');
   KEXPECT(true);
 }
 }  // namespace ktest

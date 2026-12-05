@@ -7,6 +7,7 @@
 #include "sched/numa_domain.hpp"
 #include "sched/runqueue.hpp"
 #include "sched/thread.hpp"
+#include "utils/assert.hpp"
 
 namespace kernel::sched {
 // Requires: preemption is off from the first add() until wake_all() is done.

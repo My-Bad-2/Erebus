@@ -1,13 +1,13 @@
 #include "hal/fpu.hpp"
 
 #include <algorithm>
+#include <maths.hpp>
 #include <memory>
 
 #include "hal/hal.hpp"
 #include "hal/smp/percpu.hpp"
 #include "utils/assert.hpp"
 #include "utils/logger.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::hw::fpu {
 namespace {
@@ -47,7 +47,7 @@ bool g_compacted = false;
     }
 
     if ((info.ecx & ALIGN_TO_64) != 0) {
-      size = utils::maths::align_up(size, AREA_ALIGNMENT);
+      size = klib::maths::align_up(size, AREA_ALIGNMENT);
     }
 
     size += info.eax;
@@ -247,14 +247,14 @@ bool amx_available() noexcept { return g_amx.mask != 0; }
 
 void init_area(void* area, std::uint64_t mask) noexcept {
   KASSERT(area != nullptr &&
-          utils::maths::is_aligned(reinterpret_cast<std::uintptr_t>(area), AREA_ALIGNMENT));
+          klib::maths::is_aligned(reinterpret_cast<std::uintptr_t>(area), AREA_ALIGNMENT));
   std::construct_at(static_cast<LegacyArea*>(area));
   set_area_mask(area, mask);
 }
 
 void set_area_mask(void* area, std::uint64_t mask) noexcept {
   KASSERT(area != nullptr &&
-          utils::maths::is_aligned(reinterpret_cast<std::uintptr_t>(area), AREA_ALIGNMENT));
+          klib::maths::is_aligned(reinterpret_cast<std::uintptr_t>(area), AREA_ALIGNMENT));
 
   // FXSAVE has no header, and an XSTATE_BV of zero already means "all in the initial state".
   if (g_plain.mask == 0) {

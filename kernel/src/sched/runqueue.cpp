@@ -478,7 +478,7 @@ std::size_t RunQueue::drain_dead() noexcept {
     return 0;
   }
 
-  utils::SList<Thread, ReapQueueTag> dead;
+  klib::SList<Thread, ReapQueueTag> dead;
   {
     utils::IrqSaveGuard guard{*this};
     dead = take_dead_locked();

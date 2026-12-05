@@ -94,7 +94,7 @@ void MobilityZone::buddy_merge_internal(Page* page, std::uint8_t order) noexcept
 
 Page* MobilityZone::extract_block_internal(std::uint8_t requested_order) noexcept {
   const std::uint32_t order = m_active_orders_bitmap.load(std::memory_order_relaxed);
-  const std::uint32_t available = utils::maths::align_down(order, (1u << requested_order));
+  const std::uint32_t available = klib::maths::align_down(order, (1u << requested_order));
   if (available == 0) {
     return nullptr;
   }

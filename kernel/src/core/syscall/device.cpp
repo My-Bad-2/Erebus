@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <maths.hpp>
 #include <optional>
 
 #include "core/ipc/driver_caps.hpp"
@@ -7,7 +8,6 @@
 #include "core/ipc/object_cap.hpp"
 #include "hal/user.hpp"
 #include "handlers.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::core::syscall::handlers {
 namespace {
@@ -182,7 +182,7 @@ std::int64_t dev_dma_alloc(const Frame& frame) noexcept {
     return encode_error(buffer.error());
   }
 
-  const std::size_t pages = utils::maths::div_round_up(buffer->size_bytes, memory::PAGE_SIZE);
+  const std::size_t pages = klib::maths::div_round_up(buffer->size_bytes, memory::PAGE_SIZE);
   const auto copied =
       copy_to_user(segments_at, std::as_bytes(wanted_segments.first(std::min(pages, wanted))));
   if (!copied) [[unlikely]] {

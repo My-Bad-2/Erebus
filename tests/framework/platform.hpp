@@ -49,12 +49,12 @@ void report(const Totals& totals) noexcept;
 /// Formats a line, with the place's name and a colon first, and writes it. A line too long for
 /// the buffer still ends in a newline, in place of its last character.
 template <typename... Args>
-void print(const klib::format_string<Args...> fmt, Args&&... args) noexcept {
+void print(const KLIB_NAMESPACE::format_string<Args...> fmt, Args&&... args) noexcept {
   char line[512];
-  klib::StringBuffer sink{line, sizeof(line)};
+  KLIB_NAMESPACE::StringBuffer sink{line, sizeof(line)};
   sink.append(platform::name());
   sink.append(": ");
-  klib::format_to(sink, fmt, std::forward<Args>(args)...);
+  KLIB_NAMESPACE::format_to(sink, fmt, std::forward<Args>(args)...);
 
   const std::span<char> text = sink.active_span();
   if (!text.empty() && text.back() != '\n') {

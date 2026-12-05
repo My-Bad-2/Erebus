@@ -9,7 +9,9 @@
 #include <string_view>
 #include <type_traits>
 
-namespace klib {
+#include "internal/compiler.h"
+
+namespace KLIB_NAMESPACE {
 struct FormatSpec {
   int width = 0;
   int precision = -1;
@@ -434,4 +436,4 @@ struct formatter<T> {
     formatter<std::decay_t<decltype(forwarded)>>::format(buf, forwarded, spec);
   }
 };
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

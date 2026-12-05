@@ -5,7 +5,7 @@
 #include "../include/string.hpp"
 #include "stdlib.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 namespace {
 using Compare = int (*)(const void*, const void*);
 
@@ -171,4 +171,4 @@ void qsort(void* ptr, const std::size_t count, const std::size_t size,
   sorter.introsort(0, count, 2 * static_cast<std::size_t>(std::bit_width(count)));
   sorter.insertion_sort(count);
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

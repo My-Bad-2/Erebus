@@ -1,13 +1,13 @@
 #include <algorithm>
 #include <cstdint>
 #include <expected>
+#include <maths.hpp>
 
 #include "boot/boot.hpp"
 #include "core/ipc/driver_caps.hpp"
 #include "hal/smp/cpu_info.hpp"
 #include "memory/memory.hpp"
 #include "memory/vmm.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::core::ipc {
 namespace {
@@ -87,12 +87,12 @@ std::expected<CapRef<MmioRegion>, Error> MmioRegion::create(memory::PhysicalAddr
     return std::unexpected(Error::InvalidArgument);
   }
 
-  if (base.is_null() || size == 0 || !utils::maths::is_aligned(base.value(), memory::PAGE_SIZE) ||
-      !utils::maths::is_aligned(size, memory::PAGE_SIZE)) [[unlikely]] {
+  if (base.is_null() || size == 0 || !klib::maths::is_aligned(base.value(), memory::PAGE_SIZE) ||
+      !klib::maths::is_aligned(size, memory::PAGE_SIZE)) [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }
 
-  if (!utils::maths::checked_add(base.value(), size)) [[unlikely]] {
+  if (!klib::maths::checked_add(base.value(), size)) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
@@ -120,8 +120,8 @@ std::expected<CapRef<MmioRegion>, Error> MmioRegion::derive(CapRights rights, st
     return std::unexpected(Error::OutOfBounds);
   }
 
-  if (!utils::maths::is_aligned(offset, memory::PAGE_SIZE) ||
-      !utils::maths::is_aligned(size, memory::PAGE_SIZE)) [[unlikely]] {
+  if (!klib::maths::is_aligned(offset, memory::PAGE_SIZE) ||
+      !klib::maths::is_aligned(size, memory::PAGE_SIZE)) [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }
 
@@ -144,8 +144,8 @@ std::expected<memory::VirtualAddress, Error> MmioRegion::map_into(
     return std::unexpected(Error::OutOfBounds);
   }
 
-  if (!utils::maths::is_aligned(offset, memory::PAGE_SIZE) ||
-      !utils::maths::is_aligned(bytes, memory::PAGE_SIZE)) [[unlikely]] {
+  if (!klib::maths::is_aligned(offset, memory::PAGE_SIZE) ||
+      !klib::maths::is_aligned(bytes, memory::PAGE_SIZE)) [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }
 
@@ -174,8 +174,8 @@ std::expected<CapRef<MmioRegion>, Error> DeviceMemory::create_region(
     return std::unexpected(Error::InvalidArgument);
   }
 
-  if (base.is_null() || size == 0 || !utils::maths::is_aligned(base.value(), memory::PAGE_SIZE) ||
-      !utils::maths::is_aligned(size, memory::PAGE_SIZE)) [[unlikely]] {
+  if (base.is_null() || size == 0 || !klib::maths::is_aligned(base.value(), memory::PAGE_SIZE) ||
+      !klib::maths::is_aligned(size, memory::PAGE_SIZE)) [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }
 

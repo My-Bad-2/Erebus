@@ -1,12 +1,14 @@
 #pragma once
 
+#include <assert.h>
+
 #include <algorithm>
 #include <concepts>
 #include <cstdint>
 
-#include "utils/assert.hpp"
+#include "internal/compiler.h"
 
-namespace kernel::utils {
+namespace KLIB_NAMESPACE {
 template <typename Traits, typename T>
 concept AvlTraits = requires(const T& a, const T& b) {
   { Traits::less(a, b) } noexcept -> std::same_as<bool>;
@@ -79,7 +81,7 @@ class AvlTree {
     }
   }
 
-  [[nodiscard]] static constexpr T* item_of(AvlNode* node) noexcept {
+  [[nodiscard]] static constexpr T* item_of(const AvlNode* node) noexcept {
     return const_cast<T*>(const_item_of(node));
   }
 
@@ -151,7 +153,7 @@ class AvlTree {
     return pivot;
   }
 
-  constexpr void rebalance_upwards(AvlNode* node, AvlNode* must_visit = nullptr) noexcept {
+  constexpr void rebalance_upwards(AvlNode* node, const AvlNode* must_visit = nullptr) noexcept {
     while (node != nullptr) {
       if (node == must_visit) {
         must_visit = nullptr;
@@ -163,7 +165,7 @@ class AvlTree {
       const int balance = height(node->m_left) - height(node->m_right);
       if (balance > 1) {
         if !consteval {
-          KASSERT(node->m_left != nullptr);
+          assert(node->m_left != nullptr);
         }
 
         if (height(node->m_left->m_left) < height(node->m_left->m_right)) {
@@ -174,7 +176,7 @@ class AvlTree {
         aug_changed = true;
       } else if (balance < -1) {
         if !consteval {
-          KASSERT(node->m_right != nullptr);
+          assert(node->m_right != nullptr);
         }
 
         if (height(node->m_right->m_right) < height(node->m_right->m_left)) {
@@ -286,7 +288,7 @@ class AvlTree {
 
     [[nodiscard]] constexpr value_type& operator*() const noexcept {
       if !consteval {
-        KASSERT(m_curr != nullptr);
+        assert(m_curr != nullptr);
       }
 
       if constexpr (Const) {
@@ -300,7 +302,7 @@ class AvlTree {
 
     constexpr Iterator& operator++() noexcept {
       if !consteval {
-        KASSERT(m_curr != nullptr);
+        assert(m_curr != nullptr);
       }
 
       m_curr = next_node(m_curr);
@@ -334,7 +336,7 @@ class AvlTree {
   constexpr AvlTree& operator=(AvlTree&& other) noexcept {
     if (this != &other) {
       if !consteval {
-        KASSERT(empty());
+        assert(empty());
       }
 
       m_root = std::exchange(other.m_root, nullptr);
@@ -389,7 +391,7 @@ class AvlTree {
   constexpr void insert(T& item) noexcept {
     AvlNode* node = node_of(item);
     if !consteval {
-      KASSERT(!node->in_tree());
+      assert(!node->in_tree());
     }
 
     AvlNode* parent = nullptr;
@@ -408,10 +410,10 @@ class AvlTree {
     rebalance_upwards(node);
   }
 
-  constexpr void erase(T& item) noexcept {
+  constexpr void erase(const T& item) noexcept {
     AvlNode* node = node_of(item);
     if !consteval {
-      KASSERT(node->in_tree());
+      assert(node->in_tree());
     }
 
     AvlNode* retrace_from;
@@ -543,4 +545,4 @@ class AvlTree {
            is_subtree_consistent(m_root, nullptr, nullptr);
   }
 };
-}  // namespace kernel::utils
+}  // namespace KLIB_NAMESPACE

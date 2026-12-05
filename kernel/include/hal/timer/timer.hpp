@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <avl_tree.hpp>
 #include <chrono.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -8,7 +9,6 @@
 #include <type_traits>
 
 #include "core/errors.hpp"
-#include "utils/avl_tree.hpp"
 #include "utils/locks/locks.hpp"
 
 namespace kernel::hw::timer {
@@ -33,7 +33,7 @@ class Timer {
 
   // First member, not a base: keeps Timer standard-layout for the per-CPU area's offsetof()
   // accessors, and makes the links and the timer the same address.
-  utils::AvlNode m_node{};
+  klib::AvlNode m_node{};
 
   std::uint64_t m_fire_ns{0};      // Order in the queue: when the hardware has to go off.
   std::uint64_t m_earliest_ns{0};  // Does not run before this, whatever else is going on.
@@ -126,19 +126,19 @@ class TimerQueue {
     }
 
     static void update(Timer&) noexcept {}
-    [[nodiscard]] static const utils::AvlNode& node(const Timer& timer) noexcept {
+    [[nodiscard]] static const klib::AvlNode& node(const Timer& timer) noexcept {
       return timer.m_node;
     }
 
     // The links are the first member of a standard-layout class, so the two pointers are
     // interconvertible.
-    [[nodiscard]] static const Timer* item(const utils::AvlNode* node) noexcept {
+    [[nodiscard]] static const Timer* item(const klib::AvlNode* node) noexcept {
       return reinterpret_cast<const Timer*>(node);
     }
   };
 
   static_assert(std::is_standard_layout_v<Timer> && offsetof(Timer, m_node) == 0);
-  using Tree = utils::AvlTree<Timer, Order>;
+  using Tree = klib::AvlTree<Timer, Order>;
   static constexpr std::uint64_t NOT_ARMED = ~std::uint64_t{0};
 
   // A pass ends here and the rest goes through another interrupt, so that a timer whose callback

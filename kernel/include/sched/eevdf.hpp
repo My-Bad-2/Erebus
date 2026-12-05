@@ -1,9 +1,8 @@
 #pragma once
 
+#include <avl_tree.hpp>
 #include <cstddef>
 #include <cstdint>
-
-#include "utils/avl_tree.hpp"
 
 namespace kernel::sched {
 inline constexpr std::uint32_t NICE_0_WEIGHT = 1024;
@@ -12,7 +11,7 @@ inline constexpr std::uint64_t MIN_SLICE_NS = 250'000;
 inline constexpr std::uint64_t MAX_SLICE_NS = 100'000'000;
 inline constexpr std::uint64_t MAX_LAG_SLICES = 2;
 
-class Entity : public utils::AvlNode {
+class Entity : public klib::AvlNode {
   friend class EevdfQueue;
 
   // Fixed point format of m_rate.
@@ -83,7 +82,7 @@ class EevdfQueue {
     static void update(Entity& entity) noexcept;
   };
 
-  using Tree = utils::AvlTree<Entity, TreeTraits>;
+  using Tree = klib::AvlTree<Entity, TreeTraits>;
 
   Tree m_tree{};
   Entity* m_current{nullptr};

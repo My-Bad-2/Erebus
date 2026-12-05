@@ -187,7 +187,7 @@ std::expected<void, Error> PageMap::map_range(VirtualAddress start_virt, Physica
   }
 
   if (!start_virt.is_aligned(PAGE_SIZE) || !start_phys.is_aligned(PAGE_SIZE) ||
-      !utils::maths::is_aligned(size_bytes, PAGE_SIZE)) [[unlikely]] {
+      !klib::maths::is_aligned(size_bytes, PAGE_SIZE)) [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }
 

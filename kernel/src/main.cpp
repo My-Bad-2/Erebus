@@ -1,5 +1,7 @@
 #include <expected>
+#include <maths.hpp>
 #include <span>
+#include <vector.hpp>
 
 #include "boot/boot.hpp"
 #include "core/cap.hpp"
@@ -25,8 +27,6 @@
 #include "sched/scheduler.hpp"
 #include "sched/workqueue.hpp"
 #include "utils/logger.hpp"
-#include "utils/maths.hpp"
-#include "utils/vector.hpp"
 
 #ifdef EREBUS_KERNEL_TESTS
 #include "ktest.hpp"
@@ -84,8 +84,8 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
   info.device_memory = *device_memory;
 
   // As many pieces as there are: every window the MCFG lists, cut around what the kernel keeps.
-  utils::Vector<drivers::pci::ConfigPiece> pieces;
-  utils::Vector<BootInfo::PciConfig> entries;
+  klib::Vector<drivers::pci::ConfigPiece> pieces;
+  klib::Vector<BootInfo::PciConfig> entries;
   const std::size_t count = drivers::pci::user_config({});
   if (!pieces.resize(count) || !entries.reserve(count)) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
@@ -118,7 +118,7 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
   // Written, then made read-only: it is what the kernel said, not something to change.
   using memory::vmm::AccessFlags;
   memory::vmm::AddressSpace* const space = thread.process()->address_space();
-  const std::size_t mapped = utils::maths::align_up(bytes, memory::PAGE_SIZE);
+  const std::size_t mapped = klib::maths::align_up(bytes, memory::PAGE_SIZE);
   const auto at = space->alloc(mapped, AccessFlags::Read | AccessFlags::Write | AccessFlags::User);
   if (!at) [[unlikely]] {
     return std::unexpected(at.error());

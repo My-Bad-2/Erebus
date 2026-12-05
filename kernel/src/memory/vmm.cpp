@@ -171,9 +171,9 @@ std::expected<VirtualAddress, Error> map_device_registers(const PhysicalAddress 
 
   const PhysicalAddress base = phys.align_down(PAGE_SIZE);
   const std::size_t offset = phys.value() - base.value();
-  const auto unaligned_span = utils::maths::checked_add(offset, size);
+  const auto unaligned_span = klib::maths::checked_add(offset, size);
   const auto span =
-      unaligned_span ? utils::maths::align_up_checked(*unaligned_span, PAGE_SIZE) : std::nullopt;
+      unaligned_span ? klib::maths::align_up_checked(*unaligned_span, PAGE_SIZE) : std::nullopt;
   if (!span) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }

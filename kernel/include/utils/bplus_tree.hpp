@@ -7,6 +7,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <maths.hpp>
 #include <memory>
 #include <new>
 #include <optional>
@@ -15,7 +16,6 @@
 #include "memory/heap.hpp"
 #include "utils/assert.hpp"
 #include "utils/lock.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::utils {
 template <typename T>
@@ -40,18 +40,18 @@ class BPlusTree {
     for (std::size_t n = max_possible; n >= 3; --n) {
       std::size_t offset = sizeof(std::uint16_t);  // Header
 
-      offset = maths::align_up(offset, alignof(K));
+      offset = klib::maths::align_up(offset, alignof(K));
       offset += n * sizeof(K);
 
       const std::size_t children_size = (n + 1) * sizeof(void*);
       const std::size_t leaf_data_size =
-          maths::align_up(n * sizeof(V), alignof(void*)) + 2 * sizeof(void*);
+          klib::maths::align_up(n * sizeof(V), alignof(void*)) + 2 * sizeof(void*);
 
       const std::size_t union_size = std::max(children_size, leaf_data_size);
       const std::size_t union_align = std::max(alignof(V), alignof(void*));
 
-      offset = maths::align_up(offset, union_align);
-      const std::size_t total = maths::align_up(offset + union_size, kNodeAlign);
+      offset = klib::maths::align_up(offset, union_align);
+      const std::size_t total = klib::maths::align_up(offset + union_size, kNodeAlign);
 
       if (total <= NodeBytes) {
         return n;

@@ -5,7 +5,9 @@
 #include <string_view>
 #include <type_traits>
 
-namespace klib {
+#include "internal/compiler.h"
+
+namespace KLIB_NAMESPACE {
 namespace detail {
 // These functions are intentionally undefined and non-constexpr. If constant
 // evaluation enters a branch calling one of them, the compiler will halt.
@@ -127,4 +129,4 @@ class basic_format_string {
 
 template <typename... Args>
 using format_string = basic_format_string<std::type_identity_t<Args>...>;
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

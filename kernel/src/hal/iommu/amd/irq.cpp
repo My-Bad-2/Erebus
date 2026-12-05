@@ -1,8 +1,8 @@
 #include <algorithm>
+#include <maths.hpp>
 
 #include "drivers/pci.hpp"
 #include "internal.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::hw::iommu::amd {
 namespace detail {
@@ -128,7 +128,7 @@ void give_back(const Outgrown& old) noexcept {
 [[nodiscard]] std::expected<std::uint32_t, Error> take_indices(RemapTable& table,
                                                                std::uint32_t limit,
                                                                std::uint32_t count) noexcept {
-  const std::uint64_t block = utils::maths::bit_mask<std::uint64_t>(count);
+  const std::uint64_t block = klib::maths::bit_mask<std::uint64_t>(count);
   for (std::uint32_t word = 0; word * 64 < limit; ++word) {
     for (std::uint32_t bit = 0; bit < 64; bit += count) {
       if ((table.used[word] & (block << bit)) == 0) {
@@ -322,7 +322,7 @@ void release(Remapped handle) noexcept {
     }
 
     detail::RemapTable& table = detail::g_tables[handle.unit];
-    const std::uint64_t bits = utils::maths::bit_mask<std::uint64_t>(handle.count)
+    const std::uint64_t bits = klib::maths::bit_mask<std::uint64_t>(handle.count)
                                << (handle.index % 64);
     if ((table.used[handle.index / 64] & bits) != bits) [[unlikely]] {
       return;

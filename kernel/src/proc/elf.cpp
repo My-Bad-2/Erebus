@@ -4,13 +4,13 @@
 #include <array>
 #include <bit>
 #include <expected>
+#include <maths.hpp>
 
 #include "crypto/random.hpp"
 #include "hal/user.hpp"
 #include "memory/heap.hpp"
 #include "memory/memory.hpp"
 #include "memory/vmm/vma/vma.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::proc::elf {
 namespace {
@@ -68,12 +68,12 @@ template <typename T>
 [[nodiscard]] auto view(const std::span<const std::byte> image, const std::uint64_t offset,
                         const std::uint64_t count) noexcept
     -> std::expected<std::span<const T>, Error> {
-  const auto bytes = utils::maths::checked_mul(count, std::uint64_t{sizeof(T)});
+  const auto bytes = klib::maths::checked_mul(count, std::uint64_t{sizeof(T)});
   if (!bytes) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const auto end = utils::maths::checked_add(offset, *bytes);
+  const auto end = klib::maths::checked_add(offset, *bytes);
   if (!end || *end > image.size()) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
@@ -110,8 +110,8 @@ template <typename T>
 
 [[nodiscard]] bool range_in_segment(const Segment& seg, std::uint64_t vaddr, std::uint64_t size,
                                     bool page_rounded = false) noexcept {
-  std::uint64_t base = page_rounded ? utils::maths::align_down(seg.vaddr, PAGE_SIZE) : seg.vaddr;
-  const std::uint64_t end = page_rounded ? utils::maths::align_up(seg.vaddr + seg.memsz, PAGE_SIZE)
+  std::uint64_t base = page_rounded ? klib::maths::align_down(seg.vaddr, PAGE_SIZE) : seg.vaddr;
+  const std::uint64_t end = page_rounded ? klib::maths::align_up(seg.vaddr + seg.memsz, PAGE_SIZE)
                                          : (seg.vaddr + seg.memsz);
   const std::uint64_t limit = end - base;
   return vaddr >= base && vaddr - base <= limit && size <= limit - (vaddr - base);
@@ -152,8 +152,8 @@ template <typename T>
     return std::unexpected(access.error());
   }
 
-  const auto vend = utils::maths::checked_add(ph.p_vaddr, ph.p_memsz);
-  const auto file_end = utils::maths::checked_add(ph.p_offset, ph.p_filesz);
+  const auto vend = klib::maths::checked_add(ph.p_vaddr, ph.p_memsz);
+  const auto file_end = klib::maths::checked_add(ph.p_offset, ph.p_filesz);
   if (ph.p_filesz > ph.p_memsz || !vend) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -170,8 +170,8 @@ template <typename T>
     return std::unexpected(Error::NotImplemented);
   }
 
-  const std::uint64_t first_page = utils::maths::align_down(ph.p_vaddr, PAGE_SIZE);
-  const auto end_page = utils::maths::align_up_checked(*vend, PAGE_SIZE);
+  const std::uint64_t first_page = klib::maths::align_down(ph.p_vaddr, PAGE_SIZE);
+  const auto end_page = klib::maths::align_up_checked(*vend, PAGE_SIZE);
   if (!end_page || (plan.count != 0 && first_page < plan.high)) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -265,7 +265,7 @@ template <typename T>
       base = pie_base.value();
     } else {
       const std::uint64_t align = std::max<std::uint64_t>(PIE_ALIGN, plan.max_align);
-      const std::uint64_t low = utils::maths::align_up(PIE_LOW, align);
+      const std::uint64_t low = klib::maths::align_up(PIE_LOW, align);
       if (low >= PIE_LOW + PIE_SPAN || align > PIE_SPAN - (low - PIE_LOW)) [[unlikely]] {
         return std::unexpected(Error::InvalidAlignment);
       }
@@ -329,7 +329,7 @@ class Patcher {
       return std::unexpected(Error::InvalidAlignment);
     }
 
-    const std::uint64_t base = utils::maths::align_down(address, PAGE_SIZE);
+    const std::uint64_t base = klib::maths::align_down(address, PAGE_SIZE);
     if (base != m_base || m_page == nullptr) {
       if (const auto flushed = flush(); !flushed) [[unlikely]] {
         return std::unexpected(flushed.error());
@@ -455,7 +455,7 @@ class Patcher {
             return std::unexpected(Error::SecurityViolation);
           }
 
-          const auto target = utils::maths::checked_add(r.r_offset, std::uint64_t{bias});
+          const auto target = klib::maths::checked_add(r.r_offset, std::uint64_t{bias});
           if (!target) [[unlikely]] {
             return std::unexpected(Error::OutOfBounds);
           }
@@ -489,7 +489,7 @@ class Patcher {
           return std::unexpected(Error::SecurityViolation);
         }
 
-        const auto target = utils::maths::checked_add(word, std::uint64_t{bias});
+        const auto target = klib::maths::checked_add(word, std::uint64_t{bias});
         if (!target) [[unlikely]] {
           return std::unexpected(Error::OutOfBounds);
         }
@@ -498,7 +498,7 @@ class Patcher {
           return done;
         }
 
-        const auto next = utils::maths::checked_add(word, std::uint64_t{sizeof(std::uint64_t)});
+        const auto next = klib::maths::checked_add(word, std::uint64_t{sizeof(std::uint64_t)});
         if (!next) [[unlikely]] {
           return std::unexpected(Error::OutOfBounds);
         }
@@ -518,7 +518,7 @@ class Patcher {
             return std::unexpected(Error::SecurityViolation);
           }
 
-          const auto target = utils::maths::checked_add(at_linked, std::uint64_t{bias});
+          const auto target = klib::maths::checked_add(at_linked, std::uint64_t{bias});
           if (!target) [[unlikely]] {
             return std::unexpected(Error::OutOfBounds);
           }
@@ -530,7 +530,7 @@ class Patcher {
 
         if (bits > 1) {
           const auto stepped =
-              utils::maths::checked_add(at_linked, std::uint64_t{sizeof(std::uint64_t)});
+              klib::maths::checked_add(at_linked, std::uint64_t{sizeof(std::uint64_t)});
           if (!stepped) [[unlikely]] {
             return std::unexpected(Error::OutOfBounds);
           }
@@ -540,7 +540,7 @@ class Patcher {
       }
 
       const auto next =
-          utils::maths::checked_add(where_linked, std::uint64_t{63 * sizeof(std::uint64_t)});
+          klib::maths::checked_add(where_linked, std::uint64_t{63 * sizeof(std::uint64_t)});
       if (!next) [[unlikely]] {
         return std::unexpected(Error::OutOfBounds);
       }
@@ -646,11 +646,11 @@ auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> ima
       return std::unexpected(Error::InvalidAlignment);
     }
 
-    const auto tls_mend = utils::maths::checked_add(tls.p_vaddr, tls.p_memsz);
-    const auto tls_fend = utils::maths::checked_add(tls.p_offset, tls.p_filesz);
-    const auto tls_biased = utils::maths::checked_add(tls.p_vaddr, std::uint64_t{*bias});
+    const auto tls_mend = klib::maths::checked_add(tls.p_vaddr, tls.p_memsz);
+    const auto tls_fend = klib::maths::checked_add(tls.p_offset, tls.p_filesz);
+    const auto tls_biased = klib::maths::checked_add(tls.p_vaddr, std::uint64_t{*bias});
     if (tls.p_filesz > tls.p_memsz || !tls_mend || !tls_biased ||
-        !utils::maths::checked_add(*tls_mend, std::uint64_t{*bias})) [[unlikely]] {
+        !klib::maths::checked_add(*tls_mend, std::uint64_t{*bias})) [[unlikely]] {
       return std::unexpected(Error::InvalidArgument);
     }
 
@@ -668,7 +668,7 @@ auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> ima
   std::uint64_t phdr_vaddr = 0;
   if (plan->phdr != nullptr) {
     const std::uint64_t phdrs_bytes = static_cast<std::uint64_t>(ehdr.e_phnum) * ehdr.e_phentsize;
-    const auto biased_phdr = utils::maths::checked_add(plan->phdr->p_vaddr, std::uint64_t{*bias});
+    const auto biased_phdr = klib::maths::checked_add(plan->phdr->p_vaddr, std::uint64_t{*bias});
     if (!biased_phdr || !is_in_image(*plan, plan->phdr->p_vaddr, phdrs_bytes, false)) [[unlikely]] {
       return std::unexpected(Error::OutOfBounds);
     }
@@ -679,10 +679,10 @@ auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> ima
   std::uint64_t relro_start = 0;
   std::uint64_t relro_end = 0;
   if (plan->relro != nullptr) {
-    const auto linked_end = utils::maths::checked_add(plan->relro->p_vaddr, plan->relro->p_memsz);
-    const auto biased_start = utils::maths::checked_add(plan->relro->p_vaddr, std::uint64_t{*bias});
+    const auto linked_end = klib::maths::checked_add(plan->relro->p_vaddr, plan->relro->p_memsz);
+    const auto biased_start = klib::maths::checked_add(plan->relro->p_vaddr, std::uint64_t{*bias});
     const auto biased_end =
-        linked_end ? utils::maths::checked_add(*linked_end, std::uint64_t{*bias}) : std::nullopt;
+        linked_end ? klib::maths::checked_add(*linked_end, std::uint64_t{*bias}) : std::nullopt;
     if (!linked_end || !biased_start || !biased_end ||
         (plan->relro->p_memsz != 0 &&
          !is_in_image(*plan, plan->relro->p_vaddr, plan->relro->p_memsz, true, true)))
@@ -690,8 +690,8 @@ auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> ima
       return std::unexpected(Error::OutOfBounds);
     }
 
-    relro_start = utils::maths::align_down(*biased_start, PAGE_SIZE);
-    relro_end = utils::maths::align_down(*biased_end, PAGE_SIZE);
+    relro_start = klib::maths::align_down(*biased_start, PAGE_SIZE);
+    relro_end = klib::maths::align_down(*biased_end, PAGE_SIZE);
   }
 
   std::array<Mapped, MAX_LOAD_SEGMENTS> mapped{};
@@ -706,8 +706,8 @@ auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> ima
 
   for (std::size_t i = 0; i < plan->count; ++i) {
     const Segment& s = plan->segments[i];
-    const std::uint64_t first_page = utils::maths::align_down(s.vaddr, PAGE_SIZE);
-    const std::size_t size = utils::maths::align_up(s.vaddr + s.memsz, PAGE_SIZE) - first_page;
+    const std::uint64_t first_page = klib::maths::align_down(s.vaddr, PAGE_SIZE);
+    const std::size_t size = klib::maths::align_up(s.vaddr + s.memsz, PAGE_SIZE) - first_page;
 
     const auto base =
         space.alloc(size, LOADING, memory::vmm::CacheMode::WriteBack, memory::vmm::PageSize::Size4K,

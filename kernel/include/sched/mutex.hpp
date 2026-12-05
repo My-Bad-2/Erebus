@@ -1,18 +1,18 @@
 #pragma once
 
 #include <atomic>
+#include <avl_tree.hpp>
 #include <chrono.hpp>
 #include <cstdint>
+#include <linked_list.hpp>
 
 #include "hal/smp/percpu.hpp"
 #include "sched/priority.hpp"
 #include "sched/thread.hpp"
-#include "utils/avl_tree.hpp"
-#include "utils/linked_list.hpp"
 #include "utils/locks/locks.hpp"
 
 namespace kernel::sched {
-struct MutexWaiter : utils::AvlNode {
+struct MutexWaiter : klib::AvlNode {
   MutexWaiter(Thread* owner, Mutex* wanted, const bool can_give_up) noexcept
       : thread(owner), mutex(wanted), has_time_limit(can_give_up) {}
 
@@ -23,7 +23,7 @@ struct MutexWaiter : utils::AvlNode {
   Priority priority{};  // The order in line. Changes only while out of the tree.
 };
 
-class Mutex : public utils::SListNode<Mutex, HeldMutexTag> {
+class Mutex : public klib::SListNode<Mutex, HeldMutexTag> {
   static constexpr std::uintptr_t WAITERS = 1u << 0;  // Unlocking has to look at the line.
   static constexpr std::uintptr_t HANDOFF = 1u << 1;  // The next owner is the first in line.
   static constexpr std::uintptr_t FLAGS = WAITERS | HANDOFF;
@@ -36,7 +36,7 @@ class Mutex : public utils::SListNode<Mutex, HeldMutexTag> {
     static void update(MutexWaiter&) noexcept {}
   };
 
-  using Line = utils::AvlTree<MutexWaiter, Order>;
+  using Line = klib::AvlTree<MutexWaiter, Order>;
 
   std::atomic<std::uintptr_t> m_state{0};
 

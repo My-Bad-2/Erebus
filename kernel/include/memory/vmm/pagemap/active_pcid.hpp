@@ -3,11 +3,11 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <maths.hpp>
 #include <memory>
 #include <new>
 
 #include "hal/smp/smp.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::hw {
 class ActivePcidTracker {
@@ -18,7 +18,7 @@ class ActivePcidTracker {
  public:
   ActivePcidTracker() noexcept {
     const std::size_t total_cpus = smp::possible_cpus();
-    m_blocks = utils::maths::div_round_up(total_cpus, 64u);
+    m_blocks = klib::maths::div_round_up(total_cpus, 64u);
     m_mask.reset(new std::atomic<std::uint64_t>[m_blocks] {});
     m_cpu_pcids.reset(new std::atomic<std::uint16_t>[total_cpus] {});
   }

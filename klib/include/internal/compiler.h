@@ -2,8 +2,14 @@
 
 #ifdef __cplusplus
 
-#define KLIB_BEGIN_DECLS \
-  namespace klib {       \
+#ifdef KLIB_USER
+#define KLIB_NAMESPACE ulib
+#else
+#define KLIB_NAMESPACE klib
+#endif
+
+#define KLIB_BEGIN_DECLS     \
+  namespace KLIB_NAMESPACE { \
   extern "C" {
 #define KLIB_END_DECLS \
   }                    \

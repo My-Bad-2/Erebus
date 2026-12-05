@@ -1,7 +1,7 @@
 #include "../include/string.hpp"
 #include "string.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 namespace {
 // memcmp()'s answer for the first differing `T` among the offsets, which go from low to high.
 template <typename T, typename... Offsets>
@@ -57,4 +57,4 @@ int memcmp(const void* s1, const void* s2, std::size_t count) noexcept {
 
   return 0;
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

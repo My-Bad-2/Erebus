@@ -6,11 +6,12 @@
 #include <type_traits>
 #include <utility>
 
+#include "internal/compiler.h"
 #include "kformat/format_string.hpp"
 #include "kformat/formatters.hpp"
 #include "kformat/string_buffer.hpp"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 namespace detail {
 constexpr std::size_t parse_spec(const std::string_view view, std::size_t pos,
                                  FormatSpec& spec) noexcept {
@@ -200,4 +201,4 @@ constexpr std::size_t kprint(const std::span<char> buffer, format_string<Args...
   format_to(buf, fmt, std::forward<Args>(args)...);
   return buf.finish();
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

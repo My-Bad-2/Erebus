@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <vector.hpp>
 
 #include "hal/smp/percpu.hpp"
 #include "memory/pmm.hpp"
@@ -15,7 +16,6 @@
 #include "memory/vmm/vma/vm_object.hpp"
 #include "memory/vmm/vma/vma.hpp"
 #include "utils/rcu/rcu.hpp"
-#include "utils/vector.hpp"
 
 namespace kernel::memory::vmm::rmap {
 namespace {
@@ -97,7 +97,7 @@ class Walker {
   template <typename Visit>
   [[nodiscard]] static std::expected<void, Error> for_each(VMObject* owner, std::size_t index,
                                                            Visit&& visit) noexcept {
-    utils::Vector<VMObject*> pending;  // Each with a reference of the walk's.
+    klib::Vector<VMObject*> pending;  // Each with a reference of the walk's.
     std::expected<void, Error> result{};
     VMObject* current = owner;  // The caller's reference keeps the first one.
 
@@ -160,7 +160,7 @@ class Walker {
       std::uint64_t visible;  // The items no shadow on the way hides.
     };
 
-    utils::Vector<Pending> pending;
+    klib::Vector<Pending> pending;
     std::expected<void, Error> result{};
     Pending current{
         .object = owner,

@@ -4,13 +4,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <linked_list.hpp>
 #include <new>
 #include <optional>
 
 #include "hal/timer/timer.hpp"
 #include "sched/eevdf.hpp"
 #include "sched/priority.hpp"
-#include "utils/linked_list.hpp"
 #include "utils/locks/locks.hpp"
 
 namespace kernel::sched {
@@ -42,7 +42,7 @@ class alignas(std::hardware_destructive_interference_size) RunQueue {
   static constexpr std::uint32_t STEAL_SCAN_LIMIT = 8;
 
   struct RtFifo {
-    utils::SList<Thread, RunQueueTag> list{};
+    klib::SList<Thread, RunQueueTag> list{};
     Thread* tail{nullptr};
   };
 
@@ -75,7 +75,7 @@ class alignas(std::hardware_destructive_interference_size) RunQueue {
   hw::timer::Timer m_slice_timer{};
   EevdfQueue m_fair{};
   std::array<RtFifo, RT_LEVELS> m_realtime{};
-  utils::SList<Thread, ReapQueueTag> m_dead{};
+  klib::SList<Thread, ReapQueueTag> m_dead{};
   std::atomic<std::uint32_t> m_dead_count{0};
 
   // The first RT level that ranks below fair threads right now: RT_LEVELS, or RealTime's once
@@ -152,7 +152,7 @@ class alignas(std::hardware_destructive_interference_size) RunQueue {
 
   // Requires: the lock is held, by the thread that a switch handed it to: every thread on the list
   // has left its CPU then.
-  [[nodiscard]] utils::SList<Thread, ReapQueueTag> take_dead_locked() noexcept {
+  [[nodiscard]] klib::SList<Thread, ReapQueueTag> take_dead_locked() noexcept {
     m_dead_count.store(0, std::memory_order_relaxed);
     return std::move(m_dead);
   }

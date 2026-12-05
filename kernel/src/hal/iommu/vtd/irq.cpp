@@ -1,16 +1,16 @@
 #include <algorithm>
 #include <bit>
+#include <maths.hpp>
 
 #include "internal.hpp"
 #include "memory/heap.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::hw::iommu::vtd {
 namespace detail {
 namespace {
 [[nodiscard]] std::expected<std::uint32_t, Error> take_entries(const Unit& unit,
                                                                std::uint32_t count) noexcept {
-  const auto block = utils::maths::bit_mask<std::uint64_t>(count);
+  const auto block = klib::maths::bit_mask<std::uint64_t>(count);
   for (std::uint32_t word = 0; word < unit.irt_entries / 64; ++word) {
     for (std::uint32_t bit = 0; bit < 64; bit += count) {
       if ((unit.irt_used[word] & (block << bit)) == 0) {
@@ -24,7 +24,7 @@ namespace {
 }
 
 void give_back_entries(const Unit& unit, std::uint32_t index, std::uint32_t count) noexcept {
-  unit.irt_used[index / 64] &= ~(utils::maths::bit_mask<std::uint64_t>(count) << (index % 64));
+  unit.irt_used[index / 64] &= ~(klib::maths::bit_mask<std::uint64_t>(count) << (index % 64));
 }
 
 [[nodiscard]] std::expected<std::uint32_t, Error> write_entries(Unit& unit, std::uint16_t source,

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <utility>
 
+#include "rt/heap.hpp"
 #include "sys/syscalls.hpp"
 #include "tls.hpp"
 
@@ -17,6 +18,7 @@ namespace {
 
   if (buf_ready) [[likely]] {
     tcb->entry(tcb->context);
+    heap::on_thread_exit();
   } else {
     tcb->failure = buf_ready.error();
   }

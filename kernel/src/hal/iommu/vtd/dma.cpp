@@ -1,12 +1,12 @@
 #include <algorithm>
 #include <bit>
+#include <maths.hpp>
 #include <utility>
 
 #include "internal.hpp"
 #include "memory/heap.hpp"
 #include "memory/memory.hpp"
 #include "memory/pmm.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::hw::iommu::vtd {
 namespace detail {
@@ -405,14 +405,14 @@ void flush_domain(Domain& domain) noexcept {
 }
 
 void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept {
-  const std::uint64_t base = utils::maths::align_down(iova, memory::PAGE_SIZE);
-  const auto span = utils::maths::checked_add<std::uint64_t>(bytes, iova - base);
+  const std::uint64_t base = klib::maths::align_down(iova, memory::PAGE_SIZE);
+  const auto span = klib::maths::checked_add<std::uint64_t>(bytes, iova - base);
   if (!span) {
     flush_domain(domain);
     return;
   }
 
-  const std::uint64_t pages = utils::maths::div_round_up(*span, memory::PAGE_SIZE);
+  const std::uint64_t pages = klib::maths::div_round_up(*span, memory::PAGE_SIZE);
   if (pages > iommu::detail::FLUSH_RANGE_MAX_PAGES) {
     flush_domain(domain);
     return;

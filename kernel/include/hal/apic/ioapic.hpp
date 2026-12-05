@@ -7,13 +7,13 @@
 #include <cstdint>
 #include <expected>
 #include <utility>
+#include <vector.hpp>
 
 #include "apic.hpp"
 #include "core/errors.hpp"
 #include "hal/io.hpp"
 #include "memory/address.hpp"
 #include "utils/lock.hpp"
-#include "utils/vector.hpp"
 
 namespace kernel::hw::apic {
 struct IoApicConfig {
@@ -259,7 +259,7 @@ struct InterruptOverride {
 };
 
 class IoApicManager {
-  utils::Vector<IoApicController> m_controllers{};
+  klib::Vector<IoApicController> m_controllers{};
   std::array<InterruptOverride, IoApicConfig::max_isa_overrides> m_overrides{};
 
   [[nodiscard]] std::uint32_t resolve_isa_to_gsi(std::uint8_t isa_irq) const noexcept;

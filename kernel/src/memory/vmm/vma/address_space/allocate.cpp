@@ -36,7 +36,7 @@ auto AddressSpace::alloc(std::size_t size_bytes, AccessFlags access, CacheMode c
   }
 
   const std::size_t bytes_per_page = get_page_bytes(page_size);
-  const auto aligned_opt = utils::maths::align_up_checked(size_bytes, bytes_per_page);
+  const auto aligned_opt = klib::maths::align_up_checked(size_bytes, bytes_per_page);
   if (!aligned_opt) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -71,7 +71,7 @@ auto AddressSpace::alloc(std::size_t size_bytes, AccessFlags access, CacheMode c
       is_stack && has_flag(access, AccessFlags::User) && aligned_size < MAX_STACK_BYTES
           ? MAX_STACK_BYTES - aligned_size
           : 0;
-  const auto total_gap_size = utils::maths::checked_add(aligned_size, growth_gap);
+  const auto total_gap_size = klib::maths::checked_add(aligned_size, growth_gap);
   if (!total_gap_size) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -220,7 +220,7 @@ std::expected<VirtualAddress, Error> AddressSpace::realloc(VirtualAddress old_ad
   }
 
   const std::size_t bytes_per_page = vma->page_bytes();
-  const auto new_aligned_opt = utils::maths::align_up_checked(new_size, bytes_per_page);
+  const auto new_aligned_opt = klib::maths::align_up_checked(new_size, bytes_per_page);
   if (!new_aligned_opt) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -293,7 +293,7 @@ auto AddressSpace::map_object(VMObject* existing_obj, std::size_t size_bytes,
   }
 
   const std::size_t bytes_per_page = get_page_bytes(page_size);
-  const auto aligned_opt = utils::maths::align_up_checked(size_bytes, bytes_per_page);
+  const auto aligned_opt = klib::maths::align_up_checked(size_bytes, bytes_per_page);
   if (!aligned_opt) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -350,7 +350,7 @@ auto AddressSpace::map_mmio(PhysicalAddress phys_base, std::size_t size_bytes, A
   }
 
   const std::size_t bytes_per_page = get_page_bytes(page_size);
-  const auto aligned_opt = utils::maths::align_up_checked(size_bytes, bytes_per_page);
+  const auto aligned_opt = klib::maths::align_up_checked(size_bytes, bytes_per_page);
   if (!aligned_opt) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -413,7 +413,7 @@ auto AddressSpace::map_mmio(PhysicalAddress phys_base, std::size_t size_bytes, A
 auto AddressSpace::create_alias(VirtualAddress src_addr, std::size_t size_bytes,
                                 AccessFlags alias_flags) noexcept
     -> std::expected<VirtualAddress, Error> {
-  if (!src_addr.is_aligned(PAGE_SIZE) || !utils::maths::is_aligned(size_bytes, PAGE_SIZE)) {
+  if (!src_addr.is_aligned(PAGE_SIZE) || !klib::maths::is_aligned(size_bytes, PAGE_SIZE)) {
     return std::unexpected(Error::InvalidAlignment);
   }
 

@@ -1,7 +1,7 @@
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <maths.hpp>
 
 #include "rt/runtime.hpp"
 #include "rt/sync.hpp"
@@ -84,7 +84,7 @@ void abort() noexcept {
 std::uint64_t start_argument() noexcept { return g_start_argument; }
 
 const sys::BootInfo* boot_info() noexcept {
-  if (g_start_argument == 0 || g_start_argument % alignof(sys::BootInfo) != 0) {
+  if (g_start_argument == 0 || !ulib::maths::is_aligned(g_start_argument, alignof(sys::BootInfo))) {
     return nullptr;
   }
 
@@ -97,8 +97,10 @@ const sys::BootInfo* boot_info() noexcept {
   // The pieces are where it says, and inside what it covers.
   const std::uint64_t offset = info->pci_config_offset;
   const std::uint64_t bytes = info->pci_config_count * sizeof(sys::BootInfo::PciConfig);
-  if (offset < sizeof(sys::BootInfo) || offset % alignof(sys::BootInfo::PciConfig) != 0 ||
-      offset + bytes > info->size) {
+  const auto end = ulib::maths::checked_add(offset, bytes);
+  if (offset < sizeof(sys::BootInfo) ||
+      !ulib::maths::is_aligned(offset, alignof(sys::BootInfo::PciConfig)) || !end ||
+      *end > info->size) {
     return nullptr;
   }
 

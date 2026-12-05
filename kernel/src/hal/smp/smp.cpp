@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono.hpp>
 #include <cstddef>
+#include <maths.hpp>
 #include <memory>
 
 #include "hal/apic/ioapic.hpp"
@@ -22,7 +23,6 @@
 #include "sched/scheduler.hpp"
 #include "sched/thread.hpp"
 #include "utils/logger.hpp"
-#include "utils/maths.hpp"
 #include "utils/rcu/rcu.hpp"
 
 namespace kernel::hw::smp {
@@ -81,7 +81,7 @@ void for_each_ap(const limine_mp_response* resp, Fn&& fn) noexcept {
 }
 
 void build_registry(const limine_mp_response* resp) noexcept {
-  const std::uint32_t words = utils::maths::div_round_up(g_possible, 64u);
+  const std::uint32_t words = klib::maths::div_round_up(g_possible, 64u);
 
   auto* cpus = static_cast<CpuEntry*>(
       memory::heap::kmalloc(sizeof(CpuEntry) * g_possible, alignof(CpuEntry)));
@@ -117,7 +117,7 @@ void build_registry(const limine_mp_response* resp) noexcept {
 void build_numa_nodes() noexcept {
   const std::uint32_t nodes = std::max(memory::pmm::g_topology.active_nodes(), 1u);
   constexpr auto order = static_cast<std::uint8_t>(std::bit_width(
-      (utils::maths::align_up(sizeof(PerNumaNode), memory::PAGE_SIZE) >> memory::PAGE_SHIFT_4KB) -
+      (klib::maths::align_up(sizeof(PerNumaNode), memory::PAGE_SIZE) >> memory::PAGE_SHIFT_4KB) -
       1));
 
   auto* table = static_cast<PerNumaNode**>(memory::heap::kmalloc(sizeof(PerNumaNode*) * nodes));

@@ -6,8 +6,8 @@ using namespace kernel::utils;
 extern "C" {
 [[noreturn]] void abort() noexcept { logger::fatal("abort() called.\n"); }
 
-[[noreturn]] void __assert_fail(char* assertion, char* file, std::uint32_t line,
-                                char* function) noexcept {
+[[noreturn]] void __assert_fail(const char* assertion, const char* file, unsigned int line,
+                                const char* function) noexcept {
   logger::fatal("Assertion `{}` failed at {}:{} in {}.\n", assertion, file, line, function);
 }
 

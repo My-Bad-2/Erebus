@@ -250,7 +250,7 @@ std::expected<void, Error> PageMap::remap_range(VirtualAddress start_virt,
   }
 
   if (!start_virt.is_aligned(PAGE_SIZE) || !start_phys.is_aligned(PAGE_SIZE) ||
-      !utils::maths::is_aligned(size_bytes, PAGE_SIZE)) [[unlikely]] {
+      !klib::maths::is_aligned(size_bytes, PAGE_SIZE)) [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }
 
@@ -357,7 +357,7 @@ std::expected<void, Error> PageMap::protect_virtual_range(VirtualAddress start_v
     return std::unexpected(Error::SecurityViolation);
   }
 
-  if (!start_virt.is_aligned(PAGE_SIZE) || !utils::maths::is_aligned(size_bytes, PAGE_SIZE))
+  if (!start_virt.is_aligned(PAGE_SIZE) || !klib::maths::is_aligned(size_bytes, PAGE_SIZE))
       [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }

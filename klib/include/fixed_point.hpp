@@ -5,9 +5,10 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "internal/compiler.h"
 #include "kformat/formatters.hpp"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 template <std::uint64_t Scale, std::integral T>
 struct FixedPoint {
   static_assert(Scale > 0, "Scale cannot be zero");
@@ -118,4 +119,4 @@ struct formatter<FixedPoint<Scale, T>> {
     detail::write_pad(sink, pad.right, spec.fill);
   }
 };
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

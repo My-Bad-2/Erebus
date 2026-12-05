@@ -299,8 +299,7 @@ void ShootdownCoordinator::local_invalidate(const PageMap* pmap, VirtualAddress 
   }
 
   const std::size_t step = get_page_bytes(stride);
-  const std::size_t pages =
-      (size == FLUSH_ALL) ? FLUSH_ALL : utils::maths::div_round_up(size, step);
+  const std::size_t pages = (size == FLUSH_ALL) ? FLUSH_ALL : klib::maths::div_round_up(size, step);
 
   if (pages > SINGLE_PAGE_FLUSH_CEILING) {
     if (kernel) {
@@ -332,7 +331,7 @@ void ShootdownCoordinator::queue_invlpgb(VirtualAddress virt, std::size_t size_b
   const bool large = stride != PageSize::Size4K;
   const std::size_t step = large ? PAGE_SIZE_2MB : PAGE_SIZE;
   const std::size_t pages =
-      (size_bytes == FLUSH_ALL) ? FLUSH_ALL : utils::maths::div_round_up(size_bytes, step);
+      (size_bytes == FLUSH_ALL) ? FLUSH_ALL : klib::maths::div_round_up(size_bytes, step);
 
   hw::InvlpgbContext edx{0};
   edx.set_pcid(global ? 0 : target_pcid);

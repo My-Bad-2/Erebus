@@ -8,7 +8,7 @@
 #include "hal/iommu/iommu.hpp"
 #include "memory/vmm/io_pagetable.hpp"
 #include "utils/lock.hpp"
-#include "utils/vector.hpp"
+#include <vector.hpp>
 
 namespace kernel::hw::iommu {
 struct Attachment {
@@ -26,7 +26,7 @@ class Domain {
   std::uint64_t iova_limit{0};
   std::uint32_t unit_mask{0};  // Bitmask of hardware units with at least one attachment.
 
-  utils::Vector<Attachment> attached{};
+  klib::Vector<Attachment> attached{};
   utils::QSpinlock lock{};
 };
 

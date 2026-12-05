@@ -17,7 +17,7 @@ KTEST(Memset, fills_every_size_and_alignment) {
       for (std::size_t align = 0; align < 8; ++align) {
         fill(g_buffer, BUFFER_BYTES, SENTINEL);
 
-        void* ret = klib::memset(g_buffer + align, value, count);
+        void* ret = KLIB_NAMESPACE::memset(g_buffer + align, value, count);
         KREQUIRE_EQ(ret, static_cast<void*>(g_buffer + align));
 
         const auto byte = static_cast<std::uint8_t>(value);
@@ -32,7 +32,7 @@ KTEST(Memset, fills_every_size_and_alignment) {
 
 KTEST(Memset, zero_bytes_change_nothing) {
   fill(g_buffer, 64, SENTINEL);
-  KEXPECT_EQ(klib::memset(g_buffer + 10, 0, 0), static_cast<void*>(g_buffer + 10));
+  KEXPECT_EQ(KLIB_NAMESPACE::memset(g_buffer + 10, 0, 0), static_cast<void*>(g_buffer + 10));
   KEXPECT_EQ(g_buffer[10], SENTINEL);
 }
 }  // namespace ktest::strings

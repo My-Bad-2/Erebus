@@ -94,7 +94,7 @@ void DpcQueue::drain() noexcept {
   for (std::uint32_t pass = 0; pass < MAX_PASSES; ++pass) {
     (void)percpu::fetch_clear_ast(percpu::AST_DPC_PENDING);
 
-    utils::SList<Dpc> batch = std::move(m_pending);
+    klib::SList<Dpc> batch = std::move(m_pending);
     m_last = nullptr;
 
     hw::irq::enable();

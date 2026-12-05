@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <maths.hpp>
 
 #include "memory/address.hpp"
 #include "utils/assert.hpp"
@@ -14,10 +15,10 @@ enum class IoType : std::uint8_t {
 
 template <typename T>
 concept PmioWidth =
-    utils::maths::UnsignedInt<T> && (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4);
+    klib::maths::UnsignedInt<T> && (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4);
 
 template <typename T>
-concept MmioWidth = utils::maths::UnsignedInt<T> &&
+concept MmioWidth = klib::maths::UnsignedInt<T> &&
                     (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8);
 
 namespace pmio {

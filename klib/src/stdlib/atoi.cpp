@@ -4,7 +4,7 @@
 #include "ctype.h"
 #include "stdlib.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 namespace {
 template <typename T>
   requires std::is_integral_v<T> && std::is_signed_v<T>
@@ -37,4 +37,4 @@ template <typename T>
 int atoi(const char* str) noexcept { return atoX<int>(str); }
 long atol(const char* str) noexcept { return atoX<long>(str); }
 long long atoll(const char* str) noexcept { return atoX<long long>(str); }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

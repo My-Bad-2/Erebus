@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <limits>
+#include <maths.hpp>
 #include <new>
 
 #include "hal/smp/ipi.hpp"
@@ -7,7 +8,6 @@
 #include "internal.hpp"
 #include "memory/pmm/bootstrap.hpp"
 #include "utils/logger.hpp"
-#include "utils/maths.hpp"
 #include "utils/rcu/rcu.hpp"
 
 namespace kernel::memory::heap {
@@ -77,12 +77,12 @@ std::expected<KmemCache*, Error> KmemCache::create(std::uint32_t obj_size, std::
   // Put the freelist link outside constructed objects so free() never overwrites ctor state.
   std::uint64_t free_offset = 0;
   if (ctor) {
-    free_offset = utils::maths::align_up(end, alignof(void*));
+    free_offset = klib::maths::align_up(end, alignof(void*));
     end = free_offset + sizeof(void*);
   }
 
   const std::uint64_t align = std::max<std::uint64_t>(alignment, sizeof(void*));
-  const auto aligned_size = utils::maths::align_up_checked(end, align);
+  const auto aligned_size = klib::maths::align_up_checked(end, align);
   if (!aligned_size || *aligned_size > std::numeric_limits<std::uint32_t>::max()) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <bit>
+#include <maths.hpp>
 #include <new>
 
 #include "hal/smp/smp.hpp"
@@ -7,7 +8,6 @@
 #include "memory/pmm/bootstrap.hpp"
 #include "memory/shrinker.hpp"
 #include "utils/logger.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::memory::heap {
 namespace detail {
@@ -37,9 +37,9 @@ void initialize() noexcept {
   const std::uint32_t total_numa_nodes = pmm::g_topology.active_nodes();
 
   constexpr std::size_t CACHE_LINE = std::hardware_destructive_interference_size;
-  const std::size_t cpu_bytes = utils::maths::align_up(sizeof(CpuCache) * total_cpus, CACHE_LINE);
+  const std::size_t cpu_bytes = klib::maths::align_up(sizeof(CpuCache) * total_cpus, CACHE_LINE);
   const std::size_t node_bytes =
-      utils::maths::align_up(sizeof(NodeCache) * total_numa_nodes, CACHE_LINE);
+      klib::maths::align_up(sizeof(NodeCache) * total_numa_nodes, CACHE_LINE);
   const std::size_t per_cache_bytes = sizeof(KmemCache) + cpu_bytes + node_bytes;
 
   // The three caches that allocate cache descriptors cannot allocate their own, so they are
@@ -114,7 +114,7 @@ void* kmalloc(const std::size_t size, const std::size_t alignment) noexcept {
   }
 
   // Too big for the caches: take whole pages. Buddy blocks are aligned to their size as well.
-  const std::size_t page_count = utils::maths::div_round_up(required_size, PAGE_SIZE);
+  const std::size_t page_count = klib::maths::div_round_up(required_size, PAGE_SIZE);
   const auto order = static_cast<std::uint8_t>(std::countr_zero(std::bit_ceil(page_count)));
 
   const auto raw_page = pmm::alloc_pages(pmm::PageMobility::Unmovable, order);
@@ -169,8 +169,8 @@ void* krealloc(void* ptr, const std::size_t new_size, const std::size_t align) n
   const KmemCache* old_cache = page->slub.cache;
   const std::size_t old_size = old_cache ? old_cache->obj_size() : (PAGE_SIZE << page->get_order());
 
-  if (new_size <= old_size &&
-      utils::maths::is_aligned(reinterpret_cast<std::uintptr_t>(ptr), align)) [[likely]] {
+  if (new_size <= old_size && klib::maths::is_aligned(reinterpret_cast<std::uintptr_t>(ptr), align))
+      [[likely]] {
     return ptr;
   }
 

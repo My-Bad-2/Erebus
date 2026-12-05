@@ -34,7 +34,7 @@ void for_each_head(std::uint64_t first, std::uint8_t order, Visit&& visit) noexc
     const Flags flags{page->flags.load(std::memory_order_acquire)};
 
     std::uint64_t frames = std::uint64_t{1} << flags.get_order();
-    if (!utils::maths::is_aligned(pfn, frames) || pfn + frames > end) {
+    if (!klib::maths::is_aligned(pfn, frames) || pfn + frames > end) {
       frames = 1;
     }
 

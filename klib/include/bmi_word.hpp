@@ -5,7 +5,9 @@
 #include <bit>
 #include <cstdint>
 
-namespace klib {
+#include "internal/compiler.h"
+
+namespace KLIB_NAMESPACE {
 class BmiWord {
   alignas(8) std::atomic<std::uint64_t> m_mask{~std::uint64_t{0}};
 
@@ -94,4 +96,4 @@ class BmiWord {
     return m_mask.exchange(new_mask, std::memory_order_acq_rel);
   }
 };
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

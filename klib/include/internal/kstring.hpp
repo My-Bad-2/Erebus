@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <string_view>
 
-namespace klib::internal {
+#include "internal/compiler.h"
+
+namespace KLIB_NAMESPACE::internal {
 template <std::size_t N>
 struct kstring {
   static_assert(N > 0, "kstring size must be > 0");
@@ -25,4 +27,4 @@ struct kstring {
 
 template <std::size_t N>
 kstring(const char (&)[N]) -> kstring<N>;
-}  // namespace klib::internal
+}  // namespace KLIB_NAMESPACE::internal

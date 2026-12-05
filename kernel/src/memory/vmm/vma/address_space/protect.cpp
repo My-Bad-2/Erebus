@@ -3,7 +3,7 @@
 namespace kernel::memory::vmm {
 std::expected<void, Error> AddressSpace::protect(VirtualAddress addr, std::size_t size_bytes,
                                                  AccessFlags new_flags) noexcept {
-  if (!addr.is_aligned(PAGE_SIZE) || !utils::maths::is_aligned(size_bytes, PAGE_SIZE)) {
+  if (!addr.is_aligned(PAGE_SIZE) || !klib::maths::is_aligned(size_bytes, PAGE_SIZE)) {
     return std::unexpected(Error::InvalidAlignment);
   }
 
@@ -67,7 +67,7 @@ std::expected<void, Error> AddressSpace::protect(VirtualAddress addr, std::size_
 
 std::expected<void, Error> AddressSpace::lock_memory(VirtualAddress addr,
                                                      std::size_t size_bytes) noexcept {
-  if (!addr.is_aligned(PAGE_SIZE) || !utils::maths::is_aligned(size_bytes, PAGE_SIZE)) {
+  if (!addr.is_aligned(PAGE_SIZE) || !klib::maths::is_aligned(size_bytes, PAGE_SIZE)) {
     return std::unexpected(Error::InvalidAlignment);
   }
 
@@ -122,7 +122,7 @@ std::expected<void, Error> AddressSpace::lock_memory(VirtualAddress addr,
 
 auto AddressSpace::unlock_memory(VirtualAddress addr, std::size_t size_bytes) noexcept
     -> std::expected<void, Error> {
-  if (!addr.is_aligned(PAGE_SIZE) || !utils::maths::is_aligned(size_bytes, PAGE_SIZE)) {
+  if (!addr.is_aligned(PAGE_SIZE) || !klib::maths::is_aligned(size_bytes, PAGE_SIZE)) {
     return std::unexpected(Error::InvalidAlignment);
   }
 

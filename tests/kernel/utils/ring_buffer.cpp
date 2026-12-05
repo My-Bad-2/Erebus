@@ -1,15 +1,14 @@
-#include "utils/ring_buffer.hpp"
-
 #include <array>
 #include <atomic>
 #include <new>
+#include <ring_buffer.hpp>
 
 #include "hal/hal.hpp"
 #include "ktest.hpp"
 
 namespace kernel::testing {
 namespace {
-using utils::DequeError;
+using klib::DequeError;
 
 // Counts live objects, so that leaks and double destruction show up.
 struct Tracked {
@@ -27,7 +26,7 @@ struct Tracked {
 }  // namespace
 
 KTEST(RingDeque, pushes_and_pops_at_both_ends) {
-  utils::RingDeque<int, 4> deque;
+  klib::RingDeque<int, 4> deque;
   KEXPECT(deque.empty());
   KREQUIRE(deque.emplace_back(2).has_value());
   KREQUIRE(deque.emplace_back(3).has_value());
@@ -47,7 +46,7 @@ KTEST(RingDeque, pushes_and_pops_at_both_ends) {
 }
 
 KTEST(RingDeque, wraps_around_many_times) {
-  utils::RingDeque<int, 8> deque;
+  klib::RingDeque<int, 8> deque;
   int next_in = 0;
   int next_out = 0;
   for (int round = 0; round < 1000; ++round) {
@@ -62,7 +61,7 @@ KTEST(RingDeque, wraps_around_many_times) {
 }
 
 KTEST(RingDeque, moves_in_bulk) {
-  utils::RingDeque<int, 8> deque;
+  klib::RingDeque<int, 8> deque;
   const std::array<int, 10> in{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
   KEXPECT_EQ(deque.push_back_bulk(in), 8u);
 
@@ -73,7 +72,7 @@ KTEST(RingDeque, moves_in_bulk) {
 }
 
 KTEST(RingBuffer, keeps_fifo_order_up_to_its_capacity) {
-  utils::MpmcRingBuffer<int, 16> ring;
+  klib::MpmcRingBuffer<int, 16> ring;
   for (int i = 0; i < 16; ++i) {
     KREQUIRE(ring.try_enqueue(i));
   }
@@ -93,7 +92,7 @@ KTEST(RingBuffer, keeps_fifo_order_up_to_its_capacity) {
 
 KTEST(RingBuffer, destroys_what_it_still_holds) {
   {
-    utils::MpscRingBuffer<Tracked, 8, false> ring;
+    klib::MpscRingBuffer<Tracked, 8, false> ring;
     for (std::uint64_t i = 0; i < 8; ++i) {
       KEXPECT(ring.try_emplace(i));
     }
@@ -109,7 +108,7 @@ KTEST(RingBuffer, destroys_what_it_still_holds) {
 
 namespace {
 constexpr std::uint32_t PER_PRODUCER = 20'000;
-using SharedRing = utils::MpscRingBuffer<std::uint32_t, 64>;
+using SharedRing = klib::MpscRingBuffer<std::uint32_t, 64>;
 std::atomic<SharedRing*> g_ring{nullptr};
 }  // namespace
 

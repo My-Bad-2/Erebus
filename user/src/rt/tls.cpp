@@ -4,6 +4,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <maths.hpp>
 #include <new>
 
 #include "sys/syscalls.hpp"
@@ -18,10 +19,6 @@ extern "C" {
 namespace user::rt::tls {
 namespace {
 constexpr std::size_t PAGE_SIZE = 4096;
-
-[[nodiscard]] constexpr std::size_t align_up(std::size_t value, std::size_t alignment) noexcept {
-  return (value + alignment - 1) & ~(alignment - 1);
-}
 
 struct Layout {
   std::size_t file_bytes;   // What the template starts with, copied as it is.
@@ -42,13 +39,13 @@ struct Layout {
   const auto start = reinterpret_cast<std::uintptr_t>(__tdata_start);
 
   const std::size_t tls_bytes =
-      align_up(reinterpret_cast<std::uintptr_t>(__tbss_end) - start, alignment);
-  const std::size_t tp_offset = align_up(tls_bytes, alignof(Tcb));
+      ulib::maths::align_up(reinterpret_cast<std::uintptr_t>(__tbss_end) - start, alignment);
+  const std::size_t tp_offset = ulib::maths::align_up(tls_bytes, alignof(Tcb));
   return Layout{
       .file_bytes = reinterpret_cast<std::uintptr_t>(__tdata_end) - start,
       .tls_bytes = tls_bytes,
       .tp_offset = tp_offset,
-      .block_bytes = align_up(tp_offset + sizeof(Tcb), PAGE_SIZE),
+      .block_bytes = ulib::maths::align_up(tp_offset + sizeof(Tcb), PAGE_SIZE),
   };
 }
 }  // namespace
@@ -66,7 +63,7 @@ sys::Result<Tcb*> create() noexcept {
   }
 
   auto* const base = static_cast<std::byte*>(*block);
-  klib::memcpy(base + (layout.tp_offset - layout.tls_bytes), __tdata_start, layout.file_bytes);
+  ulib::memcpy(base + (layout.tp_offset - layout.tls_bytes), __tdata_start, layout.file_bytes);
 
   auto* const tcb = new (base + layout.tp_offset) Tcb{
       .self = nullptr,

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <assert.h>
+#include <string.h>
+
 #include <algorithm>
 #include <compare>
 #include <cstddef>
@@ -14,10 +17,9 @@
 #include <type_traits>
 #include <utility>
 
-#include "string.h"
-#include "utils/assert.hpp"
+#include "internal/compiler.h"
 
-namespace kernel::utils {
+namespace KLIB_NAMESPACE {
 enum class VectorError {
   AllocationFailed,
   OutOfBounds,
@@ -87,7 +89,7 @@ class Vector {
   static void relocate(pointer dest, pointer src, const size_type count) noexcept {
     if constexpr (std::is_trivially_copyable_v<T>) {
       if (count > 0) {
-        klib::memcpy(dest, src, count * sizeof(T));
+        KLIB_NAMESPACE::memcpy(dest, src, count * sizeof(T));
       }
     } else {
       for (size_type i = 0; i < count; ++i) {
@@ -101,7 +103,7 @@ class Vector {
   // uninitialised for trivially copyable types and moved-from otherwise.
   void shift_up(const size_type index) noexcept {
     if constexpr (std::is_trivially_copyable_v<T>) {
-      klib::memmove(&m_data[index + 1], &m_data[index], (m_size - index) * sizeof(T));
+      KLIB_NAMESPACE::memmove(&m_data[index + 1], &m_data[index], (m_size - index) * sizeof(T));
     } else {
       std::construct_at(&m_data[m_size], std::move(m_data[m_size - 1]));
       std::move_backward(&m_data[index], &m_data[m_size - 1], &m_data[m_size]);
@@ -256,7 +258,7 @@ class Vector {
 
   template <class Self>
   [[nodiscard]] constexpr auto&& operator[](this Self&& self, const size_type index) noexcept {
-    KASSERT(index < self.m_size);
+    assert(index < self.m_size);
     return std::forward_like<Self>(self.m_data[index]);
   }
 
@@ -271,13 +273,13 @@ class Vector {
 
   template <class Self>
   [[nodiscard]] constexpr auto&& front(this Self&& self) noexcept {
-    KASSERT(self.m_size != 0);
+    assert(self.m_size != 0);
     return std::forward_like<Self>(self.m_data[0]);
   }
 
   template <class Self>
   [[nodiscard]] constexpr auto&& back(this Self&& self) noexcept {
-    KASSERT(self.m_size != 0);
+    assert(self.m_size != 0);
     return std::forward_like<Self>(self.m_data[self.m_size - 1]);
   }
 
@@ -352,7 +354,7 @@ class Vector {
     const auto index = static_cast<size_type>(pos - m_data);
     if constexpr (std::is_trivially_copyable_v<T>) {
       if (const size_type tail = m_size - index - 1; tail > 0) {
-        klib::memmove(&m_data[index], &m_data[index + 1], tail * sizeof(T));
+        KLIB_NAMESPACE::memmove(&m_data[index], &m_data[index + 1], tail * sizeof(T));
       }
 
       --m_size;
@@ -404,13 +406,13 @@ class Vector {
         if (!new_data) [[unlikely]] {
           return std::unexpected(VectorError::AllocationFailed);
         }
-        klib::memcpy(&new_data[m_size], src, count * sizeof(T));
+        KLIB_NAMESPACE::memcpy(&new_data[m_size], src, count * sizeof(T));
         relocate(new_data, m_data, m_size);
         deallocate(m_data);
         m_data = new_data;
         m_capacity = new_capacity;
       } else {
-        klib::memmove(&m_data[m_size], src, count * sizeof(T));
+        KLIB_NAMESPACE::memmove(&m_data[m_size], src, count * sizeof(T));
       }
 
       m_size = new_size;
@@ -534,4 +536,4 @@ class Vector {
                                                   other.m_data + other.m_size);
   }
 };
-}  // namespace kernel::utils
+}  // namespace KLIB_NAMESPACE

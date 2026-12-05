@@ -9,7 +9,9 @@
 #include <type_traits>
 #include <utility>
 
-namespace kernel::utils::maths {
+#include "internal/compiler.h"
+
+namespace KLIB_NAMESPACE::maths {
 template <typename T>
 concept UnsignedInt =
     std::unsigned_integral<T> && !std::same_as<T, bool> && !std::same_as<T, char> &&
@@ -154,4 +156,4 @@ template <UnsignedInt T>
 [[nodiscard, gnu::always_inline]] constexpr T prev_pow2(const T num) noexcept {
   return std::bit_floor(num);
 }
-}  // namespace kernel::utils::maths
+}  // namespace KLIB_NAMESPACE::maths

@@ -2,7 +2,7 @@
 
 #include "string.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 char* strncpy(char* __restrict dest, const char* __restrict src, std::size_t count) noexcept {
   if (count == 0) [[unlikely]] {
     return dest;
@@ -22,4 +22,4 @@ char* strcpy(char* __restrict dest, const char* __restrict src) noexcept {
   memcpy(dest, src, len + 1);
   return dest;
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

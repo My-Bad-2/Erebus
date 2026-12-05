@@ -5,20 +5,20 @@
 #include <cstdint>
 #include <expected>
 #include <new>
+#include <ring_buffer.hpp>
 
 #include "core/errors.hpp"
 #include "core/ipc/notification.hpp"
-#include "utils/ring_buffer.hpp"
 
 namespace kernel::core::ipc {
 template <typename T>
 concept SharedRingMessage =
-    utils::RingQueable<T> && std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T>;
+    klib::RingQueable<T> && std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T>;
 
 template <SharedRingMessage Req, SharedRingMessage Resp, std::size_t Capacity = 64>
 struct alignas(std::hardware_destructive_interference_size) SharedIoRing {
-  utils::MpscRingBuffer<Req, Capacity, false> sq{};
-  utils::MpscRingBuffer<Resp, Capacity, false> cq{};
+  klib::MpscRingBuffer<Req, Capacity, false> sq{};
+  klib::MpscRingBuffer<Resp, Capacity, false> cq{};
 
   alignas(std::hardware_destructive_interference_size) std::atomic<bool> driver_needs_wakeup{false};
   alignas(std::hardware_destructive_interference_size) std::atomic<bool> client_needs_wakeup{false};

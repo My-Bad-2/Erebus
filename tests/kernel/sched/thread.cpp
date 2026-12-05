@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <linked_list.hpp>
 
 #include "../hal/fpu_registers.hpp"
 #include "hal/hal.hpp"
@@ -14,7 +15,6 @@
 #include "memory/shrinker.hpp"
 #include "memory/vmm/vma/vma.hpp"
 #include "sched/fpu_guard.hpp"
-#include "utils/linked_list.hpp"
 #include "utils/lock.hpp"
 
 namespace kernel::testing {
@@ -687,9 +687,9 @@ KTEST(Thread, threads_go_on_intrusive_lists) {
   KREQUIRE(first.has_value());
   KREQUIRE(second.has_value());
 
-  using Link = utils::SListNode<Thread, sched::RunQueueTag>;
+  using Link = klib::SListNode<Thread, sched::RunQueueTag>;
 
-  utils::SList<Thread, sched::RunQueueTag> queue;
+  klib::SList<Thread, sched::RunQueueTag> queue;
   queue.push_front(**first);
   queue.push_front(**second);
 

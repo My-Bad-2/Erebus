@@ -132,7 +132,7 @@ KTEST(Threads, set_priority_updates_self_and_other_threads) {
   KEXPECT_ERROR(sys::thread::set_priority(static_cast<sys::PriorityClass>(5)),
                 sys::Error::InvalidArgument);
 
-  using namespace klib::literals;
+  using namespace ulib::literals;
   auto thread = rt::Thread::spawn(
       "prio", [](void*) noexcept { (void)sys::time::sleep_for((10_ms).to_ms()); }, nullptr);
   KREQUIRE_OK(thread);

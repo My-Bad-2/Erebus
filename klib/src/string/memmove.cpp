@@ -1,7 +1,7 @@
 #include "../include/string.hpp"
 #include "string.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 void* memmove(void* dest, const void* src, std::size_t count) noexcept {
   using string::transfer;
 
@@ -76,4 +76,4 @@ void* memmove(void* dest, const void* src, std::size_t count) noexcept {
 
   return dest;
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

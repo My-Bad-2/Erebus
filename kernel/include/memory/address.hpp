@@ -5,9 +5,8 @@
 #include <cstdint>
 #include <kformat/formatters.hpp>
 #include <limits>
+#include <maths.hpp>
 #include <optional>
-
-#include "utils/maths.hpp"
 
 namespace kernel::memory {
 class PhysicalAddress {
@@ -106,12 +105,12 @@ class PhysicalAddress {
 
   // Requires: alignment is a power of two.
   [[nodiscard]] constexpr PhysicalAddress align_up(ValueType alignment) const noexcept {
-    return PhysicalAddress{utils::maths::align_up(m_address, alignment)};
+    return PhysicalAddress{klib::maths::align_up(m_address, alignment)};
   }
 
   [[nodiscard]] constexpr auto align_up_checked(ValueType alignment) const noexcept
       -> std::optional<PhysicalAddress> {
-    if (const auto aligned = utils::maths::align_up_checked(m_address, alignment)) {
+    if (const auto aligned = klib::maths::align_up_checked(m_address, alignment)) {
       return PhysicalAddress{*aligned};
     }
 
@@ -120,12 +119,12 @@ class PhysicalAddress {
 
   // Requires: alignment is a power of two.
   [[nodiscard]] constexpr PhysicalAddress align_down(ValueType alignment) const noexcept {
-    return PhysicalAddress{utils::maths::align_down(m_address, alignment)};
+    return PhysicalAddress{klib::maths::align_down(m_address, alignment)};
   }
 
   // Requires: alignment is a power of two.
   [[nodiscard]] constexpr bool is_aligned(ValueType alignment) const noexcept {
-    return utils::maths::is_aligned(m_address, alignment);
+    return klib::maths::is_aligned(m_address, alignment);
   }
 };
 
@@ -231,17 +230,17 @@ class VirtualAddress {
 
   // Requires: alignment is a power of two.
   [[nodiscard]] constexpr VirtualAddress align_down(ValueType alignment) const noexcept {
-    return VirtualAddress{utils::maths::align_down(m_address, alignment)};
+    return VirtualAddress{klib::maths::align_down(m_address, alignment)};
   }
 
   // Requires: alignment is a power of two.
   [[nodiscard]] constexpr VirtualAddress align_up(ValueType alignment) const noexcept {
-    return VirtualAddress{utils::maths::align_up(m_address, alignment)};
+    return VirtualAddress{klib::maths::align_up(m_address, alignment)};
   }
 
   [[nodiscard]] constexpr std::optional<VirtualAddress> align_up_checked(
       ValueType alignment) const noexcept {
-    if (const auto aligned = utils::maths::align_up_checked(m_address, alignment)) {
+    if (const auto aligned = klib::maths::align_up_checked(m_address, alignment)) {
       return VirtualAddress{*aligned};
     }
 
@@ -250,7 +249,7 @@ class VirtualAddress {
 
   // Requires: alignment is a power of two.
   [[nodiscard]] constexpr bool is_aligned(ValueType alignment) const noexcept {
-    return utils::maths::is_aligned(m_address, alignment);
+    return klib::maths::is_aligned(m_address, alignment);
   }
 
   constexpr VirtualAddress& operator+=(const OffsetType size) noexcept {

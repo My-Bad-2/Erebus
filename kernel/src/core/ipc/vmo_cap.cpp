@@ -1,10 +1,10 @@
 #include <expected>
+#include <maths.hpp>
 #include <utility>
 
 #include "core/ipc/driver_caps.hpp"
 #include "driver_caps_internal.hpp"
 #include "hal/hal.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::core::ipc {
 SharedVmObject::SharedVmObject(memory::vmm::VMObject* object, std::size_t first_page,
@@ -22,7 +22,7 @@ std::expected<CapRef<SharedVmObject>, Error> SharedVmObject::create(std::size_t 
   }
 
   // Charge before allocation so an over-quota process cannot transiently hold memory.
-  const std::size_t pages = utils::maths::align_up(size, page_bytes) / page_bytes;
+  const std::size_t pages = klib::maths::align_up(size, page_bytes) / page_bytes;
   const std::size_t committed = pages * page_bytes;
   if (committed > ~std::size_t{0} - sizeof(memory::vmm::VMObject)) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);

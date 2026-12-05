@@ -1,5 +1,7 @@
 #pragma once
 
+#include <assert.h>
+
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -13,10 +15,12 @@
 #include <type_traits>
 #include <utility>
 
-#include "hal/hal.hpp"
-#include "utils/assert.hpp"
+#include "internal/compiler.h"
 
-namespace kernel::utils {
+namespace KLIB_NAMESPACE {
+namespace detail {
+[[gnu::always_inline]] inline void cpu_pause() noexcept { asm volatile("pause" ::: "memory"); }
+}  // namespace detail
 enum class DequeError : std::uint8_t { Empty, Full };
 
 template <typename T>
@@ -44,7 +48,7 @@ class RingBuffer {
     template <typename... Args>
       requires std::is_nothrow_constructible_v<T, Args...>
     T& emplace(Args&&... args) const noexcept {
-      KASSERT(ptr != nullptr);
+      assert(ptr != nullptr);
       return *std::construct_at(ptr, std::forward<Args>(args)...);
     }
   };
@@ -105,14 +109,14 @@ class RingBuffer {
       } else if (diff < 0) {
         return {.ptr = nullptr, .head = 0};  // Buffer full
       } else {
-        hw::pause();
+        detail::cpu_pause();
         head = m_head.load(std::memory_order_relaxed);
       }
     }
   }
 
   void commit(const WriteTicket& ticket) noexcept {
-    KASSERT(ticket.ptr != nullptr);
+    assert(ticket.ptr != nullptr);
     m_slots[ticket.head & Mask].sequence.store(ticket.head + 1, std::memory_order_release);
   }
 
@@ -150,7 +154,7 @@ class RingBuffer {
       if (diff == 0) {
         if constexpr (MultiConsumer) {
           if (!m_tail.compare_exchange_weak(tail, tail + 1, std::memory_order_relaxed)) {
-            hw::pause();
+            detail::cpu_pause();
             continue;
           }
         }
@@ -170,7 +174,7 @@ class RingBuffer {
         return false;  // Buffer empty
       }
 
-      hw::pause();
+      detail::cpu_pause();
       tail = m_tail.load(std::memory_order_relaxed);
     }
   }
@@ -320,7 +324,7 @@ class RingDeque {
   template <typename Self>
   [[nodiscard]] constexpr auto& front(this Self& self) noexcept {
     if !consteval {
-      KASSERT(!self.empty());
+      assert(!self.empty());
     }
 
     return *self.ptr(self.m_head);
@@ -329,7 +333,7 @@ class RingDeque {
   template <typename Self>
   [[nodiscard]] constexpr auto& back(this Self& self) noexcept {
     if !consteval {
-      KASSERT(!self.empty());
+      assert(!self.empty());
     }
 
     return *self.ptr(self.m_tail - 1);
@@ -378,4 +382,4 @@ using MpscRingBuffer = RingBuffer<T, Capacity, false, PadSlots>;
 
 template <RingQueable T, std::size_t Capacity, bool PadSlots = true>
 using MpmcRingBuffer = RingBuffer<T, Capacity, true, PadSlots>;
-}  // namespace kernel::utils
+}  // namespace KLIB_NAMESPACE

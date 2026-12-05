@@ -1,8 +1,8 @@
+#include <maths.hpp>
 #include <optional>
 
 #include "drivers/pci.hpp"
 #include "internal.hpp"
-#include "utils/maths.hpp"
 
 namespace kernel::hw::iommu::amd::detail {
 namespace {
@@ -145,7 +145,7 @@ void read_memory_definition(const std::uint8_t* block) noexcept {
     return;
   }
 
-  const auto limit_opt = utils::maths::checked_add<std::uint64_t>(start, length - 1);
+  const auto limit_opt = klib::maths::checked_add<std::uint64_t>(start, length - 1);
   if (!limit_opt) [[unlikely]] {
     return;
   }

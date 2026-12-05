@@ -2,7 +2,7 @@
 
 #include "string.h"
 
-namespace klib {
+namespace KLIB_NAMESPACE {
 char* strcat(char* __restrict dest, const char* __restrict src) noexcept {
   const std::size_t dest_len = strlen(dest);
   const std::size_t src_len = strlen(src);
@@ -23,4 +23,4 @@ char* strncat(char* __restrict dest, const char* __restrict src, std::size_t cou
 
   return dest;
 }
-}  // namespace klib
+}  // namespace KLIB_NAMESPACE

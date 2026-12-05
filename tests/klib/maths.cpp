@@ -1,11 +1,11 @@
-#include "utils/maths.hpp"
-
 #include <cstdint>
 #include <limits>
+#include <maths.hpp>
 
 #include "ktest.hpp"
 
-namespace maths = kernel::utils::maths;
+namespace ktest {
+namespace maths = KLIB_NAMESPACE::maths;
 
 KTEST(Maths, alignment) {
   KEXPECT_EQ(maths::align_down(0x1234u, 0x1000u), 0x1000u);
@@ -55,3 +55,4 @@ KTEST(Maths, bit_helpers) {
   KEXPECT(maths::has_any_bits(0b1010u, 0, 1));
   KEXPECT(!(maths::has_any_bits(0b1010u, 0, 2)));
 }
+}  // namespace ktest
