@@ -242,7 +242,7 @@ KTEST(Heap, c_api_and_cpp_operators_work) {
   KEXPECT_EQ(obj->b, 0x5678u);
   delete obj;
 
-  auto* const arr = new (std::nothrow) std::uint32_t[64]{};
+  auto* arr = new std::uint32_t[64]{};
   KREQUIRE(arr != nullptr);
   for (std::size_t i = 0; i < 64; ++i) {
     KEXPECT_EQ(arr[i], 0u);
