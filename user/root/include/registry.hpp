@@ -64,6 +64,34 @@ class ServiceRegistry {
   [[nodiscard]] rt::rpc::Reply handle(const rt::rpc::Request& req) noexcept {
     using rt::registry::NamePayload;
     using rt::registry::Op;
+    using rt::registry::OwnerPayload;
+
+    if (static_cast<Op>(req.label()) == Op::UnregisterOwner) {
+      req.release_caps(0);
+      if (req.badge() != 0) {
+        return rt::rpc::Reply::error(sys::Error::AccessDenied);
+      }
+
+      auto owner = req.read<OwnerPayload>();
+      if (!owner || owner->owner_badge == 0) {
+        return rt::rpc::Reply::error(sys::Error::InvalidArgument);
+      }
+
+      std::size_t i = 0;
+      while (i < m_entries.size()) {
+        if (m_entries[i].owner_badge != owner->owner_badge) {
+          ++i;
+          continue;
+        }
+
+        sys::debug::print("registry: cleaned up '{}' (owner #{})\n", m_entries[i].name.view(),
+                          owner->owner_badge);
+        (void)sys::cap::remove(sys::NULL_CAP, m_entries[i].endpoint);
+        m_entries.swap_erase(m_entries.begin() + i);
+      }
+
+      return rt::rpc::Reply::ok();
+    }
 
     const auto payload = req.read<NamePayload>();
     if (!payload || payload->view().empty()) {
@@ -141,7 +169,7 @@ class ServiceRegistry {
         for (std::size_t i = 0; i < m_entries.size(); ++i) {
           if (m_entries[i].name.view() == name) {
             const std::uint64_t owner = m_entries[i].owner_badge;
-            if (owner != 0 && req.badge() != 0 && owner != req.badge()) {
+            if (owner != 0 && owner != req.badge()) {
               return rt::rpc::Reply::error(sys::Error::AccessDenied);
             }
 
@@ -154,6 +182,8 @@ class ServiceRegistry {
 
         return rt::rpc::Reply::error(sys::Error::NotFound);
       }
+      default:
+        break;
     }
 
     req.release_caps(0);

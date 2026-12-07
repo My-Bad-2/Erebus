@@ -53,6 +53,7 @@ void stamp_tar_header(std::span<std::byte> hdr, const std::string_view name,
   for (const std::byte b : hdr) {
     sum += static_cast<std::uint64_t>(b);
   }
+
   write_octal(hdr.subspan(148, 7), sum);
   hdr[155] = std::byte{' '};
 }
@@ -295,11 +296,18 @@ KTEST(Rpc, reader_word_bounds_and_registry_ownership) {
   KEXPECT(!wait_ctx.res->is_null());
   (void)sys::cap::remove(sys::NULL_CAP, *wait_ctx.res);
 
-  // Wrong badge cannot unregister another owner's service; original owner can.
-  KEXPECT_EQ(rt::registry::unpublish("svc.alpha", *owner_b).error_or(sys::Error::Success),
+  // Unbadged cap cannot bypass ownership on Unregister; badged client cannot call UnregisterOwner.
+  KEXPECT_EQ(rt::registry::unpublish("svc.alpha", *reg_ep).error_or(sys::Error::Success),
              sys::Error::AccessDenied);
-  KEXPECT_OK(rt::registry::unpublish("svc.alpha", *owner_a));
+  KEXPECT_EQ(rt::registry::unpublish_owner(101, *owner_b).error_or(sys::Error::Success),
+             sys::Error::AccessDenied);
+
+  // Supervisor (unbadged) can clean up all services owned by an exited badge.
+  KEXPECT_OK(rt::registry::publish("svc.beta", *svc_ep, sys::CapRights::ClientCall, *owner_a));
+  KEXPECT_OK(rt::registry::unpublish_owner(101, *reg_ep));
   KEXPECT_EQ(rt::registry::lookup("svc.alpha", *owner_b).error_or(sys::Error::Success),
+             sys::Error::NotFound);
+  KEXPECT_EQ(rt::registry::lookup("svc.beta", *owner_b).error_or(sys::Error::Success),
              sys::Error::NotFound);
 
   (void)sys::cap::revoke(sys::NULL_CAP, *reg_ep);

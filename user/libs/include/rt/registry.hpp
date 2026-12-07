@@ -18,11 +18,17 @@ namespace user::rt::registry {
 inline constexpr std::size_t MAX_SERVICE_NAME = 32;
 
 enum class Op : std::uint32_t {
-  Register = 1,    // req: NamePayload + 1 Endpoint cap -> ok()
-  Lookup = 2,      // req: NamePayload -> ok_cap(endpoint) or NotFound
-  WaitLookup = 3,  // req: NamePayload -> ok_cap(endpoint) (defers until registered)
-  Unregister = 4,  // req: NamePayload -> ok() or NotFound
+  Register = 1,         // req: NamePayload + 1 Endpoint cap -> ok()
+  Lookup = 2,           // req: NamePayload -> ok_cap(endpoint) or NotFound
+  WaitLookup = 3,       // req: NamePayload -> ok_cap(endpoint) (defers until registered)
+  Unregister = 4,       // req: NamePayload -> ok() or NotFound
+  UnregisterOwner = 5,  // req: OwnerPayload -> ok() (unbadged supervisor only)
 };
+
+struct OwnerPayload {
+  std::uint64_t owner_badge{0};
+};
+static_assert(rpc::Payload<OwnerPayload>);
 
 struct NamePayload {
   char name[MAX_SERVICE_NAME]{};
@@ -137,5 +143,15 @@ static_assert(rpc::Payload<NamePayload>);
   }
 
   return rpc::call_void(registry_ep, std::to_underlying(Op::Unregister), *payload);
+}
+
+[[nodiscard]] inline sys::Result<void> unpublish_owner(std::uint64_t owner_badge,
+                                                       sys::CapId registry_ep) noexcept {
+  if (registry_ep.is_null() || owner_badge == 0) [[unlikely]] {
+    return std::unexpected(sys::Error::InvalidArgument);
+  }
+
+  return rpc::call_void(registry_ep, std::to_underlying(Op::UnregisterOwner),
+                        OwnerPayload{.owner_badge = owner_badge});
 }
 }  // namespace user::rt::registry

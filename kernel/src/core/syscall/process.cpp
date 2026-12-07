@@ -210,13 +210,23 @@ std::int64_t proc_wait(const Frame& frame) noexcept {
   return to_rax(collected);
 }
 
-std::int64_t proc_id(Frame&) noexcept {
-  const proc::Process* const self = proc::current_process();
-  if (self == nullptr) [[unlikely]] {
-    return encode_error(Error::InvalidState);
+std::int64_t proc_id(const Frame& frame) noexcept {
+  const auto proc_cap = frame.cap_arg<0>();
+  if (!proc_cap) [[unlikely]] {
+    return encode_error(proc_cap.error());
   }
 
-  return self->pid();
+  if (proc_cap->is_null()) [[likely]] {
+    const proc::Process* const self = proc::current_process();
+    if (self == nullptr) [[unlikely]] {
+      return encode_error(Error::InvalidState);
+    }
+
+    return self->pid();
+  }
+
+  return to_rax(acquire_cap<ipc::ProcessCap>(*proc_cap, ipc::CapRights::Read)
+                    .transform([](const auto& process) { return process.object->pid(); }));
 }
 
 std::int64_t proc_grant(const Frame& frame) noexcept {

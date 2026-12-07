@@ -350,7 +350,9 @@ Result<ProcessId> wait(const ProcessId child, int* const out_status, const std::
                                               out_status);
 }
 
-Result<ProcessId> id() noexcept { return SyscallInvoker::invoke_as<ProcessId>(Syscall::ProcId); }
+Result<ProcessId> id(CapId process) noexcept {
+  return SyscallInvoker::invoke_as<ProcessId>(Syscall::ProcId, process);
+}
 
 Result<CapId> grant(const CapId process, const CapId cap, const CapRights rights_mask,
                     const std::uint64_t badge) noexcept {

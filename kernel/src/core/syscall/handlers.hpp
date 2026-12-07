@@ -61,7 +61,7 @@ std::int64_t proc_create(const Frame& frame) noexcept;
 std::int64_t proc_fork(const Frame& frame) noexcept;
 std::int64_t proc_exit(Frame& frame) noexcept;
 std::int64_t proc_wait(const Frame& frame) noexcept;
-std::int64_t proc_id(Frame& frame) noexcept;
+std::int64_t proc_id(const Frame& frame) noexcept;
 std::int64_t proc_grant(const Frame& frame) noexcept;
 std::int64_t proc_fork_here(const Frame& frame) noexcept;
 

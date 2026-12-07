@@ -2,12 +2,12 @@
 
 Userland is split into three parts under `user/`:
 
-| Directory | Namespace | What it is |
-|---|---|---|
-| `user/libs/` (`sys/`) | `user::sys` | thin `x86-64` system call wrappers returning `Result<T>` |
-| `user/libs/` (`rt/`) | `user::rt` | runtime: `_start`, TLS, threads, heap, sync, `IoRing`, RPC, `tar`, ELF loader, `ProcessBuilder`, `StartupInfo`, registry client |
-| `user/root/` | `user::root` | the root task (`user.elf`), running the service registry, fault monitor, and `initrd.tar` launcher |
-| `user/driver/` | `user` | example `initrd` ELF binary packed by `add_initrd_elf()` |
+| Directory             | Namespace    | What it is                                                                                                                      |
+|-----------------------|--------------|---------------------------------------------------------------------------------------------------------------------------------|
+| `user/libs/` (`sys/`) | `user::sys`  | thin `x86-64` system call wrappers returning `Result<T>`                                                                        |
+| `user/libs/` (`rt/`)  | `user::rt`   | runtime: `_start`, TLS, threads, heap, sync, `IoRing`, RPC, `tar`, ELF loader, `ProcessBuilder`, `StartupInfo`, registry client |
+| `user/root/`          | `user::root` | the root task (`user.elf`), running the service registry, fault monitor, and `initrd.tar` launcher                              |
+| `user/driver/`        | `user`       | example `initrd` ELF binary packed by `add_initrd_elf()`                                                                        |
 
 A program defines `user::main() noexcept`. The runtime calls it once TLS and the initial thread's
 IPC buffer are ready, and its return value becomes the exit status.
@@ -34,8 +34,8 @@ What each call does is in [syscalls.md](syscalls.md).
 ## How a program starts
 
 The kernel starts a program's first thread at `_start` with a stack, an argument in RDI, and nothing
-else: no thread-local storage, no IPC buffer, no constructors run. The runtime
-(`user/libs/src/rt/start.cpp`) fills that in:
+else: no thread-local storage, no IPC buffer, no constructors run. The runtime (`user/libs/src/rt/start.cpp`) fills that
+in:
 
 1. Thread-local storage: a copy of the program's TLS template, with the thread control block (`Tcb`)
    right after it, where FS points.
@@ -62,8 +62,8 @@ Static executables on x86-64 use the "variant II" layout:
 ```
 
 `user/linker/linker.ld` merges `.tdata` into the read-only `:rodata :tls` load segment so the
-master template is never modified in place, and exports `__tls_align` as an absolute symbol
-(`SHN_ABS`), loaded with `mov $__tls_align`. Compiled code reads `%fs:0` (self-pointer at offset 0 of
+master template is never modified in place, and exports `__tls_align` as an absolute symbol (`SHN_ABS`), loaded with
+`mov $__tls_align`. Compiled code reads `%fs:0` (self-pointer at offset 0 of
 `Tcb`) and accesses thread-local globals at fixed negative offsets below `tp`.
 
 ## Heap allocator
@@ -145,8 +145,8 @@ The root task receives a read-only `sys::BootInfo` v3 page in RDI, validated by 
 Besides hardware capabilities (`iommu`, `irq_control`, `device_memory`) and `pci_config()`, v3
 includes `initrd` (a read-only `SharedVmObject` capability) and `initrd_size`.
 
-Child services launched by `rt::ProcessBuilder` receive a read-only `rt::StartupInfo` page
-(`STRTINFO` v1, validated by `rt::startup_info()` in `rt/startup.hpp`) containing:
+Child services launched by `rt::ProcessBuilder` receive a read-only `rt::StartupInfo` page (`STRTINFO` v1, validated by
+`rt::startup_info()` in `rt/startup.hpp`) containing:
 
 - `registry_cap()`: minted endpoint to `ServiceRegistry` (`ClientCall | Grant` by default).
 - `caps()` / `find_cap()` / `find_cap_entry()` / `has_cap()`: table of `NamedCap` descriptors
@@ -174,18 +174,22 @@ Child services launched by `rt::ProcessBuilder` receive a read-only `rt::Startup
 When built without `EREBUS_USER_TESTS`, `user/root/src/main.cpp` spawns two supervisor threads:
 
 - `root::ServiceRegistry` (`user/root/include/registry.hpp`): serves `Register`, `Lookup`,
-  `WaitLookup` (blocking callers via `save_reply()` until registration), and `Unregister`
-  (enforcing owner-badge matching so one child cannot unpublish another's service). Rejects
-  excess capacities (`MAX_ENTRIES = 256`, `MAX_WAITERS = 256`), releases unconsumed received caps on
-  every path, and replies with `InvalidState` to any remaining waiters on destruction.
+  `WaitLookup` (blocking callers via `save_reply()` until registration), `Unregister` (enforcing
+  exact owner-badge matching so neither another child nor an unbadged cap can unpublish a badged
+  service), and `UnregisterOwner` (unbadged supervisor only, removing every entry published by a
+  given owner badge). Rejects excess capacities (`MAX_ENTRIES = 256`, `MAX_WAITERS = 256`),
+  releases unconsumed received caps on every path, and replies with `InvalidState` to any remaining
+  waiters on destruction.
 - `root::run_fault_monitor` (`user/root/include/fault_monitor.hpp`): logs child `FaultLabel`
   messages (`PageFault`, `UserException`, `CapFault`) and returns `Error::PageFault` so faulting
   children terminate cleanly.
 
 `boot_services()` maps `bi.initrd`, scans safe `.elf` entries via `rt::tar::for_each`, launches each
 binary through `ProcessBuilder` with a unique badge on both fault and registry endpoints (granting
-`iommu`, `irq_control`, `device_memory`, and `pci_configs` only to `"pci"`), waits on `ANY_CHILD`
-until `NotFound`, then revokes/removes supervisor endpoints and joins both supervisor threads.
+`iommu`, `irq_control`, `device_memory`, and `pci_configs` only to `"pci"`), and records each
+child's `{pid, badge}` via `sys::proc::id()`. As `ANY_CHILD` reaps exited or faulted children, it
+calls `rt::registry::unpublish_owner()` for the reaped badge and releases its handles; once none
+remain, it removes the supervisor endpoints and joins both supervisor threads.
 
 ## Printing
 
@@ -197,8 +201,9 @@ lines at `MAX_LOG_BYTES` (512 bytes).
 The user test image is built from `user_objects` + `user/root/src/main.cpp` + `tests/user/` +
 `tests/klib/`, with `EREBUS_USER_TESTS` defined. `ninja -C build check` (and `qemu_iommu` behind
 Intel VT-d / AMD-Vi) boots `kernel_test` with `user_test` as its root task and expects exit status
+
 0. `KTEST_ALL_CPUS` runs on one `rt::Thread` per online CPU (`sys::thread::cpu_count()`, up to 64);
-`KTEST_LAST` and `KTEST_DESTRUCTIVE` run single-CPU cleanup and teardown tests after `Normal` tests.
+   `KTEST_LAST` and `KTEST_DESTRUCTIVE` run single-CPU cleanup and teardown tests after `Normal` tests.
 
 ## Things that bite
 
@@ -213,18 +218,18 @@ Intel VT-d / AMD-Vi) boots `kernel_test` with `user_test` as its root task and e
 
 ## Where to find it
 
-| File | What's in it |
-|---|---|
-| `user/CMakeLists.txt` | `add_initrd_elf()` macro and `initrd.tar` packing |
-| `user/libs/include/sys/syscalls.hpp` | system call wrappers (`user::sys`) |
-| `user/libs/include/sys/abi.hpp`, `errors.hpp`, `invoker.hpp` | shared ABI structs, error codes, `SyscallInvoker` |
-| `user/libs/include/rt/runtime.hpp`, `thread.hpp`, `sync.hpp` | `_start`/`exit`, `rt::Thread`, blocking sync |
-| `user/libs/include/rt/heap.hpp`, `user/libs/src/rt/heap.cpp` | per-thread slab and large/aligned allocator |
-| `user/libs/include/rt/io_ring.hpp` | shared-memory `IoRingClient` / `IoRingDriver` |
-| `user/libs/include/rt/rpc.hpp`, `registry.hpp` | RPC framing/server loop and registry client |
-| `user/libs/include/rt/tar.hpp`, `elf.hpp`, `startup.hpp`, `process_builder.hpp` | `tar`, W^X ELF loader, child `StartupInfo`, `ProcessBuilder` |
-| `user/libs/src/rt/` | `start.cpp`, `tls.cpp`, `thread.cpp`, `sync.cpp`, `heap.cpp`, `elf.cpp`, `process_builder.cpp`, `cxxabi.cpp` |
-| `user/root/include/registry.hpp`, `fault_monitor.hpp` | `ServiceRegistry` and child fault monitor |
-| `user/root/src/main.cpp` | root task entry, `initrd` service spawner, `user_test` host |
-| `user/driver/src/main.cpp` | `initrd` driver binary template |
-| `user/linker/linker.ld` | ELF segment layout and `__tls_align` export |
+| File                                                                            | What's in it                                                                                                 |
+|---------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------|
+| `user/CMakeLists.txt`                                                           | `add_initrd_elf()` macro and `initrd.tar` packing                                                            |
+| `user/libs/include/sys/syscalls.hpp`                                            | system call wrappers (`user::sys`)                                                                           |
+| `user/libs/include/sys/abi.hpp`, `errors.hpp`, `invoker.hpp`                    | shared ABI structs, error codes, `SyscallInvoker`                                                            |
+| `user/libs/include/rt/runtime.hpp`, `thread.hpp`, `sync.hpp`                    | `_start`/`exit`, `rt::Thread`, blocking sync                                                                 |
+| `user/libs/include/rt/heap.hpp`, `user/libs/src/rt/heap.cpp`                    | per-thread slab and large/aligned allocator                                                                  |
+| `user/libs/include/rt/io_ring.hpp`                                              | shared-memory `IoRingClient` / `IoRingDriver`                                                                |
+| `user/libs/include/rt/rpc.hpp`, `registry.hpp`                                  | RPC framing/server loop and registry client                                                                  |
+| `user/libs/include/rt/tar.hpp`, `elf.hpp`, `startup.hpp`, `process_builder.hpp` | `tar`, W^X ELF loader, child `StartupInfo`, `ProcessBuilder`                                                 |
+| `user/libs/src/rt/`                                                             | `start.cpp`, `tls.cpp`, `thread.cpp`, `sync.cpp`, `heap.cpp`, `elf.cpp`, `process_builder.cpp`, `cxxabi.cpp` |
+| `user/root/include/registry.hpp`, `fault_monitor.hpp`                           | `ServiceRegistry` and child fault monitor                                                                    |
+| `user/root/src/main.cpp`                                                        | root task entry, `initrd` service spawner, `user_test` host                                                  |
+| `user/driver/src/main.cpp`                                                      | `initrd` driver binary template                                                                              |
+| `user/linker/linker.ld`                                                         | ELF segment layout and `__tls_align` export                                                                  |

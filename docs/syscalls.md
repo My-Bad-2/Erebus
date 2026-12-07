@@ -401,7 +401,7 @@ covers belongs to the kernel. `dev_mmio_derive` cuts a function's 4 KiB out for 
 /* 0x401 */ cap_t proc_fork(const char* name, size_t name_len, void* entry, uint64_t arg);
 /* 0x402 */ long  proc_exit(cap_t process, int status);
 /* 0x403 */ pid_t proc_wait(cap_t process, pid_t child, uint64_t timeout_ns, int* status);
-/* 0x404 */ pid_t proc_id(void);
+/* 0x404 */ pid_t proc_id(cap_t process);
 /* 0x405 */ cap_t proc_grant(cap_t process, cap_t cap, uint8_t rights_mask, uint64_t badge);
 /* 0x406 */ cap_t proc_fork_here(const char* name, size_t name_len);
 ```
@@ -410,6 +410,7 @@ covers belongs to the kernel. `dev_mmio_derive` cuts a function's 4 KiB out for 
 - `proc_fork` starts the child's only thread at `entry`, with `arg` in RDI and an empty CSpace.
 - `proc_wait` waits up to `timeout_ns` (with no limit if 0) for `child`, or for any child with ~0.
   It writes the exit status to `status` unless that is `NULL`, and returns the child's ID.
+- `proc_id` returns the calling process's ID when `process` is 0, or the ID of `process` (requiring `Read`).
 - `proc_grant` copies `cap` from the caller's CSpace into the process's, minted with `badge`
   unless that is 0, and returns its ID there.
 - `proc_fork_here` returns twice. The caller gets a capability to the child, with the child's ID

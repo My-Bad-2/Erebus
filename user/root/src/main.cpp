@@ -22,6 +22,12 @@
 namespace user {
 #ifndef EREBUS_USER_TESTS
 namespace {
+struct Child {
+  sys::ProcessId pid{0};
+  std::uint64_t badge{0};
+  rt::elf::Spawned spawned{};
+};
+
 void boot_services(const sys::BootInfo& bi) noexcept {
   auto registry_ep = sys::cap::create_endpoint();
   if (!registry_ep) {
@@ -93,7 +99,7 @@ void boot_services(const sys::BootInfo& bi) noexcept {
 
   const std::span archive{static_cast<const std::byte*>(*mapped), bi.initrd_size};
 
-  ulib::Vector<rt::elf::Spawned> children;
+  ulib::Vector<Child> children;
   std::uint64_t next_badge = 1;
 
   const auto parsed = rt::tar::for_each(archive, [&](const rt::tar::Entry& entry) {
@@ -126,7 +132,14 @@ void boot_services(const sys::BootInfo& bi) noexcept {
         });
 
     if (spawned) {
-      if (!children.push_back(*spawned)) {
+      const auto child_pid = sys::proc::id(spawned->process);
+      const Child rec{
+          .pid = child_pid.value_or(0),
+          .badge = badge,
+          .spawned = *spawned,
+      };
+
+      if (!children.push_back(rec)) {
         sys::debug::print("root: out of memory tracking '{}', terminating child\n", name);
         (void)sys::proc::exit(-1, spawned->process);
         (void)sys::cap::remove(sys::NULL_CAP, spawned->thread);
@@ -160,13 +173,26 @@ void boot_services(const sys::BootInfo& bi) noexcept {
     }
 
     sys::debug::print("root: child pid {} exited with status {}\n", *pid, status);
+
+    for (std::size_t i = 0; i < children.size(); ++i) {
+      if (children[i].pid != *pid) {
+        continue;
+      }
+
+      (void)rt::registry::unpublish_owner(children[i].badge, *registry_ep);
+      (void)sys::cap::remove(sys::NULL_CAP, children[i].spawned.thread);
+      (void)sys::cap::remove(sys::NULL_CAP, children[i].spawned.process);
+      children.swap_erase(children.begin() + i);
+      break;
+    }
   }
 
   stop_supervisors();
 
-  for (const rt::elf::Spawned& child : children.view()) {
-    (void)sys::cap::remove(sys::NULL_CAP, child.thread);
-    (void)sys::cap::remove(sys::NULL_CAP, child.process);
+  // Clean up any remaining handles if the wait loop exited early on an error.
+  for (const Child& child : children.view()) {
+    (void)sys::cap::remove(sys::NULL_CAP, child.spawned.thread);
+    (void)sys::cap::remove(sys::NULL_CAP, child.spawned.process);
   }
 }
 }  // namespace

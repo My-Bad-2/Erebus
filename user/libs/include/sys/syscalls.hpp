@@ -168,7 +168,7 @@ namespace proc {
 [[nodiscard]] Result<ProcessId> wait(ProcessId child = ANY_CHILD, int* out_status = nullptr,
                                      std::uint64_t timeout_ns = 0,
                                      CapId process = SELF_CAP) noexcept;
-[[nodiscard]] Result<ProcessId> id() noexcept;
+[[nodiscard]] Result<ProcessId> id(CapId process = SELF_CAP) noexcept;
 [[nodiscard]] Result<CapId> grant(CapId process, CapId cap, CapRights rights_mask = CapRights::All,
                                   std::uint64_t badge = 0) noexcept;
 [[nodiscard]] Result<ForkResult> fork_here(std::string_view name) noexcept;
