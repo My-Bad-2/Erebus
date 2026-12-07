@@ -64,7 +64,7 @@ class SyscallInvoker {
  public:
   template <SyscallArg... Args>
     requires(sizeof...(Args) <= 6)
-  [[nodiscard, gnu::always_inline]] static long invoke_raw(const Syscall sysno,
+  [[nodiscard, gnu::always_inline]] static long invoke_raw(Syscall sysno,
                                                            const Args... args) noexcept {
     constexpr std::size_t N = sizeof...(Args);
     long ret = std::to_underlying(sysno);
@@ -123,7 +123,7 @@ class SyscallInvoker {
 
   template <SyscallArg... Args>
     requires(sizeof...(Args) <= 6)
-  [[nodiscard, gnu::always_inline]] static auto invoke_dual_raw(const Syscall sysno,
+  [[nodiscard, gnu::always_inline]] static auto invoke_dual_raw(Syscall sysno,
                                                                 const Args... args) noexcept
       -> DualReturn {
     constexpr std::size_t N = sizeof...(Args);
@@ -186,25 +186,26 @@ class SyscallInvoker {
 
   template <SyscallArg... Args>
     requires(sizeof...(Args) <= 6)
-  [[nodiscard, gnu::always_inline]] static auto invoke(const Syscall sysno,
-                                                       const Args... args) noexcept
+  [[nodiscard, gnu::always_inline]] static auto invoke(Syscall sysno, const Args... args) noexcept
       -> Result<long> {
     const long ret = invoke_raw(sysno, args...);
     if (ret < 0) [[unlikely]] {
       return std::unexpected(decode_error(ret));
     }
+
     return ret;
   }
 
   template <typename R, SyscallArg... Args>
     requires(sizeof...(Args) <= 6)
-  [[nodiscard, gnu::always_inline]] static auto invoke_as(const Syscall sysno,
+  [[nodiscard, gnu::always_inline]] static auto invoke_as(Syscall sysno,
                                                           const Args... args) noexcept
       -> Result<R> {
     const long ret = invoke_raw(sysno, args...);
     if (ret < 0) [[unlikely]] {
       return std::unexpected(decode_error(ret));
     }
+
     if constexpr (std::is_void_v<R>) {
       return {};
     } else {
@@ -214,8 +215,7 @@ class SyscallInvoker {
 
   template <SyscallArg... Args>
     requires(sizeof...(Args) <= 6)
-  [[nodiscard, gnu::always_inline]] static auto invoke_dual(const Syscall sysno,
-                                                            const Args... args) noexcept
+  [[nodiscard, gnu::always_inline]] static auto invoke_dual(Syscall sysno, Args... args) noexcept
       -> Result<DualReturn> {
     const DualReturn res = invoke_dual_raw(sysno, args...);
     if (res.rax < 0) [[unlikely]] {
@@ -225,8 +225,7 @@ class SyscallInvoker {
     return res;
   }
 
-  [[nodiscard, gnu::always_inline]] static auto invoke_ipc_send(const Syscall sysno,
-                                                                const CapId target,
+  [[nodiscard, gnu::always_inline]] static auto invoke_ipc_send(Syscall sysno, CapId target,
                                                                 const Message& msg) noexcept
       -> Result<void> {
     long rax = std::to_underlying(sysno);

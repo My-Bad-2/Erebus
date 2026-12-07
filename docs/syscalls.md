@@ -5,7 +5,7 @@ message, map memory, start a thread. This page is the reference for every call, 
 explains how a call travels into the kernel and back.
 
 The kernel's side of the interface is `kernel/include/core/syscall/abi.hpp`, the user side is
-`user/include/sys/abi.hpp`, and the handlers are in `kernel/src/core/syscall/`.
+`user/libs/include/sys/abi.hpp`, and the handlers are in `kernel/src/core/syscall/`.
 
 Almost every call names a capability, so what a program may do is whatever its CSpace holds (see
 [capabilities-and-ipc.md](capabilities-and-ipc.md)). A few kinds of object can be made from nothing
@@ -177,6 +177,9 @@ struct memory_info {        // 40 bytes
   `ipc_poll` doesn't wait, and leaves 0 in RDI when no bits are set.
 - `ipc_set_buffer` sets the thread's IPC buffer (64-byte aligned), or removes it with `NULL`.
   Without one, a thread can only send and receive what fits in registers.
+- On register-only receives (`length <= 6`, `extra_caps == 0`), the kernel fast path does not
+  touch `ipc_buffer` unless `KernelError` is flagged; readers must check `tag.extra_caps` rather
+  than trusting stale `received_cap_count` values left over from an earlier message.
 
 ## Capabilities (family `0x1`)
 
@@ -353,9 +356,9 @@ struct memory_info {        // 40 bytes
 When the root task starts, RDI points at read-only pages that no other process gets:
 
 ```c
-struct boot_info {               // 40 bytes, at a page boundary
+struct boot_info {               // 56 bytes, at a page boundary (BootInfo v3)
   uint64_t magic;                // 0x4F464E49544F4F42, "BOOTINFO"
-  uint32_t version;              // 2
+  uint32_t version;              // 3
   uint32_t size;                 // of all of it, the pieces below included
   cap_t    iommu;                // dev_domain_*; 0 without an IOMMU that translates DMA
   cap_t    irq_control;          // dev_irq_create_msi, dev_irq_create_gsi
@@ -363,6 +366,9 @@ struct boot_info {               // 40 bytes, at a page boundary
   uint32_t cpu_count;            // CPUs are 0 to this
   uint32_t pci_config_count;     // how many pieces there are
   uint32_t pci_config_offset;    // where they start, from the start of this
+  cap_t    initrd;               // read-only SharedVmObject (Read | Mint | Revoke), or 0
+  uint32_t reserved;             // zeroed explicit padding
+  uint64_t initrd_size;          // exact byte length of the archive
 };
 
 struct pci_config {              // 24 bytes, pci_config_count of them in a row
@@ -375,7 +381,9 @@ struct pci_config {              // 24 bytes, pci_config_count of them in a row
 };
 ```
 
-Every capability in it has the rights a driver uses: Read, Write, Mint, Revoke and Manage.
+The hardware capabilities (`iommu`, `irq_control`, `device_memory`) and ECAM `mmio` caps carry
+`DriverFull` (`Read`, `Write`, `Mint`, `Revoke`, `Manage`). `initrd` carries `Read | Mint | Revoke`
+(or `0` when no `initrd` module was provided, with `initrd_size == 0`).
 
 The pieces are PCI configuration space: the ECAM windows from the MCFG table, whole or split
 around PCI functions the kernel keeps for itself. (An AMD-Vi unit is a PCI function, and anyone
@@ -597,4 +605,4 @@ entry just returns `-NotImplemented` without touching the stack or GS.
 | `kernel/src/core/syscall/dispatch.cpp`    | the handler table                                |
 | `kernel/src/core/syscall/common.hpp`      | argument checks, user copies, the caller's quota |
 | `kernel/src/hal/syscall.cpp`              | the `SYSCALL` entry and `SYSRET`                 |
-| `user/include/sys/syscalls.hpp`           | the user-side wrappers                           |
+| `user/libs/include/sys/syscalls.hpp`      | the user-side wrappers                           |

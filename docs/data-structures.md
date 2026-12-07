@@ -2,8 +2,12 @@
 
 The kernel can't use the C++ standard containers: they throw on allocation failure, and the kernel
 has no exceptions. Some of the kernel's code also runs in interrupt handlers or with spinlocks
-held, where allocating at all is out. So it has its own small set of containers, each made for
-those conditions.
+held, where allocating at all is out.
+
+Kernel-independent containers (`AvlTree`, `SList`, `RingBuffer`, `Vector`) and `maths.hpp` live in
+`klib/include/` under `KLIB_NAMESPACE` (`klib::` in the kernel, `ulib::` in user space), so user
+programs and services reuse the same containers. Kernel-specific structures (`BPlusTree`,
+`HashMap`, `logger.hpp`, `assert.hpp`) stay in `kernel/include/utils/`.
 
 Picking one:
 
@@ -38,7 +42,7 @@ struct ByDeadline {
   static bool less(const Timer& a, const Timer& b) { return a.deadline() < b.deadline(); }
   static void update(Timer&) {}
 };
-utils::AvlTree<Timer, ByDeadline> timers;
+klib::AvlTree<Timer, ByDeadline> timers;
 ```
 
 Items that compare equal stay in the order they went in. The order must not change while an item
@@ -128,6 +132,7 @@ removes an element in O(1) by moving the last one into its place, at the cost of
 
 ## Where to find it
 
-All in `kernel/include/utils/`: `avl_tree.hpp`, `bplus_tree.hpp`, `hashmap.hpp`, `linked_list.hpp`,
-`ring_buffer.hpp`, `vector.hpp`, `maths.hpp`, `logger.hpp`, `assert.hpp`. Locks and RCU are in
-[synchronization.md](synchronization.md).
+- Shared in `klib/include/` (`klib::` / `ulib::`): `avl_tree.hpp`, `linked_list.hpp`,
+  `ring_buffer.hpp`, `vector.hpp`, `maths.hpp`.
+- Kernel-only in `kernel/include/utils/`: `bplus_tree.hpp`, `hashmap.hpp`, `logger.hpp`,
+  `assert.hpp`. Locks and RCU are in [synchronization.md](synchronization.md).

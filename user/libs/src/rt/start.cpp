@@ -96,11 +96,16 @@ const sys::BootInfo* boot_info() noexcept {
 
   // The pieces are where it says, and inside what it covers.
   const std::uint64_t offset = info->pci_config_offset;
-  const std::uint64_t bytes = info->pci_config_count * sizeof(sys::BootInfo::PciConfig);
-  const auto end = ulib::maths::checked_add(offset, bytes);
+  const auto bytes = ulib::maths::checked_mul<std::uint64_t>(info->pci_config_count,
+                                                             sizeof(sys::BootInfo::PciConfig));
+  const auto end = bytes ? ulib::maths::checked_add(offset, *bytes) : std::nullopt;
   if (offset < sizeof(sys::BootInfo) ||
       !ulib::maths::is_aligned(offset, alignof(sys::BootInfo::PciConfig)) || !end ||
       *end > info->size) {
+    return nullptr;
+  }
+
+  if (info->initrd.is_null() != (info->initrd_size == 0)) {
     return nullptr;
   }
 

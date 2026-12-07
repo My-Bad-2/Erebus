@@ -1,12 +1,18 @@
 #include "rt/heap.hpp"
 
-#include <atomic>
-#include <linked_list.hpp>
+#include <string.h>
 
-#include "maths.hpp"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cstdint>
+#include <linked_list.hpp>
+#include <maths.hpp>
+#include <new>
+
 #include "rt/runtime.hpp"
 #include "rt/sync.hpp"
-#include "string.h"
 #include "sys/syscalls.hpp"
 
 namespace user::rt::heap {
@@ -191,7 +197,7 @@ struct SegmentPool {
   }
 
   void purge() noexcept {
-    SegmentHeader* to_unmap = nullptr;
+    SegmentHeader* to_unmap;
     {
       LockGuard guard{lock};
       to_unmap = warm_empty;
@@ -289,7 +295,7 @@ struct LargeCache {
       return false;
     }
 
-    std::size_t b = bucket_for(bytes);
+    const std::size_t b = bucket_for(bytes);
     LockGuard guard{lock};
     if (counts[b] >= LARGE_CACHE_PER_BUCKET) {
       return false;
@@ -377,6 +383,19 @@ struct ThreadHeap {
     page->owner.store(nullptr, std::memory_order_relaxed);
     g_active_pages.fetch_sub(1, std::memory_order_relaxed);
     g_segments.free_page(page, seg, slice);
+  }
+
+  void reclaim_empty() noexcept {
+    for (std::size_t cls = 0; cls < CLASS_COUNT; ++cls) {
+      auto it = pages[cls].begin();
+      while (it != pages[cls].end()) {
+        PageHeader* cur = &*it++;
+        collect_remote(cur);
+        if (cur->used == 0) {
+          retire_page(cur);
+        }
+      }
+    }
   }
 
   [[nodiscard]] void* alloc_slow(std::size_t cls) noexcept {
@@ -482,9 +501,16 @@ thread_local ThreadHeap t_heap{};
 
   g_active_large.fetch_add(1, std::memory_order_relaxed);
 
-  auto base = reinterpret_cast<std::uintptr_t>(base_ptr);
-  std::uintptr_t payload = ulib::maths::align_up(base + sizeof(LargeHeader), eff_align);
-  std::size_t usable = (base + mapping_bytes) - payload;
+  const auto base = reinterpret_cast<std::uintptr_t>(base_ptr);
+  const std::uintptr_t payload = ulib::maths::align_up(base + sizeof(LargeHeader), eff_align);
+
+  // Clear offset 0 when alignment >= sizeof(PageHeader) places LargeHeader away from the page start
+  // so stale data there can never match PAGE_MAGIC.
+  if (payload - base >= sizeof(PageHeader)) {
+    *reinterpret_cast<std::uint64_t*>(base) = 0;
+  }
+
+  const std::size_t usable = (base + mapping_bytes) - payload;
 
   auto* hdr = reinterpret_cast<LargeHeader*>(payload - sizeof(LargeHeader));
   new (hdr) LargeHeader{
@@ -503,18 +529,49 @@ thread_local ThreadHeap t_heap{};
 }
 
 [[nodiscard]] PageHeader* find_page_header(const void* ptr) noexcept {
-  auto addr = reinterpret_cast<std::uintptr_t>(ptr);
-  if ((addr & (PAGE_SIZE - 1)) < sizeof(PageHeader)) {
+  const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+  const std::size_t page_off = addr & (PAGE_SIZE - 1);
+  if (page_off < sizeof(PageHeader)) {
     return nullptr;
   }
 
   auto* page = reinterpret_cast<PageHeader*>(ulib::maths::align_down(addr, PAGE_SIZE));
-  return page->magic == PAGE_MAGIC ? page : nullptr;
+  if (page->magic != PAGE_MAGIC || page->size_class >= CLASS_COUNT) {
+    return nullptr;
+  }
+
+  const std::size_t slot_size = CLASS_SIZES[page->size_class];
+  const std::size_t slot_off = page_off - sizeof(PageHeader);
+
+  const bool wrong_slot_size = (page->slot_size != slot_size);
+  const bool out_of_bounds = (slot_off >= std::size_t{page->capacity} * slot_size);
+  const bool unaligned = (slot_off % slot_size) != 0;
+
+  if (wrong_slot_size || out_of_bounds || unaligned) [[unlikely]] {
+    return nullptr;
+  }
+
+  return page;
 }
 
 [[nodiscard]] LargeHeader* find_large_header(const void* ptr) noexcept {
-  auto* hdr = static_cast<LargeHeader*>(const_cast<void*>(ptr)) - 1;
-  return hdr->magic == LARGE_MAGIC ? hdr : nullptr;
+  const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+  if (addr < sizeof(LargeHeader)) {
+    return nullptr;
+  }
+
+  auto* hdr = reinterpret_cast<LargeHeader*>(addr - sizeof(LargeHeader));
+  if (hdr->magic != LARGE_MAGIC) {
+    return nullptr;
+  }
+
+  const auto base = reinterpret_cast<std::uintptr_t>(hdr->mapping_base);
+  if (hdr->mapping_base == nullptr || hdr->mapping_bytes < PAGE_SIZE ||
+      addr < base + sizeof(LargeHeader) || addr >= base + hdr->mapping_bytes) {
+    return nullptr;
+  }
+
+  return hdr;
 }
 }  // namespace
 
@@ -563,7 +620,7 @@ void* calloc(std::size_t count, std::size_t size) noexcept {
     return alloc_large(*total, alignof(std::max_align_t), true);
   }
 
-  void* const ptr = alloc(*total);
+  void* ptr = alloc(*total);
   if (ptr != nullptr) [[likely]] {
     ulib::memset(ptr, 0, *total);
   }
@@ -571,13 +628,13 @@ void* calloc(std::size_t count, std::size_t size) noexcept {
   return ptr;
 }
 
-void free(void* const ptr) noexcept {
+void free(void* ptr) noexcept {
   if (ptr == nullptr) [[unlikely]] {
     return;
   }
 
-  if (PageHeader* const page = find_page_header(ptr); page != nullptr) [[likely]] {
-    auto* const node = static_cast<FreeNode*>(ptr);
+  if (PageHeader* page = find_page_header(ptr); page != nullptr) [[likely]] {
+    auto* node = static_cast<FreeNode*>(ptr);
 
     // Fast path: local thread owns this page.
     if (page->owner.load(std::memory_order_relaxed) == &t_heap) [[likely]] {
@@ -605,12 +662,12 @@ void free(void* const ptr) noexcept {
     return;
   }
 
-  LargeHeader* const hdr = find_large_header(ptr);
+  LargeHeader* hdr = find_large_header(ptr);
   if (hdr == nullptr) [[unlikely]] {
     abort();
   }
 
-  void* const base = hdr->mapping_base;
+  void* base = hdr->mapping_base;
   const std::size_t bytes = hdr->mapping_bytes;
   hdr->magic = 0;
   g_active_large.fetch_sub(1, std::memory_order_relaxed);
@@ -658,7 +715,7 @@ void* realloc(void* ptr, std::size_t new_size) noexcept {
     return ptr;
   }
 
-  void* const next = alloc(new_size);
+  void* next = alloc(new_size);
   if (next == nullptr) [[unlikely]] {
     return nullptr;
   }
@@ -671,6 +728,30 @@ void* realloc(void* ptr, std::size_t new_size) noexcept {
 void on_thread_exit() noexcept { t_heap.abandon_all(); }
 
 void purge() noexcept {
+  t_heap.reclaim_empty();
+
+  // Drain abandoned pages whose objects were all freed remotely without starving other threads
+  // by only stealing the currently queued snapshot.
+  for (std::size_t cls = 0; cls < CLASS_COUNT; ++cls) {
+    ulib::SList<PageHeader> keep{};
+    while (PageHeader* page = g_abandoned[cls].try_pop()) {
+      ThreadHeap::collect_remote(page);
+      if (page->used == 0) {
+        SegmentHeader* seg = page->segment;
+        const std::uint16_t slice = page->slice_index;
+        page->magic = 0;
+        g_active_pages.fetch_sub(1, std::memory_order_relaxed);
+        g_segments.free_page(page, seg, slice);
+      } else {
+        keep.push_front(*page);
+      }
+    }
+
+    while (!keep.empty()) {
+      g_abandoned[cls].push(keep.pop_front());
+    }
+  }
+
   g_large_cache.purge();
   g_segments.purge();
 }
@@ -693,7 +774,7 @@ void* calloc(std::size_t count, std::size_t size) noexcept {
   return user::rt::heap::calloc(count, size);
 }
 
-void* realloc(void* const ptr, const std::size_t new_size) noexcept {
+void* realloc(void* ptr, const std::size_t new_size) noexcept {
   return user::rt::heap::realloc(ptr, new_size);
 }
 
@@ -701,47 +782,65 @@ void* aligned_alloc(const std::size_t alignment, const std::size_t size) noexcep
   return user::rt::heap::alloc_aligned(alignment, size);
 }
 
-void free(void* const ptr) noexcept { user::rt::heap::free(ptr); }
+void free(void* ptr) noexcept { user::rt::heap::free(ptr); }
 }
 
-void* operator new(const std::size_t size) { return user::rt::heap::alloc(size); }
-void* operator new[](const std::size_t size) { return user::rt::heap::alloc(size); }
-void* operator new(const std::size_t size, const std::align_val_t al) {
-  return user::rt::heap::alloc_aligned(static_cast<std::size_t>(al), size);
+namespace {
+[[nodiscard]] void* alloc_or_abort(std::size_t size) noexcept {
+  void* ptr = user::rt::heap::alloc(size);
+  if (ptr == nullptr) [[unlikely]] {
+    user::rt::abort();
+  }
+
+  return ptr;
 }
 
-void* operator new[](const std::size_t size, const std::align_val_t al) {
-  return user::rt::heap::alloc_aligned(static_cast<std::size_t>(al), size);
+[[nodiscard]] void* alloc_aligned_or_abort(std::size_t alignment, std::size_t size) noexcept {
+  void* ptr = user::rt::heap::alloc_aligned(alignment, size);
+  if (ptr == nullptr) [[unlikely]] {
+    user::rt::abort();
+  }
+
+  return ptr;
+}
+}  // namespace
+
+void* operator new(std::size_t size) { return alloc_or_abort(size); }
+void* operator new[](std::size_t size) { return alloc_or_abort(size); }
+void* operator new(std::size_t size, std::align_val_t al) {
+  return alloc_aligned_or_abort(static_cast<std::size_t>(al), size);
 }
 
-void* operator new(const std::size_t size, const std::nothrow_t&) noexcept {
+void* operator new[](std::size_t size, std::align_val_t al) {
+  return alloc_aligned_or_abort(static_cast<std::size_t>(al), size);
+}
+
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
   return user::rt::heap::alloc(size);
 }
 
-void* operator new[](const std::size_t size, const std::nothrow_t&) noexcept {
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
   return user::rt::heap::alloc(size);
 }
 
-void* operator new(const std::size_t size, const std::align_val_t al,
-                   const std::nothrow_t&) noexcept {
+void* operator new(std::size_t size, std::align_val_t al, const std::nothrow_t&) noexcept {
   return user::rt::heap::alloc_aligned(static_cast<std::size_t>(al), size);
 }
 
-void* operator new[](const std::size_t size, const std::align_val_t al,
-                     const std::nothrow_t&) noexcept {
+void* operator new[](std::size_t size, std::align_val_t al, const std::nothrow_t&) noexcept {
   return user::rt::heap::alloc_aligned(static_cast<std::size_t>(al), size);
 }
 
-void operator delete(void* const ptr) noexcept { user::rt::heap::free(ptr); }
-void operator delete[](void* const ptr) noexcept { user::rt::heap::free(ptr); }
-void operator delete(void* const ptr, std::size_t) noexcept { user::rt::heap::free(ptr); }
-void operator delete[](void* const ptr, std::size_t) noexcept { user::rt::heap::free(ptr); }
-void operator delete(void* const ptr, std::align_val_t) noexcept { user::rt::heap::free(ptr); }
-void operator delete[](void* const ptr, std::align_val_t) noexcept { user::rt::heap::free(ptr); }
-void operator delete(void* const ptr, std::size_t, std::align_val_t) noexcept {
+void operator delete(void* ptr) noexcept { user::rt::heap::free(ptr); }
+void operator delete[](void* ptr) noexcept { user::rt::heap::free(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { user::rt::heap::free(ptr); }
+void operator delete[](void* ptr, std::size_t) noexcept { user::rt::heap::free(ptr); }
+void operator delete(void* ptr, std::align_val_t) noexcept { user::rt::heap::free(ptr); }
+void operator delete[](void* ptr, std::align_val_t) noexcept { user::rt::heap::free(ptr); }
+void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept {
   user::rt::heap::free(ptr);
 }
 
-void operator delete[](void* const ptr, std::size_t, std::align_val_t) noexcept {
+void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept {
   user::rt::heap::free(ptr);
 }

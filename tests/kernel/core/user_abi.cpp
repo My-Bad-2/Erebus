@@ -309,6 +309,7 @@ SAME_BOOT_FIELD(cpu_count)
 SAME_BOOT_FIELD(pci_config_count)
 SAME_BOOT_FIELD(pci_config_offset)
 SAME_BOOT_FIELD(initrd)
+SAME_BOOT_FIELD(reserved)
 SAME_BOOT_FIELD(initrd_size)
 #undef SAME_BOOT_FIELD
 

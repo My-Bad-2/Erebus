@@ -1,8 +1,18 @@
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string_view>
+#include <utility>
 #include <vector.hpp>
 
+#include "fault_monitor.hpp"
+#include "registry.hpp"
 #include "rt/elf.hpp"
+#include "rt/process_builder.hpp"
 #include "rt/runtime.hpp"
 #include "rt/tar.hpp"
+#include "rt/thread.hpp"
+#include "sys/abi.hpp"
 #include "sys/syscalls.hpp"
 
 #ifdef EREBUS_USER_TESTS
@@ -10,41 +20,120 @@
 #endif
 
 namespace user {
+#ifndef EREBUS_USER_TESTS
 namespace {
-void launch_initrd(const sys::BootInfo& info) noexcept {
-  const sys::CapId initrd_cap{info.initrd};
-  if (initrd_cap.is_null() || info.initrd_size == 0) {
-    sys::debug::print("root: no initrd present\n");
+void boot_services(const sys::BootInfo& bi) noexcept {
+  auto registry_ep = sys::cap::create_endpoint();
+  if (!registry_ep) {
+    sys::debug::print("root: failed to create registry endpoint\n");
     return;
   }
 
-  auto mapped = sys::mem::map_object(initrd_cap, sys::AccessFlags::Read);
+  auto fault_ep = sys::cap::create_endpoint();
+  if (!fault_ep) {
+    (void)sys::cap::remove(sys::NULL_CAP, *registry_ep);
+    sys::debug::print("root: failed to create fault endpoint\n");
+    return;
+  }
+
+  root::ServiceRegistry registry{*registry_ep};
+  auto registry_thread = rt::Thread::spawn(
+      "registry", [](void* raw) noexcept { static_cast<root::ServiceRegistry*>(raw)->run(); },
+      &registry);
+
+  auto fault_thread = rt::Thread::spawn(
+      "fault-mon",
+      [](void* raw) noexcept {
+        const auto ep =
+            sys::CapId{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(raw))};
+        root::run_fault_monitor(ep);
+      },
+      reinterpret_cast<void*>(static_cast<std::uintptr_t>(fault_ep->raw())));
+
+  // Close endpoints first so blocked supervisor threads unblock and join cleanly on every exit
+  // path.
+  const auto stop_supervisors = [&] {
+    if (!registry_ep->is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, *registry_ep);
+      *registry_ep = sys::NULL_CAP;
+    }
+
+    if (!fault_ep->is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, *fault_ep);
+      *fault_ep = sys::NULL_CAP;
+    }
+
+    if (registry_thread && registry_thread->joinable()) {
+      (void)registry_thread->join();
+    }
+
+    if (fault_thread && fault_thread->joinable()) {
+      (void)fault_thread->join();
+    }
+  };
+
+  if (!registry_thread || !fault_thread) {
+    sys::debug::print("root: failed to start supervisor threads\n");
+    stop_supervisors();
+    return;
+  }
+
+  if (bi.initrd.is_null() || bi.initrd_size == 0) {
+    sys::debug::print("root: no initrd present\n");
+    stop_supervisors();
+    return;
+  }
+
+  const auto mapped = sys::mem::map_object(bi.initrd, sys::AccessFlags::Read);
   if (!mapped) {
     sys::debug::print("root: failed to map initrd: {}\n", sys::to_string(mapped.error()));
+    stop_supervisors();
     return;
   }
 
-  const std::span archive{static_cast<const std::byte*>(*mapped), info.initrd_size};
+  const std::span archive{static_cast<const std::byte*>(*mapped), bi.initrd_size};
 
   ulib::Vector<rt::elf::Spawned> children;
-  (void)rt::tar::for_each(archive, [&](const rt::tar::Entry& entry) {
-    const bool is_file = (entry.type == '0' || entry.type == '\0');
-    if (!is_file || !entry.name.ends_with(".elf")) {
+  std::uint64_t next_badge = 1;
+
+  const auto parsed = rt::tar::for_each(archive, [&](const rt::tar::Entry& entry) {
+    if (!entry.is_regular_file() || !entry.is_safe_path() || !entry.name.ends_with(".elf")) {
       return true;
     }
 
-    // Strip directory prefix (if any) and ".elf" suffix for the process name.
-    std::string_view name = entry.name;
-    const std::size_t slash = name.rfind('/');
-    if (slash != std::string_view::npos) {
-      name.remove_prefix(slash + 1);
+    std::string_view name = entry.basename();
+    name.remove_suffix(4);
+    if (name.empty()) {
+      return true;
     }
 
-    name.remove_suffix(4);
+    const std::uint64_t badge = next_badge++;
+    auto spawned =
+        rt::ProcessBuilder::create(name, entry.data).and_then([&](rt::ProcessBuilder&& b) {
+          b.with_fault_endpoint(*fault_ep, badge)
+              .with_registry(*registry_ep, sys::CapRights::ClientCall | sys::CapRights::Grant,
+                             badge);
 
-    if (const auto spawned = rt::elf::spawn(name, entry.data)) {
-      sys::debug::print("root: launched '{}' (entry {:#x})\n", name, spawned->entry);
-      (void)children.push_back(*spawned);
+          // Grant hardware root capabilities only to the PCI bus driver.
+          if (name == "pci") {
+            b.grant_cap("iommu", bi.iommu)
+                .grant_cap("irq_control", bi.irq_control)
+                .grant_cap("device_memory", bi.device_memory)
+                .grant_pci_configs(bi);
+          }
+
+          return std::move(b).spawn();
+        });
+
+    if (spawned) {
+      if (!children.push_back(*spawned)) {
+        sys::debug::print("root: out of memory tracking '{}', terminating child\n", name);
+        (void)sys::proc::exit(-1, spawned->process);
+        (void)sys::cap::remove(sys::NULL_CAP, spawned->thread);
+        (void)sys::cap::remove(sys::NULL_CAP, spawned->process);
+      } else {
+        sys::debug::print("root: launched '{}' (entry {:#x})\n", name, spawned->entry);
+      }
     } else {
       sys::debug::print("root: failed to launch '{}': {}\n", name, sys::to_string(spawned.error()));
     }
@@ -52,15 +141,28 @@ void launch_initrd(const sys::BootInfo& info) noexcept {
     return true;
   });
 
+  if (!parsed) {
+    sys::debug::print("root: initrd parse error: {}\n", sys::to_string(parsed.error()));
+  }
+
   (void)sys::mem::unmap(*mapped);
 
-  // Reap children as they exit.
-  for (std::size_t i = 0; i < children.size(); ++i) {
+  // Reap all launched children (and any zombies from aborted spawns) until none remain.
+  while (!children.empty()) {
     int status = 0;
-    if (const auto pid = sys::proc::wait(sys::ANY_CHILD, &status)) {
-      sys::debug::print("root: child pid {} exited with status {}\n", *pid, status);
+    auto pid = sys::proc::wait(sys::ANY_CHILD, &status);
+    if (!pid) {
+      if (pid.error() != sys::Error::NotFound) {
+        sys::debug::print("root: wait error: {}\n", sys::to_string(pid.error()));
+      }
+
+      break;
     }
+
+    sys::debug::print("root: child pid {} exited with status {}\n", *pid, status);
   }
+
+  stop_supervisors();
 
   for (const rt::elf::Spawned& child : children.view()) {
     (void)sys::cap::remove(sys::NULL_CAP, child.thread);
@@ -68,6 +170,7 @@ void launch_initrd(const sys::BootInfo& info) noexcept {
   }
 }
 }  // namespace
+#endif
 
 int main() noexcept {
   sys::debug::print("Hello, World!\n");
@@ -84,13 +187,12 @@ int main() noexcept {
   }
 
 #ifdef EREBUS_USER_TESTS
-  // The test image: what the kernel's test run waits for. Its exit status is the verdict.
   return ktest::run_all();
 #else
-  if (const sys::BootInfo* info = rt::boot_info()) {
+  if (const sys::BootInfo* const bi = rt::boot_info()) {
     sys::debug::print("root: BootInfo v{} ({} CPUs, {} PCI windows, initrd {} bytes)\n",
-                      info->version, info->cpu_count, info->pci_config_count, info->initrd_size);
-    launch_initrd(*info);
+                      bi->version, bi->cpu_count, bi->pci_config_count, bi->initrd_size);
+    boot_services(*bi);
   } else {
     sys::debug::print("root: missing or invalid BootInfo\n");
   }

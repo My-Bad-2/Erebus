@@ -55,7 +55,7 @@ add_user_image(user_test
     "${PROJECT_SOURCE_DIR}/user/root/src/main.cpp"
     framework/ktest.cpp framework/user.cpp ${framework_headers}
     ${user_tests} ${klib_tests})
-target_include_directories(user_test PRIVATE framework)
+target_include_directories(user_test PRIVATE framework "${PROJECT_SOURCE_DIR}/user/root/include")
 target_compile_definitions(user_test PRIVATE EREBUS_USER_TESTS)
 
 erebus_code_quality(user_test)

@@ -182,7 +182,6 @@ namespace thread {
 [[nodiscard]] Result<void> configure(CapId thread_or_process, CapId notification,
                                      CapId fault_endpoint, std::uint64_t fault_badge = 0) noexcept;
 void yield() noexcept;
-[[nodiscard]] Result<void> set_priority() noexcept;
 [[nodiscard]] ThreadId id() noexcept;
 [[nodiscard]] Result<ThreadStats> stats(CapId thread = SELF_CAP) noexcept;
 [[nodiscard]] std::uint32_t cpu_count() noexcept;

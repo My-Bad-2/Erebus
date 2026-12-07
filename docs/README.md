@@ -27,9 +27,9 @@ don't need.
 | [Time and timers](timers.md) | the clock and per-CPU timers |
 | [Devices](devices.md) | PCI, the IOMMU, and the capabilities user-space drivers work with |
 | [Processes](processes.md) | the process tree, exit and wait, fork, loading ELF files |
-| [Data structures](data-structures.md) | the kernel's containers and when to use which |
-| [klib](klib.md) | the C library and formatted printing |
-| [User space](user-runtime.md) | system call wrappers, the runtime, user threads |
+| [Data structures](data-structures.md) | shared (`klib`/`ulib`) and kernel containers and when to use which |
+| [klib](klib.md) | `klib`/`ulib` (`KLIB_NAMESPACE`), C library, formatted printing, shared helpers |
+| [User space](user-runtime.md) | syscalls, runtime, heap, sync, `IoRing`, RPC, `initrd`/service launcher |
 
 ## The big picture
 

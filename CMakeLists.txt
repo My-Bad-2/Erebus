@@ -108,10 +108,12 @@ add_doxygen_docs(docs
     "${PROJECT_SOURCE_DIR}/tests/framework"
     EXCLUDE
     "${PROJECT_SOURCE_DIR}/kernel/include/boot/limine.h"
-    "${PROJECT_SOURCE_DIR}/kernel/include/boot/elf.h"
+    "${PROJECT_SOURCE_DIR}/klib/include/elf.h"
     INCLUDE_PATH
     "${PROJECT_SOURCE_DIR}/kernel/include"
     "${PROJECT_SOURCE_DIR}/klib/include"
-    "${PROJECT_SOURCE_DIR}/user/include"
-    "${PROJECT_SOURCE_DIR}/user/src"
+    "${PROJECT_SOURCE_DIR}/user/libs/include"
+    "${PROJECT_SOURCE_DIR}/user/libs/src"
+    "${PROJECT_SOURCE_DIR}/user/root/include"
+    "${PROJECT_SOURCE_DIR}/user/root/src"
 )

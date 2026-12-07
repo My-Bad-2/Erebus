@@ -45,6 +45,14 @@ std::expected<void, Error> give_ipc_context(sched::Thread& thread, void*) noexce
 
 std::expected<core::ipc::CapRef<core::ipc::SharedVmObject>, Error> make_initrd_vmo(
     const limine_file& file, memory::Quota* quota) noexcept {
+  if (file.address == nullptr || file.size == 0) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
+  if (!klib::maths::align_up_checked(file.size, memory::PAGE_SIZE)) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
   auto vmo = core::ipc::SharedVmObject::create(file.size, memory::vmm::PageSize::Size4K, quota);
   if (!vmo) [[unlikely]] {
     return vmo;
@@ -112,20 +120,24 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
   info.irq_control = *irq_control;
   info.device_memory = *device_memory;
 
-  const limine_module_response* modules = boot::module_request.response;
-  if (modules != nullptr && modules->module_count >= 2 && modules->modules != nullptr &&
-      modules->modules[1] != nullptr && modules->modules[1]->size > 0) {
-    const limine_file& initrd_file = *modules->modules[1];
+  const auto* modules = boot::module_request.response;
+  const std::span mods = (modules && modules->modules)
+                             ? std::span{modules->modules, modules->module_count}
+                             : std::span<limine_file* const>{};
+
+  const limine_file* initrd_file = (mods.size() >= 2) ? mods[1] : nullptr;
+  if (initrd_file && initrd_file->address && initrd_file->size > 0) {
     constexpr auto INITRD_RIGHTS =
         core::ipc::CapRights::Read | core::ipc::CapRights::Mint | core::ipc::CapRights::Revoke;
+
     const auto initrd =
-        give(make_initrd_vmo(initrd_file, thread.process()->quota()), INITRD_RIGHTS);
+        give(make_initrd_vmo(*initrd_file, thread.process()->quota()), INITRD_RIGHTS);
     if (!initrd) [[unlikely]] {
       return std::unexpected(initrd.error());
     }
 
     info.initrd = *initrd;
-    info.initrd_size = initrd_file.size;
+    info.initrd_size = initrd_file->size;
   }
 
   // As many pieces as there are: every window the MCFG lists, cut around what the kernel keeps.
@@ -151,20 +163,27 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
                                                 .bytes = piece.bytes});
   }
 
-  const std::size_t bytes = sizeof(BootInfo) + count * sizeof(BootInfo::PciConfig);
-  if (bytes > ~std::uint32_t{0}) [[unlikely]] {
+  const auto pci_bytes = klib::maths::checked_mul(count, sizeof(BootInfo::PciConfig));
+  const auto bytes =
+      pci_bytes ? klib::maths::checked_add(sizeof(BootInfo), *pci_bytes) : std::nullopt;
+  if (!bytes || *bytes > ~std::uint32_t{0}) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
 
-  info.size = static_cast<std::uint32_t>(bytes);
+  info.size = static_cast<std::uint32_t>(*bytes);
   info.pci_config_count = static_cast<std::uint32_t>(count);
   info.pci_config_offset = sizeof(BootInfo);
+  info.reserved = 0;
 
   // Written, then made read-only: it is what the kernel said, not something to change.
   using memory::vmm::AccessFlags;
   memory::vmm::AddressSpace* const space = thread.process()->address_space();
-  const std::size_t mapped = klib::maths::align_up(bytes, memory::PAGE_SIZE);
-  const auto at = space->alloc(mapped, AccessFlags::Read | AccessFlags::Write | AccessFlags::User);
+  const auto mapped = klib::maths::align_up_checked(*bytes, memory::PAGE_SIZE);
+  if (!mapped) [[unlikely]] {
+    return std::unexpected(Error::OutOfMemory);
+  }
+
+  const auto at = space->alloc(*mapped, AccessFlags::Read | AccessFlags::Write | AccessFlags::User);
   if (!at) [[unlikely]] {
     return std::unexpected(at.error());
   }
@@ -177,7 +196,7 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
 
         return space->write_bytes(*at + info.pci_config_offset, std::as_bytes(entries.view()));
       })
-      .and_then([&] { return space->protect(*at, mapped, AccessFlags::Read | AccessFlags::User); })
+      .and_then([&] { return space->protect(*at, *mapped, AccessFlags::Read | AccessFlags::User); })
       .transform([&] { thread.set_user_argument(at->value()); });
 }
 

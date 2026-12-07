@@ -48,11 +48,17 @@ The order matters in a few places:
 ## The root task
 
 `start_root_task()` loads the first boot module (`user.elf`) into a new process under process 0
-and starts it in ring 3. The root task is the only process that gets something straight from the
-kernel: a read-only page with the capabilities to drive hardware (`IrqControl`, `DeviceMemory`,
-`IommuControl`) and the PCI configuration space the kernel doesn't keep. Its address comes in RDI.
-The layout is in [syscalls.md](syscalls.md), and what the root task does with it is in
-[user-runtime.md](user-runtime.md). Every other process gets only what its parent hands down.
+and starts it in ring 3. When a second boot module (`initrd.tar`, packed at build time from
+`add_initrd_elf()` targets by `cmake/scripts/make_initrd.py` and listed in `misc/limine.conf`) is
+present and non-empty, `make_initrd_vmo()` copies its bytes into a `SharedVmObject` (`Read | Mint
+| Revoke`) so user space can map the archive directly without reading Limine memory.
+
+The root task is the only process that gets something straight from the kernel: a read-only
+`BootInfo` page with the capabilities to drive hardware (`IrqControl`, `DeviceMemory`,
+`IommuControl`), the PCI configuration space the kernel doesn't keep, and `initrd`/`initrd_size`.
+Its address comes in RDI. The layout is in [syscalls.md](syscalls.md), and what the root task does
+with it is in [user-runtime.md](user-runtime.md). Every other process gets only what its parent
+hands down.
 
 In a normal boot the kernel detaches the root task (`Process::detach()`): nobody waits for it, so
 it's freed as soon as it ends instead of staying a zombie. The test kernel waits for it instead,
@@ -181,4 +187,5 @@ functions. `glue/cxxabi.cpp` provides the few runtime hooks the compiler still e
 | `kernel/include/crypto/chacha20.hpp`, `blake2b.hpp` | the primitives behind it |
 | `kernel/include/drivers/uart.hpp` | the serial port |
 | `kernel/src/glue/` | C++ runtime and uACPI hooks |
+| `cmake/scripts/make_initrd.py` | packs `initrd.tar` for the second Limine module |
 | `misc/limine.conf` | bootloader configuration |

@@ -454,7 +454,8 @@ struct BootInfo {
   std::uint32_t pci_config_count;
   std::uint32_t pci_config_offset;  // From the start of this: where the pieces are, in a row.
 
-  std::uint32_t initrd;       // Read-only SharedVmObject capability, or 0 if absent
+  CapId initrd;  // Read-only SharedVmObject capability, or null if absent.
+  std::uint32_t reserved;
   std::uint64_t initrd_size;  // Exact byte length of the archive.
 
   [[nodiscard]] std::span<const PciConfig> pci_config() const noexcept {

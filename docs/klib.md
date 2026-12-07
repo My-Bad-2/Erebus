@@ -6,10 +6,12 @@ provides the parts that make sense without one: memory and string functions, num
 sorting, formatted printing, time types, and helpers for describing hardware registers.
 
 It is built as two static libraries—`klib` for `erebus::kernel_abi` and `ulib` for
-`erebus::user_abi` (defining `KLIB_THREAD_LOCAL_STRTOK`)—with its headers marked `SYSTEM` so
-`memcpy()` and friends resolve to klib's implementations instead of a host C library. Its tests in
-`tests/klib/` are compiled into both `kernel_test` and `user_test` and run in QEMU via
-`ninja -C build check` (there are no host-side unit tests).
+`erebus::user_abi` (defining `KLIB_USER` and `KLIB_THREAD_LOCAL_STRTOK`)—with its headers marked
+`SYSTEM` so `memcpy()` and friends resolve to klib's implementations instead of a host C library.
+`klib/include/internal/compiler.h` defines `KLIB_NAMESPACE` as `klib` for kernel builds and `ulib`
+when `KLIB_USER` is defined, allowing shared headers and containers to live in one place without
+symbol collisions across ABIs. Its tests in `tests/klib/` are compiled into both `kernel_test` and
+`user_test` and run in QEMU via `ninja -C build check` (there are no host-side unit tests).
 
 ## Formatted printing
 
@@ -115,10 +117,27 @@ headers rather than redefining `noexcept`), with a few notes:
 - `assert()` calls `__assert_fail`, which the kernel and user runtime define to halt or abort with
   the condition and its location. `NDEBUG` compiles the checks out.
 
+## Shared containers, math, and ELF definitions
+
+Kernel-independent containers and helpers live in `klib/include/` under `KLIB_NAMESPACE` (`klib::`
+in the kernel, `ulib::` in user space):
+
+- `avl_tree.hpp`, `linked_list.hpp`, `ring_buffer.hpp`, `vector.hpp`: freestanding containers
+  (`AvlTree`, `SList`, `MpscRingBuffer`, `MpmcRingBuffer`, `RingDeque`, `Vector`). See
+  [data-structures.md](data-structures.md).
+- `maths.hpp`: overflow-checked arithmetic (`checked_add`, `checked_mul`, `align_up_checked`),
+  rounding alignment/division (`align_up`, `align_down`, `div_round_up`), and power-of-two helpers.
+- `elf.h`: ELF64 structures and constants shared by `kernel/src/proc/elf.cpp` and
+  `user/libs/src/rt/elf.cpp`.
+
 ## Where to find it
 
 | File | What's in it |
 |---|---|
+| `klib/include/internal/compiler.h` | `KLIB_NAMESPACE` (`klib`/`ulib`) and `KLIB_NOEXCEPT` |
+| `klib/include/avl_tree.hpp`, `linked_list.hpp`, `ring_buffer.hpp`, `vector.hpp` | shared freestanding containers |
+| `klib/include/maths.hpp` | overflow-checked math and alignment |
+| `klib/include/elf.h` | shared ELF64 definitions |
 | `klib/include/kformat.hpp` | `kprint()`, `format_to()` |
 | `klib/include/kformat/formatters.hpp` | `klib::formatter<T>` and the built-in ones |
 | `klib/include/chrono.hpp` | `Duration`, `TimePoint`, literals |

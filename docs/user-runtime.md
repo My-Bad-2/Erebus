@@ -1,15 +1,16 @@
 # User space
 
-Everything under `user/` is what a user program is built with. It has two layers:
+Userland is split into three parts under `user/`:
 
-| Layer | Namespace | What it is |
+| Directory | Namespace | What it is |
 |---|---|---|
-| `sys/` | `user::sys` | one thin wrapper per system call, returning `Result<T>` |
-| `rt/` | `user::rt` | the runtime: start-up, exit, thread-local storage, threads |
+| `user/libs/` (`sys/`) | `user::sys` | thin `x86-64` system call wrappers returning `Result<T>` |
+| `user/libs/` (`rt/`) | `user::rt` | runtime: `_start`, TLS, threads, heap, sync, `IoRing`, RPC, `tar`, ELF loader, `ProcessBuilder`, `StartupInfo`, registry client |
+| `user/root/` | `user::root` | the root task (`user.elf`), running the service registry, fault monitor, and `initrd.tar` launcher |
+| `user/driver/` | `user` | example `initrd` ELF binary packed by `add_initrd_elf()` |
 
-A program defines `user::main()`. The runtime calls it once everything is set up, and its return
-value becomes the exit status. `user/src/main.cpp` is the root task that boots with the kernel. For
-now it prints a greeting and the memory figures, and ends.
+A program defines `user::main() noexcept`. The runtime calls it once TLS and the initial thread's
+IPC buffer are ready, and its return value becomes the exit status.
 
 ## System call wrappers
 
@@ -23,38 +24,34 @@ if (!info) {
 }
 ```
 
-The types that cross into the kernel (`CapId`, `Message`, `IpcBuffer`, `BootInfo`, the error codes)
-are declared again in `sys/abi.hpp` and `sys/errors.hpp` instead of being shared with the kernel's
-headers, so user code doesn't pull in kernel headers. `tests/kernel/core/user_abi.cpp` compares
-every value and offset on both sides at compile time, so a change to one side alone fails the build.
+The types that cross into the kernel (`CapId`, `Message`, `IpcBuffer`, `BootInfo`, `ThreadStats`,
+`MemoryInfo`, `FaultLabel`, error codes) are mirrored in `user/libs/include/sys/abi.hpp` and
+`errors.hpp` rather than including kernel headers. `tests/kernel/core/user_abi.cpp` checks every
+size, alignment, offset, and constant across both sides at compile time.
 
 What each call does is in [syscalls.md](syscalls.md).
 
 ## How a program starts
 
 The kernel starts a program's first thread at `_start` with a stack, an argument in RDI, and nothing
-else: no thread-local storage, no IPC buffer, no constructors run. The runtime (`src/rt/start.cpp`)
-fills that in:
+else: no thread-local storage, no IPC buffer, no constructors run. The runtime
+(`user/libs/src/rt/start.cpp`) fills that in:
 
-1. Thread-local storage: a copy of the program's TLS template, with the thread control block right
-   after it, where FS points.
+1. Thread-local storage: a copy of the program's TLS template, with the thread control block (`Tcb`)
+   right after it, where FS points.
 2. The thread's IPC buffer, which lives in that storage.
 3. `.preinit_array` and `.init_array`, in order.
 4. `user::main()`.
 
 `rt::exit()` runs up to 64 registered `atexit()` handlers in reverse order (popping them under a
-lock so handlers registered during exit still run in LIFO order), then `.fini_array` in reverse,
-then ends the process with `sys::proc::exit()`. Concurrent callers wait for the first exiting
-thread, while a recursive `exit()` from the same thread skips the remaining handlers and exits
-directly. `user/src/rt/cxxabi.cpp` also provides thread-safe C++ static local guards
-(`__cxa_guard_acquire`/`release`/`abort`), `__cxa_pure_virtual`, `__cxa_deleted_virtual`,
-`abort()`, `__assert_fail()`, and `std::terminate()`.
+mutex so handlers registered during exit still run in LIFO order), then `.fini_array` in reverse,
+then ends the process with `sys::proc::exit()`. Concurrent callers yield until the first exiting
+thread finishes, while a recursive `exit()` from the same thread exits directly. `cxxabi.cpp`
+provides thread-safe C++ static local guards (`__cxa_guard_acquire`/`release`/`abort`),
+`__cxa_pure_virtual`, `__cxa_deleted_virtual`, `abort()`, `__assert_fail()`, and
+`std::terminate()`.
 
-### Why thread-local storage
-
-The kernel keeps one IPC buffer per thread, so the user side's pointer to it has to be per thread
-too. A process-wide global would make a second thread share the first thread's buffer, or never
-register one. Thread-local storage is the natural place for it.
+### Thread-local storage layout
 
 Static executables on x86-64 use the "variant II" layout:
 
@@ -64,78 +61,170 @@ Static executables on x86-64 use the "variant II" layout:
   |  template's alignment                  |             |
 ```
 
-The linker script (`user/linker/linker.ld`) merges `.tdata` into the read-only `:rodata :tls` load
-segment so the master template is never modified in place, and exports `__tls_align` as an
-absolute symbol (`SHN_ABS`), which `tls.cpp` loads as an immediate (`mov $__tls_align`). The linker
-turns a thread-local variable into a fixed negative offset from `tp`: minus the template's size
-rounded up to its alignment, plus the variable's place in it. So the copy has to end exactly at
-`tp`. The first word of the control block points at itself, because compiled code reads `%fs:0` to
-find thread-local variables.
+`user/linker/linker.ld` merges `.tdata` into the read-only `:rodata :tls` load segment so the
+master template is never modified in place, and exports `__tls_align` as an absolute symbol
+(`SHN_ABS`), loaded with `mov $__tls_align`. Compiled code reads `%fs:0` (self-pointer at offset 0 of
+`Tcb`) and accesses thread-local globals at fixed negative offsets below `tp`.
 
-## The root task's boot information
+## Heap allocator
 
-The root task is the only program the kernel hands anything to directly. Its start argument is the
-address of a read-only `BootInfo` page, which `rt::boot_info()` checks (magic, version, size) and
-returns. It holds the capabilities for driving hardware (`IrqControl`, `DeviceMemory`, the IOMMU) and
-the PCI configuration space as a list of pieces (`pci_config()`). For any other process,
-`rt::boot_info()` returns null, and `rt::start_argument()` is whatever its parent chose.
+`rt::heap` (`rt/heap.hpp`, `user/libs/src/rt/heap.cpp`) provides `malloc`, `calloc`, `realloc`,
+`aligned_alloc`, `free`, and global C++ `operator new`/`delete` (throwing forms call
+`user::rt::abort()` on OOM under `-fno-exceptions`; `nothrow` overloads return null).
 
-See [devices.md](devices.md) for what those capabilities do.
+- **Slabs (`<= 1984` B, alignment `<= 128` B)**: 22 size classes (16 B to 1984 B) allocated from
+  per-thread `PageHeader` slabs carved out of 2 MiB huge-page segments (`SegmentPool`, falling back
+  to standalone 4 KiB VMAs when a 2 MiB mapping fails). Cross-thread frees go onto a lock-free
+  MPSC `remote_free` list; exited threads hand remaining non-empty slabs to `g_abandoned` via
+  `on_thread_exit()`, where other threads adopt them or `purge()` reclaims emptied pages.
+- **Large / over-aligned allocations**: mapped directly with `sys::mem::allocate()` with a 64-byte
+  `LargeHeader` placed immediately before the payload. Power-of-two mappings from 4 KiB to 64 KiB
+  are cached across frees in `LargeCache` (4 entries per bucket). When alignment >= 128 places
+  `LargeHeader` past offset 0 of the mapping, `alloc_large()` zeroes offset 0 so stale cached
+  bytes cannot mimic `PAGE_MAGIC`; `find_page_header()` also validates slot class and offset.
+
+## Synchronization
+
+`rt::Mutex`, `rt::LockGuard`, `rt::CondVar`, and `rt::Semaphore` (`rt/sync.hpp`, `src/rt/sync.cpp`)
+use spinning for short contention (`MAX_SPINS = 64`) and park waiters on a lazy per-thread kernel
+`Notification` stored in `tls::Tcb::park_bell` (falling back to `yield()` if allocation fails).
 
 ## Threads
 
-`sys::thread::spawn()` starts a thread with a stack and nothing else, so it can't use thread-local
-storage or IPC. `rt::Thread` is the way to start one that can:
+`sys::thread::spawn()` starts a bare thread with a stack and no TLS or IPC buffer. `rt::Thread`
+allocates TLS and an IPC buffer in its trampoline (`user/libs/src/rt/thread.cpp`):
 
-```cpp
-auto thread = rt::Thread::spawn("worker", &work, &state);
-...
-thread->join();
-```
+- `rt::Thread::spawn()` rejects null entries with `Error::InvalidArgument`.
+- When the entry returns, the trampoline flushes thread-local slabs via `heap::on_thread_exit()`,
+  clears the thread's IPC buffer (`set_buffer(nullptr)`) and `FS` base (`set_fs_base(nullptr)`),
+  signals `done`, and exits via `sys::thread::exit()`.
+- `join()` rejects self-join with `Error::DeadlockDetected`, waits on `done`, frees the TLS block
+  and capabilities, and is called automatically in `~Thread()` if still joinable.
 
-`rt::Thread::spawn()` rejects a null entry with `Error::InvalidArgument`. Before the entry runs, the
-runtime gives the thread its own TLS block and IPC buffer. When the entry returns, the trampoline
-clears its IPC buffer and `FS` base before signaling its `done` notification so `join()` can
-safely tear down the TLS block right after `wait()` returns. `join()` rejects self-join with
-`Error::DeadlockDetected`, waits on `done`, and then frees the storage and both capabilities. Like
-`std::jthread`, a `Thread` destroyed while still joinable joins first.
+Threads started with `rt::Thread` must exit by returning from their entry so cleanup runs and
+`done` is signaled.
 
-A thread started this way has to end by returning from its entry. One that calls
-`sys::thread::exit()` itself never signals, and joining it waits forever.
+## Shared-memory I/O rings
 
-Threads started with the raw `spawn()`, and the child of `proc_fork`, have no TLS and no IPC buffer.
-The child of `proc_fork_here` inherits both from the thread that forked.
+`rt::IoRingLayout`, `rt::IoRingClient`, and `rt::IoRingDriver` (`rt/io_ring.hpp`) wrap a pair of
+lock-free cache-line-padded SPSC queues (`SharedSpscQueue`, power-of-two capacity >= 2) mapped from
+a `SharedVmObject` with `driver_doorbell` and `client_doorbell` notifications:
+
+- Producer and consumer keep private shadow `m_local_tail` / `m_local_head` counters and validate
+  the peer's atomic index against `Capacity` before indexing `slots`, returning
+  `Error::InvalidState` if a peer corrupts shared indices.
+- `next_request()`/`next_response()` arm `needs_wakeup` with a full fence (`seq_cst`) before
+  re-checking the ring to close missed-wakeup races; `arm_wakeup()`/`disarm_wakeup()` expose the
+  same protocol for callers multiplexing on a bound notification.
+
+## RPC and service registry
+
+`user::rt::rpc` (`rt/rpc.hpp`) wraps register + overflow IPC framing and capability transfer:
+
+- `Payload` structs (trivially copyable, standard layout, <= 504 bytes) serialize across inline
+  registers (`words[0..5]`) and `IpcBuffer::overflow_words`.
+- `Reader` (`Request` alias) validates `word(i)` against `word_count()` (returning 0 past the end)
+  and bounds `cap_count()` by both `MsgTag::extra_caps()` and `received_cap_count` (the kernel fast
+  path leaves `received_cap_count` stale on register-only receives). `release_caps()` deletes unused
+  received capabilities to prevent CSpace leaks.
+- `call_bytes()`, `call()`, `call_raw()`, and `call_void()` map server error statuses and `KernelError`
+  tags (never returning `Error::Success` as an error); `Reply` stages overflow data and capabilities
+  right before `reply_recv()`/`reply()`. `Server::run()` runs the `reply_recv()` event loop, uses
+  an atomic `m_running` flag for cross-thread `stop()`, and preserves any configured `fault_endpoint`
+  while binding/unbinding its optional notification.
+
+`user::rt::registry` (`rt/registry.hpp`) provides `publish()`, `lookup()`, `wait_for()`, and
+`unpublish()` against `StartupInfo::registry_cap()` (`Op::Register`, `Lookup`, `WaitLookup`,
+`Unregister`, 31-char service names).
+
+## Boot info, TAR, ELF64 loader, `StartupInfo`, and root task
+
+### `BootInfo` and `StartupInfo`
+
+The root task receives a read-only `sys::BootInfo` v3 page in RDI, validated by `rt::boot_info()`.
+Besides hardware capabilities (`iommu`, `irq_control`, `device_memory`) and `pci_config()`, v3
+includes `initrd` (a read-only `SharedVmObject` capability) and `initrd_size`.
+
+Child services launched by `rt::ProcessBuilder` receive a read-only `rt::StartupInfo` page
+(`STRTINFO` v1, validated by `rt::startup_info()` in `rt/startup.hpp`) containing:
+
+- `registry_cap()`: minted endpoint to `ServiceRegistry` (`ClientCall | Grant` by default).
+- `caps()` / `find_cap()` / `find_cap_entry()` / `has_cap()`: table of `NamedCap` descriptors
+  granted into the child's CSpace.
+- `pci_configs()`: slice of `BootInfo::PciConfig` windows granted to hardware drivers.
+
+### `rt::tar`, `rt::elf`, and `rt::ProcessBuilder`
+
+- **`rt::tar`** (`rt/tar.hpp`): zero-copy POSIX ustar / GNU tar parser (`for_each()`,
+  `find_entry()`, `find()`). Validates checksums, `"ustar\0"`/`"ustar "` headers, aligned bounds,
+  and rejects truncated trailing blocks; `Entry::is_safe_path()` rejects empty names, absolute
+  paths, and `..` traversal components.
+- **`rt::elf`** (`rt/elf.hpp`, `src/rt/elf.cpp`): static `ET_EXEC` x86-64 ELF loader (`load_into()`,
+  `spawn()`). Performs two-pass validation before mapping into the target process: checks lower-half
+  user bounds `[4096, 0x800000000000)`, rejects `PF_W | PF_X`, verifies `p_align` congruency,
+  rejects overlapping `PT_LOAD` ranges, and requires `e_entry` to fall within an executable
+  `PT_LOAD` segment, unmapping partial segments on error.
+- **`rt::ProcessBuilder`** (`rt/process_builder.hpp`, `src/rt/process_builder.cpp`): builds a child
+  process from an ELF image, configures fault/registry endpoints and named/PCI capabilities (checking
+  for duplicate cap names and overflowing bounds), maps its `StartupInfo` page, and starts its
+  initial thread.
+
+### Root task initialization
+
+When built without `EREBUS_USER_TESTS`, `user/root/src/main.cpp` spawns two supervisor threads:
+
+- `root::ServiceRegistry` (`user/root/include/registry.hpp`): serves `Register`, `Lookup`,
+  `WaitLookup` (blocking callers via `save_reply()` until registration), and `Unregister`
+  (enforcing owner-badge matching so one child cannot unpublish another's service). Rejects
+  excess capacities (`MAX_ENTRIES = 256`, `MAX_WAITERS = 256`), releases unconsumed received caps on
+  every path, and replies with `InvalidState` to any remaining waiters on destruction.
+- `root::run_fault_monitor` (`user/root/include/fault_monitor.hpp`): logs child `FaultLabel`
+  messages (`PageFault`, `UserException`, `CapFault`) and returns `Error::PageFault` so faulting
+  children terminate cleanly.
+
+`boot_services()` maps `bi.initrd`, scans safe `.elf` entries via `rt::tar::for_each`, launches each
+binary through `ProcessBuilder` with a unique badge on both fault and registry endpoints (granting
+`iommu`, `irq_control`, `device_memory`, and `pci_configs` only to `"pci"`), waits on `ANY_CHILD`
+until `NotFound`, then revokes/removes supervisor endpoints and joins both supervisor threads.
 
 ## Printing
 
-`sys::debug::print()` formats with klib (see [klib.md](klib.md)) and sends the line to the kernel log.
-Anything past `MAX_LOG_BYTES` is cut off.
+`sys::debug::print()` formats with `ulib` (`kformat`) and writes to the kernel log, truncating
+lines at `MAX_LOG_BYTES` (512 bytes).
 
 ## Tests
 
-The user test image is built from the same runtime plus `tests/user/` and the klib tests, with
-`EREBUS_USER_TESTS` defined. The test kernel boots it as the root task (`ninja -C build check`, and
-behind Intel VT-d / AMD-Vi with `ninja -C build qemu_iommu`) and waits for its exit status: 0 means
-every user test passed. A `KTEST_ALL_CPUS` test runs on one `rt::Thread` per online CPU
-(`sys::thread::cpu_count()`), up to 64; `KTEST_LAST` and `KTEST_DESTRUCTIVE` run single-CPU cleanup
-and teardown tests after `Normal` tests finish.
+The user test image is built from `user_objects` + `user/root/src/main.cpp` + `tests/user/` +
+`tests/klib/`, with `EREBUS_USER_TESTS` defined. `ninja -C build check` (and `qemu_iommu` behind
+Intel VT-d / AMD-Vi) boots `kernel_test` with `user_test` as its root task and expects exit status
+0. `KTEST_ALL_CPUS` runs on one `rt::Thread` per online CPU (`sys::thread::cpu_count()`, up to 64);
+`KTEST_LAST` and `KTEST_DESTRUCTIVE` run single-CPU cleanup and teardown tests after `Normal` tests.
 
 ## Things that bite
 
-- Never call `sys::thread::exit()` from an `rt::Thread`. Return from the entry instead.
-- A thread from raw `sys::thread::spawn()` can't use IPC beyond what fits in registers.
-- Change an ABI type on both sides, or `user_abi.cpp` fails the build.
-- Quota numbers drift between calls: objects from earlier work are destroyed later, on a kernel
-  thread. Compare them with a margin.
+- Never call `sys::thread::exit()` from an `rt::Thread`. Return from the entry so heap abandonment,
+  IPC buffer teardown, and `done` signaling run.
+- `sys::thread::spawn()` threads cannot use `tls::`, `rt::heap`, blocking `rt::Mutex`, or
+  overflow/cap IPC until they install TLS and an IPC buffer.
+- Change an ABI type in both `kernel/include/core/syscall/abi.hpp` and `user/libs/include/sys/abi.hpp`,
+  or `tests/kernel/core/user_abi.cpp` fails the build.
+- Quota numbers drift briefly across syscalls because destroyed objects are finalized asynchronously
+  by kernel threads.
 
 ## Where to find it
 
 | File | What's in it |
 |---|---|
-| `user/include/sys/syscalls.hpp` | the wrappers, grouped by family |
-| `user/include/sys/abi.hpp` | numbers and types shared with the kernel |
-| `user/include/sys/errors.hpp` | error codes and `Result<T>` |
-| `user/include/rt/runtime.hpp` | start-up, exit, `boot_info()` |
-| `user/include/rt/thread.hpp` | `rt::Thread` |
-| `user/src/rt/` | `_start`, TLS, thread trampoline, C++ runtime hooks |
-| `user/linker/linker.ld` | the program's memory layout |
+| `user/CMakeLists.txt` | `add_initrd_elf()` macro and `initrd.tar` packing |
+| `user/libs/include/sys/syscalls.hpp` | system call wrappers (`user::sys`) |
+| `user/libs/include/sys/abi.hpp`, `errors.hpp`, `invoker.hpp` | shared ABI structs, error codes, `SyscallInvoker` |
+| `user/libs/include/rt/runtime.hpp`, `thread.hpp`, `sync.hpp` | `_start`/`exit`, `rt::Thread`, blocking sync |
+| `user/libs/include/rt/heap.hpp`, `user/libs/src/rt/heap.cpp` | per-thread slab and large/aligned allocator |
+| `user/libs/include/rt/io_ring.hpp` | shared-memory `IoRingClient` / `IoRingDriver` |
+| `user/libs/include/rt/rpc.hpp`, `registry.hpp` | RPC framing/server loop and registry client |
+| `user/libs/include/rt/tar.hpp`, `elf.hpp`, `startup.hpp`, `process_builder.hpp` | `tar`, W^X ELF loader, child `StartupInfo`, `ProcessBuilder` |
+| `user/libs/src/rt/` | `start.cpp`, `tls.cpp`, `thread.cpp`, `sync.cpp`, `heap.cpp`, `elf.cpp`, `process_builder.cpp`, `cxxabi.cpp` |
+| `user/root/include/registry.hpp`, `fault_monitor.hpp` | `ServiceRegistry` and child fault monitor |
+| `user/root/src/main.cpp` | root task entry, `initrd` service spawner, `user_test` host |
+| `user/driver/src/main.cpp` | `initrd` driver binary template |
+| `user/linker/linker.ld` | ELF segment layout and `__tls_align` export |
