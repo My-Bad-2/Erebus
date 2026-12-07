@@ -133,9 +133,26 @@ KTEST(Threads, set_priority_updates_self_and_other_threads) {
                 sys::Error::InvalidArgument);
 
   using namespace ulib::literals;
+  const auto gate = sys::cap::create_notification();
+  KREQUIRE_OK(gate);
+
+  struct GateContext {
+    sys::CapId gate;
+  } gate_ctx{.gate = *gate};
+
   auto thread = rt::Thread::spawn(
-      "prio", [](void*) noexcept { (void)sys::time::sleep_for((10_ms).to_ms()); }, nullptr);
+      "prio",
+      [](void* const raw) noexcept {
+        const auto& ctx = *static_cast<const GateContext*>(raw);
+        (void)sys::ipc::wait(ctx.gate);
+      },
+      &gate_ctx);
   KREQUIRE_OK(thread);
+
+  struct GateSignalGuard {
+    sys::CapId gate;
+    ~GateSignalGuard() noexcept { (void)sys::ipc::signal(gate); }
+  } signal_on_exit{*gate};
 
   KEXPECT_OK(sys::thread::set_priority(sys::PriorityClass::High, thread->cap()));
 
@@ -143,9 +160,11 @@ KTEST(Threads, set_priority_updates_self_and_other_threads) {
       sys::cap::copy(sys::NULL_CAP, thread->cap(), sys::NULL_CAP, sys::CapRights::All);
   KREQUIRE_OK(handle);
 
+  KEXPECT_OK(sys::ipc::signal(*gate));
   KEXPECT_OK(thread->join());
+  KEXPECT_OK(sys::cap::remove(sys::NULL_CAP, *gate));
 
-  const std::uint64_t deadline = sys::time::now() + (500_ms).to_ms();
+  const std::uint64_t deadline = sys::time::now() + static_cast<std::uint64_t>((500_ms).to_ns());
   while (sys::thread::stats(*handle) && sys::time::now() < deadline) {
     sys::thread::yield();
   }
