@@ -119,8 +119,8 @@ struct MemoryInfo {
 static_assert(sizeof(MemoryInfo) == 40, "user code has the same layout");
 
 struct BootInfo {
-  static constexpr std::uint64_t MAGIC = 0x4F464E49544F4F42;  // "BOOTINFO", as bytes.
-  static constexpr std::uint32_t VERSION = 2;
+  static constexpr std::uint64_t MAGIC = 0x4F464E49544F4F42;  // "BOOTINFO"
+  static constexpr std::uint32_t VERSION = 3;
 
   struct PciConfig {
     std::uint32_t mmio;  // An Mmio capability to the piece, uncached.
@@ -140,8 +140,11 @@ struct BootInfo {
   std::uint32_t cpu_count;  // CPUs are 0 to this, for IrqControl.
   std::uint32_t pci_config_count;
   std::uint32_t pci_config_offset;  // From the start of this: where the pieces are, in a row.
+
+  std::uint32_t initrd;       // Read-only SharedVmObject capability, or 0 if absent
+  std::uint64_t initrd_size;  // Exact byte length of the archive.
 };
-static_assert(sizeof(BootInfo) == 40, "user code has the same");
+static_assert(sizeof(BootInfo) == 56, "user code has the same");
 static_assert(sizeof(BootInfo::PciConfig) == 24, "user code has the same");
 
 [[nodiscard]] constexpr Family family_of(const Syscall call) noexcept {

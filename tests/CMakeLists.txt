@@ -44,7 +44,7 @@ target_compile_definitions(kernel_test PRIVATE
 
 # Compares the user ABI headers with the kernel's, so it sees both.
 set_source_files_properties(kernel/core/user_abi.cpp PROPERTIES
-    INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/user/include")
+    INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/user/libs/include")
 
 erebus_code_quality(kernel_test)
 
@@ -52,7 +52,7 @@ erebus_code_quality(kernel_test)
 # user_test
 # ------------------------------------------------------------------------------
 add_user_image(user_test
-    "${PROJECT_SOURCE_DIR}/user/src/main.cpp"
+    "${PROJECT_SOURCE_DIR}/user/root/src/main.cpp"
     framework/ktest.cpp framework/user.cpp ${framework_headers}
     ${user_tests} ${klib_tests})
 target_include_directories(user_test PRIVATE framework)

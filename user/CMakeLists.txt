@@ -1,76 +1,72 @@
 # ==============================================================================
-# The userland image
-#
-# Everything but main.cpp is compiled once, into user_objects. The user
-# links those with main.cpp; the test user in tests/ links the same objects
-# with its own build of main.cpp and the tests.
+# Userland: shared runtime (libs/), root task (root/), and initrd drivers
 # ==============================================================================
-
-# ------------------------------------------------------------------------------
-# build_info.hpp: name, version and the commit it was configured from
-# ------------------------------------------------------------------------------
-find_package(Git QUIET)
-set(BUILD_INFO_GIT_COMMIT "unknown")
-if (GIT_FOUND AND EXISTS "${PROJECT_SOURCE_DIR}/.git")
-    execute_process(
-            COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
-            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-            OUTPUT_VARIABLE BUILD_INFO_GIT_COMMIT
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-            ERROR_QUIET
-    )
-endif ()
-
-string(TOLOWER "${PROJECT_NAME}" BUILD_INFO_NAMESPACE)
-set(generated_dir "${CMAKE_CURRENT_BINARY_DIR}/include/generated")
-configure_file("${PROJECT_SOURCE_DIR}/cmake/templates/build_info.hpp.in"
-        "${generated_dir}/build_info.hpp" @ONLY)
-
-# ------------------------------------------------------------------------------
-# user_objects
-# ------------------------------------------------------------------------------
-set(USER_MAIN "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
-
-file(GLOB_RECURSE user_sources CONFIGURE_DEPENDS "src/*.cpp" "src/*.c" "src/*.S")
-file(GLOB_RECURSE user_headers CONFIGURE_DEPENDS "include/*.h" "include/*.hpp")
-file(GLOB_RECURSE user_private_headers CONFIGURE_DEPENDS "src/*.h" "src/*.hpp")
-list(REMOVE_ITEM user_sources "${USER_MAIN}")
-
-add_library(user_objects OBJECT)
-target_sources(user_objects
-        PRIVATE ${user_sources} ${user_private_headers}
-        PUBLIC FILE_SET HEADERS BASE_DIRS include FILES ${user_headers}
-        PUBLIC FILE_SET generated TYPE HEADERS BASE_DIRS "${generated_dir}"
-        FILES "${generated_dir}/build_info.hpp"
+set(EREBUS_USER_LINKER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/linker/linker.ld" CACHE INTERNAL "")
+define_property(GLOBAL PROPERTY EREBUS_INITRD_ENTRIES
+        BRIEF_DOCS "Pairs of <target>:<arcname> to pack into initrd.tar"
 )
+set_property(GLOBAL PROPERTY EREBUS_INITRD_ENTRIES "")
 
-# The C++ headers come before ulib's: libstdc++'s <cstdlib> and friends reach ulib's C headers
-# through #include_next, which only searches the directories after their own.
-target_link_libraries(user_objects PUBLIC
-        erebus::user_abi
-        erebus::warnings
-        erebus::cxx_headers
-        erebus::ulib
-        user_lgrt
-)
-
-erebus_code_quality(user_objects)
-
-# ==============================================================================
-# Function: add_user_image
-# Usage:    add_user_image(<target> <sources...>)
-#
-# A user ELF: user_objects, the given sources (a main.cpp among
-# them) and the user's linker script.
-# ==============================================================================
+# Builds a standalone ring-3 ELF linked against user_objects and user/linker/linker.ld.
 function(add_user_image target)
-    set(linker_script "${PROJECT_SOURCE_DIR}/user/linker/linker.ld")
-
     add_executable(${target} ${ARGN})
     target_link_libraries(${target} PRIVATE user_objects)
-    target_link_options(${target} PRIVATE "LINKER:--script=${linker_script}")
-    set_target_properties(${target} PROPERTIES LINK_DEPENDS "${linker_script}")
+    target_link_options(${target} PRIVATE "LINKER:--script=${EREBUS_USER_LINKER_SCRIPT}")
+    set_target_properties(${target} PROPERTIES
+            LINK_DEPENDS "${EREBUS_USER_LINKER_SCRIPT}"
+            SUFFIX ".elf"
+    )
 endfunction()
 
-add_user_image(user "${USER_MAIN}")
-erebus_code_quality(user)
+# Builds a ring-3 driver/server ELF and registers it for packing into initrd.tar.
+# Usage: add_initrd_elf(<target> <sources...>)
+function(add_initrd_elf target)
+    add_user_image(${target} ${ARGN})
+    erebus_code_quality(${target})
+    set_property(GLOBAL APPEND PROPERTY EREBUS_INITRD_ENTRIES "${target}:${target}.elf")
+endfunction()
+
+add_subdirectory(libs)
+add_subdirectory(root)
+
+# Auto-discover driver/service subdirectories (excluding libs/, root/, linker/).
+file(GLOB user_subdirs RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" LIST_DIRECTORIES true "*")
+list(SORT user_subdirs)
+foreach (dir IN LISTS user_subdirs)
+    if (dir STREQUAL "libs" OR dir STREQUAL "root" OR dir STREQUAL "linker")
+        continue()
+    endif ()
+    if (IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/${dir}"
+            AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${dir}/CMakeLists.txt")
+        add_subdirectory("${dir}")
+    endif ()
+endforeach ()
+
+# ------------------------------------------------------------------------------
+# Pack all registered driver ELFs into initrd.tar (works even when empty)
+# ------------------------------------------------------------------------------
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+get_property(_initrd_entries GLOBAL PROPERTY EREBUS_INITRD_ENTRIES)
+set(_initrd_args "")
+set(_initrd_deps "${PROJECT_SOURCE_DIR}/cmake/scripts/make_initrd.py")
+foreach (entry IN LISTS _initrd_entries)
+    string(REPLACE ":" ";" _pair "${entry}")
+    list(GET _pair 0 _tgt)
+    list(GET _pair 1 _arcname)
+    list(APPEND _initrd_args "$<TARGET_FILE:${_tgt}>=${_arcname}")
+    list(APPEND _initrd_deps ${_tgt})
+endforeach ()
+
+set(EREBUS_INITRD_FILE "${CMAKE_BINARY_DIR}/initrd.tar" CACHE INTERNAL "Path to generated initrd.tar")
+
+add_custom_command(
+        OUTPUT "${EREBUS_INITRD_FILE}"
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/cmake/scripts/make_initrd.py"
+        "${EREBUS_INITRD_FILE}" ${_initrd_args}
+        DEPENDS ${_initrd_deps}
+        COMMENT "Packing initrd.tar"
+        VERBATIM
+)
+
+add_custom_target(initrd DEPENDS "${EREBUS_INITRD_FILE}")

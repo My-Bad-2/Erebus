@@ -193,9 +193,11 @@ enum class CapRights : std::uint8_t {
 [[nodiscard]] constexpr CapRights operator|(const CapRights a, const CapRights b) noexcept {
   return static_cast<CapRights>(std::to_underlying(a) | std::to_underlying(b));
 }
+
 [[nodiscard]] constexpr CapRights operator&(const CapRights a, const CapRights b) noexcept {
   return static_cast<CapRights>(std::to_underlying(a) & std::to_underlying(b));
 }
+
 [[nodiscard]] constexpr CapRights operator~(const CapRights a) noexcept {
   return static_cast<CapRights>(~std::to_underlying(a));
 }
@@ -430,8 +432,8 @@ struct MemoryInfo {
 static_assert(sizeof(MemoryInfo) == 40);
 
 struct BootInfo {
-  static constexpr std::uint64_t MAGIC = 0x4F464E49544F4F42;  // "BOOTINFO", as bytes.
-  static constexpr std::uint32_t VERSION = 2;
+  static constexpr std::uint64_t MAGIC = 0x4F464E49544F4F42;  // "BOOTINFO"
+  static constexpr std::uint32_t VERSION = 3;
 
   struct PciConfig {
     CapId mmio;  // To the piece, uncached.
@@ -452,13 +454,16 @@ struct BootInfo {
   std::uint32_t pci_config_count;
   std::uint32_t pci_config_offset;  // From the start of this: where the pieces are, in a row.
 
+  std::uint32_t initrd;       // Read-only SharedVmObject capability, or 0 if absent
+  std::uint64_t initrd_size;  // Exact byte length of the archive.
+
   [[nodiscard]] std::span<const PciConfig> pci_config() const noexcept {
     return {reinterpret_cast<const PciConfig*>(reinterpret_cast<const std::byte*>(this) +
                                                pci_config_offset),
             pci_config_count};
   }
 };
-static_assert(sizeof(BootInfo) == 40);
+static_assert(sizeof(BootInfo) == 56);
 static_assert(sizeof(BootInfo::PciConfig) == 24);
 
 enum class FaultLabel : std::uint32_t {

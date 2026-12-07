@@ -43,6 +43,35 @@ std::expected<void, Error> give_ipc_context(sched::Thread& thread, void*) noexce
   return core::ipc::ThreadCap::attach(thread, cspace->get()).transform([](const auto&) {});
 }
 
+std::expected<core::ipc::CapRef<core::ipc::SharedVmObject>, Error> make_initrd_vmo(
+    const limine_file& file, memory::Quota* quota) noexcept {
+  auto vmo = core::ipc::SharedVmObject::create(file.size, memory::vmm::PageSize::Size4K, quota);
+  if (!vmo) [[unlikely]] {
+    return vmo;
+  }
+
+  const auto* src = static_cast<const std::byte*>(file.address);
+  memory::vmm::VMObject* object = (*vmo)->vm_object();
+  const std::size_t pages = (*vmo)->pages();
+
+  for (std::size_t page = 0; page < pages; ++page) {
+    const auto phys = object->get_page(page);
+    if (!phys) [[unlikely]] {
+      return std::unexpected(phys.error());
+    }
+
+    const std::size_t offset = page * memory::PAGE_SIZE;
+    const std::size_t chunk = std::min(memory::PAGE_SIZE, file.size - offset);
+    auto* dest = memory::DirectMap::as<std::byte>(*phys);
+    klib::memcpy(dest, src + offset, chunk);
+    if (chunk < memory::PAGE_SIZE) {
+      klib::memset(dest + chunk, 0, memory::PAGE_SIZE - chunk);
+    }
+  }
+
+  return vmo;
+}
+
 // give_ipc_context(), plus the root task's boot information page (BootInfo), whose address goes
 // in RDI. See docs/boot.md.
 std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexcept {
@@ -52,11 +81,11 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
 
   using core::syscall::BootInfo;
   core::ipc::CSpace* const cspace = thread.ipc_context()->cspace();
-  const auto give = [&](const auto& made) -> std::expected<std::uint32_t, Error> {
-    return made
-        .and_then([&](const auto& object) {
-          return cspace->insert(*object, core::ipc::CapRights::DriverFull);
-        })
+  const auto give =
+      [&](const auto& made,
+          core::ipc::CapRights rights =
+              core::ipc::CapRights::DriverFull) -> std::expected<std::uint32_t, Error> {
+    return made.and_then([&](const auto& object) { return cspace->insert(*object, rights); })
         .transform([](const core::ipc::CapId id) { return id.raw(); });
   };
 
@@ -82,6 +111,22 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
 
   info.irq_control = *irq_control;
   info.device_memory = *device_memory;
+
+  const limine_module_response* modules = boot::module_request.response;
+  if (modules != nullptr && modules->module_count >= 2 && modules->modules != nullptr &&
+      modules->modules[1] != nullptr && modules->modules[1]->size > 0) {
+    const limine_file& initrd_file = *modules->modules[1];
+    constexpr auto INITRD_RIGHTS =
+        core::ipc::CapRights::Read | core::ipc::CapRights::Mint | core::ipc::CapRights::Revoke;
+    const auto initrd =
+        give(make_initrd_vmo(initrd_file, thread.process()->quota()), INITRD_RIGHTS);
+    if (!initrd) [[unlikely]] {
+      return std::unexpected(initrd.error());
+    }
+
+    info.initrd = *initrd;
+    info.initrd_size = initrd_file.size;
+  }
 
   // As many pieces as there are: every window the MCFG lists, cut around what the kernel keeps.
   klib::Vector<drivers::pci::ConfigPiece> pieces;
@@ -130,9 +175,7 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
           return {};
         }
 
-        return space->write_bytes(
-            *at + static_cast<memory::VirtualAddress::OffsetType>(info.pci_config_offset),
-            std::as_bytes(entries.view()));
+        return space->write_bytes(*at + info.pci_config_offset, std::as_bytes(entries.view()));
       })
       .and_then([&] { return space->protect(*at, mapped, AccessFlags::Read | AccessFlags::User); })
       .transform([&] { thread.set_user_argument(at->value()); });

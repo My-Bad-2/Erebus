@@ -58,7 +58,9 @@ add_uefi_iso(os_iso
     "${_third_party}/freestanding-cxx-hdrs-gnu/COPYING3" license/freestanding-cxx-hdrs-gnu/LICENSE
     "${_third_party}/freestanding-cxx-hdrs-gnu/COPYING.RUNTIME"
     license/freestanding-cxx-hdrs-gnu/COPYING.RUNTIME
+    "${EREBUS_INITRD_FILE}" boot/initrd.tar
 )
+add_dependencies(os_iso initrd)
 
 add_qemu_targets(qemu
     ISO_TARGET os_iso
@@ -79,7 +81,9 @@ if (EREBUS_BUILD_TESTS)
       "${PROJECT_SOURCE_DIR}/misc/limine.conf" boot/limine/limine.conf
       "$<TARGET_FILE:kernel_test>" boot/kernel.elf
       "$<TARGET_FILE:user_test>" boot/user.elf
+      "${EREBUS_INITRD_FILE}" boot/initrd.tar
   )
+  add_dependencies(test_iso initrd)
 
   add_kernel_test_targets(
       ISO_TARGET test_iso

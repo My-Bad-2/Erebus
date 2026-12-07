@@ -1,12 +1,13 @@
 #pragma once
 
+#include <elf.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <span>
 #include <string_view>
 
-#include "boot/elf.h"
 #include "core/errors.hpp"
 #include "memory/address.hpp"
 #include "proc/process.hpp"
