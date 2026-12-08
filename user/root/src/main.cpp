@@ -57,15 +57,17 @@ void boot_services(const sys::BootInfo& bi) noexcept {
       },
       reinterpret_cast<void*>(static_cast<std::uintptr_t>(fault_ep->raw())));
 
-  // Close endpoints first so blocked supervisor threads unblock and join cleanly on every exit
-  // path.
+  // Revoke and close endpoints first so blocked supervisor threads unblock and join cleanly on
+  // every exit path.
   const auto stop_supervisors = [&] {
     if (!registry_ep->is_null()) {
+      (void)sys::cap::revoke(sys::NULL_CAP, *registry_ep);
       (void)sys::cap::remove(sys::NULL_CAP, *registry_ep);
       *registry_ep = sys::NULL_CAP;
     }
 
     if (!fault_ep->is_null()) {
+      (void)sys::cap::revoke(sys::NULL_CAP, *fault_ep);
       (void)sys::cap::remove(sys::NULL_CAP, *fault_ep);
       *fault_ep = sys::NULL_CAP;
     }
@@ -103,8 +105,10 @@ void boot_services(const sys::BootInfo& bi) noexcept {
   ulib::Vector<Child> children;
   std::uint64_t next_badge = 1;
 
-  const auto pci_sup_ep = sys::cap::create_endpoint();
-  sys::CapId pci_admin_ep = sys::NULL_CAP;
+  // Create pci.elf's endpoint here so root_task keeps the unbadged supervisor cap (for
+  // ReleaseOwner) with zero rendezvous handshake.
+  auto pci_ep = sys::cap::create_endpoint();
+  sys::ProcessId pci_pid = 0;
 
   const auto parsed = rt::tar::for_each(archive, [&](const rt::tar::Entry& entry) {
     if (!entry.is_regular_file() || !entry.is_safe_path() || !entry.name.ends_with(".elf")) {
@@ -131,8 +135,8 @@ void boot_services(const sys::BootInfo& bi) noexcept {
                 .grant_cap("device_memory", bi.device_memory)
                 .grant_pci_configs(bi);
 
-            if (pci_sup_ep) {
-              b.grant_cap("supervisor", *pci_sup_ep, sys::CapRights::Write | sys::CapRights::Grant);
+            if (pci_ep) {
+              b.grant_cap("service_ep", *pci_ep, sys::CapRights::ServerEndpoint);
             }
           }
 
@@ -153,7 +157,11 @@ void boot_services(const sys::BootInfo& bi) noexcept {
         (void)sys::cap::remove(sys::NULL_CAP, spawned->thread);
         (void)sys::cap::remove(sys::NULL_CAP, spawned->process);
       } else {
-        sys::debug::print("root: launched '{}' (entry {:#x})\n", name, spawned->entry);
+        if (name == "pci") {
+          pci_pid = rec.pid;
+        }
+        sys::debug::print("root: launched '{}' (pid {}, entry {:#x})\n", name, rec.pid,
+                          spawned->entry);
       }
     } else {
       sys::debug::print("root: failed to launch '{}': {}\n", name, sys::to_string(spawned.error()));
@@ -162,16 +170,28 @@ void boot_services(const sys::BootInfo& bi) noexcept {
     return true;
   });
 
+  // If pci.elf wasn't present or failed to spawn, drop pci_ep now.
+  if (pci_pid == 0 && pci_ep && !pci_ep->is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, *pci_ep);
+    *pci_ep = sys::NULL_CAP;
+  }
+
   if (!parsed) {
     sys::debug::print("root: initrd parse error: {}\n", sys::to_string(parsed.error()));
   }
 
   (void)sys::mem::unmap(*mapped);
 
+  // Drop pci_ep immediately if pci.elf wasn't present or failed to launch.
+  if (pci_pid == 0 && pci_ep && !pci_ep->is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, *pci_ep);
+    *pci_ep = sys::NULL_CAP;
+  }
+
   // Reap all launched children (and any zombies from aborted spawns) until none remain.
   while (!children.empty()) {
     int status = 0;
-    auto pid = sys::proc::wait(sys::ANY_CHILD, &status);
+    const auto pid = sys::proc::wait(sys::ANY_CHILD, &status);
     if (!pid) {
       if (pid.error() != sys::Error::NotFound) {
         sys::debug::print("root: wait error: {}\n", sys::to_string(pid.error()));
@@ -187,17 +207,16 @@ void boot_services(const sys::BootInfo& bi) noexcept {
         continue;
       }
 
-      // Lazily receive pci.elf's unbadged admin endpoint if it has sent it.
-      if (pci_admin_ep.is_null() && pci_sup_ep) {
-        if (const auto msg = sys::ipc::try_recv(*pci_sup_ep)) {
-          const rt::rpc::Reader r{*msg, sys::ipc::default_buffer()};
-          pci_admin_ep = r.cap(0);
-          r.release_caps(1);
+      if (*pid == pci_pid) {
+        // pci.elf exited: drop its cap and never call into it.
+        if (pci_ep && !pci_ep->is_null()) {
+          (void)sys::cap::remove(sys::NULL_CAP, *pci_ep);
+          *pci_ep = sys::NULL_CAP;
         }
-      }
 
-      if (!pci_admin_ep.is_null()) {
-        (void)rt::pci::Client{pci_admin_ep}.release_owner(children[i].badge);
+        pci_pid = 0;
+      } else if (pci_ep && !pci_ep->is_null()) {
+        (void)rt::pci::Client{*pci_ep}.release_owner(children[i].badge);
       }
 
       (void)rt::registry::unpublish_owner(children[i].badge, *registry_ep);
@@ -210,12 +229,9 @@ void boot_services(const sys::BootInfo& bi) noexcept {
 
   stop_supervisors();
 
-  if (!pci_admin_ep.is_null()) {
-    (void)sys::cap::remove(sys::NULL_CAP, pci_admin_ep);
-  }
-
-  if (pci_sup_ep) {
-    (void)sys::cap::remove(sys::NULL_CAP, *pci_sup_ep);
+  if (pci_ep && !pci_ep->is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, *pci_ep);
+    *pci_ep = sys::NULL_CAP;
   }
 
   // Clean up any remaining handles if the wait loop exited early on an error.
