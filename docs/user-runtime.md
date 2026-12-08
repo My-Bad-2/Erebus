@@ -7,7 +7,7 @@ Userland is split into three parts under `user/`:
 | `user/libs/` (`sys/`) | `user::sys`  | thin `x86-64` system call wrappers returning `Result<T>`                                                                        |
 | `user/libs/` (`rt/`)  | `user::rt`   | runtime: `_start`, TLS, threads, heap, sync, `IoRing`, RPC, `tar`, ELF loader, `ProcessBuilder`, `StartupInfo`, registry client |
 | `user/root/`          | `user::root` | the root task (`user.elf`), running the service registry, fault monitor, and `initrd.tar` launcher                              |
-| `user/driver/`        | `user`       | example `initrd` ELF binary packed by `add_initrd_elf()`                                                                        |
+| `../user/pci`        | `user`       | example `initrd` ELF binary packed by `add_initrd_elf()`                                                                        |
 
 A program defines `user::main() noexcept`. The runtime calls it once TLS and the initial thread's
 IPC buffer are ready, and its return value becomes the exit status.
@@ -231,5 +231,5 @@ Intel VT-d / AMD-Vi) boots `kernel_test` with `user_test` as its root task and e
 | `user/libs/src/rt/`                                                             | `start.cpp`, `tls.cpp`, `thread.cpp`, `sync.cpp`, `heap.cpp`, `elf.cpp`, `process_builder.cpp`, `cxxabi.cpp` |
 | `user/root/include/registry.hpp`, `fault_monitor.hpp`                           | `ServiceRegistry` and child fault monitor                                                                    |
 | `user/root/src/main.cpp`                                                        | root task entry, `initrd` service spawner, `user_test` host                                                  |
-| `user/driver/src/main.cpp`                                                      | `initrd` driver binary template                                                                              |
+| `../user/pci`                                                      | `initrd` driver binary template                                                                              |
 | `user/linker/linker.ld`                                                         | ELF segment layout and `__tls_align` export                                                                  |

@@ -8,6 +8,7 @@
 #include "fault_monitor.hpp"
 #include "registry.hpp"
 #include "rt/elf.hpp"
+#include "rt/pci.hpp"
 #include "rt/process_builder.hpp"
 #include "rt/runtime.hpp"
 #include "rt/tar.hpp"
@@ -102,6 +103,9 @@ void boot_services(const sys::BootInfo& bi) noexcept {
   ulib::Vector<Child> children;
   std::uint64_t next_badge = 1;
 
+  const auto pci_sup_ep = sys::cap::create_endpoint();
+  sys::CapId pci_admin_ep = sys::NULL_CAP;
+
   const auto parsed = rt::tar::for_each(archive, [&](const rt::tar::Entry& entry) {
     if (!entry.is_regular_file() || !entry.is_safe_path() || !entry.name.ends_with(".elf")) {
       return true;
@@ -126,6 +130,10 @@ void boot_services(const sys::BootInfo& bi) noexcept {
                 .grant_cap("irq_control", bi.irq_control)
                 .grant_cap("device_memory", bi.device_memory)
                 .grant_pci_configs(bi);
+
+            if (pci_sup_ep) {
+              b.grant_cap("supervisor", *pci_sup_ep, sys::CapRights::Write | sys::CapRights::Grant);
+            }
           }
 
           return std::move(b).spawn();
@@ -179,6 +187,19 @@ void boot_services(const sys::BootInfo& bi) noexcept {
         continue;
       }
 
+      // Lazily receive pci.elf's unbadged admin endpoint if it has sent it.
+      if (pci_admin_ep.is_null() && pci_sup_ep) {
+        if (const auto msg = sys::ipc::try_recv(*pci_sup_ep)) {
+          const rt::rpc::Reader r{*msg, sys::ipc::default_buffer()};
+          pci_admin_ep = r.cap(0);
+          r.release_caps(1);
+        }
+      }
+
+      if (!pci_admin_ep.is_null()) {
+        (void)rt::pci::Client{pci_admin_ep}.release_owner(children[i].badge);
+      }
+
       (void)rt::registry::unpublish_owner(children[i].badge, *registry_ep);
       (void)sys::cap::remove(sys::NULL_CAP, children[i].spawned.thread);
       (void)sys::cap::remove(sys::NULL_CAP, children[i].spawned.process);
@@ -188,6 +209,14 @@ void boot_services(const sys::BootInfo& bi) noexcept {
   }
 
   stop_supervisors();
+
+  if (!pci_admin_ep.is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, pci_admin_ep);
+  }
+
+  if (pci_sup_ep) {
+    (void)sys::cap::remove(sys::NULL_CAP, *pci_sup_ep);
+  }
 
   // Clean up any remaining handles if the wait loop exited early on an error.
   for (const Child& child : children.view()) {

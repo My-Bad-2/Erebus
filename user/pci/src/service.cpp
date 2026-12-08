@@ -1,0 +1,574 @@
+#include "service.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+#include "power.hpp"
+#include "sriov.hpp"
+#include "sys/syscalls.hpp"
+
+namespace user::pci {
+namespace {
+constexpr std::size_t INVALID_SLOT = ~0ul;
+}  // namespace
+
+PciService::PciService(const EcamSpace& ecam, const Topology& topo, sys::CapId endpoint,
+                       sys::CapId iommu, sys::CapId irq_control, sys::CapId device_memory) noexcept
+    : m_ecam(ecam),
+      m_topo(topo),
+      m_endpoint(endpoint),
+      m_iommu(iommu),
+      m_irq_control(irq_control),
+      m_device_memory(device_memory) {}
+
+PciService::~PciService() noexcept {
+  for (std::size_t i = 0; i < m_slots.size(); ++i) {
+    if (m_slots[i].claimed) {
+      release_slot(i);
+    }
+  }
+}
+
+sys::Result<void> PciService::init() noexcept {
+  if (!m_slots.resize(m_topo.devices().size())) [[unlikely]] {
+    return std::unexpected(sys::Error::OutOfMemory);
+  }
+
+  return {};
+}
+
+rt::pci::DeviceInfo PciService::describe(std::size_t idx) const noexcept {
+  const DeviceDescriptor& d = m_topo.devices()[idx];
+  rt::pci::DeviceInfo out{
+      .bdf = d.bdf.packed(),
+      .segment = d.bdf.segment,
+      .bus = d.bdf.bus,
+      .device = d.bdf.device,
+      .function = d.bdf.function,
+      .header_type = d.header_type,
+      .vendor_id = d.vendor_id,
+      .device_id = d.device_id,
+      .subsystem_vendor_id = d.subsystem_vendor_id,
+      .subsystem_id = d.subsystem_id,
+      .class_code = d.class_code,
+      .subclass = d.subclass,
+      .prog_if = d.prog_if,
+      .revision_id = d.revision_id,
+      .interrupt_pin = d.interrupt_pin,
+      .interrupt_line = d.interrupt_line,
+      .msix_vectors = d.caps.msix.table_size,
+      .msi_vectors = d.caps.msi.max_vectors,
+      .flr_capable = d.caps.pcie.flr_capable ? std::uint8_t{1} : std::uint8_t{0},
+      .ats_capable = d.caps.ats.present() ? std::uint8_t{1} : std::uint8_t{0},
+      .pasid_width = d.caps.pasid.max_pasid_width,
+      .vendor_cap_count = static_cast<std::uint8_t>(d.caps.vendor_caps.size()),
+      .claimed = m_slots[idx].claimed ? std::uint8_t{1} : std::uint8_t{0},
+  };
+
+  for (std::size_t i = 0; i < MAX_BARS; ++i) {
+    const BarInfo& b = d.bars.bars[i];
+    out.bars[i] = rt::pci::BarDesc{
+        .base = b.base,
+        .size = b.size,
+        .present = b.present ? std::uint8_t{1} : std::uint8_t{0},
+        .is_io = b.is_io ? std::uint8_t{1} : std::uint8_t{0},
+        .is_64bit = b.is_64bit ? std::uint8_t{1} : std::uint8_t{0},
+        .prefetchable = b.prefetchable ? std::uint8_t{1} : std::uint8_t{0},
+    };
+  }
+
+  return out;
+}
+
+std::size_t PciService::resolve_badge(std::uint64_t badge) const noexcept {
+  const std::size_t raw_idx = badge & 0xFFFF;
+  const std::uint32_t gen = badge >> 16;
+  if (raw_idx == 0 || raw_idx > m_slots.size()) {
+    return INVALID_SLOT;
+  }
+
+  const std::size_t idx = raw_idx - 1;
+  if (!m_slots[idx].claimed || m_slots[idx].generation != gen) {
+    return INVALID_SLOT;
+  }
+
+  return idx;
+}
+
+bool PciService::is_write_allowed(const DeviceDescriptor& dev, std::uint16_t offset,
+                                  std::uint8_t width) noexcept {
+  if (offset == reg::CACHE_LINE_SIZE && width == 1) {
+    return true;
+  }
+
+  // Allow driver writes inside its own 0x09 Vendor-Specific capability payloads (e.g. VirtIO).
+  for (const VendorCap& vc : dev.caps.vendor_caps.view()) {
+    if (vc.length > 2 && offset >= static_cast<std::uint16_t>(vc.offset + 2) &&
+        std::uint32_t{offset} + width <= std::uint32_t{vc.offset} + vc.length) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+void PciService::release_slot(std::size_t idx) noexcept {
+  const DeviceDescriptor& dev = m_topo.devices()[idx];
+  Slot& slot = m_slots[idx];
+
+  // Quiesce DMA and interrupts
+  (void)m_ecam.modify<std::uint16_t>(dev.bdf, reg::COMMAND, [](std::uint16_t raw) {
+    return CommandReg{raw}.without_bus_master().with_interrupt_disable().raw();
+  });
+
+  slot.irq.release_all(m_ecam, dev.bdf, dev.caps);
+
+  // Reset function (FLR with SBR fallback) to quiesce in-flight DMA before detaching IOMMU.
+  (void)reset_device(m_ecam, m_topo, dev);
+
+  // Detach IOMMU domains and revoke all derived BAR/domain capabilities.
+  slot.iommu.detach_all(m_ecam, m_iommu, dev.bdf, dev.caps);
+  slot.bars.revoke_all();
+
+  slot.claimed = false;
+  ++slot.generation;
+}
+
+rt::rpc::Reply PciService::handle_discovery(const rt::rpc::Request& req) noexcept {
+  using namespace rt::pci;
+  req.release_caps(0);
+
+  switch (static_cast<Op>(req.label())) {
+    case Op::Count: {
+      const CountReply reply{.count = static_cast<std::uint32_t>(m_slots.size())};
+      return rt::rpc::Reply::ok(reply);
+    }
+
+    case Op::GetByIndex: {
+      const auto args = req.read<IndexReq>();
+      if (!args || args->index >= m_slots.size()) {
+        return rt::rpc::Reply::error(sys::Error::OutOfBounds);
+      }
+
+      return rt::rpc::Reply::ok(describe(args->index));
+    }
+
+    case Op::Find: {
+      auto args = req.read<FindReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      const DeviceFilter filter{
+          .vendor_id = args->vendor_id,
+          .device_id = args->device_id,
+          .class_code = args->class_code,
+          .subclass = args->subclass,
+          .prog_if = args->prog_if,
+      };
+
+      const auto devs = m_topo.devices();
+      for (std::size_t i = args->start_index; i < devs.size(); ++i) {
+        if (filter.matches(devs[i])) {
+          const FindReply reply{.index = static_cast<std::uint32_t>(i), .info = describe(i)};
+          return rt::rpc::Reply::ok(reply);
+        }
+      }
+
+      return rt::rpc::Reply::error(sys::Error::NotFound);
+    }
+
+    case Op::Claim: {
+      auto args = req.read<BdfReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      const auto devs = m_topo.devices();
+      for (std::size_t i = 0; i < devs.size(); ++i) {
+        if (devs[i].bdf.packed() != args->bdf) {
+          continue;
+        }
+
+        if (m_slots[i].claimed) {
+          return rt::rpc::Reply::error(sys::Error::InvalidState);
+        }
+
+        // Bring to D0 and clear stale AER status before handing off.
+        (void)set_power_state(m_ecam, devs[i].bdf, devs[i].caps, PowerState::D0);
+        clear_aer_errors(m_ecam, devs[i].bdf, devs[i].caps);
+
+        m_slots[i].claimed = true;
+        const std::uint64_t badge = make_badge(i, m_slots[i].generation);
+        return rt::rpc::Reply::ok_cap(m_endpoint, sys::CapRights::ClientCall, badge);
+      }
+
+      return rt::rpc::Reply::error(sys::Error::NotFound);
+    }
+
+    case Op::ReleaseOwner: {
+      if (req.badge() != 0) {
+        return rt::rpc::Reply::error(sys::Error::AccessDenied);
+      }
+
+      const auto args = req.read<OwnerReq>();
+      if (!args || args->owner_badge == 0) {
+        return rt::rpc::Reply::error(sys::Error::InvalidArgument);
+      }
+
+      for (std::size_t i = 0; i < m_slots.size(); ++i) {
+        if (m_slots[i].claimed && m_slots[i].owner_badge == args->owner_badge) {
+          release_slot(i);
+        }
+      }
+
+      return rt::rpc::Reply::ok();
+    }
+
+    default:
+      return rt::rpc::Reply::error(sys::Error::NotImplemented);
+  }
+}
+
+rt::rpc::Reply PciService::handle_device(std::size_t idx, const rt::rpc::Request& req) noexcept {
+  using namespace rt::pci;
+  req.release_caps(0);
+
+  const DeviceDescriptor& dev = m_topo.devices()[idx];
+  Slot& slot = m_slots[idx];
+
+  switch (static_cast<Op>(req.label())) {
+    case Op::Release:
+      release_slot(idx);
+      return rt::rpc::Reply::ok();
+
+    case Op::GetBar: {
+      auto args = req.read<BarReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      const auto bar = slot.bars.acquire(m_device_memory, dev.bars, dev.caps.msix, args->bar_index,
+                                         args->sub_offset, args->sub_length, args->want_wc != 0);
+      if (!bar) {
+        return rt::rpc::Reply::error(bar.error());
+      }
+
+      const sys::CapTransfer xfer{
+          .src_cap = bar->mmio,
+          .rights_mask = sys::CapRights::ReadWrite,
+          .move = 1,
+      };
+
+      const BarReply reply{
+          .offset = bar->offset,
+          .size = bar->size,
+          .write_combining = bar->write_combining ? std::uint8_t{1} : std::uint8_t{0},
+      };
+
+      return rt::rpc::Reply::ok(reply, std::span{&xfer, 1});
+    }
+
+    case Op::SetupDma: {
+      auto args = req.read<DomainReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      const DomainRequest dreq{
+          .first_stage = args->first_stage != 0,
+          .enable_ats = args->enable_ats != 0,
+          .pasid = args->pasid,
+          .pasid_exec = args->pasid_exec != 0,
+          .pasid_priv = args->pasid_priv != 0,
+          .nested = args->nested != 0,
+          .first_stage_root = args->first_stage_root,
+          .gcr3_levels = args->gcr3_levels,
+          .untagged_first_stage = args->untagged_first_stage != 0,
+      };
+
+      auto dom = slot.iommu.attach(m_ecam, m_iommu, dev.bdf, dev.caps, dreq);
+      if (!dom) {
+        return rt::rpc::Reply::error(dom.error());
+      }
+
+      const sys::CapTransfer xfer{
+          .src_cap = *dom,
+          .rights_mask = sys::CapRights::ReadWrite | sys::CapRights::Manage,
+          .move = 1,
+      };
+
+      constexpr CountReply reply{.count = 0};
+      return rt::rpc::Reply::ok(reply, std::span{&xfer, 1});
+    }
+
+    case Op::EnableBusMaster: {
+      const auto args = req.read<BusMasterReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      // Enforce IOMMU-before-DMA whenever an IOMMU is active.
+      if (args->enable_bus_master != 0 && !m_iommu.is_null() && !slot.iommu.has_attachments()) {
+        return rt::rpc::Reply::error(sys::Error::SecurityViolation);
+      }
+
+      auto res = m_ecam.modify<std::uint16_t>(dev.bdf, reg::COMMAND, [&](std::uint16_t raw) {
+        CommandReg cmd{raw};
+        cmd = args->enable_bus_master ? cmd.with_bus_master() : cmd.without_bus_master();
+        cmd = args->enable_memory_space ? cmd.with_memory_space() : cmd.without_memory_space();
+        return cmd.raw();
+      });
+
+      if (!res) {
+        return rt::rpc::Reply::error(res.error());
+      }
+
+      return rt::rpc::Reply::ok();
+    }
+
+    case Op::AllocMsix: {
+      auto args = req.read<MsixReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      auto irq = slot.irq.alloc_msix(m_ecam, dev.bdf, m_irq_control, m_device_memory, dev.bars,
+                                     dev.caps, args->vector_index, args->target_cpu);
+      if (!irq) {
+        return rt::rpc::Reply::error(irq.error());
+      }
+
+      const sys::CapTransfer xfer{
+          .src_cap = *irq,
+          .rights_mask = sys::CapRights::Read | sys::CapRights::Manage,
+          .move = 1,
+      };
+
+      constexpr CountReply reply{.count = 0};
+      return rt::rpc::Reply::ok(reply, std::span{&xfer, 1});
+    }
+
+    case Op::AllocMsi: {
+      auto args = req.read<MsiReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      auto irq = slot.irq.alloc_msi(m_ecam, dev.bdf, m_irq_control, dev.caps, args->target_cpu,
+                                    args->count);
+      if (!irq) {
+        return rt::rpc::Reply::error(irq.error());
+      }
+
+      const sys::CapTransfer xfer{
+          .src_cap = *irq,
+          .rights_mask = sys::CapRights::Read | sys::CapRights::Manage,
+          .move = 1,
+      };
+      constexpr CountReply reply{.count = 0};
+      return rt::rpc::Reply::ok(reply, std::span{&xfer, 1});
+    }
+
+    case Op::AllocGsi: {
+      auto args = req.read<GsiReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      auto irq = slot.irq.alloc_gsi(m_ecam, dev.bdf, m_irq_control, dev.caps, args->gsi,
+                                    args->target_cpu, static_cast<sys::GsiFlags>(args->flags));
+      if (!irq) {
+        return rt::rpc::Reply::error(irq.error());
+      }
+
+      const sys::CapTransfer xfer{
+          .src_cap = *irq,
+          .rights_mask = sys::CapRights::Read | sys::CapRights::Manage,
+          .move = 1,
+      };
+
+      constexpr CountReply reply{.count = 0};
+      return rt::rpc::Reply::ok(reply, std::span{&xfer, 1});
+    }
+
+    case Op::MoveIrq: {
+      auto args = req.read<MoveIrqReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      auto res = slot.irq.move_vector(m_ecam, dev.bdf, dev.caps, args->vector_index, args->new_cpu);
+      if (!res) {
+        return rt::rpc::Reply::error(res.error());
+      }
+
+      return rt::rpc::Reply::ok();
+    }
+
+    case Op::MaskIrq: {
+      auto args = req.read<MaskIrqReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      auto res =
+          slot.irq.set_masked(m_ecam, dev.bdf, dev.caps, args->vector_index, args->masked != 0);
+      if (!res) {
+        return rt::rpc::Reply::error(res.error());
+      }
+
+      return rt::rpc::Reply::ok();
+    }
+
+    case Op::GetVendorCap: {
+      auto args = req.read<IndexReq>();
+      if (!args || args->index >= dev.caps.vendor_caps.size()) {
+        return rt::rpc::Reply::error(sys::Error::OutOfBounds);
+      }
+
+      const VendorCap& vc = dev.caps.vendor_caps[args->index];
+      const VendorCapReply reply{.offset = vc.offset, .length = vc.length};
+      return rt::rpc::Reply::ok(reply);
+    }
+
+    case Op::ReadConfig: {
+      auto args = req.read<ConfigReadReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      sys::Result<std::uint32_t> val = std::unexpected(sys::Error::InvalidArgument);
+      if (args->width == 1) {
+        val = m_ecam.read<std::uint8_t>(dev.bdf, args->offset).transform([](std::uint8_t v) {
+          return std::uint32_t{v};
+        });
+      } else if (args->width == 2) {
+        val = m_ecam.read<std::uint16_t>(dev.bdf, args->offset).transform([](std::uint16_t v) {
+          return std::uint32_t{v};
+        });
+      } else if (args->width == 4) {
+        val = m_ecam.read<std::uint32_t>(dev.bdf, args->offset);
+      }
+
+      if (!val) {
+        return rt::rpc::Reply::error(val.error());
+      }
+
+      const ConfigReadReply reply{.value = *val};
+      return rt::rpc::Reply::ok(reply);
+    }
+
+    case Op::WriteConfig: {
+      auto args = req.read<ConfigWriteReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      if (!is_write_allowed(dev, args->offset, args->width)) {
+        return rt::rpc::Reply::error(sys::Error::AccessDenied);
+      }
+
+      sys::Result<void> res = std::unexpected(sys::Error::InvalidArgument);
+      if (args->width == 1) {
+        res = m_ecam.write<std::uint8_t>(dev.bdf, args->offset,
+                                         static_cast<std::uint8_t>(args->value));
+      } else if (args->width == 2) {
+        res = m_ecam.write<std::uint16_t>(dev.bdf, args->offset,
+                                          static_cast<std::uint16_t>(args->value));
+      } else if (args->width == 4) {
+        res = m_ecam.write<std::uint32_t>(dev.bdf, args->offset, args->value);
+      }
+
+      if (!res) {
+        return rt::rpc::Reply::error(res.error());
+      }
+
+      return rt::rpc::Reply::ok();
+    }
+
+    case Op::ResetFlr: {
+      slot.irq.release_all(m_ecam, dev.bdf, dev.caps);
+      auto res = reset_device(m_ecam, m_topo, dev);
+      if (!res) {
+        return rt::rpc::Reply::error(res.error());
+      }
+
+      return rt::rpc::Reply::ok();
+    }
+
+    case Op::SetPower: {
+      auto args = req.read<PowerReq>();
+      if (!args || args->state > 3) {
+        return rt::rpc::Reply::error(sys::Error::InvalidArgument);
+      }
+
+      auto res = set_power_state(m_ecam, dev.bdf, dev.caps, static_cast<PowerState>(args->state));
+      if (!res) {
+        return rt::rpc::Reply::error(res.error());
+      }
+
+      return rt::rpc::Reply::ok();
+    }
+
+    case Op::SetMrrs: {
+      auto args = req.read<MrrsReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      const auto res = set_mrrs(m_ecam, dev.bdf, dev.caps, args->bytes);
+      if (!res) {
+        return rt::rpc::Reply::error(res.error());
+      }
+
+      return rt::rpc::Reply::ok();
+    }
+
+    case Op::SwizzleIntx: {
+      const SwizzledIntx sw = m_topo.swizzle_intx(dev);
+      const SwizzleIntxReply reply{.root_bdf = sw.root_device.packed(), .root_pin = sw.root_pin};
+      return rt::rpc::Reply::ok(reply);
+    }
+
+    case Op::EnableSriov: {
+      auto args = req.read<SriovReq>();
+      if (!args) {
+        return rt::rpc::Reply::error(args.error());
+      }
+
+      ulib::Vector<Bdf> vf_bdfs;
+      auto res = configure_sriov(m_ecam, dev.bdf, dev.caps, args->num_vfs, vf_bdfs);
+      if (!res) {
+        return rt::rpc::Reply::error(res.error());
+      }
+
+      const CountReply reply{.count = static_cast<std::uint32_t>(vf_bdfs.size())};
+      return rt::rpc::Reply::ok(reply);
+    }
+
+    default:
+      return rt::rpc::Reply::error(sys::Error::NotImplemented);
+  }
+}
+
+rt::rpc::Reply PciService::handle(const rt::rpc::Request& req) noexcept {
+  if ((req.badge() & DEVICE_BADGE_BIT) == 0) {
+    return handle_discovery(req);
+  }
+
+  const std::size_t idx = resolve_badge(req.badge());
+  if (idx == INVALID_SLOT) {
+    req.release_caps(0);
+    return rt::rpc::Reply::error(sys::Error::AccessDenied);
+  }
+
+  return handle_device(idx, req);
+}
+
+void PciService::run() noexcept {
+  rt::rpc::Server server{m_endpoint};
+  (void)server.run([this](const rt::rpc::Request& req) { return handle(req); });
+}
+}  // namespace user::pci
