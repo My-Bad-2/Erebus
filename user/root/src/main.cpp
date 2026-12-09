@@ -140,6 +140,13 @@ void boot_services(const sys::BootInfo& bi) noexcept {
             }
           }
 
+          if (name == "acpi") {
+            b.with_rsdp(bi.rsdp_phys)
+                .grant_cap("device_memory", bi.device_memory)
+                .grant_cap("io_port", bi.io_port)
+                .grant_cap("irq_control", bi.irq_control);
+          }
+
           return std::move(b).spawn();
         });
 
@@ -160,6 +167,7 @@ void boot_services(const sys::BootInfo& bi) noexcept {
         if (name == "pci") {
           pci_pid = rec.pid;
         }
+
         sys::debug::print("root: launched '{}' (pid {}, entry {:#x})\n", name, rec.pid,
                           spawned->entry);
       }

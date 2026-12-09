@@ -23,31 +23,31 @@ CSpace holds, and nothing else.
 
 ### Kinds of objects
 
-| Type | What it is |
-|---|---|
-| `Endpoint` | a meeting point for synchronous messages |
-| `Notification` | a word of bits for asynchronous signals |
-| `Reply` | the right to answer one call, once |
-| `VmObject` | memory that can be mapped into several address spaces |
-| `CSpace` | a capability space |
-| `Thread`, `Process` | a thread or a process |
-| `Mmio`, `IrqHandler`, `DmaPool`, `DmaDomain` | device registers, interrupts and DMA memory |
-| `Iommu`, `IrqControl`, `DeviceMemory` | the power to make the four above |
+| Type                                                   | What it is                                                       |
+|--------------------------------------------------------|------------------------------------------------------------------|
+| `Endpoint`                                             | a meeting point for synchronous messages                         |
+| `Notification`                                         | a word of bits for asynchronous signals                          |
+| `Reply`                                                | the right to answer one call, once                               |
+| `VmObject`                                             | memory that can be mapped into several address spaces            |
+| `CSpace`                                               | a capability space                                               |
+| `Thread`, `Process`                                    | a thread or a process                                            |
+| `Mmio`, `IrqHandler`, `DmaPool`, `DmaDomain`, `IoPort` | device registers, interrupts, DMA memory and x86 I/O port ranges |
+| `Iommu`, `IrqControl`, `DeviceMemory`                  | the power to make the first four above                           |
 
 The device kinds are described in [devices.md](devices.md).
 
 ### Rights
 
-| Right | Allows |
-|---|---|
-| `Read` | receive on an endpoint, wait on a notification, map read-only |
-| `Write` | send or call, signal, map writable |
-| `Execute` | map executable |
-| `Grant` | send capabilities along with a message |
-| `GrantReply` | let the reply to a call carry capabilities back |
-| `Mint` | make copies with a new badge, or a capability to part of an object |
-| `Revoke` | revoke everything derived from this original |
-| `Manage` | configure the object (bind, acknowledge, see physical addresses) |
+| Right        | Allows                                                             |
+|--------------|--------------------------------------------------------------------|
+| `Read`       | receive on an endpoint, wait on a notification, map read-only      |
+| `Write`      | send or call, signal, map writable                                 |
+| `Execute`    | map executable                                                     |
+| `Grant`      | send capabilities along with a message                             |
+| `GrantReply` | let the reply to a call carry capabilities back                    |
+| `Mint`       | make copies with a new badge, or a capability to part of an object |
+| `Revoke`     | revoke everything derived from this original                       |
+| `Manage`     | configure the object (bind, acknowledge, see physical addresses)   |
 
 A copy can only have fewer rights than its source. Asking for more fails with
 `PrivilegeEscalationDetected`.
@@ -71,8 +71,8 @@ part of the generation. Objects are 16-byte aligned and canonical, so bits 4 to 
 address. That only holds with 4-level paging. Under 5-level paging an object that doesn't fit is
 refused, never stored truncated.
 
-A CSpace is a capability object too, so it can be shared. Like any object, a cycle of references
-(a CSpace holding a capability to something that holds the CSpace) keeps everything alive.
+A CSpace is a capability object too, so it can be shared. Like any object, a cycle of references (a CSpace holding a
+capability to something that holds the CSpace) keeps everything alive.
 `clear()` breaks one.
 
 ### How objects live and die
@@ -101,17 +101,17 @@ original moves the epoch on, and every derived capability of that object, in eve
 working at once.
 
 Nobody has to go and find the copies, so a revoke never walks other CSpaces. Derived capabilities
-in the revoker's own CSpace are cleared right away. Elsewhere they keep their slot until deleted
-(`CSpace::remove()` lets `take_locked()` clear revoked entries), and do nothing in the meantime.
+in the revoker's own CSpace are cleared right away. Elsewhere they keep their slot until deleted (`CSpace::remove()`
+lets `take_locked()` clear revoked entries), and do nothing in the meantime.
 
 ### Flags
 
-| Flag | Meaning |
-|---|---|
-| `OneShot` | used once (a `Reply`); can be moved but never copied |
-| `Badged` | has a badge, which can't be changed any more |
-| `Pinned` | can't be deleted or moved; goes with its CSpace, or by revocation |
-| `Original` | made by `insert()`; can revoke what was derived from it |
+| Flag       | Meaning                                                           |
+|------------|-------------------------------------------------------------------|
+| `OneShot`  | used once (a `Reply`); can be moved but never copied              |
+| `Badged`   | has a badge, which can't be changed any more                      |
+| `Pinned`   | can't be deleted or moved; goes with its CSpace, or by revocation |
+| `Original` | made by `insert()`; can revoke what was derived from it           |
 
 ## Messages and endpoints
 
@@ -168,7 +168,8 @@ are woken with `InvalidState`, and so is every later operation by anyone still h
 
 A user thread told to exit stops waiting, whatever it waits for: a partner, a reply, or signal
 bits. The same goes for its sleeps and its waits for a child (see
-[synchronization.md](synchronization.md) and [processes.md](processes.md)). Otherwise a server that never answers, or a fault handler that never does, would keep its
+[synchronization.md](synchronization.md) and [processes.md](processes.md)). Otherwise a server that never answers, or a
+fault handler that never does, would keep its
 caller's process from ever ending.
 
 The waiting thread does the giving up itself. Before it blocks, it marks itself killable in its
@@ -251,8 +252,8 @@ scheduler offers, and it doesn't offer any for other threads yet.
 - A cycle of references through a CSpace keeps everything in it alive until `clear()`.
 - A revoked capability in another CSpace still takes up its slot until deleted.
 - `on_unreachable()` runs wherever the last capability went and must not sleep.
-- An object you found in an RCU read section is only safe past the section with a reference
-  (`try_add_ref()`), and that can fail if the object is already on its way out.
+- An object you found in an RCU read section is only safe past the section with a reference (`try_add_ref()`), and that
+  can fail if the object is already on its way out.
 - Tests that count objects have to call `cap::reclaim_now()` first, since destruction is deferred.
 - `set_user_buffer()` must not be called while the thread is in an IPC operation, since other
   threads read the buffer meanwhile.
@@ -263,14 +264,14 @@ scheduler offers, and it doesn't offer any for other threads yet.
 
 ## Where to find it
 
-| File | What's in it |
-|---|---|
-| `kernel/include/core/cap.hpp` | types, rights, flags, `CapObject`, `CapRef`, revocation epochs |
-| `kernel/include/core/cspace.hpp` | `CSpace`: lookup, insert, mint, copy, move, revoke |
-| `kernel/include/core/ipc/message.hpp` | `Message`, `IpcBuffer` |
-| `kernel/include/core/ipc/endpoint.hpp` | endpoints, calls and replies, `ThreadIpcContext` |
-| `kernel/include/core/ipc/notification.hpp` | notifications |
-| `kernel/include/core/ipc/io_ring.hpp` | shared-memory rings |
-| `kernel/include/core/ipc/invoke.hpp` | IPC by `CapId`, what system calls use |
-| `kernel/include/core/ipc/object_cap.hpp` | `ThreadCap`, `ProcessCap` |
-| `kernel/include/core/ipc/driver_caps.hpp` | device capabilities (`kernel/src/core/ipc/{dma,irq,mmio,vmo}_cap.cpp`) |
+| File                                       | What's in it                                                           |
+|--------------------------------------------|------------------------------------------------------------------------|
+| `kernel/include/core/cap.hpp`              | types, rights, flags, `CapObject`, `CapRef`, revocation epochs         |
+| `kernel/include/core/cspace.hpp`           | `CSpace`: lookup, insert, mint, copy, move, revoke                     |
+| `kernel/include/core/ipc/message.hpp`      | `Message`, `IpcBuffer`                                                 |
+| `kernel/include/core/ipc/endpoint.hpp`     | endpoints, calls and replies, `ThreadIpcContext`                       |
+| `kernel/include/core/ipc/notification.hpp` | notifications                                                          |
+| `kernel/include/core/ipc/io_ring.hpp`      | shared-memory rings                                                    |
+| `kernel/include/core/ipc/invoke.hpp`       | IPC by `CapId`, what system calls use                                  |
+| `kernel/include/core/ipc/object_cap.hpp`   | `ThreadCap`, `ProcessCap`                                              |
+| `kernel/include/core/ipc/driver_caps.hpp`  | device capabilities (`kernel/src/core/ipc/{dma,irq,mmio,vmo}_cap.cpp`) |

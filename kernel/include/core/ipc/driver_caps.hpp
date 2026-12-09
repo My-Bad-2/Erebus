@@ -365,4 +365,59 @@ class alignas(16) DeviceMemory final : public TypedCapObject<DeviceMemory, CapTy
       CapRights rights, memory::PhysicalAddress base, std::size_t size,
       memory::vmm::CacheMode cache, memory::Quota* quota) noexcept;
 };
+
+class alignas(16) IoPort final : public TypedCapObject<IoPort, CapType::IoPort> {
+  std::uint32_t m_base;
+  std::uint32_t m_count;
+
+ public:
+  static constexpr std::uint32_t MAX_PORTS = 0x10000;  // x86 16-bit I/O space [0x00000, 0xFFFF].
+
+  constexpr IoPort(std::uint32_t base, std::uint32_t count) noexcept
+      : m_base(base), m_count(count) {}
+
+  // Creates an I/O port range capability covering [base, base + count).
+  // Root range (0, MAX_PORTS) is permitted for delegation; derived sub-ranges and I/O accesses
+  // reject kernel-reserved ports.
+  [[nodiscard]] static std::expected<CapRef<IoPort>, Error> create(
+      std::uint32_t base, std::uint32_t count, memory::Quota* quota = nullptr) noexcept;
+
+  [[nodiscard]] std::expected<CapRef<IoPort>, Error> derive(
+      CapRights rights, std::uint32_t offset, std::uint32_t count,
+      memory::Quota* quota = nullptr) const noexcept;
+
+  // Reads 1, 2, or 4 bytes at (m_base + offset).
+  [[nodiscard]] std::expected<std::uint32_t, Error> read(CapRights rights, std::uint32_t offset,
+                                                         std::uint8_t width) const noexcept;
+
+  // Writes 1, 2, or 4 bytes at (m_base + offset). Unused upper bits of value must be zero.
+  [[nodiscard]] std::expected<void, Error> write(CapRights rights, std::uint32_t offset,
+                                                 std::uint8_t width,
+                                                 std::uint32_t value) const noexcept;
+
+  [[nodiscard]] static constexpr bool is_valid_width(std::uint8_t width) noexcept {
+    return width == 1 || width == 2 || width == 4;
+  }
+
+  // Returns true if [base, base + count) overlaps kernel-owned I/O ports (masked 8259 PICs).
+  // Note: 0xCF9 (ACPI FADT reset register), 0xB2 (SMI_CMD), 0x62/0x66 (EC), 0x70..0x71 (CMOS),
+  // 0x80 (POST delay), and PM1/GPE blocks are intentionally permitted for userspace ACPI.
+  [[nodiscard]] static constexpr bool is_reserved_range(std::uint32_t base,
+                                                        std::uint32_t count) noexcept {
+    if (count == 0 || base >= MAX_PORTS || count > MAX_PORTS - base) {
+      return true;
+    }
+
+    const std::uint32_t end = base + count;
+    auto overlaps = [base, end](std::uint32_t lo, std::uint32_t hi) noexcept {
+      return base < hi && lo < end;
+    };
+
+    // Legacy master/slave 8259 PICs. unmasking them can inject spurious IRQs on the API bus.
+    return overlaps(0x0020, 0x0022) || overlaps(0x00A0, 0x00A2);
+  }
+
+  [[nodiscard]] constexpr std::uint32_t base() const noexcept { return m_base; }
+  [[nodiscard]] constexpr std::uint32_t count() const noexcept { return m_count; }
+};
 }  // namespace kernel::core::ipc

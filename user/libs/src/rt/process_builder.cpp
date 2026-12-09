@@ -23,6 +23,7 @@ ProcessBuilder::ProcessBuilder(ProcessBuilder&& other) noexcept
       m_name_len(std::exchange(other.m_name_len, 0)),
       m_error(std::exchange(other.m_error, sys::Error::Success)),
       m_registry(std::exchange(other.m_registry, sys::NULL_CAP)),
+      m_rsdp_phys(std::exchange(other.m_rsdp_phys, 0)),
       m_caps(std::move(other.m_caps)),
       m_pci(std::move(other.m_pci)) {}
 
@@ -35,6 +36,7 @@ ProcessBuilder& ProcessBuilder::operator=(ProcessBuilder&& other) noexcept {
     m_name_len = std::exchange(other.m_name_len, 0);
     m_error = std::exchange(other.m_error, sys::Error::Success);
     m_registry = std::exchange(other.m_registry, sys::NULL_CAP);
+    m_rsdp_phys = std::exchange(other.m_rsdp_phys, 0);
     m_caps = std::move(other.m_caps);
     m_pci = std::move(other.m_pci);
   }
@@ -248,6 +250,7 @@ sys::Result<elf::Spawned> ProcessBuilder::spawn() && noexcept {
       .pci_config_count = static_cast<std::uint32_t>(m_pci.size()),
       .pci_config_offset = static_cast<std::uint32_t>(*pci_offset),
       .reserved = 0,
+      .rsdp_phys = m_rsdp_phys,
   };
 
   auto vmo = sys::cap::create_vmo(*vmo_bytes);
@@ -292,5 +295,23 @@ sys::Result<elf::Spawned> ProcessBuilder::spawn() && noexcept {
       .thread = *thread,
       .entry = m_entry,
   };
+}
+
+ProcessBuilder& ProcessBuilder::with_rsdp(std::uint64_t rsdp_phys) noexcept {
+  if (m_process.is_null()) [[unlikely]] {
+    m_error = sys::Error::InvalidState;
+  }
+
+  if (m_error != sys::Error::Success || rsdp_phys == 0) {
+    return *this;
+  }
+
+  if (m_rsdp_phys != 0) [[unlikely]] {
+    m_error = sys::Error::InvalidState;
+    return *this;
+  }
+
+  m_rsdp_phys = rsdp_phys;
+  return *this;
 }
 }  // namespace user::rt

@@ -88,6 +88,9 @@ constexpr Route ROUTES[] = {
     route<Syscall::DevIrqMoveDone, &handlers::dev_irq_move_done>(),
     route<Syscall::DevIrqCreateGsi, &handlers::dev_irq_create_gsi>(),
     route<Syscall::DevDomainFlush, &handlers::dev_domain_flush>(),
+    route<Syscall::DevIoPortDerive, &handlers::dev_ioport_derive>(),
+    route<Syscall::DevIoPortRead, &handlers::dev_ioport_read>(),
+    route<Syscall::DevIoPortWrite, &handlers::dev_ioport_write>(),
 
     route<Syscall::ProcCreate, &handlers::proc_create>(),
     route<Syscall::ProcFork, &handlers::proc_fork>(),

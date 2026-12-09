@@ -112,10 +112,10 @@ cmake --workflow --preset check                # configure, build and test in on
 A run should look like this:
 
 ```text
-ktest: running 704 tests on 4 CPUs
+ktest: running 706 tests on 4 CPUs
 ktest: pass CSpace.a_capability_is_found_until_it_is_removed_and_never_again (2 ms)
 ...
-ktest: 686 passed, 0 failed, 18 skipped
+ktest: 688 passed, 0 failed, 18 skipped
 ktest: ALL PASSED
 ```
 

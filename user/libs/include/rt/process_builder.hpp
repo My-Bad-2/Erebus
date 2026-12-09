@@ -50,6 +50,9 @@ class ProcessBuilder {
   // Maps the read-only StartupInfo page into the child and starts its initial thread.
   [[nodiscard]] sys::Result<elf::Spawned> spawn() && noexcept;
 
+  // Passes the physical RSDP address in StartupInfo (for the ACPI service only).
+  ProcessBuilder& with_rsdp(std::uint64_t rsdp_phys) noexcept;
+
   [[nodiscard]] sys::Error error() const noexcept { return m_error; }
   [[nodiscard]] bool ok() const noexcept {
     return !m_process.is_null() && m_error == sys::Error::Success;
@@ -66,6 +69,7 @@ class ProcessBuilder {
 
   sys::Error m_error{sys::Error::Success};
   sys::CapId m_registry{sys::NULL_CAP};
+  std::uint64_t m_rsdp_phys{0};
   ulib::Vector<StartupInfo::NamedCap> m_caps{};
   ulib::Vector<sys::BootInfo::PciConfig> m_pci{};
 };

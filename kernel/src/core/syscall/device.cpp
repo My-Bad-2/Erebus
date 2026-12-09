@@ -387,6 +387,92 @@ std::int64_t dev_domain_flush(const Frame& frame) noexcept {
   }));
 }
 
+std::int64_t dev_ioport_derive(const Frame& frame) noexcept {
+  const auto port_id = frame.cap_arg<0>();
+  const auto rights = rights_arg(frame.arg<3>());
+  const Error error = first_error(port_id, rights);
+  if (error != Error::Success) [[unlikely]] {
+    return encode_error(error);
+  }
+
+  if (frame.arg<1>() > ipc::IoPort::MAX_PORTS || frame.arg<2>() > ipc::IoPort::MAX_PORTS)
+      [[unlikely]] {
+    return encode_error(Error::OutOfBounds);
+  }
+
+  const auto cspace = caller_cspace();
+  if (!cspace) [[unlikely]] {
+    return encode_error(cspace.error());
+  }
+
+  const auto port = (*cspace)->acquire<ipc::IoPort>(*port_id);
+  if (!port) [[unlikely]] {
+    return encode_error(port.error());
+  }
+
+  const auto part =
+      port->object->derive(port->rights, static_cast<std::uint32_t>(frame.arg<1>()),
+                           static_cast<std::uint32_t>(frame.arg<2>()), caller_quota());
+  if (!part) [[unlikely]] {
+    return encode_error(part.error());
+  }
+
+  return to_rax((*cspace)->insert(**part, *rights & port->rights));
+}
+
+std::int64_t dev_ioport_read(const Frame& frame) noexcept {
+  const auto port_id = frame.cap_arg<0>();
+  if (!port_id) [[unlikely]] {
+    return encode_error(port_id.error());
+  }
+
+  if (frame.arg<1>() >= ipc::IoPort::MAX_PORTS) [[unlikely]] {
+    return encode_error(Error::OutOfBounds);
+  }
+
+  if (frame.arg<2>() > 0xFF) [[unlikely]] {
+    return encode_error(Error::InvalidArgument);
+  }
+
+  const auto port = acquire_cap<ipc::IoPort>(*port_id);
+  if (!port) [[unlikely]] {
+    return encode_error(port.error());
+  }
+
+  const auto value = port->object->read(port->rights, static_cast<std::uint32_t>(frame.arg<1>()),
+                                        static_cast<std::uint8_t>(frame.arg<2>()));
+  if (!value) [[unlikely]] {
+    return encode_error(value.error());
+  }
+
+  return *value;
+}
+
+std::int64_t dev_ioport_write(const Frame& frame) noexcept {
+  const auto port_id = frame.cap_arg<0>();
+  if (!port_id) [[unlikely]] {
+    return encode_error(port_id.error());
+  }
+
+  if (frame.arg<1>() >= ipc::IoPort::MAX_PORTS) [[unlikely]] {
+    return encode_error(Error::OutOfBounds);
+  }
+
+  if (frame.arg<2>() > 0xFF || frame.arg<3>() > 0xFFFFFFFF) [[unlikely]] {
+    return encode_error(Error::InvalidArgument);
+  }
+
+  const auto port = acquire_cap<ipc::IoPort>(*port_id);
+  if (!port) [[unlikely]] {
+    return encode_error(port.error());
+  }
+
+  const auto res = port->object->write(port->rights, static_cast<std::uint32_t>(frame.arg<1>()),
+                                       static_cast<std::uint8_t>(frame.arg<2>()),
+                                       static_cast<std::uint32_t>(frame.arg<3>()));
+  return to_rax(res);
+}
+
 std::int64_t dev_irq_create_msi(const Frame& frame) noexcept {
   const auto control_id = frame.cap_arg<0>();
   const std::uint64_t count = frame.arg<3>() == 0 ? 1 : frame.arg<3>();
@@ -463,7 +549,7 @@ std::int64_t dev_irq_create_gsi(const Frame& frame) noexcept {
   return to_rax((*cspace)->insert(**handler, ipc::CapRights::DriverFull));
 }
 
-std::int64_t dev_memory_create(Frame& frame) noexcept {
+std::int64_t dev_memory_create(const Frame& frame) noexcept {
   const auto device_id = frame.cap_arg<0>();
   const auto size = size_arg(frame.arg<2>());
   const auto cache = cache_mode_arg(frame.arg<3>());
@@ -491,7 +577,7 @@ std::int64_t dev_memory_create(Frame& frame) noexcept {
   return to_rax((*cspace)->insert(**region, ipc::CapRights::DriverFull));
 }
 
-std::int64_t dev_irq_move(Frame& frame) noexcept {
+std::int64_t dev_irq_move(const Frame& frame) noexcept {
   const auto irq_id = frame.cap_arg<0>();
   if (!irq_id || frame.arg<1>() > 0xFFFFFFFF) [[unlikely]] {
     return encode_error(!irq_id ? irq_id.error() : Error::InvalidArgument);
@@ -512,7 +598,7 @@ std::int64_t dev_irq_move(Frame& frame) noexcept {
   return 0;
 }
 
-std::int64_t dev_irq_move_done(Frame& frame) noexcept {
+std::int64_t dev_irq_move_done(const Frame& frame) noexcept {
   const auto irq_id = frame.cap_arg<0>();
   if (!irq_id) [[unlikely]] {
     return encode_error(irq_id.error());

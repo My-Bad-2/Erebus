@@ -7,7 +7,7 @@ Userland is split into three parts under `user/`:
 | `user/libs/` (`sys/`) | `user::sys`  | thin `x86-64` system call wrappers returning `Result<T>`                                                                        |
 | `user/libs/` (`rt/`)  | `user::rt`   | runtime: `_start`, TLS, threads, heap, sync, `IoRing`, RPC, `tar`, ELF loader, `ProcessBuilder`, `StartupInfo`, registry client |
 | `user/root/`          | `user::root` | the root task (`user.elf`), running the service registry, fault monitor, and `initrd.tar` launcher                              |
-| `../user/pci`        | `user`       | example `initrd` ELF binary packed by `add_initrd_elf()`                                                                        |
+| `../user/pci`         | `user`       | example `initrd` ELF binary packed by `add_initrd_elf()`                                                                        |
 
 A program defines `user::main() noexcept`. The runtime calls it once TLS and the initial thread's
 IPC buffer are ready, and its return value becomes the exit status.
@@ -141,17 +141,19 @@ a `SharedVmObject` with `driver_doorbell` and `client_doorbell` notifications:
 
 ### `BootInfo` and `StartupInfo`
 
-The root task receives a read-only `sys::BootInfo` v3 page in RDI, validated by `rt::boot_info()`.
-Besides hardware capabilities (`iommu`, `irq_control`, `device_memory`) and `pci_config()`, v3
-includes `initrd` (a read-only `SharedVmObject` capability) and `initrd_size`.
+The root task receives a read-only `sys::BootInfo` v4 page in RDI, validated by `rt::boot_info()`.
+Besides hardware capabilities (`iommu`, `irq_control`, `device_memory`, `io_port`) and
+`pci_config()`, v4 includes `initrd` (a read-only `SharedVmObject` capability), `initrd_size`, and
+`rsdp_phys` (the physical address of the ACPI RSDP).
 
-Child services launched by `rt::ProcessBuilder` receive a read-only `rt::StartupInfo` page (`STRTINFO` v1, validated by
+Child services launched by `rt::ProcessBuilder` receive a read-only `rt::StartupInfo` page (`STRTINFO` v2, validated by
 `rt::startup_info()` in `rt/startup.hpp`) containing:
 
 - `registry_cap()`: minted endpoint to `ServiceRegistry` (`ClientCall | Grant` by default).
 - `caps()` / `find_cap()` / `find_cap_entry()` / `has_cap()`: table of `NamedCap` descriptors
   granted into the child's CSpace.
 - `pci_configs()`: slice of `BootInfo::PciConfig` windows granted to hardware drivers.
+- `rsdp_phys`: physical ACPI RSDP address (non-zero only for the ACPI service).
 
 ### `rt::tar`, `rt::elf`, and `rt::ProcessBuilder`
 
@@ -165,9 +167,9 @@ Child services launched by `rt::ProcessBuilder` receive a read-only `rt::Startup
   rejects overlapping `PT_LOAD` ranges, and requires `e_entry` to fall within an executable
   `PT_LOAD` segment, unmapping partial segments on error.
 - **`rt::ProcessBuilder`** (`rt/process_builder.hpp`, `src/rt/process_builder.cpp`): builds a child
-  process from an ELF image, configures fault/registry endpoints and named/PCI capabilities (checking
-  for duplicate cap names and overflowing bounds), maps its `StartupInfo` page, and starts its
-  initial thread.
+  process from an ELF image, configures fault/registry endpoints, optional `rsdp_phys`
+  (`with_rsdp()`), and named/PCI capabilities (checking for duplicate cap names and overflowing
+  bounds), maps its `StartupInfo` page, and starts its initial thread.
 
 ### Root task initialization
 
@@ -186,10 +188,9 @@ When built without `EREBUS_USER_TESTS`, `user/root/src/main.cpp` spawns two supe
 
 `boot_services()` maps `bi.initrd`, scans safe `.elf` entries via `rt::tar::for_each`, launches each
 binary through `ProcessBuilder` with a unique badge on both fault and registry endpoints (granting
-`iommu`, `irq_control`, `device_memory`, and `pci_configs` only to `"pci"`), and records each
-child's `{pid, badge}` via `sys::proc::id()`. As `ANY_CHILD` reaps exited or faulted children, it
-calls `rt::registry::unpublish_owner()` for the reaped badge and releases its handles; once none
-remain, it removes the supervisor endpoints and joins both supervisor threads.
+`iommu`, `irq_control`, `device_memory`, and `pci_configs` to `"pci"`, and `rsdp_phys`,
+`device_memory`, `io_port`, and `irq_control` to `"acpi"`), waits on `ANY_CHILD` until `NotFound`,
+then revokes/removes supervisor endpoints and joins both supervisor threads.
 
 ## Printing
 
@@ -231,5 +232,5 @@ Intel VT-d / AMD-Vi) boots `kernel_test` with `user_test` as its root task and e
 | `user/libs/src/rt/`                                                             | `start.cpp`, `tls.cpp`, `thread.cpp`, `sync.cpp`, `heap.cpp`, `elf.cpp`, `process_builder.cpp`, `cxxabi.cpp` |
 | `user/root/include/registry.hpp`, `fault_monitor.hpp`                           | `ServiceRegistry` and child fault monitor                                                                    |
 | `user/root/src/main.cpp`                                                        | root task entry, `initrd` service spawner, `user_test` host                                                  |
-| `../user/pci`                                                      | `initrd` driver binary template                                                                              |
+| `../user/pci`                                                                   | `initrd` driver binary template                                                                              |
 | `user/linker/linker.ld`                                                         | ELF segment layout and `__tls_align` export                                                                  |

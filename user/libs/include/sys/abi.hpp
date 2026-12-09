@@ -83,6 +83,9 @@ enum class Syscall : std::uint32_t {
   DevIrqMoveDone = make_number(Family::Device, 0x0E),
   DevIrqCreateGsi = make_number(Family::Device, 0x0F),
   DevDomainFlush = make_number(Family::Device, 0x10),
+  DevIoPortDerive = make_number(Family::Device, 0x11),
+  DevIoPortRead = make_number(Family::Device, 0x12),
+  DevIoPortWrite = make_number(Family::Device, 0x13),
 
   ProcCreate = make_number(Family::Process, 0x00),
   ProcFork = make_number(Family::Process, 0x01),
@@ -170,6 +173,7 @@ enum class CapType : std::uint8_t {
   Iommu = 12,
   IrqControl = 13,
   DeviceMemory = 14,
+  IoPort = 15,
 };
 
 enum class CapRights : std::uint8_t {
@@ -433,7 +437,7 @@ static_assert(sizeof(MemoryInfo) == 40);
 
 struct BootInfo {
   static constexpr std::uint64_t MAGIC = 0x4F464E49544F4F42;  // "BOOTINFO"
-  static constexpr std::uint32_t VERSION = 3;
+  static constexpr std::uint32_t VERSION = 4;
 
   struct PciConfig {
     CapId mmio;  // To the piece, uncached.
@@ -454,17 +458,20 @@ struct BootInfo {
   std::uint32_t pci_config_count;
   std::uint32_t pci_config_offset;  // From the start of this: where the pieces are, in a row.
 
-  CapId initrd;  // Read-only SharedVmObject capability, or null if absent.
-  std::uint32_t reserved;
+  CapId initrd;               // Read-only SharedVmObject capability, or null if absent.
+  CapId io_port;              // IoPort capability
   std::uint64_t initrd_size;  // Exact byte length of the archive.
+  std::uint64_t rsdp_phys;    // Physical address of ACPI RSDP, or 0 if absent.
 
   [[nodiscard]] std::span<const PciConfig> pci_config() const noexcept {
-    return {reinterpret_cast<const PciConfig*>(reinterpret_cast<const std::byte*>(this) +
-                                               pci_config_offset),
-            pci_config_count};
+    return {
+        reinterpret_cast<const PciConfig*>(reinterpret_cast<const std::byte*>(this) +
+                                           pci_config_offset),
+        pci_config_count,
+    };
   }
 };
-static_assert(sizeof(BootInfo) == 56);
+static_assert(sizeof(BootInfo) == 64);
 static_assert(sizeof(BootInfo::PciConfig) == 24);
 
 enum class FaultLabel : std::uint32_t {

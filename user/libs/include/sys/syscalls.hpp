@@ -157,6 +157,34 @@ struct Msi {
 
 [[nodiscard]] Result<CapId> memory_create(CapId device_memory, std::uint64_t base, std::size_t size,
                                           CacheMode cache = CacheMode::Uncacheable) noexcept;
+
+template <typename T>
+concept IoPortWidth = std::same_as<T, std::uint8_t> || std::same_as<T, std::uint16_t> ||
+                      std::same_as<T, std::uint32_t>;
+
+[[nodiscard]] Result<CapId> ioport_derive(CapId port, std::uint32_t offset, std::uint32_t count,
+                                          CapRights rights = CapRights::All) noexcept;
+
+[[nodiscard]] Result<std::uint32_t> ioport_read(CapId port, std::uint32_t offset,
+                                                std::uint8_t width) noexcept;
+[[nodiscard]] Result<void> ioport_write(CapId port, std::uint32_t offset, std::uint8_t width,
+                                        std::uint32_t value) noexcept;
+
+template <IoPortWidth T>
+[[nodiscard]] Result<T> ioport_read(CapId port, std::uint32_t offset) noexcept {
+  if constexpr (std::same_as<T, std::uint32_t>) {
+    return ioport_read(port, offset, sizeof(T));
+  } else {
+    return ioport_read(port, offset, sizeof(T)).transform([](std::uint32_t v) {
+      return static_cast<T>(v);
+    });
+  }
+}
+
+template <IoPortWidth T>
+[[nodiscard]] Result<void> ioport_write(CapId port, std::uint32_t offset, T value) noexcept {
+  return ioport_write(port, offset, sizeof(T), static_cast<std::uint32_t>(value));
+}
 }  // namespace dev
 
 // Family 0x4: Processes (`sys::proc`)

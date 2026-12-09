@@ -654,4 +654,75 @@ KTEST(ProcessCap, gives_its_holder_the_process_and_outlives_it_safely) {
   process.reset();
   settle();
 }
+
+KTEST(IoPort, enforces_bounds_rights_and_reserved_ports) {
+  const auto root = made(ipc::IoPort::create(0, ipc::IoPort::MAX_PORTS));
+  KREQUIRE(root);
+
+  // Reserved 8259 PIC ranges cannot be derived or accessed directly.
+  KEXPECT(root->derive(CapRights::Mint, 0x20, 2).error() == Error::SecurityViolation);
+  KEXPECT(root->derive(CapRights::Mint, 0x1F, 2).error() == Error::SecurityViolation);
+  KEXPECT(root->derive(CapRights::Mint, 0xA0, 2).error() == Error::SecurityViolation);
+  KEXPECT(root->read(CapRights::Read, 0x20, 1).error() == Error::SecurityViolation);
+  KEXPECT(root->write(CapRights::Write, 0xA1, 1, 0xFF).error() == Error::SecurityViolation);
+
+  // Bounds and overflow checks on create/derive.
+  KEXPECT(ipc::IoPort::create(0x80, 0).error() == Error::OutOfBounds);
+  KEXPECT(ipc::IoPort::create(0xFFFF, 2).error() == Error::OutOfBounds);
+  KEXPECT(root->derive(CapRights::Read, 0x80, 1).error() == Error::AccessDenied);
+
+  // Derive safe POST port 0x80 (1 byte) and verify rights, width, and overflow bounds.
+  const auto post = root->derive(CapRights::Mint, 0x80, 1);
+  KREQUIRE(post);
+  KEXPECT((*post)->base() == 0x80);
+  KEXPECT((*post)->count() == 1);
+
+  KEXPECT((*post)->read(CapRights::Write, 0, 1).error() == Error::AccessDenied);
+  KEXPECT((*post)->write(CapRights::Read, 0, 1, 0).error() == Error::AccessDenied);
+  KEXPECT((*post)->read(CapRights::Read, 0, 3).error() == Error::InvalidArgument);
+  KEXPECT((*post)->read(CapRights::Read, 0, 2).error() == Error::OutOfBounds);
+  KEXPECT((*post)->read(CapRights::Read, 1, 1).error() == Error::OutOfBounds);
+  KEXPECT((*post)->write(CapRights::Write, 0, 1, 0x100).error() == Error::InvalidArgument);
+
+  // Actual 8-bit read from port 0x80 succeeds.
+  KEXPECT((*post)->read(CapRights::Read, 0, 1).has_value());
+}
+
+KTEST(DeviceMemory, allows_acpi_regions_while_blocking_ram) {
+  auto device = made(ipc::DeviceMemory::create());
+  KREQUIRE(device);
+
+  const limine_memmap_response* memmap = boot::memmap_request.response;
+  KREQUIRE(memmap != nullptr);
+
+  bool checked_ram = false;
+  for (std::uint64_t i = 0; i < memmap->entry_count; ++i) {
+    const limine_memmap_entry& e = *memmap->entries[i];
+    if (e.length < PAGE_SIZE) {
+      continue;
+    }
+
+    const std::uint64_t min_base = std::max(e.base, static_cast<std::uint64_t>(PAGE_SIZE));
+    const PhysicalAddress aligned{klib::maths::align_up(min_base, PAGE_SIZE)};
+    if (aligned.value() >= e.base + e.length || (e.base + e.length - aligned.value()) < PAGE_SIZE) {
+      continue;
+    }
+
+    if (e.type == LIMINE_MEMMAP_ACPI_RECLAIMABLE || e.type == LIMINE_MEMMAP_ACPI_NVS) {
+      if (!memory::vmm::is_kernel_device(aligned, PAGE_SIZE)) {
+        const auto region = device->create_region(CapRights::Manage, aligned, PAGE_SIZE,
+                                                  memory::vmm::CacheMode::Uncacheable, nullptr);
+        KEXPECT(region.has_value());
+      }
+    } else if (e.type == LIMINE_MEMMAP_USABLE && !checked_ram) {
+      const auto region = device->create_region(CapRights::Manage, aligned, PAGE_SIZE,
+                                                memory::vmm::CacheMode::Uncacheable, nullptr);
+      KEXPECT(!region.has_value());
+      KEXPECT(region.error() == Error::SecurityViolation);
+      checked_ram = true;
+    }
+  }
+
+  KEXPECT(checked_ram);
+}
 }  // namespace kernel::testing

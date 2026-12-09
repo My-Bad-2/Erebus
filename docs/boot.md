@@ -6,8 +6,8 @@ relies on: patched calls, ACPI tables, random numbers and the serial console.
 
 ## From the bootloader to the idle loop
 
-Erebus boots with Limine. By the time the kernel runs, Limine has loaded it at a random address
-(KASLR is on in `misc/limine.conf`), set up page tables with a direct map of physical memory, woken
+Erebus boots with Limine. By the time the kernel runs, Limine has loaded it at a random address (KASLR is on in
+`misc/limine.conf`), set up page tables with a direct map of physical memory, woken
 the other CPUs and parked them, and answered the kernel's requests for the memory map, the ACPI
 tables and the boot modules.
 
@@ -55,10 +55,10 @@ present and non-empty, `make_initrd_vmo()` copies its bytes into a `SharedVmObje
 
 The root task is the only process that gets something straight from the kernel: a read-only
 `BootInfo` page with the capabilities to drive hardware (`IrqControl`, `DeviceMemory`,
-`IommuControl`), the PCI configuration space the kernel doesn't keep, and `initrd`/`initrd_size`.
-Its address comes in RDI. The layout is in [syscalls.md](syscalls.md), and what the root task does
-with it is in [user-runtime.md](user-runtime.md). Every other process gets only what its parent
-hands down.
+`IommuControl`, `IoPort`), the PCI configuration space the kernel doesn't keep, `rsdp_phys`, and
+`initrd`/`initrd_size`. Its address comes in RDI. The layout is in [syscalls.md](syscalls.md), and
+what the root task does with it is in [user-runtime.md](user-runtime.md). Every other process gets
+only what its parent hands down.
 
 In a normal boot the kernel detaches the root task (`Process::detach()`): nobody waits for it, so
 it's freed as soon as it ends instead of staying a zombie. The test kernel waits for it instead,
@@ -73,8 +73,8 @@ would be an indirect branch, which is slower and a target for speculation attack
 A static call looks like an ordinary function. Behind it sits an 8-byte trampoline: a `jmp` to the
 default implementation, padded with `int3`. At boot, `StaticCallPatcher::apply_patches()` rewrites
 declarative CPU-feature alternatives on the BSP before APs start, turning disabled sites into a
-plain `ret`. Subsystems whose implementation depends on runtime hardware discovery
-(`crypto::random`, `SystemClock`, `Lapic`, `iommu`, `vtd`, `amd`) also patch their call sites with
+plain `ret`. Subsystems whose implementation depends on runtime hardware discovery (`crypto::random`, `SystemClock`,
+`Lapic`, `iommu`, `vtd`, `amd`) also patch their call sites with
 `StaticCallPatcher::patch()`, `update()`, or `disable()`. Every call stays a direct call plus a
 direct jump. Every default target must execute safely on the `x86-64-v2` baseline without `#UD` or
 `#GP`; post-v2 instructions are only dispatched once CPUID or MSRs confirm hardware support.
@@ -91,8 +91,8 @@ REGISTER_STATIC_CALL_ALT(cpu_relax_impl, tpause, Feature::WAITPKG);
 An alternative lists up to four CPU features it needs, or needs absent (`!Feature::HYPERVISOR`
 means "not in a VM"). Among those that fit, the highest priority wins.
 
-Each trampoline is rewritten with one aligned 8-byte store, so code already running through it
-(an interrupt handler, say) jumps to either the old or the new target, never to half of each. For
+Each trampoline is rewritten with one aligned 8-byte store, so code already running through it (an interrupt handler,
+say) jumps to either the old or the new target, never to half of each. For
 that, a trampoline must not cross an 8-byte boundary. Trampolines get sections named like C
 identifiers because lld never folds those: with `--icf`, two trampolines that jump to the same
 function would otherwise be merged into one.
@@ -162,8 +162,8 @@ the transmitter comes back.
 ## C++ without a runtime
 
 The kernel is freestanding C++: no exceptions, no RTTI, no global constructors, no virtual
-functions. `glue/cxxabi.cpp` provides the few runtime hooks the compiler still expects
-(`atexit()` that does nothing, `std::terminate()` that panics).
+functions. `glue/cxxabi.cpp` provides the few runtime hooks the compiler still expects (`atexit()` that does nothing,
+`std::terminate()` that panics).
 
 ## Things that bite
 
@@ -177,15 +177,15 @@ functions. `glue/cxxabi.cpp` provides the few runtime hooks the compiler still e
 
 ## Where to find it
 
-| File | What's in it |
-|---|---|
-| `kernel/src/main.cpp` | `_start`, `kmain`, the root task |
-| `kernel/include/boot/boot.hpp` | Limine requests and `validate()` |
-| `kernel/include/patch/static_call.hpp`, `kernel/src/patch/static_call.cpp` | static calls |
-| `kernel/include/drivers/acpi/table.hpp`, `kernel/src/drivers/acpi.cpp` | safe ACPI table access and SPCR setup |
-| `kernel/include/crypto/random.hpp` | the random generator |
-| `kernel/include/crypto/chacha20.hpp`, `blake2b.hpp` | the primitives behind it |
-| `kernel/include/drivers/uart.hpp` | the serial port |
-| `kernel/src/glue/` | C++ runtime and uACPI hooks |
-| `cmake/scripts/make_initrd.py` | packs `initrd.tar` for the second Limine module |
-| `misc/limine.conf` | bootloader configuration |
+| File                                                                       | What's in it                                    |
+|----------------------------------------------------------------------------|-------------------------------------------------|
+| `kernel/src/main.cpp`                                                      | `_start`, `kmain`, the root task                |
+| `kernel/include/boot/boot.hpp`                                             | Limine requests and `validate()`                |
+| `kernel/include/patch/static_call.hpp`, `kernel/src/patch/static_call.cpp` | static calls                                    |
+| `kernel/include/drivers/acpi/table.hpp`, `kernel/src/drivers/acpi.cpp`     | safe ACPI table access and SPCR setup           |
+| `kernel/include/crypto/random.hpp`                                         | the random generator                            |
+| `kernel/include/crypto/chacha20.hpp`, `blake2b.hpp`                        | the primitives behind it                        |
+| `kernel/include/drivers/uart.hpp`                                          | the serial port                                 |
+| `kernel/src/glue/`                                                         | C++ runtime and uACPI hooks                     |
+| `cmake/scripts/make_initrd.py`                                             | packs `initrd.tar` for the second Limine module |
+| `misc/limine.conf`                                                         | bootloader configuration                        |

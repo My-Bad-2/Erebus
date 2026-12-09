@@ -261,6 +261,11 @@ struct memory_info {        // 40 bytes
 /* 0x30F */ cap_t dev_irq_create_gsi(cap_t irq_control, uint32_t gsi, uint32_t cpu,
                                      uint64_t flags);
 /* 0x310 */ long  dev_domain_flush(cap_t domain);
+/* 0x311 */ cap_t    dev_ioport_derive(cap_t port, uint32_t offset, uint32_t count,
+                                       uint8_t rights);
+/* 0x312 */ uint32_t dev_ioport_read(cap_t port, uint32_t offset, uint8_t width);
+/* 0x313 */ long     dev_ioport_write(cap_t port, uint32_t offset, uint8_t width,
+                                      uint32_t value);
 ```
 
 - `dev_irq_bind` with a `notification` of 0 unbinds. With a `badge` of 0 the call uses the
@@ -350,6 +355,17 @@ struct memory_info {        // 40 bytes
   0xFEE00000 to 0xFEEFFFFF, and the registers the kernel drives itself (IOAPICs, IOMMUs, HPET,
   local APIC, ECAM windows) with `-SecurityViolation`, and addresses the CPU can't reach with
   `-OutOfBounds`.
+- `dev_ioport_derive` needs `RIGHT_MINT` on an `IoPort` capability. It returns a new `IoPort`
+  capability for `[base + offset, base + offset + count)` with rights masked by `rights`
+  (attenuated against the parent's rights). `count` must be non-zero and fit within the parent
+  range (`-OutOfBounds`), and the derived range may not overlap kernel-owned ports (`0x20`–`0x21`,
+  `0xA0`–`0xA1`, `-SecurityViolation`).
+- `dev_ioport_read` and `dev_ioport_write` need `RIGHT_READ` and `RIGHT_WRITE` respectively on an
+  `IoPort` capability. `width` must be 1, 2, or 4 (`-InvalidArgument`), `offset + width` must fit
+  within the capability's port count (`-OutOfBounds`), and the accessed ports may not overlap
+  kernel-owned ports (`-SecurityViolation`). For `dev_ioport_write`, bits above `width * 8` in
+  `value` must be zero (`-InvalidArgument`). The user library also provides typed
+  `ioport_read<T>()` and `ioport_write<T>()` templates for `uint8_t`, `uint16_t`, and `uint32_t`.
 
 ### The root task's boot information
 
@@ -366,9 +382,9 @@ struct boot_info {               // 56 bytes, at a page boundary (BootInfo v3)
   uint32_t cpu_count;            // CPUs are 0 to this
   uint32_t pci_config_count;     // how many pieces there are
   uint32_t pci_config_offset;    // where they start, from the start of this
-  cap_t    initrd;               // read-only SharedVmObject (Read | Mint | Revoke), or 0
-  uint32_t reserved;             // zeroed explicit padding
+  cap_t    io_port;              // root IoPort [0, 65536) (DriverFull)
   uint64_t initrd_size;          // exact byte length of the archive
+  uint64_t rsdp_phys;            // physical address of ACPI RSDP, or 0 if absent
 };
 
 struct pci_config {              // 24 bytes, pci_config_count of them in a row
@@ -381,9 +397,9 @@ struct pci_config {              // 24 bytes, pci_config_count of them in a row
 };
 ```
 
-The hardware capabilities (`iommu`, `irq_control`, `device_memory`) and ECAM `mmio` caps carry
-`DriverFull` (`Read`, `Write`, `Mint`, `Revoke`, `Manage`). `initrd` carries `Read | Mint | Revoke`
-(or `0` when no `initrd` module was provided, with `initrd_size == 0`).
+The hardware capabilities (`iommu`, `irq_control`, `device_memory`, `io_port`) and ECAM `mmio` caps carry `DriverFull`
+(`Read`, `Write`, `Mint`, `Revoke`, `Manage`). `initrd` carries `Read | Mint | Revoke` (or `0` when no `initrd` module
+was provided, with `initrd_size == 0`).
 
 The pieces are PCI configuration space: the ECAM windows from the MCFG table, whole or split
 around PCI functions the kernel keeps for itself. (An AMD-Vi unit is a PCI function, and anyone

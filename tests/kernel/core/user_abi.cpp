@@ -94,6 +94,9 @@ SAME_CALL(DevIrqMove)
 SAME_CALL(DevIrqMoveDone)
 SAME_CALL(DevIrqCreateGsi)
 SAME_CALL(DevDomainFlush)
+SAME_CALL(DevIoPortDerive)
+SAME_CALL(DevIoPortRead)
+SAME_CALL(DevIoPortWrite)
 SAME_CALL(ProcCreate)
 SAME_CALL(ProcFork)
 SAME_CALL(ProcExit)
@@ -185,6 +188,7 @@ SAME_CAP_TYPE(DmaDomain)
 SAME_CAP_TYPE(Iommu)
 SAME_CAP_TYPE(IrqControl)
 SAME_CAP_TYPE(DeviceMemory)
+SAME_CAP_TYPE(IoPort)
 #undef SAME_CAP_TYPE
 
 #define SAME_RIGHT(name) static_assert(same(kipc::CapRights::name, usys::CapRights::name), #name);
@@ -309,8 +313,9 @@ SAME_BOOT_FIELD(cpu_count)
 SAME_BOOT_FIELD(pci_config_count)
 SAME_BOOT_FIELD(pci_config_offset)
 SAME_BOOT_FIELD(initrd)
-SAME_BOOT_FIELD(reserved)
+SAME_BOOT_FIELD(io_port)
 SAME_BOOT_FIELD(initrd_size)
+SAME_BOOT_FIELD(rsdp_phys)
 #undef SAME_BOOT_FIELD
 
 static_assert(sizeof(usys::CapId) == sizeof(std::uint32_t), "a raw CapId in the kernel's");

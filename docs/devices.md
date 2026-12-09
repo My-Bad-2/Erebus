@@ -13,7 +13,7 @@ space, through capabilities the root task hands down.
 
 ```text
   root task
-    |  gets at boot: IrqControl, DeviceMemory, IommuControl, PCI config windows
+    |  gets at boot: IrqControl, DeviceMemory, IommuControl, IoPort, PCI config windows, RSDP
     v
   PCI bus driver           walks the buses, sizes BARs, finds capabilities
     |  hands each driver: its 4 KiB of config space, MmioRegions for its BARs,
@@ -65,8 +65,8 @@ when map operations need no post-map flush (AMD-Vi, and VT-d without `RWBF` or c
 `iommu::initialize()` turns on:
 
 - DMA remapping, deny by default. A function that isn't attached to a domain reaches no memory at
-  all. The exceptions are ranges the firmware says a device keeps using behind the kernel's back
-  (VT-d RMRRs, AMD-Vi unity ranges), which stay mapped one to one for those devices.
+  all. The exceptions are ranges the firmware says a device keeps using behind the kernel's back (VT-d RMRRs, AMD-Vi
+  unity ranges), which stay mapped one to one for those devices.
 - Interrupt remapping, when the hardware has it.
 
 Without an IOMMU, everything here but `status()` fails with `NotImplemented`, and devices reach
@@ -122,8 +122,8 @@ On AMD-Vi only first-stage domains do. The device goes into guest mode: no host 
 GCR3 table of the kernel's with the root of a domain for each PASID. Its untagged requests go
 through PASID 0 (GIoV), which denies them while nothing is attached there, so nothing gets past the
 unit untranslated. A device in guest mode gets a domain ID of its own, which tags what the units
-cache for it, and every invalidation of a first-stage domain names the device's ID and the PASID
-(GN). A second-stage domain and a first-stage one can't share a device: the second would be
+cache for it, and every invalidation of a first-stage domain names the device's ID and the PASID (GN). A second-stage
+domain and a first-stage one can't share a device: the second would be
 nested under the first. The PASID limit is what every unit takes (PASmax), as far as the GCR3 table
 levels reach (GLXSup, nine bits a level), and at most 16 bits, what the commands carry.
 
@@ -167,7 +167,8 @@ installs 4 KiB leaves (one VM object page at a time), while `Status::page_sizes`
 sizes the hardware advertises (`4K`, `2M`, `1G`).
 
 There are three formats: VT-d's second-stage tables, AMD-Vi's (v1), and first-stage tables, which
-use the CPU's own format, for VT-d's first stage and AMD-Vi's guest (v2) tables alike. First-stage entries are all marked user, since the IOMMU takes only
+use the CPU's own format, for VT-d's first stage and AMD-Vi's guest (v2) tables alike. First-stage entries are all
+marked user, since the IOMMU takes only
 requests without supervisor privilege, and their accessed and dirty bits are set from the start, so
 the IOMMU never has to write them back. They can't refuse reads, and their IOVAs stay in the lower
 canonical half, below 2^47.
@@ -248,10 +249,10 @@ message number, so a block of messages gets a block of entries aligned to its si
 
 How many entries an MSI can index depends on the hardware:
 
-| Mode | Entries per device |
-|---|---|
-| normal | 512 (data bits 10:8 also carry the delivery mode) |
-| 2048-entry mode, on every unit | 2048 |
+| Mode                           | Entries per device                                |
+|--------------------------------|---------------------------------------------------|
+| normal                         | 512 (data bits 10:8 also carry the delivery mode) |
+| 2048-entry mode, on every unit | 2048                                              |
 
 Tables start at one page of entries and double when they run out. Entries in use keep their index,
 and the old table is freed only once no unit can have it cached.
@@ -350,7 +351,8 @@ signals the driver like any other.
 A driver maps its device's registers through an `MmioRegion`. The PCI bus driver makes those from
 `DeviceMemory`, which hands out any physical range except these (refused with `SecurityViolation`):
 
-- RAM, the kernel image and the ACPI tables,
+- usable RAM, bootloader-reclaimable memory, bad memory, and the kernel image (ACPI reclaimable and ACPI NVS regions are
+  permitted so a user-space ACPI service can map firmware tables and NVS operation regions),
 - registers the kernel drives itself: I/O APICs, IOMMUs, the HPET, the local APIC, and the ECAM
   windows (the root task gets those separately),
 - the interrupt range at 0xFEE00000, where a CPU's write would reach its local APIC and a device's
@@ -359,6 +361,18 @@ A driver maps its device's registers through an `MmioRegion`. The PCI bus driver
 
 Everything else is firmware's or a device's, and whoever holds `DeviceMemory` is trusted with it.
 An `MmioRegion` can be cut into smaller ones (`derive()`) and mapped with a chosen cache mode.
+
+## I/O ports
+
+An `IoPort` capability covers a contiguous x86 port range `[base, base + count)` within the 16-bit
+I/O space (`0x0000` to `0xFFFF`). The root task receives a single root capability covering the full
+65,536-port space in `BootInfo::io_port`, and passes it to the ACPI service or cuts narrower ranges
+from it with `derive()`.
+
+Every derived range and every read or write rejects ports owned by the kernel, specifically the masked legacy 8259 PICs
+(`0x0020`–`0x0021` and `0x00A0`–`0x00A1`), with `SecurityViolation`. ACPI-owned ports (`0xCF9` reset, `0xB2` SMI
+command, `0x62`/`0x66` EC, `0x70`–`0x71` CMOS, `0x80` POST delay, PM1, and GPE blocks) remain available. Accesses must
+be 1, 2, or 4 bytes wide and fit entirely within `[0, count)`.
 
 ## Memory for devices
 
@@ -407,13 +421,13 @@ business, not that of everyone who can map the memory.
 
 ## Where to find it
 
-| File | What's in it |
-|---|---|
-| `kernel/include/drivers/pci.hpp` | ECAM access, `reserve()`, config pieces for user space |
-| `kernel/include/hal/iommu/iommu.hpp` | the IOMMU interface |
-| `kernel/src/hal/iommu/iommu.cpp` | IOMMU frontend, `StaticCall` dispatch, domain allocation |
-| `kernel/src/hal/iommu/vtd/` | Intel VT-d backend (`init`, `dmar`, `qi`, `dma`, `irq`, `regs`) |
-| `kernel/src/hal/iommu/amd/` | AMD-Vi backend (`init`, `ivrs`, `cmd`, `dma`, `irq`, `regs`) |
-| `kernel/include/memory/vmm/io_pagetable.hpp` | device page tables |
-| `kernel/include/core/ipc/driver_caps.hpp` | `IrqHandler`, `MmioRegion`, `DmaPool`, `DmaDomain`, `SharedVmObject`, `IommuControl`, `IrqControl`, `DeviceMemory` (implemented in `kernel/src/core/ipc/{dma,irq,mmio,vmo}_cap.cpp`) |
-| `kernel/src/core/syscall/device.cpp` | the device system calls |
+| File                                         | What's in it                                                                                                                                                                         |
+|----------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `kernel/include/drivers/pci.hpp`             | ECAM access, `reserve()`, config pieces for user space                                                                                                                               |
+| `kernel/include/hal/iommu/iommu.hpp`         | the IOMMU interface                                                                                                                                                                  |
+| `kernel/src/hal/iommu/iommu.cpp`             | IOMMU frontend, `StaticCall` dispatch, domain allocation                                                                                                                             |
+| `kernel/src/hal/iommu/vtd/`                  | Intel VT-d backend (`init`, `dmar`, `qi`, `dma`, `irq`, `regs`)                                                                                                                      |
+| `kernel/src/hal/iommu/amd/`                  | AMD-Vi backend (`init`, `ivrs`, `cmd`, `dma`, `irq`, `regs`)                                                                                                                         |
+| `kernel/include/memory/vmm/io_pagetable.hpp` | device page tables                                                                                                                                                                   |
+| `kernel/include/core/ipc/driver_caps.hpp`    | `IrqHandler`, `MmioRegion`, `DmaPool`, `DmaDomain`, `SharedVmObject`, `IommuControl`, `IrqControl`, `DeviceMemory` (implemented in `kernel/src/core/ipc/{dma,irq,mmio,vmo}_cap.cpp`) |
+| `kernel/src/core/syscall/device.cpp`         | the device system calls                                                                                                                                                              |

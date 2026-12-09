@@ -56,14 +56,11 @@ namespace {
     switch (entry.type) {
       case LIMINE_MEMMAP_USABLE:
       case LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE:
-      case LIMINE_MEMMAP_ACPI_RECLAIMABLE:
-      case LIMINE_MEMMAP_ACPI_NVS:
       case LIMINE_MEMMAP_BAD_MEMORY:
       case LIMINE_MEMMAP_EXECUTABLE_AND_MODULES:
       case LIMINE_MEMMAP_RESERVED_MAPPED: {
-        const std::uint64_t entry_end = entry.length > ~std::uint64_t{0} - entry.base
-                                            ? ~std::uint64_t{0}
-                                            : entry.base + entry.length;
+        const std::uint64_t entry_end =
+            entry.length > ~0ul - entry.base ? ~0ul : entry.base + entry.length;
         if (start < entry_end && entry.base < end) {
           return true;
         }

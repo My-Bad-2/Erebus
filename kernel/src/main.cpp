@@ -113,12 +113,24 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
 
   const auto irq_control = give(core::ipc::IrqControl::create());
   const auto device_memory = give(core::ipc::DeviceMemory::create());
-  if (!irq_control || !device_memory) [[unlikely]] {
-    return std::unexpected(!irq_control ? irq_control.error() : device_memory.error());
+  const auto io_port = give(core::ipc::IoPort::create(0, core::ipc::IoPort::MAX_PORTS));
+  if (!irq_control || !device_memory || !io_port) [[unlikely]] {
+    const Error err = !irq_control     ? irq_control.error()
+                      : !device_memory ? device_memory.error()
+                                       : io_port.error();
+    return std::unexpected(err);
   }
 
   info.irq_control = *irq_control;
   info.device_memory = *device_memory;
+  info.io_port = *io_port;
+
+  const auto* rsdp = boot::rsdp_request.response;
+  if (rsdp != nullptr && rsdp->address != nullptr) {
+    auto virt = memory::VirtualAddress{rsdp->address};
+    auto phys = memory::DirectMap::virt_to_phys(virt).value_or(memory::PhysicalAddress{});
+    info.rsdp_phys = phys.value();
+  }
 
   const auto* modules = boot::module_request.response;
   const std::span mods = (modules && modules->modules)
@@ -173,7 +185,6 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
   info.size = static_cast<std::uint32_t>(*bytes);
   info.pci_config_count = static_cast<std::uint32_t>(count);
   info.pci_config_offset = sizeof(BootInfo);
-  info.reserved = 0;
 
   // Written, then made read-only: it is what the kernel said, not something to change.
   using memory::vmm::AccessFlags;

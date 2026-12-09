@@ -294,6 +294,20 @@ Result<void> domain_unmap(const CapId domain, const std::uint64_t iova) noexcept
   return SyscallInvoker::invoke_as<void>(Syscall::DevDomainUnmap, domain, iova);
 }
 
+Result<CapId> ioport_derive(CapId port, std::uint32_t offset, std::uint32_t count,
+                            CapRights rights) noexcept {
+  return SyscallInvoker::invoke_as<CapId>(Syscall::DevIoPortDerive, port, offset, count, rights);
+}
+
+Result<std::uint32_t> ioport_read(CapId port, std::uint32_t offset, std::uint8_t width) noexcept {
+  return SyscallInvoker::invoke_as<std::uint32_t>(Syscall::DevIoPortRead, port, offset, width);
+}
+
+Result<void> ioport_write(CapId port, std::uint32_t offset, std::uint8_t width,
+                          std::uint32_t value) noexcept {
+  return SyscallInvoker::invoke_as<void>(Syscall::DevIoPortWrite, port, offset, width, value);
+}
+
 Result<Msi> irq_create_msi(const CapId irq_control, const std::uint64_t function,
                            const std::uint32_t cpu, const std::uint32_t count) noexcept {
   return SyscallInvoker::invoke_dual(Syscall::DevIrqCreateMsi, irq_control, function, cpu, count)

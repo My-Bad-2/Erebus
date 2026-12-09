@@ -50,11 +50,14 @@ std::int64_t dev_domain_detach(const Frame& frame) noexcept;
 std::int64_t dev_domain_map(const Frame& frame) noexcept;
 std::int64_t dev_domain_unmap(const Frame& frame) noexcept;
 std::int64_t dev_irq_create_msi(const Frame& frame) noexcept;
-std::int64_t dev_memory_create(Frame& frame) noexcept;
-std::int64_t dev_irq_move(Frame& frame) noexcept;
-std::int64_t dev_irq_move_done(Frame& frame) noexcept;
+std::int64_t dev_memory_create(const Frame& frame) noexcept;
+std::int64_t dev_irq_move(const Frame& frame) noexcept;
+std::int64_t dev_irq_move_done(const Frame& frame) noexcept;
 std::int64_t dev_irq_create_gsi(const Frame& frame) noexcept;
 std::int64_t dev_domain_flush(const Frame& frame) noexcept;
+std::int64_t dev_ioport_derive(const Frame& frame) noexcept;
+std::int64_t dev_ioport_read(const Frame& frame) noexcept;
+std::int64_t dev_ioport_write(const Frame& frame) noexcept;
 
 // process.cpp
 std::int64_t proc_create(const Frame& frame) noexcept;

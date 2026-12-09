@@ -29,7 +29,9 @@ enum class CapType : std::uint8_t {
   Iommu = 12,         // Making DMA domains and attaching devices to them (ipc::IommuControl).
   IrqControl = 13,    // Making interrupts for devices to raise (ipc::IrqControl).
   DeviceMemory = 14,  // Making capabilities to device registers (ipc::DeviceMemory).
+  IoPort = 15,        // x86 PMIO port range [base, base + count) (ipc::IoPort).
 };
+static_assert(std::to_underlying(CapType::IoPort) <= 0xF);
 
 enum class CapRights : std::uint8_t {
   None = 0,
@@ -69,10 +71,11 @@ enum class CapRights : std::uint8_t {
 enum class CapFlags : std::uint8_t {
   None = 0,
   OneShot = 1 << 0,   // Used once, by CSpace::consume(). Can be moved, never copied.
-  Badged = 1 << 1,    // Carries a badge, which nobody can change any more.
+  Badged = 1 << 1,    // Carries a badge, which nobody can change anymore.
   Pinned = 1 << 2,    // Cannot be deleted or moved; goes with its CSpace, or by revocation.
   Original = 1 << 3,  // Made by CSpace::insert(); revokes what was derived from it.
 };
+static_assert(std::to_underlying(CapFlags::Original) <= 0xF);
 
 [[nodiscard]] constexpr CapFlags operator|(const CapFlags a, const CapFlags b) noexcept {
   return static_cast<CapFlags>(std::to_underlying(a) | std::to_underlying(b));

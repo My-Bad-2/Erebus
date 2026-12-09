@@ -13,7 +13,7 @@
 namespace user::rt {
 struct StartupInfo {
   static constexpr std::uint64_t MAGIC = 0x4F464E4954525453ul;  // "STRTINFO"
-  static constexpr std::uint32_t VERSION = 1;
+  static constexpr std::uint32_t VERSION = 2;
 
   struct NamedCap {
     static constexpr std::size_t MAX_NAME = 24;
@@ -41,6 +41,7 @@ struct StartupInfo {
   std::uint32_t pci_config_count;
   std::uint32_t pci_config_offset;
   std::uint32_t reserved;
+  std::uint64_t rsdp_phys;  // Physical address of ACPI RSDP (non-zero only for acpi_service).
 
   [[nodiscard]] std::span<const NamedCap> caps() const noexcept {
     if (cap_count == 0) {
@@ -81,7 +82,7 @@ struct StartupInfo {
 
   [[nodiscard]] sys::CapId registry_cap() const noexcept { return sys::CapId{registry}; }
 };
-static_assert(sizeof(StartupInfo) == 40);
+static_assert(sizeof(StartupInfo) == 48);
 static_assert(alignof(StartupInfo) == 8);
 static_assert(alignof(StartupInfo::NamedCap) == 4);
 static_assert(alignof(sys::BootInfo::PciConfig) == 8);

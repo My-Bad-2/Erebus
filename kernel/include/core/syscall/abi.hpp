@@ -79,6 +79,9 @@ enum class Syscall : std::uint32_t {
   DevIrqMoveDone = make_number(Family::Device, 0x0E),
   DevIrqCreateGsi = make_number(Family::Device, 0x0F),
   DevDomainFlush = make_number(Family::Device, 0x10),
+  DevIoPortDerive = make_number(Family::Device, 0x11),
+  DevIoPortRead = make_number(Family::Device, 0x12),
+  DevIoPortWrite = make_number(Family::Device, 0x13),
 
   ProcCreate = make_number(Family::Process, 0x00),
   ProcFork = make_number(Family::Process, 0x01),
@@ -120,7 +123,7 @@ static_assert(sizeof(MemoryInfo) == 40, "user code has the same layout");
 
 struct BootInfo {
   static constexpr std::uint64_t MAGIC = 0x4F464E49544F4F42;  // "BOOTINFO"
-  static constexpr std::uint32_t VERSION = 3;
+  static constexpr std::uint32_t VERSION = 4;
 
   struct PciConfig {
     std::uint32_t mmio;  // An Mmio capability to the piece, uncached.
@@ -141,11 +144,12 @@ struct BootInfo {
   std::uint32_t pci_config_count;
   std::uint32_t pci_config_offset;  // From the start of this: where the pieces are, in a row.
 
-  std::uint32_t initrd;  // Read-only SharedVmObject capability, or 0 if absent
-  std::uint32_t reserved;
+  std::uint32_t initrd;       // Read-only SharedVmObject capability, or 0 if absent
+  std::uint32_t io_port;      // Root IoPort [0, 65536) capability (DriverFull)
   std::uint64_t initrd_size;  // Exact byte length of the archive.
+  std::uint64_t rsdp_phys;    // Physical address of ACPI RSDP, or 0 if absent.
 };
-static_assert(sizeof(BootInfo) == 56, "user code has the same");
+static_assert(sizeof(BootInfo) == 64, "user code has the same");
 static_assert(sizeof(BootInfo::PciConfig) == 24, "user code has the same");
 
 [[nodiscard]] constexpr Family family_of(const Syscall call) noexcept {
