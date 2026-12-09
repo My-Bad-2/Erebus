@@ -63,6 +63,8 @@ void disable_msix_hw(const EcamSpace& ecam, Bdf bdf, const MsixCap& msix) noexce
 DeviceIrq::DeviceIrq(DeviceIrq&& other) noexcept
     : m_mode(std::exchange(other.m_mode, IrqMode::None)),
       m_vectors(std::move(other.m_vectors)),
+      m_msi_count(std::exchange(other.m_msi_count, 0)),
+      m_msi_mask(std::exchange(other.m_msi_mask, 0)),
       m_msix_mmio(std::exchange(other.m_msix_mmio, sys::NULL_CAP)),
       m_msix_map_base(std::exchange(other.m_msix_map_base, nullptr)),
       m_msix_table(std::exchange(other.m_msix_table, nullptr)),
@@ -70,13 +72,7 @@ DeviceIrq::DeviceIrq(DeviceIrq&& other) noexcept
 
 DeviceIrq& DeviceIrq::operator=(DeviceIrq&& other) noexcept {
   if (this != &other) {
-    if (m_msix_map_base != nullptr) {
-      (void)sys::mem::unmap(m_msix_map_base);
-    }
-
-    if (!m_msix_mmio.is_null()) {
-      (void)sys::cap::remove(sys::NULL_CAP, m_msix_mmio);
-    }
+    cleanup_msix_mapping();
 
     for (const VectorEntry& e : m_vectors.view()) {
       (void)sys::cap::revoke(sys::NULL_CAP, e.root_irq);
@@ -85,6 +81,8 @@ DeviceIrq& DeviceIrq::operator=(DeviceIrq&& other) noexcept {
 
     m_mode = std::exchange(other.m_mode, IrqMode::None);
     m_vectors = std::move(other.m_vectors);
+    m_msi_count = std::exchange(other.m_msi_count, 0);
+    m_msi_mask = std::exchange(other.m_msi_mask, 0);
     m_msix_mmio = std::exchange(other.m_msix_mmio, sys::NULL_CAP);
     m_msix_map_base = std::exchange(other.m_msix_map_base, nullptr);
     m_msix_table = std::exchange(other.m_msix_table, nullptr);
@@ -95,17 +93,25 @@ DeviceIrq& DeviceIrq::operator=(DeviceIrq&& other) noexcept {
 }
 
 DeviceIrq::~DeviceIrq() noexcept {
-  if (m_msix_map_base != nullptr) {
-    (void)sys::mem::unmap(m_msix_map_base);
-  }
-
-  if (!m_msix_mmio.is_null()) {
-    (void)sys::cap::remove(sys::NULL_CAP, m_msix_mmio);
-  }
+  cleanup_msix_mapping();
 
   for (const VectorEntry& e : m_vectors.view()) {
     (void)sys::cap::revoke(sys::NULL_CAP, e.root_irq);
     (void)sys::cap::remove(sys::NULL_CAP, e.root_irq);
+  }
+}
+
+void DeviceIrq::cleanup_msix_mapping() noexcept {
+  if (m_msix_map_base != nullptr) {
+    (void)sys::mem::unmap(m_msix_map_base);
+    m_msix_map_base = nullptr;
+    m_msix_table = nullptr;
+    m_msix_table_size = 0;
+  }
+
+  if (!m_msix_mmio.is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, m_msix_mmio);
+    m_msix_mmio = sys::NULL_CAP;
   }
 }
 
@@ -124,8 +130,10 @@ void DeviceIrq::write_msix_entry(std::uint16_t index, std::uint64_t addr, std::u
   auto* entry = reinterpret_cast<volatile MsixTableEntry*>(m_msix_table +
                                                            std::size_t{index} * MSIX_ENTRY_STRIDE);
 
-  // Mask while updating address and data so a half-written vector can never fire.
-  entry->vector_ctrl = MSIX_VECTOR_MASKED;
+  // Mask while updating address and data so a half-written vector can never fire, preserving
+  // RsvdP bits [31:1] per PCIe Base Spec.
+  const std::uint32_t ctrl = entry->vector_ctrl;
+  entry->vector_ctrl = ctrl | MSIX_VECTOR_MASKED;
   std::atomic_thread_fence(std::memory_order_seq_cst);
 
   entry->addr_lo = static_cast<std::uint32_t>(addr & 0xFFFFFFFF);
@@ -133,14 +141,15 @@ void DeviceIrq::write_msix_entry(std::uint16_t index, std::uint64_t addr, std::u
   entry->data = data;
   std::atomic_thread_fence(std::memory_order_seq_cst);
 
-  entry->vector_ctrl = masked ? MSIX_VECTOR_MASKED : 0;
+  entry->vector_ctrl = masked ? (ctrl | MSIX_VECTOR_MASKED) : (ctrl & ~MSIX_VECTOR_MASKED);
   (void)entry->vector_ctrl;  // Read back to flush posted PCIe write.
 }
 
 void DeviceIrq::write_msix_mask(std::uint16_t index, bool masked) const noexcept {
   auto* entry = reinterpret_cast<volatile MsixTableEntry*>(m_msix_table +
                                                            std::size_t{index} * MSIX_ENTRY_STRIDE);
-  entry->vector_ctrl = masked ? MSIX_VECTOR_MASKED : 0;
+  const std::uint32_t ctrl = entry->vector_ctrl;
+  entry->vector_ctrl = masked ? (ctrl | MSIX_VECTOR_MASKED) : (ctrl & ~MSIX_VECTOR_MASKED);
   (void)entry->vector_ctrl;
 }
 
@@ -236,26 +245,37 @@ sys::Result<sys::CapId> DeviceIrq::alloc_msix(const EcamSpace& ecam, Bdf bdf,
   }
 
   disable_msi_hw(ecam, bdf, caps.msi);
+  const bool initialized_table_here = (m_msix_table == nullptr);
   auto init = init_msix_table(ecam, bdf, device_memory, bars, caps.msix);
   if (!init) [[unlikely]] {
     return std::unexpected(init.error());
   }
 
+  const auto rollback_fresh_msix = [&]() noexcept {
+    if (initialized_table_here && m_mode == IrqMode::None) {
+      disable_msix_hw(ecam, bdf, caps.msix);
+      cleanup_msix_mapping();
+    }
+  };
+
   const auto msi = sys::dev::irq_create_msi(irq_control, bdf.packed(), target_cpu, 1);
   if (!msi) [[unlikely]] {
+    rollback_fresh_msix();
     return std::unexpected(msi.error());
   }
 
   const auto driver_irq = mint_driver_irq(msi->irq);
   if (!driver_irq) [[unlikely]] {
-    (void)sys::cap::remove(sys::NULL_CAP, *driver_irq);
+    (void)sys::cap::remove(sys::NULL_CAP, msi->irq);
+    rollback_fresh_msix();
     return std::unexpected(driver_irq.error());
   }
 
-  const VectorEntry entry{.index = vector_index, .root_irq = msi->irq};
+  const VectorEntry entry{.index = vector_index, .root_irq = msi->irq, .masked = false};
   if (!m_vectors.push_back(entry)) [[unlikely]] {
     (void)sys::cap::remove(sys::NULL_CAP, *driver_irq);
     (void)sys::cap::remove(sys::NULL_CAP, msi->irq);
+    rollback_fresh_msix();
     return std::unexpected(sys::Error::OutOfMemory);
   }
 
@@ -266,7 +286,8 @@ sys::Result<sys::CapId> DeviceIrq::alloc_msix(const EcamSpace& ecam, Bdf bdf,
 
 sys::Result<void> DeviceIrq::program_msi_config(const EcamSpace& ecam, Bdf bdf, const MsiCap& msi,
                                                 std::uint64_t addr, std::uint32_t data,
-                                                std::uint8_t mme_log2) noexcept {
+                                                std::uint8_t mme_log2,
+                                                std::uint32_t mask_bits) noexcept {
   const std::uint16_t ctrl_reg = msi.offset + MSI_CTRL_OFFSET;
 
   // Disable MSI while rewriting address/data registers.
@@ -288,14 +309,14 @@ sys::Result<void> DeviceIrq::program_msi_config(const EcamSpace& ecam, Bdf bdf, 
 
     if (msi.per_vector_masking) {
       (void)ecam.write<std::uint32_t>(
-          bdf, static_cast<std::uint16_t>(msi.offset + MSI_MASK_64_OFFSET), 0);
+          bdf, static_cast<std::uint16_t>(msi.offset + MSI_MASK_64_OFFSET), mask_bits);
     }
   } else {
     (void)ecam.write<std::uint16_t>(bdf, msi.offset + MSI_DATA_32_OFFSET,
                                     static_cast<std::uint16_t>(data & 0xFFFF));
 
     if (msi.per_vector_masking) {
-      (void)ecam.write<std::uint32_t>(bdf, msi.offset + MSI_MASK_32_OFFSET, 0);
+      (void)ecam.write<std::uint32_t>(bdf, msi.offset + MSI_MASK_32_OFFSET, mask_bits);
     }
   }
 
@@ -345,14 +366,16 @@ sys::Result<sys::CapId> DeviceIrq::alloc_msi(const EcamSpace& ecam, Bdf bdf, sys
   }
 
   const auto mme_log2 = static_cast<std::uint8_t>(ulib::maths::log2(count));
-  auto res = program_msi_config(ecam, bdf, caps.msi, msi->address, msi->data, mme_log2);
+  auto res = program_msi_config(ecam, bdf, caps.msi, msi->address, msi->data, mme_log2, 0);
   if (!res) [[unlikely]] {
     m_vectors.pop_back();
-    (void)sys::cap::revoke(sys::NULL_CAP, msi->irq);
+    (void)sys::cap::remove(sys::NULL_CAP, *driver_irq);
     (void)sys::cap::remove(sys::NULL_CAP, msi->irq);
     return std::unexpected(res.error());
   }
 
+  m_msi_count = count;
+  m_msi_mask = 0;
   m_mode = IrqMode::Msi;
   return *driver_irq;
 }
@@ -391,7 +414,7 @@ sys::Result<sys::CapId> DeviceIrq::alloc_gsi(const EcamSpace& ecam, Bdf bdf, sys
   }
 
   (void)ecam.modify<std::uint16_t>(bdf, reg::COMMAND, [](std::uint16_t raw) {
-    return CommandReg{raw}.with_interrupt_disable().raw();
+    return CommandReg{raw}.without_interrupt_disable().raw();
   });
 
   m_mode = IrqMode::Gsi;
@@ -418,11 +441,18 @@ sys::Result<void> DeviceIrq::move_vector(const EcamSpace& ecam, Bdf bdf,
 
   // Reprogram hardware to target the new (address, data) and flush posted writes.
   if (m_mode == IrqMode::Msix) {
-    write_msix_entry(vector_index, moved->address, moved->data, false);
+    write_msix_entry(vector_index, moved->address, moved->data, entry->masked);
   } else {
-    const auto ctrl = ecam.read<std::uint16_t>(bdf, caps.msi.offset + MSI_CTRL_OFFSET).value_or(0);
-    const auto mme_log2 = static_cast<std::uint8_t>((ctrl >> 4) & 0x7u);
-    (void)program_msi_config(ecam, bdf, caps.msi, moved->address, moved->data, mme_log2);
+    const auto ctrl = ecam.read<std::uint16_t>(bdf, caps.msi.offset + MSI_CTRL_OFFSET);
+    if (!ctrl) [[unlikely]] {
+      return std::unexpected(ctrl.error());
+    }
+    const auto mme_log2 = static_cast<std::uint8_t>((*ctrl >> 4) & 0x7u);
+    auto prog = program_msi_config(ecam, bdf, caps.msi, moved->address, moved->data, mme_log2,
+                                   m_msi_mask);
+    if (!prog) [[unlikely]] {
+      return prog;
+    }
   }
 
   // Tell kernel the device now targets the new vector so the old vector can be retired.
@@ -432,22 +462,36 @@ sys::Result<void> DeviceIrq::move_vector(const EcamSpace& ecam, Bdf bdf,
 sys::Result<void> DeviceIrq::set_masked(const EcamSpace& ecam, Bdf bdf,
                                         const DeviceCapabilities& caps, std::uint16_t vector_index,
                                         bool masked) noexcept {
-  if (find_vector(vector_index) == nullptr) [[unlikely]] {
-    return std::unexpected(sys::Error::NotFound);
-  }
-
   if (m_mode == IrqMode::Msix) {
+    VectorEntry* const entry = find_vector(vector_index);
+    if (entry == nullptr) [[unlikely]] {
+      return std::unexpected(sys::Error::NotFound);
+    }
+
     write_msix_mask(vector_index, masked);
+    entry->masked = masked;
     return {};
   }
 
   if (m_mode == IrqMode::Msi && caps.msi.per_vector_masking) {
+    if (vector_index >= m_msi_count || find_vector(0) == nullptr) [[unlikely]] {
+      return std::unexpected(sys::Error::NotFound);
+    }
+
     const std::uint16_t off = caps.msi.is_64bit ? MSI_MASK_64_OFFSET : MSI_MASK_32_OFFSET;
     const std::uint16_t mask_reg = caps.msi.offset + off;
     const std::uint32_t bit = 1u << vector_index;
 
-    return ecam.modify<std::uint32_t>(
+    const auto res = ecam.modify<std::uint32_t>(
         bdf, mask_reg, [bit, masked](std::uint32_t v) { return masked ? (v | bit) : (v & ~bit); });
+    if (res) {
+      if (masked) {
+        m_msi_mask |= bit;
+      } else {
+        m_msi_mask &= ~bit;
+      }
+    }
+    return res;
   }
 
   return std::unexpected(sys::Error::NotImplemented);
@@ -469,17 +513,7 @@ void DeviceIrq::release_all(const EcamSpace& ecam, Bdf bdf,
     return CommandReg{raw}.with_interrupt_disable().raw();
   });
 
-  if (m_msix_map_base != nullptr) {
-    (void)sys::mem::unmap(m_msix_map_base);
-    m_msix_map_base = nullptr;
-    m_msix_table = nullptr;
-    m_msix_table_size = 0;
-  }
-
-  if (!m_msix_mmio.is_null()) {
-    (void)sys::cap::remove(sys::NULL_CAP, m_msix_mmio);
-    m_msix_mmio = sys::NULL_CAP;
-  }
+  cleanup_msix_mapping();
 
   for (const VectorEntry& e : m_vectors.view()) {
     (void)sys::cap::revoke(sys::NULL_CAP, e.root_irq);
@@ -487,6 +521,8 @@ void DeviceIrq::release_all(const EcamSpace& ecam, Bdf bdf,
   }
 
   m_vectors.clear();
+  m_msi_count = 0;
+  m_msi_mask = 0;
   m_mode = IrqMode::None;
 }
 }  // namespace user::pci

@@ -5,6 +5,7 @@
 
 #include "maths.hpp"
 #include "regs.hpp"
+#include "rt/sync.hpp"
 #include "sys/abi.hpp"
 
 namespace user::pci {
@@ -26,6 +27,8 @@ class EcamSpace {
 
  private:
   ulib::Vector<MappedWindow> m_windows{};
+  // Serializes read-modify-write config sequences across concurrent worker threads.
+  mutable rt::SpinLock m_rmw_lock{};
 
   void unmap_all() noexcept;
 
@@ -81,6 +84,7 @@ class EcamSpace {
   template <ConfigWord T, typename Fn>
   [[nodiscard]] sys::Result<void> modify(Bdf bdf, std::uint16_t reg_offset,
                                          Fn&& fn) const noexcept {
+    rt::LockGuard guard{m_rmw_lock};
     auto cur = read<T>(bdf, reg_offset);
     if (!cur) [[unlikely]] {
       return std::unexpected(cur.error());

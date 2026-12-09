@@ -186,9 +186,51 @@ using Request = Reader;
 
 // Response returned by a server request handler. Holds overflow data locally until the server
 // loop stages it into the thread's IpcBuffer right before calling reply_recv() / reply().
+// Move-only so unsent move-transfer capabilities (`move = 1`) are reclaimed if a Reply is dropped
+// without sending (e.g., on one-way sends or staging/transport failures).
 class Reply {
  public:
   enum class Kind : std::uint8_t { Send, Defer, None };
+
+  Reply(const Reply&) = delete;
+  Reply& operator=(const Reply&) = delete;
+
+  Reply(Reply&& other) noexcept
+      : m_kind(other.m_kind),
+        m_msg(other.m_msg),
+        m_overflow(other.m_overflow),
+        m_caps(other.m_caps),
+        m_cap_count(other.m_cap_count) {
+    other.m_kind = Kind::None;
+    other.m_cap_count = 0;
+  }
+
+  Reply& operator=(Reply&& other) noexcept {
+    if (this != &other) {
+      release_moved_caps();
+      m_kind = other.m_kind;
+      m_msg = other.m_msg;
+      m_overflow = other.m_overflow;
+      m_caps = other.m_caps;
+      m_cap_count = other.m_cap_count;
+      other.m_kind = Kind::None;
+      other.m_cap_count = 0;
+    }
+    return *this;
+  }
+
+  ~Reply() noexcept { release_moved_caps(); }
+
+  void disarm_moved_caps() noexcept { m_cap_count = 0; }
+
+  void release_moved_caps() noexcept {
+    for (std::uint8_t i = 0; i < m_cap_count; ++i) {
+      if (m_caps[i].move != 0 && !m_caps[i].src_cap.is_null()) {
+        (void)sys::cap::remove(sys::NULL_CAP, m_caps[i].src_cap);
+      }
+    }
+    m_cap_count = 0;
+  }
 
   [[nodiscard]] static Reply ok() noexcept {
     Reply r{};
@@ -221,6 +263,18 @@ class Reply {
     Reply r{};
     r.m_kind = Kind::Send;
     r.m_caps[0] = sys::CapTransfer{.src_cap = cap, .rights_mask = mask, .new_badge = badge};
+    r.m_cap_count = 1;
+    r.m_msg.tag = sys::MsgTag::make(0, 0, 1, sys::MsgFlags::None, sys::Error::Success);
+    return r;
+  }
+
+  [[nodiscard]] static Reply ok_move_cap(const sys::CapId cap,
+                                         const sys::CapRights mask = sys::CapRights::All,
+                                         const std::uint64_t badge = 0) noexcept {
+    Reply r{};
+    r.m_kind = Kind::Send;
+    r.m_caps[0] =
+        sys::CapTransfer{.src_cap = cap, .rights_mask = mask, .move = 1, .new_badge = badge};
     r.m_cap_count = 1;
     r.m_msg.tag = sys::MsgTag::make(0, 0, 1, sys::MsgFlags::None, sys::Error::Success);
     return r;
@@ -272,6 +326,7 @@ class Reply {
   }
 
  private:
+  Reply() noexcept = default;
   Kind m_kind{Kind::None};
   sys::Message m_msg{};
   std::array<std::uint64_t, sys::MsgTag::MAX_OVERFLOW_WORDS> m_overflow{};
@@ -296,6 +351,7 @@ class Reply {
   }
 
   if (reply->tag.has_error()) [[unlikely]] {
+    Reader{*reply, sys::ipc::default_buffer()}.release_caps(0);
     const sys::Error err = reply->tag.error();
     return std::unexpected(err != sys::Error::Success ? err : sys::Error::InvalidState);
   }
@@ -314,7 +370,9 @@ template <Payload Resp, Payload Req>
 [[nodiscard]] sys::Result<Resp> call(sys::CapId endpoint, std::uint32_t label, const Req& req,
                                      std::span<const sys::CapTransfer> caps = {}) noexcept {
   return call_raw(endpoint, label, req, caps).and_then([](const Reader& r) {
-    return r.read<Resp>();
+    auto val = r.read<Resp>();
+    r.release_caps(0);
+    return val;
   });
 }
 
@@ -322,20 +380,22 @@ template <Payload Resp>
 [[nodiscard]] sys::Result<Resp> call(sys::CapId endpoint, std::uint32_t label,
                                      std::span<const sys::CapTransfer> caps = {}) noexcept {
   return call_bytes(endpoint, label, {}, caps).and_then([](const Reader& r) {
-    return r.read<Resp>();
+    auto val = r.read<Resp>();
+    r.release_caps(0);
+    return val;
   });
 }
 
 template <Payload Req>
 [[nodiscard]] sys::Result<void> call_void(sys::CapId endpoint, std::uint32_t label, const Req& req,
                                           std::span<const sys::CapTransfer> caps = {}) noexcept {
-  return call_raw(endpoint, label, req, caps).transform([](const Reader&) {});
+  return call_raw(endpoint, label, req, caps).transform([](const Reader& r) { r.release_caps(0); });
 }
 
 [[nodiscard]] inline sys::Result<void> call_void(
     sys::CapId endpoint, std::uint32_t label,
     std::span<const sys::CapTransfer> caps = {}) noexcept {
-  return call_bytes(endpoint, label, {}, caps).transform([](const Reader&) {});
+  return call_bytes(endpoint, label, {}, caps).transform([](const Reader& r) { r.release_caps(0); });
 }
 
 template <Payload Req>
@@ -370,6 +430,11 @@ class Server {
         m_notification(bound_notification),
         m_fault_endpoint(fault_endpoint),
         m_fault_badge(fault_badge) {}
+
+  Server(const Server&) = delete;
+  Server& operator=(const Server&) = delete;
+  Server(Server&&) = delete;
+  Server& operator=(Server&&) = delete;
 
   void stop() noexcept { m_running.store(false, std::memory_order_release); }
 
@@ -408,6 +473,9 @@ class Server {
         }
 
         received = sys::ipc::reply_recv(m_endpoint, *staged);
+        if (received) {
+          pending_reply.disarm_moved_caps();
+        }
       } else {
         received = sys::ipc::recv(m_endpoint);
       }
@@ -438,7 +506,9 @@ class Server {
     // Flush a final reply if stop() was called from inside on_request().
     if (has_pending_reply) {
       if (const auto staged = pending_reply.stage()) {
-        (void)sys::ipc::reply(*staged);
+        if (sys::ipc::reply(*staged)) {
+          pending_reply.disarm_moved_caps();
+        }
       }
     }
 

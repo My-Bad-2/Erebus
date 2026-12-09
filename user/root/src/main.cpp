@@ -103,12 +103,18 @@ void boot_services(const sys::BootInfo& bi) noexcept {
   const std::span archive{static_cast<const std::byte*>(*mapped), bi.initrd_size};
 
   ulib::Vector<Child> children;
-  std::uint64_t next_badge = 1;
+  // Badge 0 is reserved for supervisor (root_task); badge 1 is reserved for anonymous
+  // ServiceRegistry discovery so per-child badges >= 2 stay isolated.
+  std::uint64_t next_badge = 2;
 
-  // Create pci.elf's endpoint here so root_task keeps the unbadged supervisor cap (for
-  // ReleaseOwner) with zero rendezvous handshake.
+  // Pre-create core service endpoints so root_task retains unbadged/private caps without an
+  // ordering race during startup.
   auto pci_ep = sys::cap::create_endpoint();
+  auto pci_raw_ep = sys::cap::create_endpoint();
+  auto acpi_ep = sys::cap::create_endpoint();
   sys::ProcessId pci_pid = 0;
+  bool pci_seen = false;
+  bool acpi_seen = false;
 
   const auto parsed = rt::tar::for_each(archive, [&](const rt::tar::Entry& entry) {
     if (!entry.is_regular_file() || !entry.is_safe_path() || !entry.name.ends_with(".elf")) {
@@ -121,6 +127,16 @@ void boot_services(const sys::BootInfo& bi) noexcept {
       return true;
     }
 
+    if ((name == "pci" && pci_seen) || (name == "acpi" && acpi_seen)) {
+      sys::debug::print("root: skipping duplicate '{}' binary '{}'\n", name, entry.name);
+      return true;
+    }
+    if (name == "pci") {
+      pci_seen = true;
+    } else if (name == "acpi") {
+      acpi_seen = true;
+    }
+
     const std::uint64_t badge = next_badge++;
     auto spawned =
         rt::ProcessBuilder::create(name, entry.data).and_then([&](rt::ProcessBuilder&& b) {
@@ -128,7 +144,6 @@ void boot_services(const sys::BootInfo& bi) noexcept {
               .with_registry(*registry_ep, sys::CapRights::ClientCall | sys::CapRights::Grant,
                              badge);
 
-          // Grant hardware root capabilities only to the PCI bus driver.
           if (name == "pci") {
             b.grant_cap("iommu", bi.iommu)
                 .grant_cap("irq_control", bi.irq_control)
@@ -138,6 +153,12 @@ void boot_services(const sys::BootInfo& bi) noexcept {
             if (pci_ep) {
               b.grant_cap("service_ep", *pci_ep, sys::CapRights::ServerEndpoint);
             }
+            if (pci_raw_ep) {
+              b.grant_cap("raw_ep", *pci_raw_ep, sys::CapRights::ServerEndpoint);
+            }
+          } else if (pci_ep && !pci_ep->is_null()) {
+            // Give each non-PCI child a badged discovery cap so ReleaseOwner tracks its claims.
+            b.grant_cap("pci", *pci_ep, sys::CapRights::ClientCall | sys::CapRights::Grant, badge);
           }
 
           if (name == "acpi") {
@@ -145,6 +166,13 @@ void boot_services(const sys::BootInfo& bi) noexcept {
                 .grant_cap("device_memory", bi.device_memory)
                 .grant_cap("io_port", bi.io_port)
                 .grant_cap("irq_control", bi.irq_control);
+
+            if (acpi_ep) {
+              b.grant_cap("service_ep", *acpi_ep, sys::CapRights::ServerEndpoint);
+            }
+            if (pci_raw_ep) {
+              b.grant_cap("pci_raw", *pci_raw_ep, sys::CapRights::ClientCall);
+            }
           }
 
           return std::move(b).spawn();
@@ -178,10 +206,11 @@ void boot_services(const sys::BootInfo& bi) noexcept {
     return true;
   });
 
-  // If pci.elf wasn't present or failed to spawn, drop pci_ep now.
-  if (pci_pid == 0 && pci_ep && !pci_ep->is_null()) {
-    (void)sys::cap::remove(sys::NULL_CAP, *pci_ep);
-    *pci_ep = sys::NULL_CAP;
+  if (pci_raw_ep && !pci_raw_ep->is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, *pci_raw_ep);
+  }
+  if (acpi_ep && !acpi_ep->is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, *acpi_ep);
   }
 
   if (!parsed) {
@@ -196,6 +225,44 @@ void boot_services(const sys::BootInfo& bi) noexcept {
     *pci_ep = sys::NULL_CAP;
   }
 
+  const auto cleanup_child = [&](const sys::ProcessId target_pid, auto& self_ref) -> void {
+    for (std::size_t i = 0; i < children.size(); ++i) {
+      if (children[i].pid != target_pid) {
+        continue;
+      }
+
+      const std::uint64_t badge = children[i].badge;
+      const rt::elf::Spawned spawned = children[i].spawned;
+      children.swap_erase(children.begin() + i);
+
+      if (target_pid == pci_pid) {
+        if (pci_ep && !pci_ep->is_null()) {
+          (void)sys::cap::remove(sys::NULL_CAP, *pci_ep);
+          *pci_ep = sys::NULL_CAP;
+        }
+        pci_pid = 0;
+      } else if (pci_pid != 0 && pci_ep && !pci_ep->is_null()) {
+        // Non-blocking liveness probe avoids an infinite RPC send if pci.elf died just before this
+        // child was reaped; if pci.elf is already a zombie, reap it first instead.
+        int pci_status = 0;
+        const auto probe = sys::proc::wait(pci_pid, &pci_status, 1);
+        if (!probe && probe.error() == sys::Error::Timeout) {
+          (void)rt::pci::Client{*pci_ep}.release_owner(badge);
+        } else {
+          if (probe) {
+            sys::debug::print("root: child pid {} exited with status {}\n", *probe, pci_status);
+          }
+          self_ref(pci_pid, self_ref);
+        }
+      }
+
+      (void)rt::registry::unpublish_owner(badge, *registry_ep);
+      (void)sys::cap::remove(sys::NULL_CAP, spawned.thread);
+      (void)sys::cap::remove(sys::NULL_CAP, spawned.process);
+      return;
+    }
+  };
+
   // Reap all launched children (and any zombies from aborted spawns) until none remain.
   while (!children.empty()) {
     int status = 0;
@@ -209,30 +276,7 @@ void boot_services(const sys::BootInfo& bi) noexcept {
     }
 
     sys::debug::print("root: child pid {} exited with status {}\n", *pid, status);
-
-    for (std::size_t i = 0; i < children.size(); ++i) {
-      if (children[i].pid != *pid) {
-        continue;
-      }
-
-      if (*pid == pci_pid) {
-        // pci.elf exited: drop its cap and never call into it.
-        if (pci_ep && !pci_ep->is_null()) {
-          (void)sys::cap::remove(sys::NULL_CAP, *pci_ep);
-          *pci_ep = sys::NULL_CAP;
-        }
-
-        pci_pid = 0;
-      } else if (pci_ep && !pci_ep->is_null()) {
-        (void)rt::pci::Client{*pci_ep}.release_owner(children[i].badge);
-      }
-
-      (void)rt::registry::unpublish_owner(children[i].badge, *registry_ep);
-      (void)sys::cap::remove(sys::NULL_CAP, children[i].spawned.thread);
-      (void)sys::cap::remove(sys::NULL_CAP, children[i].spawned.process);
-      children.swap_erase(children.begin() + i);
-      break;
-    }
+    cleanup_child(*pid, cleanup_child);
   }
 
   stop_supervisors();

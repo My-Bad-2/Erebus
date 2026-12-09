@@ -126,10 +126,10 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
   info.io_port = *io_port;
 
   const auto* rsdp = boot::rsdp_request.response;
-  if (rsdp != nullptr && rsdp->address != nullptr) {
-    auto virt = memory::VirtualAddress{rsdp->address};
-    auto phys = memory::DirectMap::virt_to_phys(virt).value_or(memory::PhysicalAddress{});
-    info.rsdp_phys = phys.value();
+  if (rsdp != nullptr && rsdp->address != nullptr && boot::hhdm_request.response != nullptr) {
+    const auto addr = reinterpret_cast<std::uintptr_t>(rsdp->address);
+    const std::uintptr_t hhdm = boot::hhdm_request.response->offset;
+    info.rsdp_phys = addr >= hhdm ? addr - hhdm : addr;
   }
 
   const auto* modules = boot::module_request.response;

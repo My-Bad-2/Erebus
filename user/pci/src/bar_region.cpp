@@ -32,15 +32,19 @@ struct PageRange {
 }
 }  // namespace
 
-DeviceBarRegions::DeviceBarRegions(DeviceBarRegions&& other) noexcept : m_roots(other.m_roots) {
+DeviceBarRegions::DeviceBarRegions(DeviceBarRegions&& other) noexcept
+    : m_roots(other.m_roots), m_cache_modes(other.m_cache_modes) {
   other.m_roots.fill(sys::NULL_CAP);
+  other.m_cache_modes.fill(std::nullopt);
 }
 
 DeviceBarRegions& DeviceBarRegions::operator=(DeviceBarRegions&& other) noexcept {
   if (this != &other) {
     revoke_all();
     m_roots = other.m_roots;
+    m_cache_modes = other.m_cache_modes;
     other.m_roots.fill(sys::NULL_CAP);
+    other.m_cache_modes.fill(std::nullopt);
   }
 
   return *this;
@@ -56,6 +60,50 @@ void DeviceBarRegions::revoke_all() noexcept {
       cap = sys::NULL_CAP;
     }
   }
+
+  m_cache_modes.fill(std::nullopt);
+}
+
+sys::Result<DeviceBarRegions::PhysRange> DeviceBarRegions::requested_phys_pages(
+    const BarSet& bars, std::uint8_t bar_index, std::uint64_t sub_offset,
+    std::uint64_t sub_length) noexcept {
+  if (bar_index >= MAX_BARS) [[unlikely]] {
+    return std::unexpected(sys::Error::InvalidArgument);
+  }
+
+  const BarInfo& bar = bars.bars[bar_index];
+  if (!bar.present || bar.is_io || bar.base == 0 || bar.size == 0) [[unlikely]] {
+    return std::unexpected(sys::Error::NotFound);
+  }
+
+  if (sub_offset > bar.size || sub_length > bar.size - sub_offset) [[unlikely]] {
+    return std::unexpected(sys::Error::OutOfBounds);
+  }
+
+  const std::uint64_t req_len = (sub_length == 0) ? (bar.size - sub_offset) : sub_length;
+  if (req_len == 0) [[unlikely]] {
+    return std::unexpected(sys::Error::InvalidArgument);
+  }
+
+  const std::uint64_t page_base = ulib::maths::align_down(bar.base, PAGE_SIZE);
+  const std::uint64_t bar_page_off = bar.base - page_base;
+  const auto req_start_abs = ulib::maths::checked_add(bar_page_off, sub_offset);
+  const auto req_end_abs = req_start_abs ? ulib::maths::checked_add(*req_start_abs, req_len)
+                                         : std::optional<std::uint64_t>{};
+  const auto req_page_end = req_end_abs ? ulib::maths::align_up_checked(*req_end_abs, PAGE_SIZE)
+                                        : std::optional<std::uint64_t>{};
+  if (!req_page_end) [[unlikely]] {
+    return std::unexpected(sys::Error::OutOfBounds);
+  }
+
+  const std::uint64_t req_page_start = ulib::maths::align_down(*req_start_abs, PAGE_SIZE);
+  const auto phys_start = ulib::maths::checked_add(page_base, req_page_start);
+  const auto phys_end = ulib::maths::checked_add(page_base, *req_page_end);
+  if (!phys_start || !phys_end) [[unlikely]] {
+    return std::unexpected(sys::Error::OutOfBounds);
+  }
+
+  return PhysRange{.start = *phys_start, .end = *phys_end};
 }
 
 sys::Result<GrantedBar> DeviceBarRegions::acquire(sys::CapId device_memory, const BarSet& bars,
@@ -82,7 +130,9 @@ sys::Result<GrantedBar> DeviceBarRegions::acquire(sys::CapId device_memory, cons
 
   const std::uint64_t page_base = ulib::maths::align_down(bar.base, PAGE_SIZE);
   const std::uint64_t bar_page_off = bar.base - page_base;
-  const auto total_mapped = ulib::maths::align_up_checked(bar_page_off + bar.size, PAGE_SIZE);
+  const auto bar_end_abs = ulib::maths::checked_add(bar_page_off, bar.size);
+  const auto total_mapped = bar_end_abs ? ulib::maths::align_up_checked(*bar_end_abs, PAGE_SIZE)
+                                        : std::optional<std::uint64_t>{};
   if (!total_mapped) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
@@ -90,8 +140,14 @@ sys::Result<GrantedBar> DeviceBarRegions::acquire(sys::CapId device_memory, cons
   // Compute the page-aligned requested window inside the BAR's root MmioRegion.
   const std::uint64_t req_start_abs = bar_page_off + sub_offset;
   const std::uint64_t req_page_start = ulib::maths::align_down(req_start_abs, PAGE_SIZE);
-  const std::uint64_t req_page_end = ulib::maths::align_up(req_start_abs + req_len, PAGE_SIZE);
-  const PageRange req_pages{.start = req_page_start, .end = req_page_end};
+  const auto req_end_abs = ulib::maths::checked_add(req_start_abs, req_len);
+  const auto req_page_end = req_end_abs ? ulib::maths::align_up_checked(*req_end_abs, PAGE_SIZE)
+                                        : std::optional<std::uint64_t>{};
+  if (!req_page_end) [[unlikely]] {
+    return std::unexpected(sys::Error::OutOfBounds);
+  }
+
+  const PageRange req_pages{.start = req_page_start, .end = *req_page_end};
 
   // Protect MSI-X Table and PBA pages from untrusted driver writes.
   if (bar.contains_msix(bar_index, msix)) {
@@ -111,23 +167,26 @@ sys::Result<GrantedBar> DeviceBarRegions::acquire(sys::CapId device_memory, cons
     }
   }
 
-  // Only allow WriteCombining on prefetchable BARs.
+  // Only allow WriteCombining on prefetchable BARs, and keep PAT attributes consistent per BAR.
   const bool use_wc = want_wc && bar.prefetchable;
   const auto cache = use_wc ? sys::CacheMode::WriteCombining : sys::CacheMode::Uncacheable;
+  if (m_cache_modes[bar_index] && *m_cache_modes[bar_index] != cache) [[unlikely]] {
+    return std::unexpected(sys::Error::InvalidState);
+  }
 
-  // Lazily create the root BAR MmioRegion owner by pci.elf so revoke_all() cleans up all derives.
+  // Lazily create the root BAR MmioRegion owned by pci.elf so revoke_all() cleans up all derives.
   if (m_roots[bar_index].is_null()) {
-    auto created = sys::dev::memory_create(device_memory, page_base, *total_mapped,
-                                           sys::CacheMode::Uncacheable);
+    auto created = sys::dev::memory_create(device_memory, page_base, *total_mapped, cache);
     if (!created) [[unlikely]] {
       return std::unexpected(created.error());
     }
 
     m_roots[bar_index] = *created;
+    m_cache_modes[bar_index] = cache;
   }
 
   const auto derived =
-      sys::dev::mmio_derive(m_roots[bar_index], req_page_start, req_page_end - req_page_start,
+      sys::dev::mmio_derive(m_roots[bar_index], req_page_start, *req_page_end - req_page_start,
                             cache, sys::CapRights::ReadWrite);
   if (!derived) [[unlikely]] {
     return std::unexpected(derived.error());

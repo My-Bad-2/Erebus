@@ -33,13 +33,18 @@ class DeviceIommu {
   ulib::Vector<Attachment> m_attachments{};
   bool m_ats_enabled{false};
   bool m_pasid_enabled{false};
+  bool m_pasid_exec{false};
+  bool m_pasid_priv{false};
+
+  void drop_caps_only() noexcept;
 
  public:
   DeviceIommu() noexcept = default;
   DeviceIommu(const DeviceIommu&) = delete;
   DeviceIommu& operator=(const DeviceIommu&) = delete;
-  DeviceIommu(DeviceIommu&&) noexcept = default;
-  DeviceIommu& operator=(DeviceIommu&&) noexcept = default;
+  DeviceIommu(DeviceIommu&& other) noexcept;
+  DeviceIommu& operator=(DeviceIommu&& other) noexcept;
+  ~DeviceIommu() noexcept;
 
   [[nodiscard]] bool has_attachments() const noexcept { return !m_attachments.empty(); }
 
@@ -49,7 +54,10 @@ class DeviceIommu {
                                                const DeviceCapabilities& caps,
                                                const DomainRequest& req) noexcept;
 
-  // Detaches every domain, disables ATS/PASID in config space, and revokes/removes all domain caps.
+  // Re-enables ATS/PASID config space state after a device reset (FLR / D3hot->D0).
+  void resync_after_reset(const EcamSpace& ecam, Bdf bdf, const DeviceCapabilities& caps) noexcept;
+
+  // Revokes driver caps, disables ATS/PASID in config space, and detaches/removes all domains.
   void detach_all(const EcamSpace& ecam, sys::CapId iommu_cap, Bdf bdf,
                   const DeviceCapabilities& caps) noexcept;
 };

@@ -29,10 +29,10 @@ target_sources(ulib
 set_target_properties(ulib PROPERTIES SYSTEM TRUE)
 
 target_link_libraries(klib PRIVATE erebus::kernel_abi erebus::warnings erebus::cxx_headers)
-target_precompile_headers(klib PUBLIC include/kformat.hpp)
+target_precompile_headers(klib PUBLIC $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/include/kformat.hpp>)
 
 target_link_libraries(ulib PRIVATE erebus::user_abi erebus::warnings erebus::cxx_headers)
 target_compile_definitions(ulib PUBLIC KLIB_USER PRIVATE KLIB_THREAD_LOCAL_STRTOK)
-target_precompile_headers(ulib PUBLIC include/kformat.hpp)
+target_precompile_headers(ulib PUBLIC $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/include/kformat.hpp>)
 
 erebus_code_quality(klib)

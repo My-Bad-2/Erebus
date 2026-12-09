@@ -61,7 +61,7 @@ sys::Result<EcamSpace> EcamSpace::map_all(
       continue;
     }
 
-    const auto mapped = sys::dev::mmio_map(cfg.mmio);
+    const auto mapped = sys::dev::mmio_map(cfg.mmio, 0, cfg.bytes);
     if (!mapped) [[unlikely]] {
       return std::unexpected(mapped.error());
     }
@@ -76,13 +76,33 @@ sys::Result<EcamSpace> EcamSpace::map_all(
     });
   }
 
-  // Sort for deterministic scanning and fast binary-search lookup
+  // Sort for deterministic scanning and fast binary-search lookup.
   auto view = space.m_windows.view();
   std::ranges::sort(view, window_order);
+
+  for (std::size_t i = 1; i < view.size(); ++i) {
+    const MappedWindow& prev = view[i - 1];
+    const MappedWindow& curr = view[i];
+    if (prev.segment != curr.segment || prev.end_bus < curr.start_bus) {
+      continue;
+    }
+
+    // Same segment with overlapping bus ranges: verify physical ECAM bus offsets don't overlap.
+    const auto prev_end = (std::uint64_t{prev.start_bus} << 20) + prev.offset + prev.bytes;
+    const std::uint64_t curr_start = (std::uint64_t{curr.start_bus} << 20) + curr.offset;
+    if (curr_start < prev_end) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+  }
+
   return space;
 }
 
 volatile std::byte* EcamSpace::function_base(Bdf bdf) const noexcept {
+  if (bdf.device >= 32 || bdf.function >= 8) [[unlikely]] {
+    return nullptr;
+  }
+
   const auto view = m_windows.view();
   if (view.empty()) [[unlikely]] {
     return nullptr;

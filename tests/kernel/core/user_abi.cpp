@@ -206,6 +206,9 @@ SAME_RIGHT(ReadWrite)
 SAME_RIGHT(ClientCall)
 SAME_RIGHT(ServerEndpoint)
 SAME_RIGHT(DriverFull)
+static_assert((kipc::CapRights::ServerEndpoint & kipc::CapRights::ClientCall) ==
+                  kipc::CapRights::ClientCall,
+              "ServerEndpoint must allow minting ClientCall capabilities");
 #undef SAME_RIGHT
 
 #define SAME_CAP_FLAG(name) static_assert(same(kipc::CapFlags::name, usys::CapFlags::name), #name);

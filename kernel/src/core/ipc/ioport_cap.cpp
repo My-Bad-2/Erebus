@@ -74,7 +74,7 @@ std::expected<std::uint32_t, Error> IoPort::read(CapRights rights, std::uint32_t
     return std::unexpected(Error::SecurityViolation);
   }
 
-  const auto hw_port = static_cast<std::uint8_t>(port);
+  const auto hw_port = static_cast<std::uint16_t>(port);
   switch (width) {
     case 1:
       return hw::pmio::read<std::uint8_t>(hw_port);
@@ -106,7 +106,7 @@ std::expected<void, Error> IoPort::write(CapRights rights, std::uint32_t offset,
     return std::unexpected(Error::SecurityViolation);
   }
 
-  const auto hw_port = static_cast<std::uint8_t>(port);
+  const auto hw_port = static_cast<std::uint16_t>(port);
   switch (width) {
     case 1:
       hw::pmio::write<std::uint8_t>(hw_port, static_cast<std::uint8_t>(value));

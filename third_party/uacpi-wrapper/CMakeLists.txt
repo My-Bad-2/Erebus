@@ -10,9 +10,10 @@ target_link_libraries(uacpi PRIVATE erebus::kernel_abi erebus::third_party)
 target_include_directories(uacpi SYSTEM PUBLIC "${UACPI_ROOT}/include")
 target_compile_definitions(uacpi PUBLIC UACPI_BAREBONES_MODE)
 
-# uACPI in usermode
+# Full uACPI for userspace (AML interpreter, namespace, events, sleep).
 add_library(uacpi_user STATIC ${UACPI_SOURCES})
-add_library(user::uacpi ALIAS uacpi_user)
+add_library(uacpi::user ALIAS uacpi_user)
 
-target_link_libraries(uacpi_user PRIVATE erebus::user_abi erebus::third_party)
+target_link_libraries(uacpi_user PRIVATE erebus::user_abi erebus::third_party erebus::ulib)
 target_include_directories(uacpi_user SYSTEM PUBLIC "${UACPI_ROOT}/include")
+target_compile_definitions(uacpi_user PUBLIC UACPI_NATIVE_ALLOC_ZEROED)

@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "ktest.hpp"
+#include "rt/runtime.hpp"
 #include "support.hpp"
 #include "sys/invoker.hpp"
 #include "sys/syscalls.hpp"
@@ -199,5 +200,32 @@ KTEST(Capabilities, a_pinned_one_stays_until_it_is_revoked) {
 
   KEXPECT_OK(sys::cap::remove(NULL_CAP, *other));
   KEXPECT_OK(sys::cap::remove(NULL_CAP, *original));
+}
+
+KTEST(Capabilities, ioport_handles_16bit_ports_without_aliasing_reserved_pic) {
+  const auto* const bi = rt::boot_info();
+  if (bi == nullptr || bi->io_port.is_null()) {
+    KTEST_SKIP("no io_port root capability available");
+  }
+
+  // Ports >= 0x100 whose low 8 bits match PIC 0x20 must never alias reserved low ports.
+  KEXPECT_ERROR(sys::dev::ioport_read<std::uint8_t>(bi->io_port, 0x20), Error::SecurityViolation);
+
+  const auto high_port = sys::dev::ioport_derive(bi->io_port, 0x0120, 4);
+  KREQUIRE_OK(high_port);
+  KEXPECT_OK(sys::dev::ioport_read<std::uint8_t>(*high_port, 0));
+  KEXPECT_OK(sys::cap::remove(NULL_CAP, *high_port));
+
+  // Verify 16-bit write/read round-trip on COM1 Scratch Register (0x03FF = 0x03F8 + 7).
+  const auto com1 = sys::dev::ioport_derive(bi->io_port, 0x03F8, 8);
+  KREQUIRE_OK(com1);
+  const auto orig = sys::dev::ioport_read<std::uint8_t>(*com1, 7);
+  KREQUIRE_OK(orig);
+  KEXPECT_OK(sys::dev::ioport_write<std::uint8_t>(*com1, 7, 0xA5));
+  const auto read_back = sys::dev::ioport_read<std::uint8_t>(*com1, 7);
+  KREQUIRE_OK(read_back);
+  KEXPECT_EQ(*read_back, 0xA5u);
+  KEXPECT_OK(sys::dev::ioport_write<std::uint8_t>(*com1, 7, *orig));
+  KEXPECT_OK(sys::cap::remove(NULL_CAP, *com1));
 }
 }  // namespace user::testing

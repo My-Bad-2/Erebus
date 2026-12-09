@@ -19,6 +19,7 @@ inline constexpr std::uint8_t MSIX = 0x11;
 
 namespace ext_cap_id {
 inline constexpr std::uint16_t AER = 0x0001;
+inline constexpr std::uint16_t ACS = 0x000D;
 inline constexpr std::uint16_t ARI = 0x000E;
 inline constexpr std::uint16_t ATS = 0x000F;
 inline constexpr std::uint16_t SRIOV = 0x0010;
@@ -88,6 +89,13 @@ struct AerCap {
   [[nodiscard]] constexpr bool present() const noexcept { return offset != 0; }
 };
 
+struct AcsCap {
+  std::uint16_t offset{0};
+  std::uint16_t capability{0};
+
+  [[nodiscard]] constexpr bool present() const noexcept { return offset != 0; }
+};
+
 struct AriCap {
   std::uint16_t offset{0};
   std::uint8_t next_function{0};
@@ -136,6 +144,7 @@ struct DeviceCapabilities {
   MsixCap msix{};
   PcieCap pcie{};
   AerCap aer{};
+  AcsCap acs{};
   AriCap ari{};
   AtsCap ats{};
   SriovCap sriov{};

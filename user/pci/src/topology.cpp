@@ -60,7 +60,6 @@ enum class ProbeState : std::uint8_t { Absent, CarvedOut, Present };
   }
 
   out_multifunc = is_multifunction(hdr_type);
-  out_ari = desc.ari_capable;
 
   auto caps = DeviceCapabilities::parse(ecam, bdf, cap_ptr);
   if (!caps) [[unlikely]] {
@@ -69,6 +68,7 @@ enum class ProbeState : std::uint8_t { Absent, CarvedOut, Present };
 
   desc.caps = std::move(*caps);
   desc.ari_capable = desc.caps.ari.present();
+  out_ari = desc.ari_capable;
 
   auto bars = BarSet::probe(ecam, bdf, kind, desc.class_code, desc.subclass);
   if (!bars) [[unlikely]] {
@@ -144,6 +144,33 @@ enum class ProbeState : std::uint8_t { Absent, CarvedOut, Present };
 
   return {};
 }
+  void relink_parent_bridges(std::span<DeviceDescriptor> view) noexcept {
+    // Link each device on a secondary bus to its innermost enclosing Type 1 bridge.
+    for (DeviceDescriptor& dev : view) {
+      dev.has_parent_bridge = false;
+      dev.parent_bridge = {};
+
+      std::uint16_t best_span = 0xFFFF;
+      for (const DeviceDescriptor& bridge : view) {
+        if (bridge.kind() != HeaderKind::PciBridge || bridge.bdf.segment != dev.bdf.segment ||
+            bridge.bdf == dev.bdf) {
+          continue;
+        }
+
+        if (bridge.bdf.bus < bridge.secondary_bus &&
+            bridge.secondary_bus <= bridge.subordinate_bus &&
+            dev.bdf.bus >= bridge.secondary_bus && dev.bdf.bus <= bridge.subordinate_bus) {
+          const auto span =
+              static_cast<std::uint16_t>(bridge.subordinate_bus - bridge.secondary_bus);
+          if (span < best_span) {
+            best_span = span;
+            dev.has_parent_bridge = true;
+            dev.parent_bridge = bridge.bdf;
+          }
+        }
+      }
+    }
+  }
 }  // namespace
 
 sys::Result<Topology> Topology::scan(const EcamSpace& ecam) noexcept {
@@ -197,27 +224,7 @@ sys::Result<Topology> Topology::scan(const EcamSpace& ecam) noexcept {
   auto view = topo.m_devices.view();
   std::ranges::sort(
       view, [](const DeviceDescriptor& a, const DeviceDescriptor& b) { return a.bdf < b.bdf; });
-
-  // Link each device on a secondary bus to its innermost enclosing Type 1 bridge.
-  for (DeviceDescriptor& dev : view) {
-    std::uint16_t best_span = 0xFFFF;
-    for (const DeviceDescriptor& bridge : view) {
-      if (bridge.kind() != HeaderKind::PciBridge || bridge.bdf.segment != dev.bdf.segment ||
-          bridge.bdf == dev.bdf) {
-        continue;
-      }
-
-      if (bridge.secondary_bus != 0 && dev.bdf.bus >= bridge.secondary_bus &&
-          dev.bdf.bus <= bridge.subordinate_bus) {
-        const auto span = static_cast<std::uint16_t>(bridge.subordinate_bus - bridge.secondary_bus);
-        if (span < best_span) {
-          best_span = span;
-          dev.has_parent_bridge = true;
-          dev.parent_bridge = bridge.bdf;
-        }
-      }
-    }
-  }
+  relink_parent_bridges(view);
 
   return topo;
 }
@@ -241,46 +248,112 @@ SwizzledIntx Topology::swizzle_intx(const DeviceDescriptor& dev) const noexcept 
   const DeviceDescriptor* cur = &dev;
 
   for (int depth = 0; depth < 32 && cur->has_parent_bridge; ++depth) {
-    // PCI Local Bus Spec Table 9-1: pin' = ((pin - 1 + device) % 4) + 1.
-    pin = static_cast<std::uint8_t>(((pin - 1 + cur->bdf.device) & 3) + 1);
     const DeviceDescriptor* parent = find(cur->parent_bridge);
     if (parent == nullptr) {
       break;
     }
 
+    // PCI Local Bus Spec Table 9-1; ARI devices are always logically device 0 (PCIe 6.1.3.2).
+    const std::uint8_t dev_num = cur->ari_capable ? 0 : cur->bdf.device;
+    pin = static_cast<std::uint8_t>(((pin - 1 + dev_num) & 3) + 1);
     cur = parent;
   }
 
   return {.root_device = cur->bdf, .root_pin = pin};
 }
 
-sys::Result<void> Topology::upsert_device(DeviceDescriptor desc) noexcept {
-  for (DeviceDescriptor& existing : m_devices.view()) {
-    if (existing.bdf == desc.bdf) {
-      existing = std::move(desc);
-      return {};
+bool Topology::bar_page_overlaps_other(Bdf owner, std::uint64_t phys_page_start,
+                                       std::uint64_t phys_page_end) const noexcept {
+  constexpr std::uint64_t PAGE_SIZE = 4096;
+  for (const DeviceDescriptor& dev : m_devices.view()) {
+    if (dev.bdf == owner) {
+      continue;
     }
+
+    for (const BarInfo& bar : dev.bars.bars) {
+      if (!bar.present || bar.is_io || bar.base == 0 || bar.size == 0) {
+        continue;
+      }
+
+      const std::uint64_t other_start = ulib::maths::align_down(bar.base, PAGE_SIZE);
+      const auto other_raw_end = ulib::maths::checked_add(bar.base, bar.size);
+      const auto other_end = other_raw_end ? ulib::maths::align_up_checked(*other_raw_end, PAGE_SIZE)
+                                           : std::optional<std::uint64_t>{};
+      if (!other_end) {
+        continue;
+      }
+
+      if (phys_page_start < *other_end && other_start < phys_page_end) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+sys::Result<void> Topology::upsert_device(DeviceDescriptor desc) noexcept {
+  const auto view = m_devices.view();
+  const auto it = std::ranges::lower_bound(view, desc.bdf, {}, &DeviceDescriptor::bdf);
+  if (it != view.end() && it->bdf == desc.bdf) {
+    const bool bridge_changed = it->kind() != desc.kind() || it->secondary_bus != desc.secondary_bus ||
+                                it->subordinate_bus != desc.subordinate_bus;
+    *it = std::move(desc);
+    if (bridge_changed) {
+      relink_parent_bridges(m_devices.view());
+    }
+    return {};
   }
 
   if (!m_devices.push_back(std::move(desc))) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfMemory);
   }
 
-  auto view = m_devices.view();
+  auto updated = m_devices.view();
   std::ranges::sort(
-      view, [](const DeviceDescriptor& a, const DeviceDescriptor& b) { return a.bdf < b.bdf; });
+      updated, [](const DeviceDescriptor& a, const DeviceDescriptor& b) { return a.bdf < b.bdf; });
+  relink_parent_bridges(updated);
   return {};
 }
 
 void Topology::remove_device(Bdf bdf) noexcept {
-  for (std::size_t i = 0; i < m_devices.size(); ++i) {
-    if (m_devices[i].bdf == bdf) {
-      m_devices.swap_erase(m_devices.begin() + i);
-      auto view = m_devices.view();
-      std::ranges::sort(
-          view, [](const DeviceDescriptor& a, const DeviceDescriptor& b) { return a.bdf < b.bdf; });
-      return;
-    }
+  const auto view = m_devices.view();
+  const auto it = std::ranges::lower_bound(view, bdf, {}, &DeviceDescriptor::bdf);
+  if (it == view.end() || it->bdf != bdf) {
+    return;
+  }
+
+  const bool was_bridge = it->kind() == HeaderKind::PciBridge;
+  m_devices.erase(m_devices.begin() + std::distance(view.begin(), it));
+  if (was_bridge) {
+    relink_parent_bridges(m_devices.view());
   }
 }
+  void relink_parent_bridges(std::span<DeviceDescriptor> view) noexcept {
+    // Link each device on a secondary bus to its innermost enclosing Type 1 bridge.
+    for (DeviceDescriptor& dev : view) {
+      dev.has_parent_bridge = false;
+      dev.parent_bridge = {};
+
+      std::uint16_t best_span = 0xFFFF;
+      for (const DeviceDescriptor& bridge : view) {
+        if (bridge.kind() != HeaderKind::PciBridge || bridge.bdf.segment != dev.bdf.segment ||
+            bridge.bdf == dev.bdf) {
+          continue;
+        }
+
+        if (bridge.bdf.bus < bridge.secondary_bus &&
+            bridge.secondary_bus <= bridge.subordinate_bus &&
+            dev.bdf.bus >= bridge.secondary_bus && dev.bdf.bus <= bridge.subordinate_bus) {
+          const auto span =
+              static_cast<std::uint16_t>(bridge.subordinate_bus - bridge.secondary_bus);
+          if (span < best_span) {
+            best_span = span;
+            dev.has_parent_bridge = true;
+            dev.parent_bridge = bridge.bdf;
+          }
+        }
+      }
+    }
+  }
 }  // namespace user::pci

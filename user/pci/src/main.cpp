@@ -1,6 +1,7 @@
 #include "ecam.hpp"
 #include "power.hpp"
 #include "rt/startup.hpp"
+#include "rt/thread.hpp"
 #include "service.hpp"
 #include "sys/syscalls.hpp"
 #include "topology.hpp"
@@ -41,16 +42,26 @@ int main() noexcept {
   sys::debug::print("pci: discovered {} device(s) across {} ECAM window(s)", topo->devices().size(),
                     ecam->windows().size());
 
-  auto ep = sys::cap::create_endpoint();
-  if (!ep) {
-    sys::debug::print("pci: failed to create endpoint: {}", sys::to_string(ep.error()));
-    return 1;
+  sys::CapId ep = si->find_cap("service_ep");
+  bool owns_ep = false;
+  if (ep.is_null()) {
+    auto created = sys::cap::create_endpoint();
+    if (!created) {
+      sys::debug::print("pci: failed to create endpoint: {}", sys::to_string(created.error()));
+      return 1;
+    }
+
+    ep = *created;
+    owns_ep = true;
   }
+
+  const sys::CapId raw_ep = si->find_cap("raw_ep");
 
   pci::PciService service{
       *ecam,
       *topo,
-      *ep,
+      ep,
+      raw_ep,
       si->find_cap("iommu"),
       si->find_cap("irq_control"),
       si->find_cap("device_memory"),
@@ -59,29 +70,23 @@ int main() noexcept {
   auto ok = service.init();
   if (!ok) {
     sys::debug::print("pci: service init failed: {}", sys::to_string(ok.error()));
-    (void)sys::cap::remove(sys::NULL_CAP, *ep);
+    if (owns_ep) {
+      (void)sys::cap::remove(sys::NULL_CAP, ep);
+    }
+
     return 1;
   }
 
-  // Hand the unbadged supervisor cap privately to root_task (for Op::ReleaseOwner on child exit).
-  const sys::CapId sup = si->find_cap("supervisor");
-  if (!sup.is_null()) {
-    const sys::CapTransfer admin_cap{
-        .src_cap = *ep,
-        .rights_mask = sys::CapRights::ClientCall,
-    };
-
-    constexpr rt::pci::CountReply reply{.count = 0};
-    (void)rt::rpc::send(sup, 0, reply, std::span{&admin_cap, 1});
-  }
-
-  // Publish a badged client cap so untrusted clients can never invoke Op::ReleaseOwner.
-  auto public_ep = sys::cap::mint(sys::NULL_CAP, *ep, sys::NULL_CAP, sys::CapRights::ClientCall,
+  // Publish a badged client cap so untrusted registry clients cannot invoke Op::ReleaseOwner.
+  auto public_ep = sys::cap::mint(sys::NULL_CAP, ep, sys::NULL_CAP, sys::CapRights::ClientCall,
                                   PUBLIC_DISCOVERY_BADGE);
   if (!public_ep) {
     sys::debug::print("pci: failed to mint public endpoint: {}\n",
                       sys::to_string(public_ep.error()));
-    (void)sys::cap::remove(sys::NULL_CAP, *ep);
+    if (owns_ep) {
+      (void)sys::cap::remove(sys::NULL_CAP, ep);
+    }
+
     return 1;
   }
 
@@ -89,16 +94,60 @@ int main() noexcept {
   if (!pub) {
     sys::debug::print("pci: failed to publish service: {}\n", sys::to_string(pub.error()));
     (void)sys::cap::remove(sys::NULL_CAP, *public_ep);
-    (void)sys::cap::remove(sys::NULL_CAP, *ep);
+    if (owns_ep) {
+      (void)sys::cap::remove(sys::NULL_CAP, ep);
+    }
+
     return 1;
   }
 
   (void)sys::cap::remove(sys::NULL_CAP, *public_ep);
 
+  // Dedicated server thread on raw_ep prevents pci <-> acpi reentrant deadlocks even when public
+  // workers are busy waiting on ACPI _PRT routing.
+  rt::Thread raw_worker_th{};
+  if (!raw_ep.is_null()) {
+    auto rw = rt::Thread::spawn(
+        "pci-raw", [](void* raw) noexcept { static_cast<pci::PciService*>(raw)->run_raw(); },
+        &service);
+    if (rw) {
+      raw_worker_th = std::move(*rw);
+    } else {
+      sys::debug::print("pci: warning: failed to spawn raw config worker: {}\n",
+                        sys::to_string(rw.error()));
+    }
+  }
+
+  // Second server worker on the discovery/device endpoint prevents head-of-line blocking.
+  rt::Thread worker_th{};
+  if (auto wk = rt::Thread::spawn(
+          "pci-worker", [](void* raw) noexcept { static_cast<pci::PciService*>(raw)->run(); },
+          &service)) {
+    worker_th = std::move(*wk);
+  } else {
+    sys::debug::print("pci: warning: failed to spawn worker thread: {}\n",
+                      sys::to_string(wk.error()));
+  }
+
   service.run();
 
   (void)rt::registry::unpublish("pci");
-  (void)sys::cap::remove(sys::NULL_CAP, *ep);
+  // Revoke before removing so all sibling/derived caps close and unblock worker threads cleanly.
+  (void)sys::cap::revoke(sys::NULL_CAP, ep);
+  (void)sys::cap::remove(sys::NULL_CAP, ep);
+  if (!raw_ep.is_null()) {
+    (void)sys::cap::revoke(sys::NULL_CAP, raw_ep);
+    (void)sys::cap::remove(sys::NULL_CAP, raw_ep);
+  }
+
+  if (worker_th.joinable()) {
+    (void)worker_th.join();
+  }
+
+  if (raw_worker_th.joinable()) {
+    (void)raw_worker_th.join();
+  }
+
   return 0;
 }
 }  // namespace user

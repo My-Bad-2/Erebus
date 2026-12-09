@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include "bar.hpp"
 #include "caps.hpp"
@@ -21,14 +22,25 @@ struct GrantedBar {
 // driver BAR caps can be revoked atomically on release or crash.
 class DeviceBarRegions {
   std::array<sys::CapId, MAX_BARS> m_roots{};
+  std::array<std::optional<sys::CacheMode>, MAX_BARS> m_cache_modes{};
 
  public:
+  struct PhysRange {
+    std::uint64_t start{0};
+    std::uint64_t end{0};
+  };
+
   DeviceBarRegions() noexcept = default;
   DeviceBarRegions(const DeviceBarRegions&) = delete;
   DeviceBarRegions& operator=(const DeviceBarRegions&) = delete;
   DeviceBarRegions(DeviceBarRegions&& other) noexcept;
   DeviceBarRegions& operator=(DeviceBarRegions&& other) noexcept;
   ~DeviceBarRegions() noexcept;
+
+  // Computes the page-aligned physical address range [start, end) covered by a BAR request.
+  [[nodiscard]] static sys::Result<PhysRange> requested_phys_pages(
+      const BarSet& bars, std::uint8_t bar_index, std::uint64_t sub_offset = 0,
+      std::uint64_t sub_length = 0) noexcept;
 
   // Creates/derives a scoped MMIO capability for BAR `bar_index` (or sub-range [sub_offset,
   // sub_offset + sub_length) when sub_length != 0). Rejects ranges overlapping MSI-X table/PBA

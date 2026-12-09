@@ -23,6 +23,7 @@ class ServiceRegistry {
   struct Waiter {
     rt::registry::NamePayload name{};
     sys::CapId reply_cap{sys::NULL_CAP};
+    std::uint64_t owner_badge{0};
   };
 
   sys::CapId m_endpoint;
@@ -88,6 +89,17 @@ class ServiceRegistry {
                           owner->owner_badge);
         (void)sys::cap::remove(sys::NULL_CAP, m_entries[i].endpoint);
         m_entries.swap_erase(m_entries.begin() + i);
+      }
+
+      i = 0;
+      while (i < m_waiters.size()) {
+        if (m_waiters[i].owner_badge != owner->owner_badge) {
+          ++i;
+          continue;
+        }
+
+        (void)sys::cap::remove(sys::NULL_CAP, m_waiters[i].reply_cap);
+        m_waiters.swap_erase(m_waiters.begin() + i);
       }
 
       return rt::rpc::Reply::ok();
@@ -160,7 +172,8 @@ class ServiceRegistry {
           return rt::rpc::Reply::error(saved.error());
         }
 
-        (void)m_waiters.push_back(Waiter{.name = *payload, .reply_cap = *saved});
+        (void)m_waiters.push_back(
+            Waiter{.name = *payload, .reply_cap = *saved, .owner_badge = req.badge()});
         return rt::rpc::Reply::defer();
       }
 
@@ -169,7 +182,7 @@ class ServiceRegistry {
         for (std::size_t i = 0; i < m_entries.size(); ++i) {
           if (m_entries[i].name.view() == name) {
             const std::uint64_t owner = m_entries[i].owner_badge;
-            if (owner != 0 && owner != req.badge()) {
+            if (owner != req.badge()) {
               return rt::rpc::Reply::error(sys::Error::AccessDenied);
             }
 

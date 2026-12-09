@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <utility>
 
 #include "rt/rpc.hpp"
 #include "sys/abi.hpp"

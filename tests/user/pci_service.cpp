@@ -86,6 +86,12 @@ class PciHarness {
     auto rt_th = rt::Thread::spawn(
         "pci-test-reg", [](void* raw) noexcept { static_cast<root::ServiceRegistry*>(raw)->run(); },
         m_registry);
+    if (!rt_th) {
+      (void)sys::mem::unmap(*mapped);
+      return std::unexpected(rt_th.error());
+    }
+    m_reg_thread = std::move(*rt_th);
+
     auto ft_th = rt::Thread::spawn(
         "pci-test-flt",
         [](void* raw) noexcept {
@@ -94,11 +100,10 @@ class PciHarness {
           root::run_fault_monitor(ep);
         },
         reinterpret_cast<void*>(static_cast<std::uintptr_t>(m_fault_ep.raw())));
-    if (!rt_th || !ft_th) {
+    if (!ft_th) {
       (void)sys::mem::unmap(*mapped);
-      return std::unexpected(sys::Error::OutOfMemory);
+      return std::unexpected(ft_th.error());
     }
-    m_reg_thread = std::move(*rt_th);
     m_fault_thread = std::move(*ft_th);
 
     auto spawned =
@@ -300,7 +305,16 @@ KTEST(PciService, drives_edu_mmio_msi_and_live_cpu_migration) {
   write32(EDU_REG_LIVENESS, PROBE);
   KEXPECT_EQ(read32(EDU_REG_LIVENESS), ~PROBE);
 
-  // 2. Allocate MSI vector via pci.elf, bind to Notification, and trigger an interrupt.
+  // 2. Allocate MSI vector via pci.elf, bind to Notification, enable Bus Master (and attach an
+  // IOMMU domain first when required), and trigger an interrupt.
+  sys::CapId dma_domain = sys::NULL_CAP;
+  if (!bi->iommu.is_null()) {
+    const auto dom = handle->setup_dma();
+    KREQUIRE_OK(dom);
+    dma_domain = *dom;
+  }
+  KREQUIRE_OK(handle->enable_bus_master(true, true));
+
   const auto notif = sys::cap::create_notification();
   KREQUIRE_OK(notif);
   const auto irq = handle->alloc_msi(0, 1);
@@ -328,6 +342,10 @@ KTEST(PciService, drives_edu_mmio_msi_and_live_cpu_migration) {
   (void)sys::dev::irq_unbind(*irq);
   (void)sys::cap::remove(sys::NULL_CAP, *irq);
   (void)sys::cap::remove(sys::NULL_CAP, *notif);
+  (void)handle->enable_bus_master(false, true);
+  if (!dma_domain.is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, dma_domain);
+  }
   (void)sys::mem::unmap(*mapped);
   (void)sys::cap::remove(sys::NULL_CAP, bar->mmio);
 }
@@ -376,5 +394,63 @@ KTEST(PciService, rejects_bar_mapping_overlapping_msix_table) {
   }
 
   KTEST_SKIP("no MSI-X capable PCI device on this machine");
+}
+
+KTEST(PciService, isolates_raw_config_bridges_and_supports_cap_lookup_and_irq_release) {
+  const auto* const bi = rt::boot_info();
+  if (bi == nullptr || bi->pci_config_count == 0 || bi->initrd.is_null()) {
+    KTEST_SKIP("no ECAM or initrd on this machine");
+  }
+
+  PciHarness harness;
+  KREQUIRE_OK(harness.start(*bi));
+  const rt::pci::Client pci = harness.client();
+
+  // Public badged discovery endpoint must reject raw config access.
+  KEXPECT_ERROR(pci.raw_config_read(0, 0, 0, 0, 0, 4), sys::Error::AccessDenied);
+
+  const auto count = pci.count();
+  KREQUIRE_OK(count);
+
+  // Type 1 bridges cannot be claimed by unprivileged clients; Host Bridge rejects DMA/PM/Reset.
+  for (std::uint32_t i = 0; i < *count; ++i) {
+    const auto dev = pci.get(i);
+    if (!dev) {
+      continue;
+    }
+    if ((dev->header_type & 0x7Fu) == 1) {
+      KEXPECT_ERROR(pci.claim(dev->bdf), sys::Error::AccessDenied);
+    }
+  }
+
+  const auto hb = pci.find(rt::pci::FindReq{.class_code = 0x06, .subclass = 0x00});
+  KREQUIRE_OK(hb);
+  auto hb_handle = pci.claim(hb->info.bdf);
+  KREQUIRE_OK(hb_handle);
+  KEXPECT_ERROR(hb_handle->enable_bus_master(true), sys::Error::AccessDenied);
+  KEXPECT_ERROR(hb_handle->set_power(0), sys::Error::AccessDenied);
+  KEXPECT_ERROR(hb_handle->reset_flr(), sys::Error::AccessDenied);
+  KEXPECT_OK(hb_handle->release_irqs());
+
+  // Verify Op::FindCap and Op::ReleaseIrqs re-allocation on EDU if present.
+  const auto edu = pci.find(rt::pci::FindReq{.vendor_id = EDU_VENDOR, .device_id = EDU_DEVICE});
+  if (edu) {
+    hb_handle->release();
+    auto handle = pci.claim(edu->info.bdf);
+    KREQUIRE_OK(handle);
+    const auto msi_cap = handle->find_cap(0x05, false);
+    KREQUIRE_OK(msi_cap);
+    KEXPECT_EQ(msi_cap->present, 1u);
+    KEXPECT_GE(msi_cap->offset, 0x40u);
+
+    const auto irq1 = handle->alloc_msi(0, 1);
+    KREQUIRE_OK(irq1);
+    (void)sys::cap::remove(sys::NULL_CAP, *irq1);
+    KEXPECT_OK(handle->release_irqs());
+
+    const auto irq2 = handle->alloc_msi(0, 1);
+    KREQUIRE_OK(irq2);
+    (void)sys::cap::remove(sys::NULL_CAP, *irq2);
+  }
 }
 }  // namespace user::testing

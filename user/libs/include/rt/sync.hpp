@@ -6,6 +6,7 @@
 namespace user::rt {
 namespace detail {
 struct Waiter;
+}  // namespace detail
 
 class SpinLock {
   std::atomic<bool> m_locked{false};
@@ -16,16 +17,19 @@ class SpinLock {
   SpinLock& operator=(const SpinLock&) = delete;
 
   void lock() noexcept;
+  [[nodiscard]] bool try_lock() noexcept {
+    return !m_locked.load(std::memory_order_relaxed) &&
+           !m_locked.exchange(true, std::memory_order_acquire);
+  }
   void unlock() noexcept { m_locked.store(false, std::memory_order_release); }
 };
-}  // namespace detail
 
 class Mutex {
   static constexpr std::uint32_t LOCKED = 1u << 0;
   static constexpr std::uint32_t CONTENDED = 1u << 1;
 
   std::atomic<std::uint32_t> m_state{0};
-  detail::SpinLock m_queue_lock{};
+  SpinLock m_queue_lock{};
   detail::Waiter* m_head{nullptr};
   detail::Waiter* m_tail{nullptr};
 
@@ -77,7 +81,7 @@ class LockGuard {
 };
 
 class CondVar {
-  detail::SpinLock m_lock{};
+  SpinLock m_lock{};
   detail::Waiter* m_head{nullptr};
   detail::Waiter* m_tail{nullptr};
 

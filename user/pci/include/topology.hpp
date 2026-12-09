@@ -77,6 +77,8 @@ class Topology {
   [[nodiscard]] const DeviceDescriptor* find(Bdf bdf) const noexcept;
 
   [[nodiscard]] SwizzledIntx swizzle_intx(const DeviceDescriptor& dev) const noexcept;
+  [[nodiscard]] bool bar_page_overlaps_other(Bdf owner, std::uint64_t phys_page_start,
+                                             std::uint64_t phys_page_end) const noexcept;
   [[nodiscard]] sys::Result<void> upsert_device(DeviceDescriptor desc) noexcept;
   void remove_device(Bdf bdf) noexcept;
 

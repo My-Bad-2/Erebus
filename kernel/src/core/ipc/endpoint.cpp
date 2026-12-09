@@ -70,6 +70,10 @@ void ThreadIpcContext::abandon() noexcept {
   if (bound != nullptr && bound != abandoned_sentinel()) {
     bound->unbind(*this);
   }
+
+  // Drop the CSpace reference once the thread is dead; otherwise a ThreadCap stored in its own
+  // CSpace forms a cycle that prevents CSpace::clear() from ever running on process exit.
+  m_cspace.reset();
 }
 
 void ThreadIpcContext::set_cspace(CSpace* cspace) noexcept {

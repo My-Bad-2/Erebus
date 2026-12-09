@@ -34,7 +34,7 @@ namespace {
 }
 
 // Whether [base, base + size) touches any memory tracked by the kernel (RAM, firmware/ACPI, or
-// HHDM-mapped reserved regions).
+// HHDM-mapped regions), which cannot be safely exposed as device MMIO.
 [[nodiscard]] bool overlaps_ram(memory::PhysicalAddress base, std::size_t size) noexcept {
   const limine_memmap_response* memmap = boot::memmap_request.response;
   if (memmap == nullptr) [[unlikely]] {

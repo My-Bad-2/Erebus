@@ -24,10 +24,13 @@ class DeviceIrq {
   struct VectorEntry {
     std::uint16_t index{0};  // MSI-X table slot (or 0 for MSI / GSI).
     sys::CapId root_irq{sys::NULL_CAP};
+    bool masked{false};
   };
 
   IrqMode m_mode{IrqMode::None};
   ulib::Vector<VectorEntry> m_vectors{};
+  std::uint32_t m_msi_count{0};
+  std::uint32_t m_msi_mask{0};
 
   // MSI-X table mapping held privately inside pci.elf (never exposed writable to drivers).
   sys::CapId m_msix_mmio{sys::NULL_CAP};
@@ -35,6 +38,7 @@ class DeviceIrq {
   volatile std::byte* m_msix_table{nullptr};
   std::uint16_t m_msix_table_size{0};
 
+  void cleanup_msix_mapping() noexcept;
   [[nodiscard]] sys::Result<void> init_msix_table(const EcamSpace& ecam, Bdf bdf,
                                                   sys::CapId device_memory, const BarSet& bars,
                                                   const MsixCap& msix) noexcept;
@@ -45,7 +49,8 @@ class DeviceIrq {
   [[nodiscard]] static sys::Result<void> program_msi_config(const EcamSpace& ecam, Bdf bdf,
                                                             const MsiCap& msi, std::uint64_t addr,
                                                             std::uint32_t data,
-                                                            std::uint8_t mme_log2) noexcept;
+                                                            std::uint8_t mme_log2,
+                                                            std::uint32_t mask_bits) noexcept;
 
   [[nodiscard]] VectorEntry* find_vector(std::uint16_t index) noexcept;
 

@@ -7,6 +7,7 @@
 
 #include "rt/registry.hpp"
 #include "rt/rpc.hpp"
+#include "rt/runtime.hpp"
 #include "sys/abi.hpp"
 #include "sys/errors.hpp"
 #include "sys/syscalls.hpp"
@@ -17,11 +18,14 @@ inline constexpr std::uint8_t ANY_U8 = 0xFF;
 
 enum class Op : std::uint32_t {
   // Discovery (unbadged "pci" endpoint)
-  Count = 1,         // -> CountReply
-  GetByIndex = 2,    // IndexReq -> DeviceInfo
-  Find = 3,          // FindReq -> FindReply
-  Claim = 4,         // BdfReq -> ok_cap(badged device handle)
-  ReleaseOwner = 5,  // OwnerReq -> ok() (unbadged supervisor only)
+  Count = 1,            // -> CountReply
+  GetByIndex = 2,       // IndexReq -> DeviceInfo
+  Find = 3,             // FindReq -> FindReply
+  Claim = 4,            // BdfReq -> ok_cap(badged device handle)
+  ReleaseOwner = 5,     // OwnerReq -> ok() (unbadged supervisor only)
+  RawConfigRead = 10,   // RawConfigReq -> Value Reply
+  RawConfigWrite = 11,  // RawConfigReq -> ok()
+  EnableIntx = 12,      // req: IntxReq -> IntxReply + 1 IrqHandler cap
 
   // Exclusive device control (badged device handle)
   Release = 16,          // -> ok()
@@ -41,6 +45,8 @@ enum class Op : std::uint32_t {
   SetMrrs = 30,          // MrrsReq -> ok()
   SwizzleIntx = 31,      // -> SwizzleIntxReply
   EnableSriov = 32,      // SriovReq -> CountReply (enabled VF count)
+  FindCap = 33,          // FindCapReq -> FindCapReply
+  ReleaseIrqs = 34,      // -> ok()
 };
 
 struct BarDesc {
@@ -204,7 +210,23 @@ struct ConfigWriteReq {
 
 struct PowerReq {
   std::uint8_t state{0};  // 0 = D0, 1 = D1, 2 = D2, 3 = D3hot
+  std::uint8_t reserved[3]{};
 };
+static_assert(rpc::Payload<PowerReq>);
+
+struct FindCapReq {
+  std::uint16_t cap_id{0};
+  std::uint8_t extended{0};
+  std::uint8_t reserved{0};
+};
+static_assert(rpc::Payload<FindCapReq>);
+
+struct FindCapReply {
+  std::uint16_t offset{0};
+  std::uint8_t present{0};
+  std::uint8_t reserved{0};
+};
+static_assert(rpc::Payload<FindCapReply>);
 
 struct OwnerReq {
   std::uint64_t owner_badge{0};
@@ -224,6 +246,45 @@ struct SwizzleIntxReply {
 struct SriovReq {
   std::uint16_t num_vfs{0};
   std::uint16_t reserved{0};
+};
+
+struct RawConfigReq {
+  std::uint16_t segment{0};
+  std::uint8_t bus{0};
+  std::uint8_t device{0};
+  std::uint8_t function{0};
+  std::uint16_t offset{0};
+  std::uint8_t width{0};  // 1, 2, or 4
+  std::uint8_t reserved{0};
+  std::uint32_t value{0};  // Used by RawConfigWrite
+  std::uint32_t pad{0};
+};
+static_assert(rpc::Payload<RawConfigReq>);
+
+struct IntxReq {
+  std::uint32_t cpu{0};
+  std::uint32_t pad{0};
+};
+static_assert(rpc::Payload<IntxReq>);
+
+struct ValueReply {
+  std::uint32_t value{0};
+  std::uint32_t pad{0};
+};
+static_assert(rpc::Payload<ValueReply>);
+
+struct IntxReply {
+  std::uint32_t gsi{0};
+  std::uint8_t level_triggered{0};
+  std::uint8_t active_low{0};
+  std::uint8_t shared{0};
+  std::uint8_t pin{0};  // 1..4 (INTA#..INTD#)
+};
+static_assert(rpc::Payload<IntxReply>);
+
+struct IntxAllocation {
+  sys::CapId irq_handler{sys::NULL_CAP};
+  IntxReply info{};
 };
 
 // Move-only RAII handle to an exclusively claimed PCI function.
@@ -273,9 +334,11 @@ class DeviceHandle {
           const sys::CapId mmio = r.cap(0);
 
           if (!info || mmio.is_null()) [[unlikely]] {
+            r.release_caps(0);
             return std::unexpected(!info ? info.error() : sys::Error::InvalidState);
           }
 
+          r.release_caps(1);
           return MappedBar{
               .mmio = mmio,
               .offset = info->offset,
@@ -290,9 +353,11 @@ class DeviceHandle {
         .and_then([](const rpc::Reader& r) -> sys::Result<sys::CapId> {
           sys::CapId dom = r.cap(0);
           if (dom.is_null()) {
+            r.release_caps(0);
             return std::unexpected(sys::Error::InvalidState);
           }
 
+          r.release_caps(1);
           return dom;
         });
   }
@@ -313,9 +378,11 @@ class DeviceHandle {
         .and_then([](const rpc::Reader& r) -> sys::Result<sys::CapId> {
           sys::CapId irq = r.cap(0);
           if (irq.is_null()) {
+            r.release_caps(0);
             return std::unexpected(sys::Error::InvalidState);
           }
 
+          r.release_caps(1);
           return irq;
         });
   }
@@ -327,9 +394,11 @@ class DeviceHandle {
         .and_then([](const rpc::Reader& r) -> sys::Result<sys::CapId> {
           sys::CapId irq = r.cap(0);
           if (irq.is_null()) {
+            r.release_caps(0);
             return std::unexpected(sys::Error::InvalidState);
           }
 
+          r.release_caps(1);
           return irq;
         });
   }
@@ -338,6 +407,20 @@ class DeviceHandle {
                                            std::uint32_t new_cpu) const noexcept {
     return rpc::call_void(m_ep, std::to_underlying(Op::MoveIrq),
                           MoveIrqReq{.new_cpu = new_cpu, .vector_index = vector_index});
+  }
+
+  [[nodiscard]] sys::Result<void> release_irqs() const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(Op::ReleaseIrqs));
+  }
+
+  [[nodiscard]] sys::Result<FindCapReply> find_cap(std::uint16_t cap_id,
+                                                   bool extended = false) const noexcept {
+    const FindCapReq req{.cap_id = cap_id, .extended = extended ? std::uint8_t{1} : std::uint8_t{0}};
+    return rpc::call<FindCapReply>(m_ep, std::to_underlying(Op::FindCap), req);
+  }
+
+  [[nodiscard]] sys::Result<void> set_power(std::uint8_t state) const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(Op::SetPower), PowerReq{.state = state});
   }
 
   [[nodiscard]] sys::Result<VendorCapReply> vendor_cap(const std::uint32_t index) const noexcept {
@@ -376,6 +459,21 @@ class DeviceHandle {
     return rpc::call<CountReply>(m_ep, std::to_underlying(Op::EnableSriov), req)
         .transform([](const CountReply& r) { return r.count; });
   }
+
+  [[nodiscard]] sys::Result<IntxAllocation> enable_intx(std::uint32_t cpu = 0) const noexcept {
+    return rpc::call_raw(m_ep, std::to_underlying(Op::EnableIntx), IntxReq{.cpu = cpu})
+        .and_then([](const rpc::Reader& r) -> sys::Result<IntxAllocation> {
+          const auto info = r.read<IntxReply>();
+          const sys::CapId irq = r.cap(0);
+          if (!info || irq.is_null()) [[unlikely]] {
+            r.release_caps(0);
+            return std::unexpected(!info ? info.error() : sys::Error::HardwareError);
+          }
+
+          r.release_caps(1);
+          return IntxAllocation{.irq_handler = irq, .info = *info};
+        });
+  }
 };
 
 // Discovery client connected to the "pci" service endpoint.
@@ -385,7 +483,16 @@ class Client {
  public:
   explicit constexpr Client(const sys::CapId ep) noexcept : m_ep(ep) {}
 
+  [[nodiscard]] sys::CapId endpoint() const noexcept { return m_ep; }
+
   [[nodiscard]] static sys::Result<Client> connect() noexcept {
+    if (const auto* si = rt::startup_info()) {
+      if (const sys::CapId ep = si->find_cap("pci"); !ep.is_null()) {
+        return sys::cap::copy(sys::NULL_CAP, ep, sys::NULL_CAP)
+            .transform([](const sys::CapId dup) { return Client{dup}; });
+      }
+    }
+
     return registry::wait_for("pci").transform([](const sys::CapId ep) { return Client{ep}; });
   }
 
@@ -408,9 +515,11 @@ class Client {
         .and_then([](const rpc::Reader& r) -> sys::Result<DeviceHandle> {
           const sys::CapId h = r.cap(0);
           if (h.is_null()) {
+            r.release_caps(0);
             return std::unexpected(sys::Error::InvalidState);
           }
 
+          r.release_caps(1);
           return DeviceHandle{h};
         });
   }
@@ -422,6 +531,40 @@ class Client {
 
     const OwnerReq req{.owner_badge = owner_badge};
     return rpc::call_void(m_ep, std::to_underlying(Op::ReleaseOwner), req);
+  }
+
+  [[nodiscard]] sys::Result<std::uint32_t> raw_config_read(std::uint16_t seg, std::uint8_t bus,
+                                                           std::uint8_t dev, std::uint8_t fn,
+                                                           std::uint16_t offset,
+                                                           std::uint8_t width) const noexcept {
+    const RawConfigReq req{
+        .segment = seg,
+        .bus = bus,
+        .device = dev,
+        .function = fn,
+        .offset = offset,
+        .width = width,
+    };
+
+    return rpc::call<ValueReply>(m_ep, std::to_underlying(Op::RawConfigRead), req)
+        .transform([](const ValueReply& r) { return r.value; });
+  }
+
+  [[nodiscard]] sys::Result<void> raw_config_write(std::uint16_t seg, std::uint8_t bus,
+                                                   std::uint8_t dev, std::uint8_t fn,
+                                                   std::uint16_t offset, std::uint8_t width,
+                                                   std::uint32_t value) const noexcept {
+    const RawConfigReq req{
+        .segment = seg,
+        .bus = bus,
+        .device = dev,
+        .function = fn,
+        .offset = offset,
+        .width = width,
+        .value = value,
+    };
+
+    return rpc::call_void(m_ep, std::to_underlying(Op::RawConfigWrite), req);
   }
 };
 }  // namespace user::rt::pci

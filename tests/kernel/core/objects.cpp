@@ -543,6 +543,28 @@ KTEST(ThreadCap, follows_its_thread_and_fails_what_it_left_unanswered) {
   KEXPECT(thread->request_exit(CapRights::Write).error() == Error::InvalidState);
 }
 
+// A ThreadCap stored in its own CSpace must release its CSpace ref when the thread dies, or the
+// cycle keeps every capability in that CSpace alive forever.
+KTEST(ThreadCap, exiting_thread_releases_its_cspace_even_when_stored_in_it) {
+  auto cspace = made(CSpace::create());
+  auto endpoint = made(Endpoint::create());
+  KREQUIRE(cspace && endpoint);
+  KREQUIRE(cspace->insert(*endpoint, CapRights::All).has_value());
+
+  auto thread = made(ipc::ThreadCap::create_kernel_thread(
+      "self-cspace", [](void*) noexcept {}, nullptr, cspace.get()));
+  KREQUIRE(thread);
+  KREQUIRE(cspace->insert(*thread, CapRights::All).has_value());
+
+  KEXPECT(wait_for([&] { return !thread->is_alive(); }));
+  KEXPECT_EQ(endpoint->cap_count(), 1u);
+
+  thread.reset();
+  cspace.reset();
+  settle();
+  KEXPECT_EQ(endpoint->cap_count(), 0u);
+}
+
 // A thread's faults go to its fault endpoint, as calls; the handler's answer is what the thread
 // gets back.
 KTEST(ThreadCap, faults_go_to_the_fault_endpoint) {

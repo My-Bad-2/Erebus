@@ -64,12 +64,13 @@ void wake_waiter(Waiter* waiter) noexcept {
   }
 }
 }  // namespace
+}  // namespace detail
 
 void SpinLock::lock() noexcept {
   while (m_locked.exchange(true, std::memory_order_acquire)) {
     std::uint32_t spins = 0;
     while (m_locked.load(std::memory_order_relaxed)) {
-      if (++spins < MAX_SPINS) {
+      if (++spins < detail::MAX_SPINS) {
         asm volatile("pause");
       } else {
         sys::thread::yield();
@@ -77,7 +78,6 @@ void SpinLock::lock() noexcept {
     }
   }
 }
-}  // namespace detail
 
 void Mutex::lock_slow() noexcept {
   for (std::uint32_t i = 0; i < detail::MAX_SPINS; ++i) {

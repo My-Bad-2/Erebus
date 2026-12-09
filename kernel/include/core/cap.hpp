@@ -48,7 +48,7 @@ enum class CapRights : std::uint8_t {
   All = 0xFF,
   ReadWrite = Read | Write,
   ClientCall = Write | GrantReply,
-  ServerEndpoint = Read | Write | Grant | Mint | Revoke | Manage,
+  ServerEndpoint = Read | Write | Grant | GrantReply | Mint | Revoke | Manage,
   DriverFull = Read | Write | Mint | Revoke | Manage,
 };
 
