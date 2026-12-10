@@ -12,7 +12,7 @@
 namespace kernel::memory::vmm {
 namespace {
 constexpr std::size_t ENTRIES = 512;
-constexpr std::uint64_t ADDRESS_MASK = 0x000FFFFFFFFFF000ull;
+constexpr std::uint64_t ADDRESS_MASK = 0x000FFFFFFFFFF000ul;
 
 // Intel second-level entries.
 constexpr std::uint64_t VTD_READ = 1ull << 0;
@@ -21,17 +21,17 @@ constexpr std::uint64_t VTD_WRITE = 1ull << 1;
 // First-stage entries, in the CPU's format (VT-d first stage, AMD-Vi v2). Requests come without
 // supervisor privilege, so every level is a user page. Accessed and dirty are set up front: the
 // IOMMU would write them back. Such tables can't refuse reads.
-constexpr std::uint64_t FS_PRESENT = 1ull << 0;
-constexpr std::uint64_t FS_WRITE = 1ull << 1;
-constexpr std::uint64_t FS_USER = 1ull << 2;
-constexpr std::uint64_t FS_ACCESSED = 1ull << 5;
-constexpr std::uint64_t FS_DIRTY = 1ull << 6;
+constexpr std::uint64_t FS_PRESENT = 1ul << 0;
+constexpr std::uint64_t FS_WRITE = 1ul << 1;
+constexpr std::uint64_t FS_USER = 1ul << 2;
+constexpr std::uint64_t FS_ACCESSED = 1ul << 5;
+constexpr std::uint64_t FS_DIRTY = 1ul << 6;
 
 // AMD-Vi v1 entries.
-constexpr std::uint64_t AMD_PRESENT = 1ull << 0;
+constexpr std::uint64_t AMD_PRESENT = 1ul << 0;
 constexpr unsigned AMD_NEXT_LEVEL_SHIFT = 9;
-constexpr std::uint64_t AMD_READ = 1ull << 61;
-constexpr std::uint64_t AMD_WRITE = 1ull << 62;
+constexpr std::uint64_t AMD_READ = 1ul << 61;
+constexpr std::uint64_t AMD_WRITE = 1ul << 62;
 
 [[nodiscard]] constexpr bool has(IoAccess access, IoAccess bit) noexcept {
   return (std::to_underlying(access) & std::to_underlying(bit)) != 0;
@@ -147,12 +147,16 @@ struct IoPageTableOps {
     return *table;
   }
 
-  static std::uint64_t* walk(const IoPageTable& tree, std::uint64_t iova, bool make) noexcept {
+  static std::uint64_t* walk(const IoPageTable& tree, std::uint64_t iova, bool make,
+                             std::uint8_t* stopped_level = nullptr) noexcept {
     PhysicalAddress table = tree.m_root;
     for (std::uint8_t level = tree.m_levels; level > 1; --level) {
       std::uint64_t& entry = table_at(table)[index_at(iova, level)];
       if (!is_present<Fmt>(entry)) {
         if (!make) {
+          if (stopped_level != nullptr) {
+            *stopped_level = level;
+          }
           return nullptr;
         }
 
@@ -173,33 +177,68 @@ struct IoPageTableOps {
     return &table_at(table)[index_at(iova, 1)];
   }
 
+  static std::size_t unmap_locked(const IoPageTable& tree, std::uint64_t start,
+                                  std::uint64_t end) noexcept {
+    FlushBatch<Coherent> batch{};
+    std::size_t pages = 0;
+
+    for (std::uint64_t addr = start; addr < end;) {
+      std::uint8_t stopped_level = 1;
+      std::uint64_t* base_leaf = walk(tree, addr, false, &stopped_level);
+      if (base_leaf == nullptr) {
+        const std::uint64_t step = std::uint64_t{PAGE_SIZE} << (9 * (stopped_level - 1));
+        addr = std::min(end, klib::maths::align_down(addr, step) + step);
+        continue;
+      }
+
+      const std::size_t idx1 = index_at(addr, 1);
+      const std::size_t rem_pages = static_cast<std::size_t>((end - addr) >> PAGE_SHIFT_4KB);
+      const std::size_t chunk_pages = std::min(rem_pages, ENTRIES - idx1);
+      for (std::size_t k = 0; k < chunk_pages; ++k) {
+        if (is_present<Fmt>(base_leaf[k])) {
+          base_leaf[k] = 0;
+          batch.add(&base_leaf[k]);
+          ++pages;
+        }
+      }
+
+      addr += static_cast<std::uint64_t>(chunk_pages) << PAGE_SHIFT_4KB;
+    }
+
+    batch.commit();
+    return pages;
+  }
+
   static std::expected<void, Error> map(const IoPageTable& tree, std::uint64_t iova,
                                         PhysicalAddress phys, std::size_t bytes,
                                         IoAccess access) noexcept {
     const utils::PreemptGuard guard{tree.m_lock};
     FlushBatch<Coherent> batch{};
 
-    for (std::size_t done = 0; done < bytes; done += PAGE_SIZE) {
-      std::uint64_t* leaf = walk(tree, iova + done, true);
-      const Error error = leaf == nullptr          ? Error::OutOfMemory
-                          : is_present<Fmt>(*leaf) ? Error::AlreadyMapped
-                                                   : Error::Success;
-      if (error != Error::Success) [[unlikely]] {
+    for (std::size_t done = 0; done < bytes;) {
+      const std::uint64_t addr = iova + done;
+      std::uint64_t* base_leaf = walk(tree, addr, true);
+      if (base_leaf == nullptr) [[unlikely]] {
         batch.commit();
-        for (std::size_t undo = 0; undo < done; undo += PAGE_SIZE) {
-          std::uint64_t* mapped = walk(tree, iova + undo, false);
-          if (mapped != nullptr) {
-            *mapped = 0;
-            batch.add(mapped);
-          }
-        }
-
-        batch.commit();
-        return std::unexpected(error);
+        (void)unmap_locked(tree, iova, addr);
+        return std::unexpected(Error::OutOfMemory);
       }
 
-      *leaf = make_leaf_entry<Fmt>(phys + done, access);
-      batch.add(leaf);
+      const std::size_t idx1 = index_at(addr, 1);
+      const std::size_t rem_pages = (bytes - done) >> PAGE_SHIFT_4KB;
+      const std::size_t chunk_pages = std::min(rem_pages, ENTRIES - idx1);
+      for (std::size_t k = 0; k < chunk_pages; ++k) {
+        if (is_present<Fmt>(base_leaf[k])) [[unlikely]] {
+          batch.commit();
+          (void)unmap_locked(tree, iova, addr + (k << PAGE_SHIFT_4KB));
+          return std::unexpected(Error::AlreadyMapped);
+        }
+
+        base_leaf[k] = make_leaf_entry<Fmt>(phys + done + (k << PAGE_SHIFT_4KB), access);
+        batch.add(&base_leaf[k]);
+      }
+
+      done += chunk_pages << PAGE_SHIFT_4KB;
     }
 
     batch.commit();
@@ -209,20 +248,7 @@ struct IoPageTableOps {
   static std::size_t unmap(const IoPageTable& tree, std::uint64_t start,
                            std::uint64_t end) noexcept {
     const utils::PreemptGuard guard{tree.m_lock};
-    FlushBatch<Coherent> batch{};
-    std::size_t pages = 0;
-
-    for (std::uint64_t addr = start; addr < end; addr += PAGE_SIZE) {
-      std::uint64_t* leaf = walk(tree, addr, false);
-      if (leaf != nullptr && is_present<Fmt>(*leaf)) {
-        *leaf = 0;
-        batch.add(leaf);
-        ++pages;
-      }
-    }
-
-    batch.commit();
-    return pages;
+    return unmap_locked(tree, start, end);
   }
 
   static std::optional<PhysicalAddress> translate(const IoPageTable& tree,

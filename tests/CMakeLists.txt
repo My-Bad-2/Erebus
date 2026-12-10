@@ -41,6 +41,11 @@ target_compile_definitions(kernel_test PRIVATE
     EREBUS_KERNEL_TESTS
     "$<$<BOOL:${EREBUS_KTEST_EXIT_PORT}>:EREBUS_KTEST_EXIT_PORT=${EREBUS_KTEST_EXIT_PORT}>"
 )
+if (EREBUS_ARCH_LEVEL MATCHES "^(x86-64-v4|znver4|znver5)$")
+  target_compile_definitions(kernel_test PRIVATE EREBUS_USER_REQUIRES_AVX EREBUS_USER_REQUIRES_AVX512)
+elseif (NOT EREBUS_ARCH_LEVEL MATCHES "^x86-64(-v2)?$")
+  target_compile_definitions(kernel_test PRIVATE EREBUS_USER_REQUIRES_AVX)
+endif ()
 
 # Compares the user ABI headers with the kernel's, so it sees both.
 set_source_files_properties(kernel/core/user_abi.cpp PROPERTIES

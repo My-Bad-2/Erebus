@@ -93,6 +93,11 @@ template <>
 struct formatter<std::string_view> {
   template <typename Sink>
   static constexpr void format(Sink& buf, std::string_view val, const FormatSpec& spec) noexcept {
+    if (spec.width == 0 && spec.precision < 0) [[likely]] {
+      buf.append(val);
+      return;
+    }
+
     if (spec.precision >= 0 && static_cast<std::size_t>(spec.precision) < val.length()) {
       val = val.substr(0, static_cast<std::size_t>(spec.precision));
     }
@@ -156,27 +161,46 @@ struct formatter<T> {
     const char* const hex_digits = spec.uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
 
     if constexpr (sizeof(T) <= sizeof(std::uint64_t)) {
-      // Negating in the unsigned type is defined for the most negative value too.
       std::uint64_t uval = is_neg ? std::uint64_t{0} - static_cast<std::uint64_t>(val)
                                   : static_cast<std::uint64_t>(val);
 
       if (spec.base == 10) {
-        while (uval >= 100) {
-          const auto pair = (uval % 100) * 2;
-          uval /= 100;
-          *--ptr = detail::DIGIT_PAIRS[pair + 1];
-          *--ptr = detail::DIGIT_PAIRS[pair];
+        const auto write_pair = [](char*& p, const std::uint32_t pair) constexpr noexcept {
+          p -= 2;
+          p[0] = detail::DIGIT_PAIRS[pair];
+          p[1] = detail::DIGIT_PAIRS[pair + 1];
+        };
+
+        // Process values > 2^32 in 8-digit (10^8) chunks so the inner loop uses 32-bit math.
+        while (uval > 0xFFFFFFFF) {
+          std::uint32_t chunk = static_cast<std::uint32_t>(uval % 100'000'000u);
+          uval /= 100'000'000u;
+          for (int k = 0; k < 4; ++k) {
+            const std::uint32_t pair = (chunk % 100u) * 2u;
+            chunk /= 100u;
+            write_pair(ptr, pair);
+          }
         }
 
-        if (uval >= 10) {
-          *--ptr = detail::DIGIT_PAIRS[uval * 2 + 1];
-          *--ptr = detail::DIGIT_PAIRS[uval * 2];
-        } else {
-          *--ptr = static_cast<char>('0' + uval);
+        std::uint32_t v32 = static_cast<std::uint32_t>(uval);
+        while (v32 >= 100) {
+          const std::uint32_t pair = (v32 % 100u) * 2u;
+          v32 /= 100u;
+          write_pair(ptr, pair);
         }
+
+        if (v32 >= 10u) {
+          write_pair(ptr, v32 * 2u);
+        } else {
+          *--ptr = static_cast<char>('0' + v32);
+        }
+      } else if (spec.base == 16) {
+        do {
+          *--ptr = hex_digits[uval & 0xFu];
+          uval >>= 4;
+        } while (uval != 0);
       } else {
-        // The other bases are powers of two: shift instead of dividing.
-        const int shift = spec.base == 16 ? 4 : spec.base == 8 ? 3 : 1;
+        const int shift = spec.base == 8 ? 3 : 1;
         const std::uint64_t mask = (std::uint64_t{1} << shift) - 1;
         do {
           *--ptr = hex_digits[uval & mask];
@@ -184,16 +208,35 @@ struct formatter<T> {
         } while (uval != 0);
       }
     } else {
-      // Wider than a register: plain division, one digit at a time.
-      T rest = val;
-      do {
-        const auto digit = static_cast<int>(rest % spec.base);
-        *--ptr = hex_digits[digit < 0 ? -digit : digit];
-        rest /= spec.base;
-      } while (rest != 0);
+      using UWide = std::make_unsigned_t<T>;
+      UWide uval = is_neg ? UWide{0} - static_cast<UWide>(val) : static_cast<UWide>(val);
+      if (spec.base == 16 || spec.base == 8 || spec.base == 2) {
+        const int shift = spec.base == 16 ? 4 : spec.base == 8 ? 3 : 1;
+        const std::size_t mask = (std::size_t{1} << shift) - 1;
+        do {
+          *--ptr = hex_digits[static_cast<std::size_t>(uval) & mask];
+          uval >>= shift;
+        } while (uval != 0);
+      } else {
+        do {
+          const auto digit = static_cast<int>(uval % static_cast<unsigned>(spec.base));
+          *--ptr = hex_digits[digit];
+          uval /= static_cast<unsigned>(spec.base);
+        } while (uval != 0);
+      }
     }
 
-    const int num_len = static_cast<int>(digits_end - ptr);
+    const std::size_t num_len_sz = static_cast<std::size_t>(digits_end - ptr);
+    if (spec.width == 0 && spec.precision < 0 && !spec.alt_form) [[likely]] {
+      if (sign_char != '\0') {
+        buf.push(sign_char);
+      }
+
+      buf.append(std::string_view(ptr, num_len_sz));
+      return;
+    }
+
+    const int num_len = static_cast<int>(num_len_sz);
     int zeros = spec.precision > num_len ? spec.precision - num_len : 0;
 
     std::string_view prefix;
@@ -226,7 +269,7 @@ struct formatter<T> {
 
     buf.append(prefix);
     detail::write_pad(buf, zeros, '0');
-    buf.append(std::string_view(ptr, static_cast<std::size_t>(num_len)));
+    buf.append(std::string_view(ptr, num_len_sz));
     detail::write_pad(buf, pad.right, spec.fill);
   }
 };
@@ -250,6 +293,7 @@ struct formatter<const void*> {
         spec.fill = ' ';
         spec.zero_pad = false;
       }
+
       formatter<std::string_view>::format(buf, "(nil)", spec);
       return;
     }
@@ -279,18 +323,26 @@ struct formatter<T> {
   static constexpr void format(Sink& buf, const std::span<const std::byte> dump,
                                const FormatSpec& spec) noexcept {
     const char* const hex = spec.uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
-    buf.push('[');
+    char scratch[64];
+    std::size_t n = 0;
+    scratch[n++] = '[';
     for (std::size_t i = 0; i < dump.size(); ++i) {
+      if (n + 4 > sizeof(scratch)) {
+        buf.append(std::string_view(scratch, n));
+        n = 0;
+      }
+
       if (i != 0) {
-        buf.push(' ');
+        scratch[n++] = ' ';
       }
 
       const auto val = static_cast<std::uint8_t>(dump[i]);
-      buf.push(hex[val >> 4]);
-      buf.push(hex[val & 0x0F]);
+      scratch[n++] = hex[val >> 4];
+      scratch[n++] = hex[val & 0x0F];
     }
 
-    buf.push(']');
+    scratch[n++] = ']';
+    buf.append(std::string_view(scratch, n));
   }
 };
 
@@ -378,25 +430,35 @@ struct formatter<ansi_wrapper<T>> {
       return;
     }
 
-    sink.append("\x1b[");
+    char prefix[24];
+    std::size_t n = 0;
+    prefix[n++] = '\x1b';
+    prefix[n++] = '[';
     bool first = true;
-    const auto code = [&sink, &first](const std::uint8_t value) {
+    const auto code = [&prefix, &n, &first](const std::uint8_t value) {
       if (value == 0) {
         return;
       }
 
       if (!first) {
-        sink.push(';');
+        prefix[n++] = ';';
       }
 
-      formatter<std::uint8_t>::format(sink, value, FormatSpec{});
+      if (value >= 10) {
+        prefix[n++] = detail::DIGIT_PAIRS[static_cast<std::size_t>(value) * 2u];
+        prefix[n++] = detail::DIGIT_PAIRS[static_cast<std::size_t>(value) * 2u + 1u];
+      } else {
+        prefix[n++] = static_cast<char>('0' + value);
+      }
+
       first = false;
     };
 
     code(static_cast<std::uint8_t>(wrap.s));
     code(static_cast<std::uint8_t>(wrap.f));
     code(static_cast<std::uint8_t>(wrap.b));
-    sink.push('m');
+    prefix[n++] = 'm';
+    sink.append(std::string_view(prefix, n));
 
     formatter<std::decay_t<T>>::format(sink, wrap.value, spec);
     sink.append("\x1b[0m");

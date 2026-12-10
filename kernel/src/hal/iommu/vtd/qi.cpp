@@ -3,32 +3,21 @@
 
 namespace kernel::hw::iommu::vtd::detail {
 namespace {
+constexpr std::uint32_t QUEUE_ENTRIES_16 = regs::QUEUE_BYTES / 16;
+constexpr std::uint32_t QUEUE_ENTRIES_32 = regs::QUEUE_BYTES / 32;
+static_assert((QUEUE_ENTRIES_16 & (QUEUE_ENTRIES_16 - 1)) == 0);
+static_assert((QUEUE_ENTRIES_32 & (QUEUE_ENTRIES_32 - 1)) == 0);
+
 [[nodiscard]] std::uint32_t queue_entries(const Unit& unit) noexcept {
-  return regs::QUEUE_BYTES / (unit.wide ? 32 : 16);
-}
-
-void push(Unit& unit, std::uint64_t low, std::uint64_t high) noexcept {
-  const std::uint32_t words = unit.wide ? 4 : 2;
-  std::uint64_t* slot = &unit.queue[std::size_t{unit.tail} * words];
-  slot[0] = low;
-  slot[1] = high;
-  if (unit.wide) {
-    slot[2] = 0;
-    slot[3] = 0;
-  }
-
-  flush(unit, slot, words * sizeof(std::uint64_t));
-  unit.tail = (unit.tail + 1) % queue_entries(unit);
-  unit.regs.write<std::uint64_t>(regs::IQT,
-                                 std::uint64_t{unit.tail} * words * sizeof(std::uint64_t));
+  return unit.wide ? QUEUE_ENTRIES_32 : QUEUE_ENTRIES_16;
 }
 
 void submit(Unit& unit, std::uint64_t low, std::uint64_t high) noexcept {
-  if (unit.unwaited + 2 >= queue_entries(unit)) {
+  if (unit.unwaited + 2 >= queue_entries(unit)) [[unlikely]] {
     (void)wait(unit);
   }
 
-  push(unit, low, high);
+  qi_enqueue_sc(unit, low, high);
   ++unit.unwaited;
 }
 
@@ -36,6 +25,35 @@ void submit(Unit& unit, std::uint64_t low, std::uint64_t high) noexcept {
   return unit.caps.throttles_device_tlb() ? ((rid & 0xF) << 12) | ((rid >> 4) << 52) : 0;
 }
 }  // namespace
+
+void qi_enqueue_16(Unit& unit, const std::uint64_t low, const std::uint64_t high) noexcept {
+  std::uint64_t* const slot = &unit.queue[std::size_t{unit.tail} * 2];
+  slot[0] = low;
+  slot[1] = high;
+  flush(unit, slot, 16);
+  unit.tail = (unit.tail + 1) & (QUEUE_ENTRIES_16 - 1);
+}
+
+void qi_enqueue_32(Unit& unit, const std::uint64_t low, const std::uint64_t high) noexcept {
+  std::uint64_t* const slot = &unit.queue[std::size_t{unit.tail} * 4];
+  slot[0] = low;
+  slot[1] = high;
+  slot[2] = 0;
+  slot[3] = 0;
+  flush(unit, slot, 32);
+  unit.tail = (unit.tail + 1) & (QUEUE_ENTRIES_32 - 1);
+}
+
+void qi_commit_16(Unit& unit) noexcept {
+  unit.regs.write<std::uint64_t>(regs::IQT, std::uint64_t{unit.tail} << 4);
+}
+
+void qi_commit_32(Unit& unit) noexcept {
+  unit.regs.write<std::uint64_t>(regs::IQT, std::uint64_t{unit.tail} << 5);
+}
+
+DEFINE_STATIC_CALL(qi_enqueue_sc, qi_enqueue_16);
+DEFINE_STATIC_CALL(qi_commit_sc, qi_commit_16);
 
 void flush_unit_mem_noncoherent(const Unit&, const void* at, std::size_t bytes) noexcept {
   cache_flush_range(at, bytes);
@@ -61,26 +79,34 @@ bool wait(Unit& unit) noexcept {
   constexpr std::uint64_t WAIT = 0x5;
   constexpr std::uint64_t STATUS_WRITE = 1u << 5;
   constexpr std::uint64_t FENCE = 1u << 6;  // FN: order wait after prior invalidation descriptors.
-  push(unit, WAIT | STATUS_WRITE | FENCE | (std::uint64_t{1} << 32), unit.wait_word_phys.value());
+  qi_enqueue_sc(unit, WAIT | STATUS_WRITE | FENCE | (std::uint64_t{1} << 32),
+                unit.wait_word_phys.value());
   unit.unwaited = 0;
+  qi_commit_sc(unit);
 
+  std::uint32_t poll_count = 0;
   const bool done = iommu::detail::spin_until([&] {
-    return *unit.wait_word == 1 ||
+    if (*unit.wait_word == 1) [[likely]] {
+      return true;
+    }
+
+    return (++poll_count & 63u) == 0 &&
            (unit.regs.read<std::uint32_t>(regs::FSTS) & regs::FSTS_QI_ERRORS) != 0;
   });
 
-  if (const std::uint32_t errors = unit.regs.read<std::uint32_t>(regs::FSTS) & regs::FSTS_QI_ERRORS;
-      errors != 0 || !done) [[unlikely]] {
-    utils::logger::error("VT-d: invalidation failed (status {:#x}); IOMMU caches may be stale\n",
-                         errors);
-    if (errors != 0) {
-      unit.regs.write<std::uint32_t>(regs::FSTS, errors);
-    }
-
-    return false;
+  if (*unit.wait_word == 1) [[likely]] {
+    return true;
   }
 
-  return true;
+  const std::uint32_t errors = unit.regs.read<std::uint32_t>(regs::FSTS) & regs::FSTS_QI_ERRORS;
+  utils::logger::error("VT-d: invalidation failed (status {:#x}); IOMMU caches may be stale\n",
+                       errors);
+  if (errors != 0) {
+    unit.regs.write<std::uint32_t>(regs::FSTS, errors);
+  }
+
+  (void)done;
+  return false;
 }
 
 void invalidate_context_global(Unit& unit) noexcept { submit(unit, 0x1 | (1u << 4), 0); }

@@ -15,9 +15,8 @@
 
 namespace kernel::hw::ipi {
 namespace {
-constexpr std::uint8_t CALL_VECTOR = std::to_underlying(interrupts::InterruptVector::IpiCall);
-constexpr std::uint8_t RESCHEDULE_VECTOR =
-    std::to_underlying(interrupts::InterruptVector::IpiSchedule);
+constexpr auto CALL_VECTOR = std::to_underlying(interrupts::InterruptVector::IpiCall);
+constexpr auto RESCHEDULE_VECTOR = std::to_underlying(interrupts::InterruptVector::IpiSchedule);
 
 constexpr std::uint32_t INBOX_SLOTS = 128;  // Slots per inbox.
 static_assert(std::has_single_bit(INBOX_SLOTS));
@@ -185,8 +184,6 @@ void wait_for(const Request& req) noexcept {
 
 std::uint32_t dispatch(Selector select, const void* ctx, Function fn, void* arg, Wait wait,
                        bool include_self) noexcept {
-  std::atomic_thread_fence(std::memory_order_seq_cst);
-
   if (!g_inboxes || smp::online_cpus() <= 1) [[unlikely]] {
     if (include_self) {
       utils::IrqDisableGuard guard;
@@ -197,7 +194,7 @@ std::uint32_t dispatch(Selector select, const void* ctx, Function fn, void* arg,
   }
 
   Request local;
-  Request* req = nullptr;
+  Request* req;
   std::uint32_t posted = 0;
 
   {

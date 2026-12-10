@@ -477,9 +477,7 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
     if (everything) {
       detail::invalidate_all_or_domain(unit, &domain);
     } else if (!domain.first_stage) {
-      for (std::uint64_t p = 0; p < pages; ++p) {
-        detail::invalidate_page(unit, domain.id, base + (p << memory::PAGE_SHIFT_4KB), 0, false);
-      }
+      detail::invalidate_range(unit, domain.id, base, pages, 0, false);
     } else {
       for (const Attachment& attachment : domain.attached) {
         if (!detail::covers(unit, attachment.source)) {
@@ -487,10 +485,7 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
         }
 
         const std::uint32_t pasid = detail::pasid_of(attachment.options);
-        for (std::uint64_t p = 0; p < pages; ++p) {
-          detail::invalidate_page(unit, attachment.tag, base + (p << memory::PAGE_SHIFT_4KB), pasid,
-                                  true);
-        }
+        detail::invalidate_range(unit, attachment.tag, base, pages, pasid, true);
       }
     }
 

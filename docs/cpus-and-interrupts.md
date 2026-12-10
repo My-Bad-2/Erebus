@@ -94,7 +94,8 @@ That's one profile on ordinary machines and two on hybrid ones (performance and 
 cores). Code that asks often uses `PerCpu::info`, which points at the profile.
 
 Generic paths run on the `x86-64-v2` baseline (`HLT`, `xAPIC`, APIC one-shot countdown timer,
-`FXSAVE`, MSR `FS`/`GS` base, `IRET`, `CLFLUSH`, `LFENCE + RDTSC`). When newer features exist
+`FXSAVE`, MSR `FS`/`GS` base, `IRET`, `CLFLUSH`, `MFENCE + RDTSC`—with `hw::patch_static_calls()`
+narrowing to `LFENCE + RDTSC` on Intel without `RDTSCP`). When newer features exist
 (`MONITOR/MWAIT`, `WAITPKG`, `x2APIC`, TSC deadline, `FSGSBASE`, `XSAVE*`, `CLFLUSHOPT`/`CLWB`,
 `FRED`, `SMAP`, `PKU`, `AMX`/`XFD`), CPUID and MSRs detect them at boot and `StaticCall` dispatches
 each site to the best implementation (see [boot.md](boot.md)). For idling, bare metal with MWAIT
@@ -281,13 +282,13 @@ A few hazards shape the details:
 - User flags are filtered through `user_rflags()`: arithmetic flags, TF, DF, AC and ID only. Never
   IOPL, NT, RF or VM.
 - User code can set RFLAGS.AC, which turns SMAP off. An interrupt from ring 3 doesn't clear it, so
-  the kernel does (`clear_ac()`, patched via `clear_ac_flag` to `CLAC` on SMAP or a NOP on
-  `x86-64-v2`).
-- Entry and return (`enter_user_mode`, `resume_user_mode`) dispatch `ERETU` on FRED or `IRET` on the
-  baseline, and `read_pkru_register` dispatches `RDPKRU` on PKU or returns `0`.
-- With CR4.FSGSBASE on, user code can change its FS and GS bases without asking (`rdgsbase` /
-  `rdfsbase` / `wrgsbase` / `wrfsbase` via static call, falling back to MSRs on `x86-64-v2`), and
-  it can always change PKRU. A switch away from a user thread reads all three back.
+  the kernel does (`clear_ac()`, patched via `clear_ac` to `CLAC` on SMAP or a NOP on `x86-64-v2`).
+- Return to user mode (`enter()` / `resume()`) dispatches `ERETU` on FRED or `IRET` on the
+  baseline, and `read_pkru` dispatches `RDPKRU` on PKU or returns `0`.
+- With `CR4.FSGSBASE` on (and FRED disabled), user GS base reads and writes dispatch through
+  `read_user_gs_base` / `write_user_gs_base` (`RDGSBASE`/`WRGSBASE` via `StaticCall`, falling back
+  to MSRs on `x86-64-v2`), and `FSGSBASE` also covers `FS` base saves across switches. User code can
+  always change PKRU, so a switch away from a user thread reads `FS`, `GS`, and PKRU back.
 
 ## Device registers
 

@@ -135,7 +135,7 @@ std::int64_t proc_fork_here(const Frame& frame) noexcept {
   return to_rax(id);
 }
 
-std::int64_t proc_exit(Frame& frame) noexcept {
+std::int64_t proc_exit(const Frame& frame) noexcept {
   const auto proc_id = frame.cap_arg<0>();
   if (!proc_id) [[unlikely]] {
     return encode_error(proc_id.error());

@@ -57,7 +57,7 @@ auto NumaDomain::initialize(const std::uint32_t node_id, const std::span<const C
   const std::size_t idle_cpus_at = reserve<klib::BmiWord, kLine>(offset, words);
   const std::size_t idle_cores_at = reserve<klib::BmiWord, kLine>(offset, words);
   const std::size_t overloaded_at = reserve<klib::BmiWord, kLine>(offset, words);
-  const std::size_t neighbors_at = reserve<std::uint32_t>(offset, neighbors.size());
+  const std::size_t neighbors_at = reserve<std::uint32_t, kLine>(offset, neighbors.size());
 
   const std::size_t pages =
       klib::maths::div_round_up(std::max(offset, std::size_t{1}), memory::PAGE_SIZE);
@@ -230,7 +230,7 @@ std::uint32_t NumaDomain::claim_idle_cpu_in(const SlotSpan span, const bool fast
 }
 
 std::uint32_t NumaDomain::claim_idle_core() noexcept {
-  if (m_cpu_count == 0) {
+  if (m_cpu_count == 0 || !has_idle_cpus()) {
     return NO_CPU;
   }
 
@@ -244,7 +244,7 @@ std::uint32_t NumaDomain::claim_idle_core() noexcept {
 }
 
 std::uint32_t NumaDomain::claim_idle_cpu() noexcept {
-  if (m_cpu_count == 0) {
+  if (m_cpu_count == 0 || !has_idle_cpus()) {
     return NO_CPU;
   }
 
@@ -258,6 +258,10 @@ std::uint32_t NumaDomain::claim_idle_cpu() noexcept {
 }
 
 std::uint32_t NumaDomain::claim_near(const std::uint32_t slot) noexcept {
+  if (m_cpu_count == 0 || !has_idle_cpus()) {
+    return NO_CPU;
+  }
+
   const SlotSpan span = group_of(slot, Sharing::Cache);
 
   // On a hybrid part this is the whole node, so here is where the fast CPUs get their chance.

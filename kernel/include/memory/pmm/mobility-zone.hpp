@@ -69,11 +69,14 @@ class alignas(std::hardware_destructive_interference_size) MobilityZone {
   }
 
   [[gnu::always_inline]] void add_free_pages(std::uint64_t count) noexcept {
-    m_total_free_pages.fetch_add(count, std::memory_order_relaxed);
+    // All runtime writers hold m_lock; release the updated count with a plain relaxed store.
+    m_total_free_pages.store(m_total_free_pages.load(std::memory_order_relaxed) + count,
+                             std::memory_order_relaxed);
   }
 
   [[gnu::always_inline]] void sub_free_pages(std::uint64_t count) noexcept {
-    m_total_free_pages.fetch_sub(count, std::memory_order_relaxed);
+    m_total_free_pages.store(m_total_free_pages.load(std::memory_order_relaxed) - count,
+                             std::memory_order_relaxed);
   }
 
   [[nodiscard, gnu::always_inline]] bool is_order_active(std::uint8_t order) const noexcept {
@@ -133,7 +136,10 @@ class alignas(std::hardware_destructive_interference_size) MobilityZone {
   }
 
   [[nodiscard]] Page* alloc_pages(std::uint8_t requested_order) noexcept;
+  [[nodiscard]] std::size_t alloc_bulk(std::uint8_t requested_order, std::span<Page*> out) noexcept;
   void free_page(Page* page, std::uint8_t order) noexcept;
+  void free_page_irq_disabled(Page* page, std::uint8_t order, std::uint32_t cpu,
+                              std::uint32_t local_node) noexcept;
 
   // Requires: interrupts are off: the lists belong to the CPU, which uses them with interrupts off.
   std::uint64_t drain_pcp_local() noexcept;

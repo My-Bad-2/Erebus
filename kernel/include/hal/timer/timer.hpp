@@ -152,7 +152,7 @@ class TimerQueue {
 
   bool m_has_hardware{false};
   std::uint32_t m_cpu{0};
-  std::uint64_t m_armed_ns{NOT_ARMED};  // When the hardware goes off.
+  std::atomic<std::uint64_t> m_armed_ns{NOT_ARMED};  // When the hardware goes off.
   std::uint64_t m_hardware_limit_ns{~std::uint64_t{0}};
 
   LatencyEstimator m_latency{};

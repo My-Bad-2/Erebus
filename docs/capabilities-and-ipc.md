@@ -50,7 +50,9 @@ The device kinds are described in [devices.md](devices.md).
 | `Manage`     | configure the object (bind, acknowledge, see physical addresses)   |
 
 A copy can only have fewer rights than its source. Asking for more fails with
-`PrivilegeEscalationDetected`.
+`PrivilegeEscalationDetected`. `CapRights::ServerEndpoint` includes `GrantReply` alongside
+`Read | Write | Grant | Mint | Revoke | Manage` so services can mint `ClientCall` (`Write |
+GrantReply`) handles for public discovery without triggering `PrivilegeEscalationDetected`.
 
 ### The CSpace
 
@@ -73,7 +75,8 @@ refused, never stored truncated.
 
 A CSpace is a capability object too, so it can be shared. Like any object, a cycle of references (a CSpace holding a
 capability to something that holds the CSpace) keeps everything alive.
-`clear()` breaks one.
+`clear()` breaks one, and `ThreadIpcContext::abandon()` drops its CSpace reference when a thread
+exits so a `ThreadCap` stored in its own CSpace cannot form a self-cycle across process exit.
 
 ### How objects live and die
 
@@ -274,4 +277,4 @@ scheduler offers, and it doesn't offer any for other threads yet.
 | `kernel/include/core/ipc/io_ring.hpp`      | shared-memory rings                                                    |
 | `kernel/include/core/ipc/invoke.hpp`       | IPC by `CapId`, what system calls use                                  |
 | `kernel/include/core/ipc/object_cap.hpp`   | `ThreadCap`, `ProcessCap`                                              |
-| `kernel/include/core/ipc/driver_caps.hpp`  | device capabilities (`kernel/src/core/ipc/{dma,irq,mmio,vmo}_cap.cpp`) |
+| `kernel/include/core/ipc/driver_caps.hpp`  | device capabilities (`kernel/src/core/ipc/{dma,ioport,irq,mmio,vmo}_cap.cpp`) |

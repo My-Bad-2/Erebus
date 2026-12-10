@@ -51,7 +51,13 @@ struct CpuRecord {
     return smp::is_online(favorite) ? favorite : self.cpu_id();
   }
 
-  const auto sample = [&] { return home.cpu_at(self.next_random() % home.cpu_count()); };
+  const auto sample = [&] {
+    const auto idx = static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(self.next_random())) *
+         home.cpu_count()) >>
+        32);
+    return home.cpu_at(idx);
+  };
 
   const std::uint32_t first = smp::is_online(favorite) ? favorite : sample();
   const std::uint32_t second = sample();
@@ -309,10 +315,12 @@ void offer_spare_work(RunQueue& rq) noexcept {
   // Pair with publish_idle() so queue visibility and idle-bitmap scans obey Dekker ordering.
   std::atomic_thread_fence(std::memory_order_seq_cst);
 
-  std::uint32_t helper = home->claim_near(rq.slot());
-
-  if (helper == NumaDomain::NO_CPU) {
-    helper = claim_in(*home);
+  std::uint32_t helper = NumaDomain::NO_CPU;
+  if (home->has_idle_cpus()) {
+    helper = home->claim_near(rq.slot());
+    if (helper == NumaDomain::NO_CPU) {
+      helper = claim_in(*home);
+    }
   }
 
   if (helper == NumaDomain::NO_CPU && spare >= REMOTE_STEAL_THRESHOLD) {

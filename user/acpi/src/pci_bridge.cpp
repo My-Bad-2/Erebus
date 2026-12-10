@@ -39,12 +39,14 @@ sys::CapId PciBridge::ensure_endpoint() noexcept {
   if (const auto* si = rt::startup_info()) {
     resolved = si->find_cap("pci_raw");
   }
+
   if (resolved.is_null()) {
     if (auto ep = rt::registry::lookup("pci")) {
       resolved = *ep;
       owned = true;
     }
   }
+
   if (resolved.is_null()) {
     return sys::NULL_CAP;
   }
@@ -62,8 +64,8 @@ sys::CapId PciBridge::ensure_endpoint() noexcept {
 
 uacpi_status PciBridge::read_cb(void* ctx, uacpi_pci_address addr, std::size_t offset,
                                 std::uint8_t width, std::uint32_t* out_value) noexcept {
-  if (out_value == nullptr || (width != 1 && width != 2 && width != 4) ||
-      offset > 4096 - width || !ulib::maths::is_aligned(offset, width)) [[unlikely]] {
+  if (out_value == nullptr || (width != 1 && width != 2 && width != 4) || offset > 4096 - width ||
+      !ulib::maths::is_aligned(offset, width)) [[unlikely]] {
     return UACPI_STATUS_INVALID_ARGUMENT;
   }
 
@@ -72,15 +74,15 @@ uacpi_status PciBridge::read_cb(void* ctx, uacpi_pci_address addr, std::size_t o
     return UACPI_STATUS_NOT_FOUND;
   }
 
-  const auto res =
-      rt::pci::Client{ep}.raw_config_read(addr.segment, addr.bus, addr.device, addr.function,
-                                          static_cast<std::uint16_t>(offset), width);
+  auto res = rt::pci::Client{ep}.raw_config_read(addr.segment, addr.bus, addr.device, addr.function,
+                                                 static_cast<std::uint16_t>(offset), width);
   if (!res) [[unlikely]] {
     // Per ACPI/PCI config semantics, reads to absent functions succeed returning all-1s.
     if (res.error() == sys::Error::NotFound) {
-      *out_value = 0xFFFFFFFFu;
+      *out_value = 0xFFFFFFFF;
       return UACPI_STATUS_OK;
     }
+
     return UACPI_STATUS_INTERNAL_ERROR;
   }
 
@@ -107,6 +109,7 @@ uacpi_status PciBridge::write_cb(void* ctx, uacpi_pci_address addr, std::size_t 
     if (res.error() == sys::Error::NotFound) {
       return UACPI_STATUS_OK;
     }
+
     return UACPI_STATUS_INTERNAL_ERROR;
   }
 

@@ -4,6 +4,7 @@
 #include <chrono.hpp>
 
 #include "drivers/clock.hpp"
+#include "hal/fpu.hpp"
 #include "hal/hal.hpp"
 #include "hal/io.hpp"
 #include "hal/smp/ipi.hpp"
@@ -104,6 +105,25 @@ void report_to_emulator([[maybe_unused]] const bool passed) noexcept {
 constinit StartUserTests g_start_user_tests = nullptr;
 
 void run_user_image(std::uint32_t) noexcept {
+#if defined(EREBUS_USER_REQUIRES_AVX512)
+  constexpr std::uint64_t required_xcr0 = hw::XCR0{}
+                                              .with_x87()
+                                              .with_sse()
+                                              .with_avx()
+                                              .with_opmask()
+                                              .with_zmm_hi256()
+                                              .with_hi16_zmm()
+                                              .raw();
+  if ((hw::fpu::state_mask() & required_xcr0) != required_xcr0) {
+    KTEST_SKIP("user image requires XSAVE/AVX-512 state");
+  }
+#elif defined(EREBUS_USER_REQUIRES_AVX)
+  constexpr std::uint64_t required_xcr0 = hw::XCR0{}.with_x87().with_sse().with_avx().raw();
+  if ((hw::fpu::state_mask() & required_xcr0) != required_xcr0) {
+    KTEST_SKIP("user image requires XSAVE/AVX state");
+  }
+#endif
+
   proc::Process* const process = g_start_user_tests != nullptr ? g_start_user_tests() : nullptr;
   if (process == nullptr) {
     ::ktest::detail::fail(KTEST_HERE, "the boot modules have no user test image to run");

@@ -159,7 +159,7 @@ void TimerQueue::reprogram_locked() noexcept {
 
   // Already going off in time? Then it finds out what is next at that point.
   const std::uint64_t target_ns = m_first->m_fire_ns;
-  if (target_ns >= m_armed_ns) {
+  if (target_ns >= m_armed_ns.load(std::memory_order_relaxed)) {
     return;
   }
 
@@ -169,7 +169,7 @@ void TimerQueue::reprogram_locked() noexcept {
   const std::uint64_t now = drivers::SystemClock::raw_to_ns(raw);
   const std::uint64_t delay = std::min(target_ns > now ? target_ns - now : 0, m_hardware_limit_ns);
 
-  m_armed_ns = now + delay;
+  m_armed_ns.store(now + delay, std::memory_order_relaxed);
   ++m_stats.hardware_arms;
   percpu::lapic().set_timer(raw, delay);
 }
@@ -180,17 +180,22 @@ void TimerQueue::reprogram() noexcept {
 }
 
 void TimerQueue::prepare_for_idle() noexcept {
+  if (!m_has_hardware || m_armed_ns.load(std::memory_order_relaxed) == NOT_ARMED) [[likely]] {
+    return;
+  }
+
   utils::IrqSaveGuard guard{*this};
 
-  if (!m_has_hardware || m_armed_ns == NOT_ARMED) {
+  const std::uint64_t armed_ns = m_armed_ns.load(std::memory_order_relaxed);
+  if (!m_has_hardware || armed_ns == NOT_ARMED) {
     return;
   }
 
   if (m_first == nullptr) {
-    m_armed_ns = NOT_ARMED;
+    m_armed_ns.store(NOT_ARMED, std::memory_order_relaxed);
     percpu::lapic().stop_timer();
-  } else if (m_first->m_fire_ns > m_armed_ns) {
-    m_armed_ns = NOT_ARMED;
+  } else if (m_first->m_fire_ns > armed_ns) {
+    m_armed_ns.store(NOT_ARMED, std::memory_order_relaxed);
     reprogram_locked();
   }
 }
@@ -307,8 +312,8 @@ void TimerQueue::on_interrupt() noexcept {
   const std::uint64_t now = clock_ns();
   lock();
 
-  const std::uint64_t armed_for = m_armed_ns;
-  m_armed_ns = NOT_ARMED;
+  const std::uint64_t armed_for = m_armed_ns.load(std::memory_order_relaxed);
+  m_armed_ns.store(NOT_ARMED, std::memory_order_relaxed);
 
   if (armed_for != NOT_ARMED && now >= armed_for) {
     m_latency.observe(now - armed_for);

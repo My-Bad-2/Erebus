@@ -9,6 +9,7 @@
 #include "gs.hpp"
 #include "hal/apic/lapic.hpp"
 #include "hal/interrupts/dynamic_vectors.hpp"
+#include "hal/smp/smp.hpp"
 #include "hal/timer/timer.hpp"
 #include "memory/pmm/pcp_cache.hpp"
 #include "memory/vmm/pagemap/tlb.hpp"
@@ -63,12 +64,16 @@ struct alignas(std::hardware_destructive_interference_size) PerCpu {
 
   std::uint64_t fs_base{~0ul};
   std::uint64_t user_gs_base{~0ul};
+  sched::Thread* fpu_owner{nullptr};
+  std::uint64_t fpu_seq{0};
   std::uint64_t syscall_stack{0};
   std::uint64_t syscall_scratch{0};
   gdt::GlobalDescriptorTable gdt_table{};
 
   alignas(std::hardware_destructive_interference_size) CpuContext context{0};
-  std::uint64_t rcu_reader{0};
+  std::atomic<std::uint32_t> qnode_count{0};
+
+  alignas(std::hardware_destructive_interference_size) std::uint64_t rcu_reader{0};
 
   // Queue nodes for QSpinlock waiters, one per nesting level. Remote CPUs write to these when
   // they queue behind us, so they get a cache line to themselves.
@@ -88,6 +93,10 @@ struct alignas(std::hardware_destructive_interference_size) PerCpu {
 };
 
 namespace percpu {
+namespace detail {
+extern constinit PerCpu bsp;
+}  // namespace detail
+
 [[gnu::always_inline]] inline std::uint32_t id() noexcept {
   return READ_PCP(topology).get_cpu_id();
 }
@@ -108,7 +117,13 @@ namespace percpu {
 inline void set_current_thread(sched::Thread* thread) noexcept { WRITE_PCP(curr_thread, thread); }
 
 // Requires: the CPU is registered with the SMP code, or is the BSP.
-[[nodiscard]] PerCpu* cpu_area(std::uint32_t cpu_id) noexcept;
+[[nodiscard, gnu::always_inline]] inline PerCpu* cpu_area(const std::uint32_t cpu_id) noexcept {
+  if (smp::detail::g_cpus) [[likely]] {
+    return smp::entry(cpu_id).area;
+  }
+
+  return cpu_id == 0 ? &detail::bsp : nullptr;
+}
 
 // CPU context
 inline constexpr std::size_t CTX_BASE = offsetof(PerCpu, context);
@@ -196,7 +211,13 @@ inline constexpr std::uint64_t RCU_SECTION_DONE = RCU_DEPTH_MASK + 1;
 
 [[gnu::always_inline]] inline void rcu_read_lock() noexcept {
   preempt_disable();
-  asm volatile("lock incq %%gs:%c0" : /* No Output */ : "i"(RCU_READER) : "memory", "cc");
+  // Only the outermost 0 -> 1 transition needs a locked instruction to order against synchronize().
+  const std::uint64_t word = gs::read<RCU_READER, std::uint64_t>();
+  if ((word & RCU_DEPTH_MASK) == 0) {
+    asm volatile("lock incq %%gs:%c0" : /* No Output */ : "i"(RCU_READER) : "memory", "cc");
+  } else {
+    gs::inc<RCU_READER, 8>();
+  }
 }
 
 [[gnu::always_inline]] inline void rcu_read_unlock() noexcept {

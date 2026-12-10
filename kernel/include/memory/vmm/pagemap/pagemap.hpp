@@ -13,6 +13,7 @@
 namespace kernel::memory::vmm {
 namespace detail {
 struct PageMap1G;
+struct WalkOps;
 }  // namespace detail
 
 struct TranslationResult {
@@ -26,6 +27,7 @@ struct TranslationResult {
 class PageMap {
   friend struct RollbackGuard;
   friend struct detail::PageMap1G;
+  friend struct detail::WalkOps;
 
   PhysicalAddress m_root_phys;
   hw::ActivePcidTracker m_cpu_tracker;
@@ -71,6 +73,9 @@ class PageMap {
   [[nodiscard]] std::expected<PageTableEntry*, Error> walk(VirtualAddress virt, bool alloc,
                                                            PageSize target_size) noexcept;
 
+  [[nodiscard]] bool clear_if_leaf(VirtualAddress virt, PhysicalAddress phys,
+                                   PageSize size) noexcept;
+  [[nodiscard]] bool clear_if_1gb_emulated(VirtualAddress virt, PhysicalAddress phys) noexcept;
   [[nodiscard]] std::expected<void, Error> map_1gb_as_2mb(VirtualAddress virt, PhysicalAddress phys,
                                                           AccessFlags flags, CacheMode cache,
                                                           std::uint8_t pkey) noexcept;
@@ -151,7 +156,8 @@ class PageMap {
 
   [[nodiscard]] std::expected<void, Error> protect_virtual_range(VirtualAddress start_virt,
                                                                  std::size_t size_bytes,
-                                                                 AccessFlags flags) noexcept;
+                                                                 AccessFlags flags,
+                                                                 bool flush = true) noexcept;
   void write_protect_range(VirtualAddress start_virt, std::size_t size_bytes) noexcept;
   [[nodiscard]] std::expected<void, Error> alias_virtual_range(VirtualAddress src_virt,
                                                                VirtualAddress dest_virt,
@@ -162,6 +168,6 @@ class PageMap {
 };
 
 void early_initialize_hw() noexcept;
-
 void initialize_hw() noexcept;
+void patch_static_calls() noexcept;
 }  // namespace kernel::memory::vmm

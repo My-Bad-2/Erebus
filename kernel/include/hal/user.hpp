@@ -8,6 +8,7 @@
 #include "memory/address.hpp"
 #include "memory/memory.hpp"
 #include "memory/vmm/pagemap/features.hpp"
+#include "patch/static_call.hpp"
 
 namespace kernel::hw::user {
 inline constexpr std::uint16_t CODE_SELECTOR =
@@ -16,12 +17,11 @@ inline constexpr std::uint16_t DATA_SELECTOR =
     std::to_underlying(gdt::with_rpl(gdt::Selector::UserData, gdt::PrivilegeLevel::Ring3));
 inline constexpr std::uint64_t INITIAL_RFLAGS = 0x202;
 
-[[nodiscard]] inline std::uintptr_t lower_half_end() noexcept {
-  const std::size_t bits = memory::PAGE_SHIFT_4KB + 9 * memory::vmm::g_paging_features.levels;
-  return std::uintptr_t{1} << (bits - 1);
+[[nodiscard, gnu::always_inline]] inline std::uintptr_t lower_half_end() noexcept {
+  return memory::vmm::g_paging_features.lower_half_end;
 }
 
-[[nodiscard]] inline std::uintptr_t user_space_end() noexcept {
+[[nodiscard, gnu::always_inline]] inline std::uintptr_t user_space_end() noexcept {
   return lower_half_end() - memory::PAGE_SIZE;
 }
 
@@ -54,11 +54,19 @@ struct ResumeFrame {
 // Requires: as for enter(), and frame.rip and frame.rsp are canonical lower-half addresses: a
 // return to anything else would fault before ring 3, with the user's GS already loaded.
 [[noreturn]] void resume(const ResumeFrame& frame) noexcept;
-void clear_ac() noexcept;
+DECLARE_STATIC_CALL(void, clear_ac);
 
 // Requires: in the kernel, with interrupts off or the thread otherwise unable to move.
-[[nodiscard]] std::uint64_t read_gs_base() noexcept;
-void write_gs_base(std::uint64_t base) noexcept;
+DECLARE_STATIC_CALL(std::uint64_t, read_user_gs_base);
+DECLARE_STATIC_CALL(void, write_user_gs_base, std::uint64_t base);
+[[nodiscard, gnu::always_inline]] inline std::uint64_t read_gs_base() noexcept {
+  return read_user_gs_base();
+}
+
+[[gnu::always_inline]] inline void write_gs_base(const std::uint64_t base) noexcept {
+  write_user_gs_base(base);
+}
+
 [[nodiscard]] bool can_change_bases() noexcept;
-[[nodiscard]] std::uint32_t read_pkru() noexcept;
+DECLARE_STATIC_CALL(std::uint32_t, read_pkru);
 }  // namespace kernel::hw::user

@@ -4,17 +4,9 @@
 #include "hal/smp/smp.hpp"
 
 namespace kernel::hw::percpu {
-namespace {
+namespace detail {
 constinit PerCpu bsp{};
-}  // namespace
-
-PerCpu* cpu_area(const std::uint32_t cpu_id) noexcept {
-  if (smp::detail::g_cpus) [[likely]] {
-    return smp::entry(cpu_id).area;
-  }
-
-  return cpu_id == 0 ? &bsp : nullptr;
-}
+}  // namespace detail
 
 void install(PerCpu* cpu) noexcept {
   cpu->gdt_table.load();
@@ -22,9 +14,9 @@ void install(PerCpu* cpu) noexcept {
 }
 
 void early_initialize() noexcept {
-  install(&bsp);
+  install(&detail::bsp);
 
-  bsp.info = profile_manager.register_cpu();
+  detail::bsp.info = profile_manager.register_cpu();
   memory::vmm::early_initialize_hw();
 }
 }  // namespace kernel::hw::percpu

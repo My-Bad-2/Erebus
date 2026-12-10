@@ -78,7 +78,8 @@ constexpr std::uint16_t PCIE_DEVCTL_MRRS_MASK = 0x7u << PCIE_DEVCTL_MRRS_SHIFT;
         return true;
       }
 
-      const auto hdr = ecam.read<std::uint8_t>(Bdf{bridge.bdf.segment, b, dev, 0}, reg::HEADER_TYPE);
+      const auto hdr =
+          ecam.read<std::uint8_t>(Bdf{bridge.bdf.segment, b, dev, 0}, reg::HEADER_TYPE);
       if (hdr && is_multifunction(*hdr)) {
         for (std::uint8_t fn = 1; fn < 8; ++fn) {
           if (!ecam.has_function(Bdf{bridge.bdf.segment, b, dev, fn})) {
@@ -110,16 +111,20 @@ constexpr std::uint16_t PCIE_DEVCTL_MRRS_MASK = 0x7u << PCIE_DEVCTL_MRRS_SHIFT;
         if (probe == target) {
           continue;
         }
+
         if (!ecam.has_function(probe)) {
           return false;
         }
+
         if (fn == 0) {
           const auto vid = ecam.read<std::uint16_t>(probe, reg::VENDOR_ID);
           if (!vid || *vid == INVALID_VENDOR_ID || *vid == 0) {
             break;
           }
+
           return false;
         }
+
         const auto vid = ecam.read<std::uint16_t>(probe, reg::VENDOR_ID);
         if (vid && *vid != INVALID_VENDOR_ID && *vid != 0) {
           return false;
@@ -200,12 +205,15 @@ void restore_config_state(const EcamSpace& ecam, Bdf bdf, HeaderKind kind,
   (void)ecam.write<std::uint8_t>(bdf, reg::INTERRUPT_LINE, s.irq_line);
 
   if (s.has_devctl && caps.pcie.present()) {
-    (void)ecam.write<std::uint16_t>(bdf, caps.pcie.offset + PCIE_DEVCTL_OFFSET,
-                                    static_cast<std::uint16_t>(s.devctl & ~PCIE_DEVCTL_INITIATE_FLR));
+    (void)ecam.write<std::uint16_t>(
+        bdf, caps.pcie.offset + PCIE_DEVCTL_OFFSET,
+        static_cast<std::uint16_t>(s.devctl & ~PCIE_DEVCTL_INITIATE_FLR));
   }
+
   if (s.has_devctl2 && caps.pcie.present()) {
     (void)ecam.write<std::uint16_t>(bdf, caps.pcie.offset + PCIE_DEVCTL2_OFFSET, s.devctl2);
   }
+
   if (s.has_aer && caps.aer.present()) {
     (void)ecam.write<std::uint32_t>(bdf, caps.aer.offset + AER_UNCORR_MASK_OFFSET,
                                     s.aer_uncorr_mask);
@@ -213,7 +221,8 @@ void restore_config_state(const EcamSpace& ecam, Bdf bdf, HeaderKind kind,
     (void)ecam.write<std::uint32_t>(bdf, caps.aer.offset + AER_CORR_MASK_OFFSET, s.aer_corr_mask);
   }
 
-  (void)ecam.write<std::uint16_t>(bdf, reg::COMMAND, CommandReg{s.command}.without_bus_master().raw());
+  (void)ecam.write<std::uint16_t>(bdf, reg::COMMAND,
+                                  CommandReg{s.command}.without_bus_master().raw());
 
   // Clear RW1C error status bits left over from reset / power-state transitions.
   (void)ecam.write<std::uint16_t>(bdf, reg::STATUS, STATUS_ERROR_BITS);
@@ -221,6 +230,7 @@ void restore_config_state(const EcamSpace& ecam, Bdf bdf, HeaderKind kind,
     (void)ecam.write<std::uint16_t>(bdf, caps.pcie.offset + PCIE_DEVSTS_OFFSET,
                                     PCIE_DEVSTS_ERROR_BITS);
   }
+
   clear_aer_errors(ecam, bdf, caps);
 }
 
@@ -320,11 +330,10 @@ sys::Result<void> set_power_state(const EcamSpace& ecam, Bdf bdf, const DeviceCa
   }
 
   // If leaving D3hot without No_Soft_Reset, hardware resets device config to defaults on D0 entry.
-  const bool d3_resets_config =
-      (cur_state == PowerState::D3Hot && target == PowerState::D0 &&
-       (*cur_raw & PMCSR_NO_SOFT_RESET) == 0);
+  const bool d3_resets_config = (cur_state == PowerState::D3Hot && target == PowerState::D0 &&
+                                 (*cur_raw & PMCSR_NO_SOFT_RESET) == 0);
   SavedConfigState saved{};
-  HeaderKind kind = HeaderKind::Endpoint;
+  auto kind = HeaderKind::Endpoint;
   if (d3_resets_config) {
     kind = header_kind(ecam.read<std::uint8_t>(bdf, reg::HEADER_TYPE).value_or(0));
     saved = save_config_state(ecam, bdf, kind, caps);
@@ -350,6 +359,7 @@ sys::Result<void> set_power_state(const EcamSpace& ecam, Bdf bdf, const DeviceCa
     if (!wait_crs_ready(ecam, bdf)) [[unlikely]] {
       return std::unexpected(sys::Error::Timeout);
     }
+
     restore_config_state(ecam, bdf, kind, caps, saved);
   }
 
@@ -441,6 +451,7 @@ sys::Result<void> reset_device(const EcamSpace& ecam, const Topology& topo,
   res = ecam.modify<std::uint16_t>(bridge->bdf, BRIDGE_CTRL_REG, [](std::uint16_t v) {
     return static_cast<std::uint16_t>(v & ~BRIDGE_CTRL_SBR);
   });
+
   if (!res) [[unlikely]] {
     return res;
   }
@@ -451,6 +462,7 @@ sys::Result<void> reset_device(const EcamSpace& ecam, const Topology& topo,
     const auto lnkcap =
         ecam.read<std::uint32_t>(bridge->bdf, bridge->caps.pcie.offset + PCIE_LNKCAP_OFFSET)
             .value_or(0);
+
     if ((lnkcap & PCIE_LNKCAP_DLL_ACTIVE_REP) != 0) {
       const std::uint16_t lnksts_reg = bridge->caps.pcie.offset + PCIE_LNKSTS_OFFSET;
       for (int i = 0; i < 1000; ++i) {
@@ -458,6 +470,7 @@ sys::Result<void> reset_device(const EcamSpace& ecam, const Topology& topo,
         if ((lnksts & PCIE_LNKSTS_DLL_ACTIVE) != 0) {
           break;
         }
+
         (void)sys::time::sleep_for(ONE_MS);
       }
     }
@@ -474,6 +487,7 @@ sys::Result<void> reset_device(const EcamSpace& ecam, const Topology& topo,
     (void)ecam.write<std::uint16_t>(bridge->bdf, bridge->caps.pcie.offset + PCIE_DEVSTS_OFFSET,
                                     PCIE_DEVSTS_ERROR_BITS);
   }
+
   clear_aer_errors(ecam, bridge->bdf, bridge->caps);
   return {};
 }
@@ -486,14 +500,17 @@ void tune_pcie_tree(const EcamSpace& ecam, const Topology& topo) noexcept {
       if (cur->bdf == root_bdf) {
         return true;
       }
+
       if (!cur->has_parent_bridge) {
         return false;
       }
+
       cur = topo.find(cur->parent_bridge);
       if (cur == nullptr) {
         return false;
       }
     }
+
     return false;
   };
 
@@ -502,7 +519,7 @@ void tune_pcie_tree(const EcamSpace& ecam, const Topology& topo) noexcept {
       continue;
     }
 
-    const DeviceDescriptor* const parent =
+    const DeviceDescriptor* parent =
         root.has_parent_bridge ? topo.find(root.parent_bridge) : nullptr;
     if (parent != nullptr && parent->caps.pcie.present()) {
       continue;
@@ -528,6 +545,7 @@ void tune_pcie_tree(const EcamSpace& ecam, const Topology& topo) noexcept {
             subtree_mps = 128;
           }
         }
+
         if (bridge_has_carved_descendants(ecam, d)) {
           subtree_mps = 128;
         }

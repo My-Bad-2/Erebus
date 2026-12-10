@@ -88,7 +88,7 @@ class Frame {
   const UserReturn& m_from;
 };
 
-using Handler = std::int64_t (*)(Frame& frame) noexcept;
+using Handler = std::int64_t (*)(const Frame& frame) noexcept;
 
 template <typename T>
 [[nodiscard]] std::int64_t to_rax(const std::expected<T, Error>& result) noexcept {

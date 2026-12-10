@@ -351,10 +351,11 @@ struct memory_info {        // 40 bytes
   or vector is free (32 pins at most).
 - `dev_memory_create` needs `RIGHT_MANAGE` on DeviceMemory. It returns an Mmio capability, with
   every right a driver uses, for `size` bytes of registers at physical address `base`. Both must
-  be page aligned (`-InvalidAlignment`). It refuses RAM, the ACPI tables, the interrupt range
-  0xFEE00000 to 0xFEEFFFFF, and the registers the kernel drives itself (IOAPICs, IOMMUs, HPET,
-  local APIC, ECAM windows) with `-SecurityViolation`, and addresses the CPU can't reach with
-  `-OutOfBounds`.
+  be page aligned (`-InvalidAlignment`). It refuses usable RAM, bootloader-reclaimable/kernel/bad
+  memory, the interrupt range `0xFEE00000` to `0xFEEFFFFF`, and registers the kernel drives itself
+  (IOAPICs, IOMMUs, HPET, local APIC, ECAM windows) with `-SecurityViolation`, and addresses the
+  CPU can't reach with `-OutOfBounds`. ACPI reclaimable and ACPI NVS regions are permitted so the
+  user-space ACPI service can map firmware tables and NVS operation regions.
 - `dev_ioport_derive` needs `RIGHT_MINT` on an `IoPort` capability. It returns a new `IoPort`
   capability for `[base + offset, base + offset + count)` with rights masked by `rights`
   (attenuated against the parent's rights). `count` must be non-zero and fit within the parent
@@ -372,9 +373,9 @@ struct memory_info {        // 40 bytes
 When the root task starts, RDI points at read-only pages that no other process gets:
 
 ```c
-struct boot_info {               // 56 bytes, at a page boundary (BootInfo v3)
+struct boot_info {               // 64 bytes, at a page boundary (BootInfo v4)
   uint64_t magic;                // 0x4F464E49544F4F42, "BOOTINFO"
-  uint32_t version;              // 3
+  uint32_t version;              // 4
   uint32_t size;                 // of all of it, the pieces below included
   cap_t    iommu;                // dev_domain_*; 0 without an IOMMU that translates DMA
   cap_t    irq_control;          // dev_irq_create_msi, dev_irq_create_gsi
@@ -382,6 +383,7 @@ struct boot_info {               // 56 bytes, at a page boundary (BootInfo v3)
   uint32_t cpu_count;            // CPUs are 0 to this
   uint32_t pci_config_count;     // how many pieces there are
   uint32_t pci_config_offset;    // where they start, from the start of this
+  cap_t    initrd;               // read-only SharedVmObject capability, or 0 if absent
   cap_t    io_port;              // root IoPort [0, 65536) (DriverFull)
   uint64_t initrd_size;          // exact byte length of the archive
   uint64_t rsdp_phys;            // physical address of ACPI RSDP, or 0 if absent

@@ -299,7 +299,12 @@ extern "C" [[noreturn]] void _start() noexcept {
   if (auto res = patch::StaticCallPatcher::apply_patches(); !res) {
     utils::logger::fatal("Failed to apply static call patches: error {:#x}\n", res.error());
   }
+
+  hw::patch_static_calls();
+  memory::vmm::patch_static_calls();
+  drivers::SystemClock::patch_static_calls();
   crypto::random::patch_static_calls();
+
   const auto bsp_rsp = memory::vmm::kernel_space()->alloc(
       KSTACK_SIZE, memory::vmm::AccessFlags::Read | memory::vmm::AccessFlags::Write |
                        memory::vmm::AccessFlags::Stack | memory::vmm::AccessFlags::Populate);

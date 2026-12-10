@@ -39,6 +39,7 @@ enum class CacheFlags : std::uint8_t {
 struct alignas(std::hardware_destructive_interference_size) CpuCache {
   void* local_freelist{nullptr};  // Objects of `page` freed by this CPU.
   char* bump_ptr{nullptr};        // Next never-used object of `page`.
+  std::uintptr_t slab_base{1};    // Virtual base of `page`, or 1 when inactive.
   std::uint16_t bump_left{0};     // Never-used objects left after `bump_ptr`.
 
   std::uint8_t partial_count{0};
@@ -47,7 +48,30 @@ struct alignas(std::hardware_destructive_interference_size) CpuCache {
 
   static constexpr std::uint8_t MAX_CPU_PARTIAL = 4;
 
-  [[nodiscard]] void* alloc(std::uint32_t object_size, std::uint32_t free_offset) noexcept;
+  [[nodiscard, gnu::always_inline]] void* alloc(std::uint32_t object_size,
+                                                std::uint32_t free_offset) noexcept {
+    if (void* obj = local_freelist) [[likely]] {
+      local_freelist = *reinterpret_cast<void**>(static_cast<char*>(obj) + free_offset);
+      if (local_freelist) {
+        __builtin_prefetch(static_cast<char*>(local_freelist) + free_offset, 1, 0);
+      }
+
+      return obj;
+    }
+
+    if (bump_left > 0) [[likely]] {
+      void* obj = bump_ptr;
+      bump_ptr += object_size;
+      bump_left--;
+      if (bump_left > 0) {
+        __builtin_prefetch(bump_ptr, 1, 0);
+      }
+
+      return obj;
+    }
+
+    return nullptr;
+  }
 };
 
 struct alignas(std::hardware_destructive_interference_size) NodeCache {
@@ -61,26 +85,28 @@ struct alignas(std::hardware_destructive_interference_size) NodeCache {
 
 class alignas(std::hardware_destructive_interference_size) KmemCache {
   std::span<CpuCache> m_cpu_caches;
-  std::span<NodeCache> m_node_caches;
-  std::atomic<KmemCache*> m_next_cache{nullptr};
-
-  void (*m_ctor)(void*);
-
-  std::uint32_t m_obj_size;     // Size the user asked for.
+  std::uintptr_t m_slab_mask;
   std::uint32_t m_size;         // Stride between objects: obj_size + red zone / link, aligned.
   std::uint32_t m_free_offset;  // Offset of intrusive freelist pointer (after obj when ctor set).
+  std::uint32_t m_size_recip;   // ceil(2^32 / m_size) for division-free index_of().
+  std::uint32_t m_obj_size;     // Size the user asked for.
   std::uint8_t m_order;         // Slab size is PAGE_SIZE << m_order.
   CacheFlags m_flags;
+
+  std::span<NodeCache> m_node_caches;
+  std::atomic<KmemCache*> m_next_cache{nullptr};
+  void (*m_ctor)(void*);
 
   static constexpr std::uint8_t POISON_FREE_BYTE = 0x6B;
   static constexpr std::uint64_t REDZONE_MAGIC = 0xDEADBEEFCAFEBABE;
 
-  [[nodiscard]] void** free_link(void* obj) const noexcept {
+  [[nodiscard, gnu::always_inline]] void** free_link(void* obj) const noexcept {
     return reinterpret_cast<void**>(static_cast<char*>(obj) + m_free_offset);
   }
 
   [[nodiscard, gnu::cold, gnu::noinline]] std::expected<void*, Error> refill(
       CpuCache& cpu) noexcept;
+  [[gnu::cold, gnu::noinline]] void free_slow(void* obj, std::uint32_t cpu_id) noexcept;
   [[nodiscard]] void* claim_remote_objects(CpuCache& cpu, pmm::Page* page) const noexcept;
   [[nodiscard]] std::expected<pmm::Page*, Error> new_slab() noexcept;
   void deactivate_slab(CpuCache& cpu) noexcept;
@@ -112,18 +138,19 @@ class alignas(std::hardware_destructive_interference_size) KmemCache {
   [[nodiscard]] void* object_at(const pmm::Page* slab, std::uint16_t idx) const noexcept;
 
  public:
-  constexpr KmemCache(const std::uint32_t obj_size, const std::uint32_t size,
-                      const std::uint8_t order, const CacheFlags flags, void (*ctor)(void*),
-                      const std::span<CpuCache> cpus, const std::span<NodeCache> nodes,
-                      const std::uint32_t free_offset = 0) noexcept
+  constexpr KmemCache(std::uint32_t obj_size, std::uint32_t size, std::uint8_t order,
+                      CacheFlags flags, void (*ctor)(void*), std::span<CpuCache> cpus,
+                      std::span<NodeCache> nodes, std::uint32_t free_offset = 0) noexcept
       : m_cpu_caches(cpus),
-        m_node_caches(nodes),
-        m_ctor(ctor),
-        m_obj_size(obj_size),
+        m_slab_mask(~((std::uintptr_t{1} << (12 + order)) - 1)),
         m_size(size),
         m_free_offset(free_offset),
+        m_size_recip(static_cast<std::uint32_t>(((std::uint64_t{1} << 32) + size - 1) / size)),
+        m_obj_size(obj_size),
         m_order(order),
-        m_flags(flags) {}
+        m_flags(flags),
+        m_node_caches(nodes),
+        m_ctor(ctor) {}
 
   KmemCache(const KmemCache&) = delete;
   KmemCache& operator=(const KmemCache&) = delete;
@@ -147,19 +174,39 @@ class alignas(std::hardware_destructive_interference_size) KmemCache {
     CpuCache& cpu = m_cpu_caches[hw::percpu::id()];
 
     if (void* obj = cpu.alloc(m_size, m_free_offset)) [[likely]] {
-      check_poison(obj);
+      if (has_flag(m_flags, CacheFlags::Poison)) [[unlikely]] {
+        check_poison(obj);
+      }
+
       return obj;
     }
 
     auto obj = refill(cpu);
-    if (obj) {
+    if (obj && has_flag(m_flags, CacheFlags::Poison)) [[unlikely]] {
       check_poison(*obj);
     }
 
     return obj;
   }
 
-  void free(void* obj) noexcept;
+  [[gnu::always_inline]] void free(void* obj) noexcept {
+    if (static_cast<std::uint8_t>(m_flags) != 0) [[unlikely]] {
+      check_redzone(obj);
+      apply_poison(obj);
+    }
+
+    utils::IrqDisableGuard irq_guard;
+    const std::uint32_t cpu_id = hw::percpu::id();
+    CpuCache& cpu = m_cpu_caches[cpu_id];
+
+    if ((reinterpret_cast<std::uintptr_t>(obj) & m_slab_mask) == cpu.slab_base) [[likely]] {
+      *free_link(obj) = cpu.local_freelist;
+      cpu.local_freelist = obj;
+      return;
+    }
+
+    free_slow(obj, cpu_id);
+  }
 
   void apply_poison(void* obj) const noexcept {
     if (!has_flag(m_flags, CacheFlags::Poison)) {
@@ -217,11 +264,8 @@ void initialize() noexcept;
 
 // Requires: the calling thread can wait for other CPUs.
 std::size_t shrink_node(std::uint32_t node_id) noexcept;
-
 [[nodiscard]] void* kmalloc(std::size_t size, std::size_t alignment = sizeof(void*)) noexcept;
-
 void kfree(void* obj) noexcept;
-
 [[nodiscard]] void* krealloc(void* ptr, std::size_t new_size,
                              std::size_t align = sizeof(void*)) noexcept;
 }  // namespace kernel::memory::heap

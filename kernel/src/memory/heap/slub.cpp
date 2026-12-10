@@ -177,7 +177,7 @@ void KmemCache::destroy() noexcept {
 
   for (NodeCache& node : m_node_caches) {
     // Detach the whole list first; slabs go back to the PMM without the node lock held.
-    pmm::Page* slab = nullptr;
+    pmm::Page* slab;
     {
       utils::NakedGuard guard{node.lock};
       slab = node.partial_head;
@@ -205,43 +205,10 @@ void KmemCache::destroy() noexcept {
   g_meta_cache->free(this);
 }
 
-void* CpuCache::alloc(const std::uint32_t object_size, const std::uint32_t free_offset) noexcept {
-  if (void* obj = local_freelist) [[likely]] {
-    local_freelist = *reinterpret_cast<void**>(static_cast<char*>(obj) + free_offset);
-    if (local_freelist) {
-      __builtin_prefetch(static_cast<char*>(local_freelist) + free_offset, 1, 0);
-    }
-
-    return obj;
-  }
-
-  if (bump_left > 0) [[likely]] {
-    void* obj = bump_ptr;
-    bump_ptr += object_size;
-    bump_left--;
-    if (bump_left > 0) {
-      __builtin_prefetch(bump_ptr, 1, 0);
-    }
-
-    return obj;
-  }
-
-  return nullptr;
-}
-
-pmm::Page* KmemCache::slab_of(const void* obj) const noexcept {
-  const auto phys = DirectMap::virt_to_phys(VirtualAddress{obj});
-  if (!phys) [[unlikely]] {
-    utils::logger::fatal("KmemCache: {} is not a heap pointer\n", obj);
-  }
-
-  // Slabs are buddy blocks and therefore aligned to their own size.
-  const std::uint64_t pfn = phys->value() >> PAGE_SHIFT_4KB;
-  return pmm::pfn_to_page(pfn & ~((1ul << m_order) - 1));
-}
-
 std::uint16_t KmemCache::index_of(const pmm::Page* slab, const void* obj) const noexcept {
-  return static_cast<std::uint16_t>((static_cast<const char*>(obj) - page_to_virt(slab)) / m_size);
+  const auto delta =
+      static_cast<std::uintptr_t>(static_cast<const char*>(obj) - page_to_virt(slab));
+  return static_cast<std::uint16_t>((static_cast<std::uint64_t>(delta) * m_size_recip) >> 32);
 }
 
 void* KmemCache::object_at(const pmm::Page* slab, const std::uint16_t idx) const noexcept {
@@ -340,6 +307,7 @@ std::expected<void*, Error> KmemCache::refill(CpuCache& cpu) noexcept {
     }
 
     cpu.page = slab;
+    cpu.slab_base = reinterpret_cast<std::uintptr_t>(page_to_virt(slab));
     cpu.bump_ptr = nullptr;
     cpu.bump_left = 0;
     return obj;
@@ -354,23 +322,30 @@ std::expected<void*, Error> KmemCache::refill(CpuCache& cpu) noexcept {
   char* first = page_to_virt(*fresh);
 
   cpu.page = *fresh;
+  cpu.slab_base = reinterpret_cast<std::uintptr_t>(first);
   cpu.local_freelist = nullptr;
   cpu.bump_ptr = first + m_size;
   cpu.bump_left = state.total - 1;
   return first;
 }
 
-void KmemCache::free(void* obj) noexcept {
-  check_redzone(obj);
-  apply_poison(obj);
+pmm::Page* KmemCache::slab_of(const void* obj) const noexcept {
+  const auto phys = DirectMap::virt_to_phys(VirtualAddress{obj});
+  if (!phys) [[unlikely]] {
+    utils::logger::fatal("KmemCache: {} is not a heap pointer\n", obj);
+  }
 
+  // Slabs are buddy blocks and therefore aligned to their own size.
+  const std::uint64_t pfn = phys->value() >> PAGE_SHIFT_4KB;
+  return pmm::pfn_to_page(pfn & ~((1ul << m_order) - 1));
+}
+
+void KmemCache::free_slow(void* obj, const std::uint32_t cpu_id) noexcept {
   pmm::Page* slab = slab_of(obj);
+  CpuCache& cpu = m_cpu_caches[cpu_id];
 
-  utils::IrqDisableGuard irq_guard;
-  CpuCache& cpu = m_cpu_caches[hw::percpu::id()];
-
-  // Our own active slab: no atomics needed, the object just goes on the local free list.
-  if (slab == cpu.page) [[likely]] {
+  // Unlikely hit if caller bypassed fast check or page became active concurrently.
+  if (slab == cpu.page) [[unlikely]] {
     *free_link(obj) = cpu.local_freelist;
     cpu.local_freelist = obj;
     return;
@@ -464,6 +439,7 @@ void KmemCache::deactivate_slab(CpuCache& cpu) noexcept {
   }
 
   cpu.page = nullptr;
+  cpu.slab_base = 1;
   cpu.local_freelist = nullptr;
   cpu.bump_ptr = nullptr;
   cpu.bump_left = 0;

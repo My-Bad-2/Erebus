@@ -244,17 +244,41 @@ using namespace kernel::memory::heap;
 void operator delete(void* ptr) noexcept { kfree(ptr); }
 void operator delete[](void* ptr) noexcept { kfree(ptr); }
 
-void operator delete(void* ptr, std::size_t /* size */) noexcept { kfree(ptr); }
-void operator delete[](void* ptr, std::size_t /* size */) noexcept { kfree(ptr); }
+void operator delete(void* ptr, const std::size_t size) noexcept {
+  if (ptr == nullptr) [[unlikely]] {
+    return;
+  }
+
+  if (size > 0 && size <= (std::size_t{1} << KMALLOC_MAX_SHIFT)) [[likely]] {
+    g_kmalloc_caches[size_to_index(size)]->free(ptr);
+    return;
+  }
+
+  kfree(ptr);
+}
+
+void operator delete[](void* ptr, const std::size_t size) noexcept { ::operator delete(ptr, size); }
 
 void operator delete(void* ptr, std::align_val_t /* alignment */) noexcept { kfree(ptr); }
 void operator delete[](void* ptr, std::align_val_t /* alignment */) noexcept { kfree(ptr); }
 
-void operator delete(void* ptr, std::size_t /* size */, std::align_val_t /* alignment */) noexcept {
+void operator delete(void* ptr, const std::size_t size, const std::align_val_t alignment) noexcept {
+  if (ptr == nullptr) [[unlikely]] {
+    return;
+  }
+
+  const auto align = static_cast<std::size_t>(alignment);
+  const std::size_t required = std::max(size, align);
+  if (std::has_single_bit(align) && required > 0 &&
+      required <= (std::size_t{1} << KMALLOC_MAX_SHIFT)) [[likely]] {
+    g_kmalloc_caches[size_to_index(required)]->free(ptr);
+    return;
+  }
+
   kfree(ptr);
 }
 
-void operator delete[](void* ptr, std::size_t /* size */,
-                       std::align_val_t /* alignment */) noexcept {
-  kfree(ptr);
+void operator delete[](void* ptr, const std::size_t size,
+                       const std::align_val_t alignment) noexcept {
+  ::operator delete(ptr, size, alignment);
 }

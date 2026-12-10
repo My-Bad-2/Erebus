@@ -6,6 +6,7 @@
 namespace kernel::hw {
 namespace {
 bool g_fsgsbase = false;
+std::size_t g_clflush_size = 64;
 
 constexpr std::uint32_t IA32_FS_BASE = 0xC0000100;
 constexpr std::uint32_t IA32_GS_BASE = 0xC0000101;
@@ -32,20 +33,6 @@ void idle_mwait(const std::atomic<std::uint32_t>* work) noexcept {
   irq::enable();
 }
 
-std::uint64_t rdtsc() noexcept {
-  std::uint32_t low, high;
-  // MFENCE serializes on both Intel and AMD (LFENCE is not serializing on all AMD CPUs unless MSR
-  // DE_CFG[1] is set).
-  asm volatile("mfence; rdtsc" : "=a"(low), "=d"(high) : /* No Input */ : "memory");
-  return (static_cast<std::uint64_t>(high) << 32) | static_cast<std::uint64_t>(low);
-}
-
-std::uint64_t rdtscp() noexcept {
-  std::uint32_t low, high;
-  asm volatile("rdtscp" : "=a"(low), "=d"(high) : /* No Input */ : "rcx", "memory");
-  return (static_cast<std::uint64_t>(high) << 32) | static_cast<std::uint64_t>(low);
-}
-
 enum class CacheFlushMode { Clflush, Clflushopt, Clwb };
 
 template <CacheFlushMode Mode>
@@ -54,10 +41,7 @@ template <CacheFlushMode Mode>
     return;
   }
 
-  std::size_t line = profile_manager.get_current()->clflush_size();
-  if (line == 0) {
-    line = 64;
-  }
+  const std::size_t line = g_clflush_size;
 
   const auto start = reinterpret_cast<std::uintptr_t>(addr);
   const auto end = start + size;
@@ -95,8 +79,30 @@ void flush_clwb(const void* addr, std::size_t size) noexcept {
 }
 }  // namespace
 
-DEFINE_STATIC_CALL(read_tsc, rdtsc);
-REGISTER_STATIC_CALL_ALT(read_tsc, rdtscp, Feature::RDTSCP);
+namespace detail {
+std::uint64_t read_tsc_mfence() noexcept {
+  std::uint32_t low, high;
+  // MFENCE serializes on both Intel and AMD (LFENCE is not serializing on all AMD CPUs unless MSR
+  // DE_CFG[1] is set).
+  asm volatile("mfence; rdtsc" : "=a"(low), "=d"(high) : /* No Input */ : "memory");
+  return (static_cast<std::uint64_t>(high) << 32) | static_cast<std::uint64_t>(low);
+}
+
+std::uint64_t read_tsc_lfence() noexcept {
+  std::uint32_t low, high;
+  asm volatile("lfence; rdtsc" : "=a"(low), "=d"(high) : /* No Input */ : "memory");
+  return (static_cast<std::uint64_t>(high) << 32) | static_cast<std::uint64_t>(low);
+}
+
+std::uint64_t read_tsc_rdtscp() noexcept {
+  std::uint32_t low, high;
+  asm volatile("rdtscp" : "=a"(low), "=d"(high) : /* No Input */ : "rcx", "memory");
+  return (static_cast<std::uint64_t>(high) << 32) | static_cast<std::uint64_t>(low);
+}
+}  // namespace detail
+
+DEFINE_STATIC_CALL(read_tsc, detail::read_tsc_mfence);
+REGISTER_STATIC_CALL_ALT(read_tsc, detail::read_tsc_rdtscp, Feature::RDTSCP);
 
 void tpause(std::uint32_t state, std::uint64_t delay) noexcept {
   std::uint32_t low, high;
@@ -184,13 +190,25 @@ REGISTER_STATIC_CALL_ALT(fs_base, wrfsbase, Feature::FSGSBASE);
 }  // namespace write
 
 void initialize() noexcept {
-  g_fsgsbase = profile_manager.get_current()->has<Feature::FSGSBASE>();
+  const CpuInfo* cpu = profile_manager.get_current();
+  g_fsgsbase = cpu->has<Feature::FSGSBASE>();
+  if (const std::size_t cl = cpu->clflush_size(); cl != 0) {
+    g_clflush_size = cl;
+  }
   initialize_secondary();
 }
 
 void initialize_secondary() noexcept {
   if (g_fsgsbase) {
     write::cr4(read::cr4().with_fsgsbase());
+  }
+}
+
+void patch_static_calls() noexcept {
+  const CpuInfo* cpu = profile_manager.get_current();
+  if (!cpu->has<Feature::RDTSCP>() && cpu->vendor() == Vendor::Intel) {
+    const std::array ops{patch::make_patch_op(&read_tsc, &detail::read_tsc_lfence)};
+    (void)patch::StaticCallPatcher::patch(ops);
   }
 }
 

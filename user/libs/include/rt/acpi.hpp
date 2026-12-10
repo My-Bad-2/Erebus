@@ -191,8 +191,7 @@ struct GetTableReq {
   std::uint32_t offset{0};
   std::uint32_t pad{0};
 
-  [[nodiscard]] static sys::Result<GetTableReq> make(std::string_view sig,
-                                                     std::uint32_t offset = 0,
+  [[nodiscard]] static sys::Result<GetTableReq> make(std::string_view sig, std::uint32_t offset = 0,
                                                      std::uint32_t instance = 0) noexcept {
     if (sig.size() != 4) [[unlikely]] {
       return std::unexpected(sys::Error::InvalidArgument);

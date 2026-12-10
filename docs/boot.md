@@ -21,6 +21,9 @@ tables and the boot modules.
     memory::initialize()          PMM, heap, VMM; switch to the kernel's page tables
     SystemClock::initialize()     pick and calibrate a clock
     apply_patches()               point static calls at the best code for this CPU
+    hw::patch_static_calls()      vendor-specific TSC serialization (Intel LFENCE)
+    vmm::patch_static_calls()     4-level vs 5-level page-table walks
+    SystemClock::patch_static_calls()  direct clock read path
     random::patch_static_calls()  dispatch hardware RNG if usable
     allocate a stack, jump to kmain
   kmain                           on the kernel's own stack
@@ -73,11 +76,12 @@ would be an indirect branch, which is slower and a target for speculation attack
 A static call looks like an ordinary function. Behind it sits an 8-byte trampoline: a `jmp` to the
 default implementation, padded with `int3`. At boot, `StaticCallPatcher::apply_patches()` rewrites
 declarative CPU-feature alternatives on the BSP before APs start, turning disabled sites into a
-plain `ret`. Subsystems whose implementation depends on runtime hardware discovery (`crypto::random`, `SystemClock`,
-`Lapic`, `iommu`, `vtd`, `amd`) also patch their call sites with
-`StaticCallPatcher::patch()`, `update()`, or `disable()`. Every call stays a direct call plus a
-direct jump. Every default target must execute safely on the `x86-64-v2` baseline without `#UD` or
-`#GP`; post-v2 instructions are only dispatched once CPUID or MSRs confirm hardware support.
+plain `ret`. Subsystems whose implementation depends on runtime hardware or vendor discovery
+(`hw`, `memory::vmm`, `crypto::random`, `SystemClock`, `Lapic`, `iommu`, `vtd`, `amd`) also patch
+their call sites with `StaticCallPatcher::patch()`, `update()`, or `disable()`. Every call stays a
+direct call plus a direct jump. Every default target must execute safely on the `x86-64-v2`
+baseline without `#UD` or `#GP`; post-v2 instructions are only dispatched once CPUID or MSRs confirm
+hardware support.
 
 ```cpp
 // In a header:
@@ -99,8 +103,10 @@ function would otherwise be merged into one.
 
 ## ACPI tables
 
-The kernel uses uACPI only to find and map ACPI tables (MADT, SRAT, SLIT, HMAT, FADT, HPET, MCFG,
-SPCR, DMAR, IVRS). Everything else ACPI can do, like running AML, is left for user space.
+The kernel links uACPI in barebones mode (`UACPI_BAREBONES_MODE`) only to find and map ACPI tables
+(MADT, SRAT, SLIT, HMAT, FADT, HPET, MCFG, SPCR, DMAR, IVRS). Full AML evaluation, namespace
+initialization, events, and power management run in the user-space `acpi` service (`user/acpi/`,
+linking `uacpi::user`).
 
 Firmware tables are input like any other: lengths can be wrong and entries cut short. The types in
 `drivers/acpi/table.hpp` never hand out a pointer past the end of a table. Walking subtables stops

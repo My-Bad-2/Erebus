@@ -171,7 +171,13 @@ class alignas(16) CapObject {
     return false;
   }
 
-  void release_ref() noexcept;
+  [[gnu::always_inline]] void release_ref() noexcept {
+    [[maybe_unused]] const std::uint32_t previous = m_refs.fetch_sub(1, std::memory_order_acq_rel);
+    KASSERT(previous > 0);
+    if (previous == 1) [[unlikely]] {
+      release_ref_slow();
+    }
+  }
 
   [[nodiscard]] memory::Quota* charged_to() const noexcept { return m_charge.quota(); }
 
@@ -195,6 +201,9 @@ class alignas(16) CapObject {
  private:
   friend class CSpace;
   friend void reclaim_now() noexcept;
+
+  // Slow path when m_refs reaches 0; separated so the inline fast path stays tiny.
+  [[gnu::cold]] void release_ref_slow() noexcept;
 
   // What release_ref() starts: after the grace period, onto the list of dead objects, and the
   // worker that destroys them told.

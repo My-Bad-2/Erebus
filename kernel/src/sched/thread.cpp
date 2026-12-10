@@ -152,6 +152,14 @@ void free_thread(Thread* thread) noexcept {
 
 // Whether the registers hold anything the thread's save area does not. A kernel thread only
 // touches them inside FpuGuards, which keep track of that, but who knows what a user thread did.
+// Monotonic sequence tagging saved FPU images so a CPU can skip XRSTORS when the owner hasn't
+// changed and hasn't run elsewhere in between.
+constinit std::atomic<std::uint64_t> g_next_fpu_seq{1};
+
+[[nodiscard]] std::uint64_t next_fpu_seq() noexcept {
+  return g_next_fpu_seq.fetch_add(1, std::memory_order_relaxed);
+}
+
 [[nodiscard]] bool has_unsaved_fpu_state(const ThreadFlags flags) noexcept {
   return flags.get_uses_fpu() && flags.get_state() != ThreadState::Dead &&
          (!flags.get_is_kthread() || flags.get_fpu_dirty());
@@ -256,9 +264,7 @@ void save_user_state(ArchitecturalState& arch) noexcept {
 
 // Only user threads need this. Kernel threads borrow whatever address space was loaded, so going
 // user, kernel, same user again changes nothing here.
-void load_user_context(const Thread& next) noexcept {
-  hw::PerCpu* cpu = hw::percpu::self();
-
+void load_user_context(const Thread& next, hw::PerCpu* const cpu) noexcept {
   if (cpu->gdt_table.kernel_stack() != next.stack_top()) {
     update_ring0_stack(next.stack_top());
   }
@@ -615,9 +621,7 @@ void Thread::user_thread_start(void* self) noexcept {
     hw::user::resume(frame);
   }
 
-  hw::user::enter(thread->m_user_entry,
-                  thread->m_user_stack_top -
-                      static_cast<memory::VirtualAddress::OffsetType>(sizeof(std::uint64_t)),
+  hw::user::enter(thread->m_user_entry, thread->m_user_stack_top - sizeof(std::uint64_t),
                   thread->m_user_arg);
 }
 
@@ -726,6 +730,12 @@ auto Thread::enable_fpu_context() noexcept -> std::expected<void, Error> {
   m_arch.xsave_mask = mask;
   m_arch.fpu_buffer_size = size;
   m_arch.fpu_storage = *area;
+  m_fpu_seq = next_fpu_seq();
+
+  if (current() == this) {
+    utils::IrqDisableGuard irq_guard{};
+    hw::percpu::self()->fpu_owner = nullptr;
+  }
 
   update_flags([](ThreadFlags f) { return f.with_uses_fpu(); });
   return {};
@@ -784,10 +794,12 @@ auto Thread::request_amx_context() noexcept -> std::expected<void, Error> {
     m_arch.fpu_buffer_size = size;
     m_arch.fpu_storage = *area;
     m_arch.xfd = hw::fpu::Ia32Xfd{};
+    m_fpu_seq = next_fpu_seq();
 
     update_flags([](ThreadFlags f) { return f.with_uses_fpu().with_uses_amx(); });
 
     if (current() == this) {
+      hw::percpu::self()->fpu_owner = nullptr;
       switch_xfd(m_arch.xfd);
     }
   }
@@ -816,6 +828,7 @@ KernelFpuSection Thread::begin_kernel_fpu() noexcept {
     sanitize_kernel_fpu();
   }
 
+  hw::percpu::self()->fpu_owner = nullptr;
   update_flags([](ThreadFlags f) { return f.with_in_kernel_fpu(); });
   return save ? KernelFpuSection::Saved : KernelFpuSection::Direct;
 }
@@ -864,14 +877,10 @@ void Thread::set_name(std::string_view name) noexcept {
 }
 
 [[noreturn]] void Thread::entry_launchpad(Thread* self) noexcept {
-  // switch_to() disabled preemption for a return that a new thread does not make; if a scheduler
-  // handover brought us here, finish_switch() reports that extra preempt_disable() too.
-  const bool from_scheduler = Scheduler::finish_switch();
+  // switch_to_locked()/switch_to() disabled preemption once for a return a new thread never makes.
+  Scheduler::finish_switch();
   hw::irq::enable();
   hw::percpu::preempt_enable();
-  if (from_scheduler) {
-    hw::percpu::preempt_enable();
-  }
 
   self->m_entry(self->m_arg);
 
@@ -886,31 +895,35 @@ void Thread::set_name(std::string_view name) noexcept {
 
 Thread* current() noexcept { return hw::percpu::current_thread(); }
 
-void switch_to(Thread* prev, Thread* next, const SwitchReason reason) noexcept {
+void switch_to_locked(Thread* prev, Thread* next, const SwitchReason reason,
+                      const std::uint64_t now) noexcept {
   KASSERT(prev && next);
+  KASSERT(!hw::irq::is_enabled());
   utils::rcu::note_quiescent_state();
   if (prev == next) {
     return;
   }
 
-  utils::IrqDisableGuard irq_guard{};
-
   KASSERT(prev == current());
   KASSERT(!prev->in_kernel_fpu());
 
+#ifndef NDEBUG
   if (!prev->verify_stack_canary()) [[unlikely]] {
     utils::logger::fatal("sched: thread {} ran off the end of its stack\n", prev->tid());
   }
 
-  if (!next->verify_stack_canary() || !next->is_stack_pointer_valid(next->saved_rsp()))
-      [[unlikely]] {
+  if (!next->verify_stack_canary()) [[unlikely]] {
+    utils::logger::fatal("sched: thread {} has a corrupted stack\n", next->tid());
+  }
+#endif
+
+  if (!next->is_stack_pointer_valid(next->saved_rsp())) [[unlikely]] {
     utils::logger::fatal("sched: thread {} has a corrupted stack\n", next->tid());
   }
 
   ThreadStats& prev_stats = prev->stats();
   ThreadStats& next_stats = next->stats();
 
-  const std::uint64_t now = drivers::SystemClock::now().raw_ns();
   if (prev_stats.last_switch_in_ns != 0 && now >= prev_stats.last_switch_in_ns) {
     prev_stats.total_runtime_ns += now - prev_stats.last_switch_in_ns;
   }
@@ -923,6 +936,7 @@ void switch_to(Thread* prev, Thread* next, const SwitchReason reason) noexcept {
     prev_stats.involuntary_switches += 1;
   }
 
+  hw::PerCpu* const cpu = hw::percpu::self();
   ArchitecturalState& prev_arch = prev->arch_state();
   const ArchitecturalState& next_arch = next->arch_state();
   const ThreadFlags prev_flags = prev->flags();
@@ -934,21 +948,30 @@ void switch_to(Thread* prev, Thread* next, const SwitchReason reason) noexcept {
   // In this order: XSAVE takes a component disabled in IA32_XFD to be in its initial state, and
   // XRSTOR faults on one. Each side has to do its part under its own XFD.
   if (has_unsaved_fpu_state(prev_flags)) {
+    prev->m_fpu_seq = next_fpu_seq();
     hw::fpu::saves(prev_arch.fpu_storage, prev_arch.xsave_mask);
+    cpu->fpu_owner = prev;
+    cpu->fpu_seq = prev->m_fpu_seq;
+  } else if (cpu->fpu_owner == prev && prev_flags.get_state() == ThreadState::Dead) [[unlikely]] {
+    cpu->fpu_owner = nullptr;
   }
 
   if (prev_arch.xfd.raw() != next_arch.xfd.raw()) {
     switch_xfd(next_arch.xfd);
+    cpu->fpu_owner = nullptr;
   }
 
   if (next->uses_fpu()) {
-    hw::fpu::restores(next_arch.fpu_storage, next_arch.xsave_mask);
+    if (cpu->fpu_owner != next || cpu->fpu_seq != next->m_fpu_seq) {
+      hw::fpu::restores(next_arch.fpu_storage, next_arch.xsave_mask);
+      cpu->fpu_owner = next;
+      cpu->fpu_seq = next->m_fpu_seq;
+    }
   }
 
   if (next->is_user()) {
-    load_user_context(*next);
+    load_user_context(*next, cpu);
   } else {
-    hw::PerCpu* const cpu = hw::percpu::self();
     if (cpu->fs_base != next_arch.fs_base) {
       hw::write::fs_base(next_arch.fs_base);
       cpu->fs_base = next_arch.fs_base;
@@ -966,10 +989,16 @@ void switch_to(Thread* prev, Thread* next, const SwitchReason reason) noexcept {
 
   next->update_flags([](ThreadFlags f) { return f.with_state(ThreadState::Running); });
 
-  next->set_cpu_id(hw::percpu::id());
+  next->set_cpu_id(cpu->topology.get_cpu_id());
   hw::percpu::set_current_thread(next);
 
   switch_context(reinterpret_cast<std::uint64_t*>(prev->saved_rsp_ptr()),
                  next->saved_rsp().value());
+}
+
+void switch_to(Thread* prev, Thread* next, SwitchReason reason, std::uint64_t now_ns) noexcept {
+  utils::IrqDisableGuard irq_guard{};
+  const std::uint64_t now = now_ns != 0 ? now_ns : drivers::SystemClock::now().raw_ns();
+  switch_to_locked(prev, next, reason, now);
 }
 }  // namespace kernel::sched

@@ -11,6 +11,12 @@
 namespace kernel::hw {
 inline constexpr std::uint32_t RELAX_TSC_DELAY = 250;
 
+namespace detail {
+[[nodiscard]] std::uint64_t read_tsc_mfence() noexcept;
+[[nodiscard]] std::uint64_t read_tsc_lfence() noexcept;
+[[nodiscard]] std::uint64_t read_tsc_rdtscp() noexcept;
+}  // namespace detail
+
 // The TSC, read once everything before it has executed.
 DECLARE_STATIC_CALL(std::uint64_t, read_tsc);
 
@@ -478,5 +484,6 @@ class InvlpgbCount {
 
 void initialize() noexcept;
 void initialize_secondary() noexcept;
+void patch_static_calls() noexcept;
 [[nodiscard]] bool fsgsbase_enabled() noexcept;
 }  // namespace kernel::hw

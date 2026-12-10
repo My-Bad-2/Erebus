@@ -1,69 +1,33 @@
 #include <cstddef>
 
+#include "../include/string.hpp"
 #include "stdlib.h"
 
 namespace KLIB_NAMESPACE {
 namespace {
-using cmp_func_t = int (*)(const void*, const void*);
+using Compare = int (*)(const void*, const void*);
 }
 
 void* bsearch(const void* key, const void* ptr, std::size_t count, std::size_t size,
-              cmp_func_t compar) noexcept {
+              Compare compar) noexcept {
   if (count == 0 || size == 0) [[unlikely]] {
     return nullptr;
   }
 
-  const char* base = static_cast<const char*>(ptr);
+  const auto* base = static_cast<const char*>(ptr);
+  std::size_t len = count;
+  while (len > 1) {
+    const std::size_t half = len >> 1;
+    const char* mid = base + half * size;
+    const std::size_t next_half = (len - half) >> 1;
+    string::prefetch_read(base + next_half * size);
+    string::prefetch_read(mid + next_half * size);
 
-  const int c0 = compar(key, base);
-  if (c0 <= 0) {
-    return (c0 == 0) ? const_cast<char*>(base) : nullptr;
+    base = compar(key, mid) >= 0 ? mid : base;
+    len -= half;
   }
 
-  // Gallop: double the bound until it passes the key, which brackets the key between the last
-  // two bounds in O(log i) comparisons for a key at index i.
-  std::size_t prev = 0;
-  std::size_t bound = 1;
-  std::size_t right = count - 1;
-  while (bound < count) {
-    const int cmp = compar(key, base + bound * size);
-    if (cmp == 0) {
-      return const_cast<char*>(base + bound * size);
-    }
-    if (cmp < 0) {
-      right = bound - 1;
-      break;
-    }
-    prev = bound;
-    if (bound > (count - 1) / 2) {
-      break;
-    }
-    bound *= 2;
-  }
-
-  std::size_t left = prev + 1;
-
-  while (left <= right) {
-    std::size_t mid = left + (right - left) / 2;
-    const char* mid_ptr = base + mid * size;
-
-    int cmp_res = compar(key, mid_ptr);
-
-    if (cmp_res == 0) {
-      return const_cast<char*>(mid_ptr);
-    }
-
-    if (cmp_res > 0) {
-      left = mid + 1;
-    } else {
-      if (mid == 0) {
-        break;
-      }
-
-      right = mid - 1;
-    }
-  }
-
-  return nullptr;
+  return compar(key, base) == 0 ? const_cast<char*>(base) : nullptr;
 }
+
 }  // namespace KLIB_NAMESPACE

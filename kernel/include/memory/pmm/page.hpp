@@ -166,13 +166,15 @@ struct alignas(64) Page {
 
   void setup_buddy_metadata(const PageState state, const PageMobility mobility,
                             const std::uint8_t order, const std::uint32_t node) noexcept {
-    update<Flags>(flags, [&](Flags& f) {
-      f.set_state(state);
-      f.set_mobility(mobility);
-      f.set_order(order);
-      f.clear_object();
-    });
-    set_numa_node(node);
+    Flags f{};
+    f.set_state(state);
+    f.set_mobility(mobility);
+    f.set_order(order);
+    flags.store(f.raw(), std::memory_order_release);
+
+    Topology t{};
+    t.set_numa_node(node);
+    topology.store(t.raw(), std::memory_order_release);
   }
 
   [[nodiscard]] bool try_update_slub_state(heap::SlabState& expected,
@@ -193,18 +195,13 @@ struct alignas(64) Page {
   }
 
  private:
-  // The flag words are shared between the allocator (under a zone lock) and lock-free readers,
-  // so every read-modify-write goes through a CAS loop.
+  // Writers to page flags/topology are externally serialized (zone lock, boot, or exclusive frame
+  // ownership); a release store publishes updates to lock-free acquire readers without a CAS loop.
   template <typename Schema, typename Word, typename Fn>
   static void update(std::atomic<Word>& word, Fn&& fn) noexcept {
-    Word current = word.load(std::memory_order_relaxed);
-    Word desired;
-    do {
-      Schema schema{current};
-      fn(schema);
-      desired = schema.raw();
-    } while (!word.compare_exchange_weak(current, desired, std::memory_order_release,
-                                         std::memory_order_relaxed));
+    Schema schema{word.load(std::memory_order_relaxed)};
+    fn(schema);
+    word.store(schema.raw(), std::memory_order_release);
   }
 };
 static_assert(sizeof(Page) == 64, "the vmemmap layout assumes 64-byte page descriptors");

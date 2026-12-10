@@ -14,13 +14,8 @@ constinit std::atomic<CapObject*> g_dead{nullptr};
 constinit sched::WorkItem g_reclaim{&run_reclaim};
 }  // namespace
 
-void CapObject::release_ref() noexcept {
-  [[maybe_unused]] const std::uint32_t previous = m_refs.fetch_sub(1, std::memory_order_acq_rel);
-  KASSERT(previous > 0);
-
-  if (previous == 1) {
-    utils::rcu::call_after_grace_period(&CapObject::after_grace_period, this);
-  }
+void CapObject::release_ref_slow() noexcept {
+  utils::rcu::call_after_grace_period(&CapObject::after_grace_period, this);
 }
 
 void CapObject::after_grace_period(void* object) noexcept {

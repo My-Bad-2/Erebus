@@ -14,7 +14,7 @@
 
 namespace kernel::core::syscall {
 namespace handlers {
-std::int64_t not_implemented(Frame&) noexcept { return encode_error(Error::NotImplemented); }
+std::int64_t not_implemented(const Frame&) noexcept { return encode_error(Error::NotImplemented); }
 }  // namespace handlers
 
 namespace {
@@ -23,20 +23,11 @@ struct Route {
   Handler handler;
 };
 
-template <auto Fn>
-consteval Handler as_handler() {
-  if constexpr (std::is_convertible_v<decltype(Fn), Handler>) {
-    return Fn;
-  } else {
-    return [](Frame& frame) noexcept { return Fn(frame); };
-  }
-}
-
-template <Syscall Call, auto Fn>
+template <Syscall Call, Handler Fn>
 consteval Route route() {
   return {
       .call = Call,
-      .handler = as_handler<Fn>(),
+      .handler = Fn,
   };
 }
 
@@ -221,13 +212,22 @@ constexpr std::array<Handler, HANDLER_COUNT> HANDLERS = build_handlers();
 }  // namespace
 
 void handle(hw::interrupts::RegisterContext& regs, const UserReturn& from) noexcept {
-  Frame frame{regs, from};
-  const Handler handler = find(frame.number());
+  const Frame frame{regs, from};
+  const std::uint64_t number = frame.number();
 
   hw::irq::enable();
   KASSERT(hw::percpu::can_sleep());
 
-  frame.set_result(handler(frame));
+  std::int64_t result;
+  if (number == std::to_underlying(Syscall::IpcCall)) [[likely]] {
+    result = handlers::ipc_call(frame);
+  } else if (number == std::to_underlying(Syscall::IpcReplyRecv)) [[likely]] {
+    result = handlers::ipc_reply_recv(frame);
+  } else {
+    result = find(number)(frame);
+  }
+
+  frame.set_result(result);
 
   KASSERT(hw::percpu::can_sleep());
   hw::irq::disable();

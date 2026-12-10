@@ -146,6 +146,23 @@ std::uint32_t rdpkru() noexcept {
 
 namespace {
 constexpr std::uint32_t IA32_KERNEL_GS_BASE = 0xC0000102;
+
+std::uint64_t msr_read_gs_base() noexcept { return read::msr(IA32_KERNEL_GS_BASE); }
+void msr_write_gs_base(const std::uint64_t base) noexcept { write::msr(IA32_KERNEL_GS_BASE, base); }
+
+std::uint64_t rdgsbase_kernel() noexcept {
+  const auto flags = irq::save();
+  std::uint64_t base;
+  asm volatile("swapgs; rdgsbase %0; swapgs" : "=r"(base) : : "memory");
+  irq::restore(flags);
+  return base;
+}
+
+void wrgsbase_kernel(const std::uint64_t base) noexcept {
+  const auto flags = irq::save();
+  asm volatile("swapgs; wrgsbase %0; swapgs" : : "r"(base) : "memory");
+  irq::restore(flags);
+}
 }  // namespace
 
 DECLARE_STATIC_CALL(void, enter_user_mode, std::uint64_t, std::uint64_t, std::uint64_t);
@@ -156,13 +173,17 @@ DECLARE_STATIC_CALL(void, resume_user_mode, const ResumeFrame*);
 DEFINE_STATIC_CALL(resume_user_mode, details::resume_iret);
 REGISTER_STATIC_CALL_ALT(resume_user_mode, details::resume_eretu, Feature::FRED);
 
-DECLARE_STATIC_CALL(void, clear_ac_flag);
-DEFINE_STATIC_CALL_NOP(clear_ac_flag);
-REGISTER_STATIC_CALL_ALT(clear_ac_flag, details::clac, Feature::SMAP);
+DEFINE_STATIC_CALL_NOP(clear_ac);
+REGISTER_STATIC_CALL_ALT(clear_ac, details::clac, Feature::SMAP);
 
-DECLARE_STATIC_CALL(std::uint32_t, read_pkru_register);
-DEFINE_STATIC_CALL(read_pkru_register, details::no_pkru);
-REGISTER_STATIC_CALL_ALT(read_pkru_register, details::rdpkru, Feature::PKU);
+DEFINE_STATIC_CALL(read_pkru, details::no_pkru);
+REGISTER_STATIC_CALL_ALT(read_pkru, details::rdpkru, Feature::PKU);
+
+DEFINE_STATIC_CALL(read_user_gs_base, msr_read_gs_base);
+REGISTER_STATIC_CALL_ALT(read_user_gs_base, rdgsbase_kernel, Feature::FSGSBASE, !Feature::FRED);
+
+DEFINE_STATIC_CALL(write_user_gs_base, msr_write_gs_base);
+REGISTER_STATIC_CALL_ALT(write_user_gs_base, wrgsbase_kernel, Feature::FSGSBASE, !Feature::FRED);
 
 void enter(memory::VirtualAddress pc, memory::VirtualAddress sp, std::uint64_t arg) noexcept {
   enter_user_mode(pc.value(), sp.value(), arg);
@@ -178,9 +199,5 @@ void resume(const ResumeFrame& frame) noexcept {
   std::unreachable();
 }
 
-void clear_ac() noexcept { clear_ac_flag(); }
-std::uint64_t read_gs_base() noexcept { return read::msr(IA32_KERNEL_GS_BASE); }
-void write_gs_base(const std::uint64_t base) noexcept { write::msr(IA32_KERNEL_GS_BASE, base); }
 bool can_change_bases() noexcept { return fsgsbase_enabled(); }
-std::uint32_t read_pkru() noexcept { return read_pkru_register(); }
 }  // namespace kernel::hw::user

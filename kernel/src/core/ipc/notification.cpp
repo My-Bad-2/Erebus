@@ -9,7 +9,9 @@ namespace {
 using Guard = utils::IrqSaveGuard<utils::QSpinlock>;
 }  // namespace
 
-Notification::~Notification() noexcept { KASSERT(m_bound == nullptr); }
+Notification::~Notification() noexcept {
+  KASSERT(m_bound.load(std::memory_order_relaxed) == nullptr);
+}
 
 void Notification::signal(std::uint64_t bits) noexcept {
   if (bits == 0) [[unlikely]] {
@@ -17,23 +19,32 @@ void Notification::signal(std::uint64_t bits) noexcept {
   }
 
   // A waiter evaluates its condition after it is on the queue, so either it sees the bits or the
-  // wake finds it there.
+  // wake finds it there. The seq_cst fetch_or also orders the subsequent m_bound check with bind().
   m_word.fetch_or(bits, std::memory_order_seq_cst);
-  (void)m_waiters.wake_one();
+  (void)m_waiters.wake_one_ordered();
+
+  if (m_bound.load(std::memory_order_acquire) == nullptr) [[likely]] {
+    return;
+  }
 
   // The bound thread, if it waits on an endpoint. It is kept until woken, so the binding may go
   // as soon as the lock does.
   hw::percpu::preempt_disable();
-  sched::WakeList wakes;
+  sched::Thread* target = nullptr;
   {
     Guard guard{m_lock};
-    if (m_bound != nullptr &&
-        m_bound->m_wait.load(std::memory_order_seq_cst) == IpcWait::Receiving) {
-      wakes.add(*m_bound->m_thread);
+    ThreadIpcContext* const bound = m_bound.load(std::memory_order_relaxed);
+    if (bound != nullptr && bound->m_wait.load(std::memory_order_seq_cst) == IpcWait::Receiving) {
+      target = bound->m_thread;
+      target->retain();
     }
   }
 
-  wakes.wake_all();
+  if (target != nullptr) {
+    (void)sched::Scheduler::wake(target);
+    target->release();
+  }
+
   hw::percpu::preempt_enable();
 }
 
@@ -87,14 +98,15 @@ void Notification::pass_on_if_killed(bool killed) noexcept {
 }
 
 std::expected<void, Error> Notification::bind(ThreadIpcContext& ctx) noexcept {
-  bool wake_receiver = false;
+  bool wake_receiver;
   {
     Guard guard{m_lock};
-    if (m_bound != nullptr && m_bound != &ctx) [[unlikely]] {
+    const ThreadIpcContext* cur_bound = m_bound.load(std::memory_order_relaxed);
+    if (cur_bound != nullptr && cur_bound != &ctx) [[unlikely]] {
       return std::unexpected(Error::InvalidState);
     }
 
-    if (m_bound == &ctx) {
+    if (cur_bound == &ctx) {
       if (ctx.m_bound.load(std::memory_order_acquire) != this) [[unlikely]] {
         return std::unexpected(Error::InvalidState);
       }
@@ -109,7 +121,9 @@ std::expected<void, Error> Notification::bind(ThreadIpcContext& ctx) noexcept {
     }
 
     add_ref();
-    m_bound = &ctx;
+    // seq_cst pairs with signal()'s fetch_or(seq_cst) -> m_bound.load(acquire) so a concurrent
+    // signal never misses a newly bound thread.
+    m_bound.store(&ctx, std::memory_order_seq_cst);
     wake_receiver = m_word.load(std::memory_order_seq_cst) != 0 &&
                     ctx.m_wait.load(std::memory_order_seq_cst) == IpcWait::Receiving;
   }
@@ -124,11 +138,11 @@ std::expected<void, Error> Notification::bind(ThreadIpcContext& ctx) noexcept {
 void Notification::unbind(ThreadIpcContext& ctx) noexcept {
   {
     Guard guard{m_lock};
-    if (m_bound != &ctx) {
+    if (m_bound.load(std::memory_order_relaxed) != &ctx) {
       return;
     }
 
-    m_bound = nullptr;
+    m_bound.store(nullptr, std::memory_order_release);
     auto* expected = this;
     (void)ctx.m_bound.compare_exchange_strong(expected, nullptr, std::memory_order_release,
                                               std::memory_order_relaxed);

@@ -67,6 +67,7 @@ class Router {
                          std::span<Page*> out_span) const noexcept;
 
   void free_single(Page* page, std::uint8_t order) const noexcept;
+  void free_bulk(std::span<Page* const> pages, std::uint8_t order) const noexcept;
 };
 
 inline Router g_router;

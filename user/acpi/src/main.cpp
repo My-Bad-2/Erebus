@@ -31,6 +31,7 @@ int main() noexcept {
   struct OsalGuard {
     acpi::PciBridge bridge{};
     bool active{true};
+
     OsalGuard() noexcept { acpi::osal::set_pci_ops(bridge.ops()); }
     ~OsalGuard() noexcept {
       if (active) {
@@ -42,6 +43,7 @@ int main() noexcept {
 
   struct UacpiResetGuard {
     bool initialized{false};
+
     ~UacpiResetGuard() noexcept {
       if (initialized) {
         uacpi_state_reset();
@@ -54,6 +56,7 @@ int main() noexcept {
     sys::debug::print("acpi: uacpi_initialize failed: {}.", uacpi_status_to_string(st));
     return 1;
   }
+
   uacpi_guard.initialized = true;
 
   st = uacpi_namespace_load();
@@ -90,6 +93,7 @@ int main() noexcept {
                         sys::to_string(created.error()));
       return 1;
     }
+
     ep = *created;
     owns_ep = true;
   }
@@ -105,17 +109,19 @@ int main() noexcept {
     if (owns_ep) {
       (void)sys::cap::remove(sys::NULL_CAP, ep);
     }
+
     return 1;
   }
 
-  const auto pub = rt::registry::publish(
-      rt::acpi::SERVICE_NAME, *public_ep, sys::CapRights::ClientCall | sys::CapRights::Grant);
+  const auto pub = rt::registry::publish(rt::acpi::SERVICE_NAME, *public_ep,
+                                         sys::CapRights::ClientCall | sys::CapRights::Grant);
   (void)sys::cap::remove(sys::NULL_CAP, *public_ep);
   if (!pub) {
     sys::debug::print("acpi: failed to publish service: {}\n", sys::to_string(pub.error()));
     if (owns_ep) {
       (void)sys::cap::remove(sys::NULL_CAP, ep);
     }
+
     return 1;
   }
 
@@ -134,6 +140,7 @@ int main() noexcept {
   if (owns_ep) {
     (void)sys::cap::remove(sys::NULL_CAP, ep);
   }
+
   return 0;
 }
 }  // namespace user

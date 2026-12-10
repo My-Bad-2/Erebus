@@ -25,16 +25,16 @@ don't need.
 |---|---|
 | [CPUs and interrupts](cpus-and-interrupts.md) | starting CPUs, per-CPU data, IPIs, interrupt vectors, FPU, entering user mode |
 | [Time and timers](timers.md) | the clock and per-CPU timers |
-| [Devices](devices.md) | PCI, the IOMMU, and the capabilities user-space drivers work with |
+| [Devices](devices.md) | PCI, ACPI, the IOMMU, and the capabilities user-space drivers work with |
 | [Processes](processes.md) | the process tree, exit and wait, fork, loading ELF files |
 | [Data structures](data-structures.md) | shared (`klib`/`ulib`) and kernel containers and when to use which |
 | [klib](klib.md) | `klib`/`ulib` (`KLIB_NAMESPACE`), C library, formatted printing, shared helpers |
-| [User space](user-runtime.md) | syscalls, runtime, heap, sync, `IoRing`, RPC, `initrd`/service launcher |
+| [User space](user-runtime.md) | syscalls, runtime, heap, sync, `IoRing`, RPC, `initrd` launcher, PCI/ACPI services |
 
 ## The big picture
 
 ```text
-  user space    root task -> PCI bus driver -> device drivers, servers, programs
+  user space    root task -> PCI & ACPI services -> device drivers, servers, programs
                     |  capabilities, messages, shared memory
   ------------------+-------------------------------------------------------------
   kernel        system calls -> capabilities and IPC -> processes
@@ -65,8 +65,9 @@ don't need.
 targets from `build/`:
 
 - `ninja -C build os_iso test_iso` builds the bootable kernel and test ISOs.
-- `ninja -C build check` boots the test ISO once in QEMU and runs all kernel (`ktest`) and user
-  (`utest`) tests.
+- `ninja -C build check` boots the test ISO once in QEMU and runs all kernel (`ktest`), user
+  (`utest`), and cycle-accurate microbenchmark (`tests/framework/bench.hpp`,
+  `tests/{kernel,klib,user}/bench.cpp`) suites.
 - `ninja -C build qemu_iommu` boots the test ISO behind Intel VT-d and AMD-Vi across `smp=1,2,4`.
 - `ninja -C build qemu_stress` runs the multi-configuration QEMU test matrix.
 - `cmake --build build --target docs` runs Doxygen over the code and these pages, with this one as

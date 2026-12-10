@@ -40,12 +40,21 @@ using ipc::MsgTag;
   }
 
   const memory::VirtualAddress user = ctx.user_buffer();
-  return copy_from_user(field(user, offsetof(IpcBuffer, overflow_words)),
-                        std::as_writable_bytes(std::span{buffer->overflow_words}.first(words)))
-      .and_then([&] {
-        return copy_from_user(field(user, offsetof(IpcBuffer, send_caps)),
-                              std::as_writable_bytes(std::span{buffer->send_caps}.first(caps)));
-      });
+  if (words != 0) {
+    if (const auto res =
+            copy_from_user(field(user, offsetof(IpcBuffer, overflow_words)),
+                           std::as_writable_bytes(std::span{buffer->overflow_words}.first(words)));
+        !res) [[unlikely]] {
+      return res;
+    }
+  }
+
+  if (caps != 0) {
+    return copy_from_user(field(user, offsetof(IpcBuffer, send_caps)),
+                          std::as_writable_bytes(std::span{buffer->send_caps}.first(caps)));
+  }
+
+  return {};
 }
 
 // The other way, after a "receive". The message is the thread's by now, so a failed copy can't
@@ -53,17 +62,19 @@ using ipc::MsgTag;
 void publish(const ipc::ThreadIpcContext& ctx, ipc::Message& message) noexcept {
   const std::size_t words = overflow_words(message.tag);
   const std::size_t caps = extra_caps(message.tag);
-  const IpcBuffer* const buffer = ctx.buffer();
-  if (buffer == nullptr || ctx.user_buffer().is_null()) [[likely]] {
+  if (words == 0 && caps == 0 &&
+      !ipc::has_msg_flag(message.tag.get_flags(), ipc::MsgFlags::KernelError)) [[likely]] {
     return;
   }
 
+  const IpcBuffer* const buffer = ctx.buffer();
   const memory::VirtualAddress user = ctx.user_buffer();
-  if (words == 0 && caps == 0) [[likely]] {
-    if (ipc::has_msg_flag(message.tag.get_flags(), ipc::MsgFlags::KernelError)) [[unlikely]] {
-      (void)copy_to_user(field(user, offsetof(IpcBuffer, received_cap_count)), 0);
-    }
+  if (buffer == nullptr || user.is_null()) [[unlikely]] {
+    return;
+  }
 
+  if (words == 0 && caps == 0) {
+    (void)copy_to_user(field(user, offsetof(IpcBuffer, received_cap_count)), 0);
     return;
   }
 
@@ -221,7 +232,7 @@ std::int64_t ipc_reply(const Frame& frame) noexcept {
                                  : ipc::reply_with(**ctx, *saved, message));
 }
 
-std::int64_t ipc_save_reply(Frame&) noexcept {
+std::int64_t ipc_save_reply(const Frame&) noexcept {
   return to_rax(
       caller_context().and_then([](ipc::ThreadIpcContext* ctx) { return ipc::save_reply(*ctx); }));
 }

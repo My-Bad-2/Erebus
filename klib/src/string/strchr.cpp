@@ -1,69 +1,204 @@
+#include <array>
+#include <bit>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+
 #include "../include/string.hpp"
-#include "string.h"
 
 namespace KLIB_NAMESPACE {
 namespace {
-// Pointer to the byte that bit 7 of byte `bit / 8` of the word at `word` flags.
-[[gnu::always_inline]] char* byte_at(std::uintptr_t word, int bit) noexcept {
-  return reinterpret_cast<char*>(word + static_cast<unsigned>(bit) / 8);
+template <std::unsigned_integral Mask>
+[[nodiscard, gnu::const, gnu::always_inline]] constexpr unsigned last_set_bit(Mask m) noexcept {
+  return static_cast<unsigned>(sizeof(Mask) * 8 - 1) - static_cast<unsigned>(std::countl_zero(m));
 }
-}  // namespace
 
-// Both functions read aligned words only, so they never touch a page past the terminator.
+template <std::unsigned_integral Mask>
+[[nodiscard, gnu::always_inline]] char* resolve_strchr(std::uintptr_t base, Mask hit,
+                                                       Mask end) noexcept {
+  const auto hit_bit = string::first_set_bit(hit);
+  return hit_bit <= string::first_set_bit(end) ? reinterpret_cast<char*>(base + hit_bit) : nullptr;
+}
 
-char* strchr(const char* str, int ch) noexcept {
+[[nodiscard, gnu::always_inline]] char* byte_at(std::uintptr_t word, unsigned bit) noexcept {
+  return reinterpret_cast<char*>(word + (bit / 8));
+}
+
+template <std::size_t W>
+[[nodiscard]] char* strchr_simd(const char* str, std::uint8_t byte) noexcept {
+  using S = string::Simd<W>;
+  constexpr std::size_t kStride = 4 * W;
+
+  const auto pattern = S::broadcast(byte);
+  const auto base = reinterpret_cast<std::uintptr_t>(str);
+  const auto misalign = static_cast<std::uint32_t>(base & (W - 1));
+  auto addr = maths::align_down(base, W);
+
+  {
+    const auto v0 = S::load_aligned(reinterpret_cast<const void*>(addr));
+    const auto hit = S::eq_mask(v0, pattern) >> misalign;
+    const auto end = S::zero_mask(v0) >> misalign;
+    if ((hit | end) != 0) {
+      return resolve_strchr(base, hit, end);
+    }
+  }
+
+  addr += W;
+
+  // Align to `kStride` so the main loop loads can never cross a page boundary past the null
+  // terminator.
+  while ((addr & (kStride - 1)) != 0) {
+    const auto v = S::load_aligned(reinterpret_cast<const void*>(addr));
+    const auto hit = S::eq_mask(v, pattern);
+    const auto end = S::zero_mask(v);
+    if ((hit | end) != 0) {
+      return resolve_strchr(addr, hit, end);
+    }
+
+    addr += W;
+  }
+
+  for (;; addr += kStride) {
+    const std::array v = {
+        S::load_aligned(reinterpret_cast<const void*>(addr + 0 * W)),
+        S::load_aligned(reinterpret_cast<const void*>(addr + 1 * W)),
+        S::load_aligned(reinterpret_cast<const void*>(addr + 2 * W)),
+        S::load_aligned(reinterpret_cast<const void*>(addr + 3 * W)),
+    };
+    const std::array any = {
+        S::eq_mask(v[0], pattern) | S::zero_mask(v[0]),
+        S::eq_mask(v[1], pattern) | S::zero_mask(v[1]),
+        S::eq_mask(v[2], pattern) | S::zero_mask(v[2]),
+        S::eq_mask(v[3], pattern) | S::zero_mask(v[3]),
+    };
+
+    if (((any[0] | any[1]) | (any[2] | any[3])) != 0) [[unlikely]] {
+      for (std::size_t i = 0; i < 4; ++i) {
+        if (any[i] != 0) {
+          return resolve_strchr(addr + i * W, S::eq_mask(v[i], pattern), S::zero_mask(v[i]));
+        }
+      }
+    }
+  }
+}
+
+[[nodiscard]] char* strchr_scalar(const char* str, std::uint8_t byte) noexcept {
   using string::has_zero_byte;
 
-  const std::uint64_t pattern = string::broadcast_byte(static_cast<std::uint8_t>(ch));
-  auto word = reinterpret_cast<std::uintptr_t>(str) & ~std::uintptr_t{7};
+  const auto pattern = string::broadcast_byte(byte);
+  auto word = maths::align_down(reinterpret_cast<std::uintptr_t>(str), 8u);
 
-  // The bytes before `str` in its first word are not part of it: make them match neither the
-  // character nor the terminator, so that no borrow out of them fakes a match.
-  const std::uint64_t garbage = string::low_bytes(string::word_offset(str));
-  std::uint64_t w = string::load_aligned_word(str);
-  std::uint64_t hit = has_zero_byte((w ^ pattern) | garbage);
-  std::uint64_t end = has_zero_byte(w | garbage);
+  const auto garbage = string::low_bytes(string::word_offset(str));
+  auto w = string::load_aligned<std::uint64_t>(str);
+  auto hit = has_zero_byte((w ^ pattern) | garbage);
+  auto end = has_zero_byte(w | garbage);
 
   while ((hit | end) == 0) {
     word += 8;
-    w = string::unaligned_load<std::uint64_t>(reinterpret_cast<const void*>(word));
+    w = string::load_aligned<std::uint64_t>(reinterpret_cast<const void*>(word));
     hit = has_zero_byte(w ^ pattern);
     end = has_zero_byte(w);
   }
 
-  // The lowest flagged byte of each mask is exact. When `ch` is '\0' both point at the
-  // terminator, which is what ISO C asks for.
-  const int hit_bit = std::countr_zero(hit);
-  return hit_bit <= std::countr_zero(end) ? byte_at(word, hit_bit) : nullptr;
+  const auto hit_bit = string::first_set_bit(hit);
+  return hit_bit <= string::first_set_bit(end) ? byte_at(word, hit_bit) : nullptr;
 }
 
-char* strrchr(const char* str, int ch) noexcept {
-  using string::zero_bytes;
+template <std::size_t W>
+[[nodiscard]] char* strrchr_simd(const char* str, std::uint8_t byte) noexcept {
+  using S = string::Simd<W>;
+  using Mask = typename S::Mask;
 
-  const std::uint64_t pattern = string::broadcast_byte(static_cast<std::uint8_t>(ch));
-  auto word = reinterpret_cast<std::uintptr_t>(str) & ~std::uintptr_t{7};
+  const auto pattern = S::broadcast(byte);
+  const auto base = reinterpret_cast<std::uintptr_t>(str);
+  const auto misalign = static_cast<std::uint32_t>(base & (W - 1));
+  auto addr = maths::align_down(base, W);
+  const Mask valid = ~Mask{0} << misalign;
 
-  // The last match wins, so the masks must be exact, not just exact at their lowest bit.
-  const std::uint64_t valid = ~string::low_bytes(string::word_offset(str));
-  std::uint64_t w = string::load_aligned_word(str);
-  std::uint64_t hit = zero_bytes(w ^ pattern) & valid;
-  std::uint64_t end = zero_bytes(w) & valid;
+  const auto v0 = S::load_aligned(reinterpret_cast<const void*>(addr));
+  Mask hit = S::eq_mask(v0, pattern) & valid;
+  Mask end = S::zero_mask(v0) & valid;
 
-  char* last = nullptr;
+  std::uintptr_t last_addr = 0;
+  Mask last_hit = 0;
+
   while (end == 0) {
     if (hit != 0) {
-      last = byte_at(word, 63 - std::countl_zero(hit));
+      last_addr = addr;
+      last_hit = hit;
+    }
+    addr += W;
+    const auto v = S::load_aligned(reinterpret_cast<const void*>(addr));
+    hit = S::eq_mask(v, pattern);
+    end = S::zero_mask(v);
+  }
+
+  // Mask all lanes up to and including the null terminator (lowers to `blsmsk` on BMI1).
+  hit &= end ^ (end - 1);
+  if (hit != 0) {
+    return reinterpret_cast<char*>(addr + last_set_bit(hit));
+  }
+
+  return last_hit != 0 ? reinterpret_cast<char*>(last_addr + last_set_bit(last_hit)) : nullptr;
+}
+
+[[nodiscard]] char* strrchr_scalar(const char* str, std::uint8_t byte) noexcept {
+  using string::has_zero_byte;
+  using string::zero_bytes;
+
+  const auto pattern = string::broadcast_byte(byte);
+  auto word = maths::align_down(reinterpret_cast<std::uintptr_t>(str), 8u);
+
+  const auto valid = ~string::low_bytes(string::word_offset(str));
+  auto w = string::load_aligned<std::uint64_t>(str);
+  auto hit = zero_bytes(w ^ pattern) & valid;
+  auto end = zero_bytes(w) & valid;
+
+  std::uintptr_t last_word = 0;
+  std::uint64_t last_hit = 0;
+
+  while (end == 0) {
+    if (hit != 0) {
+      last_word = word;
+      last_hit = hit;
     }
 
     word += 8;
-    w = string::unaligned_load<std::uint64_t>(reinterpret_cast<const void*>(word));
+    w = string::load_aligned<std::uint64_t>(reinterpret_cast<const void*>(word));
+    // Cheap filter avoids exact `zero_bytes()` calculation on non-matching words.
+    while ((has_zero_byte(w ^ pattern) | has_zero_byte(w)) == 0) {
+      word += 8;
+      w = string::load_aligned<std::uint64_t>(reinterpret_cast<const void*>(word));
+    }
+
     hit = zero_bytes(w ^ pattern);
     end = zero_bytes(w);
   }
 
-  // Keep the matches up to and including the terminator; including it makes '\0' find itself.
-  const std::uint64_t lowest_end = end & -end;
-  hit &= lowest_end | (lowest_end - 1);
-  return hit != 0 ? byte_at(word, 63 - std::countl_zero(hit)) : last;
+  hit &= end ^ (end - 1);
+  if (hit != 0) {
+    return byte_at(word, last_set_bit(hit));
+  }
+
+  return last_hit != 0 ? byte_at(last_word, last_set_bit(last_hit)) : nullptr;
+}
+}  // namespace
+
+char* strchr(const char* str, int ch) noexcept {
+  const auto byte = static_cast<std::uint8_t>(ch);
+  if constexpr (string::isa::kTuning.vec_width >= 16) {
+    return strchr_simd<string::isa::kTuning.vec_width>(str, byte);
+  } else {
+    return strchr_scalar(str, byte);
+  }
+}
+
+char* strrchr(const char* str, int ch) noexcept {
+  const auto byte = static_cast<std::uint8_t>(ch);
+  if constexpr (string::isa::kTuning.vec_width >= 16) {
+    return strrchr_simd<string::isa::kTuning.vec_width>(str, byte);
+  } else {
+    return strrchr_scalar(str, byte);
+  }
 }
 }  // namespace KLIB_NAMESPACE

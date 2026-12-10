@@ -18,11 +18,23 @@ struct PageMap1G {
   static UnmapResult unmap_hw(PageMap& map, VirtualAddress virt) noexcept {
     return map.unmap_1gb_native(virt);
   }
+
+  static bool clear_if_emulated(PageMap& map, VirtualAddress virt, PhysicalAddress phys) noexcept {
+    return map.clear_if_1gb_emulated(virt, phys);
+  }
+
+  static bool clear_if_hw(PageMap& map, VirtualAddress virt, PhysicalAddress phys) noexcept {
+    return map.clear_if_leaf(virt, phys, PageSize::Size1G);
+  }
 };
 
 DECLARE_STATIC_CALL(UnmapResult, unmap_1gb_sc, PageMap&, VirtualAddress);
 DEFINE_STATIC_CALL(unmap_1gb_sc, PageMap1G::unmap_emulated);
 REGISTER_STATIC_CALL_ALT(unmap_1gb_sc, PageMap1G::unmap_hw, hw::Feature::GIB);
+
+DECLARE_STATIC_CALL(bool, clear_if_1gb_sc, PageMap&, VirtualAddress, PhysicalAddress);
+DEFINE_STATIC_CALL(clear_if_1gb_sc, PageMap1G::clear_if_emulated);
+REGISTER_STATIC_CALL_ALT(clear_if_1gb_sc, PageMap1G::clear_if_hw, hw::Feature::GIB);
 }  // namespace detail
 
 std::expected<PhysicalAddress, Error> PageMap::unmap_1gb_native(VirtualAddress virt) noexcept {
@@ -132,41 +144,36 @@ bool PageMap::unmap_if(VirtualAddress virt, PhysicalAddress phys, PageSize size)
   return true;
 }
 
-bool PageMap::clear_if(VirtualAddress virt, PhysicalAddress phys, PageSize size) noexcept {
-  if (!is_valid_range(virt, get_page_bytes(size))) [[unlikely]] {
+bool PageMap::clear_if_1gb_emulated(VirtualAddress virt, PhysicalAddress phys) noexcept {
+  // A 1 GiB page without hardware support is a directory of 2 MiB ones, the first of which says
+  // where it is.
+  const auto pdpte = walk(virt, false, PageSize::Size1G);
+  if (!pdpte) {
     return false;
   }
 
-  // A 1 GiB page without hardware support is a directory of 2 MiB ones, the first of which says
-  // where it is.
-  if (size == PageSize::Size1G && !g_paging_features.huge_1g) {
-    const auto pdpte = walk(virt, false, PageSize::Size1G);
-    if (!pdpte) {
+  PTEntry expected = (*pdpte)->load(std::memory_order_acquire);
+  while (true) {
+    if (!expected.get_present() || expected.get_huge()) {
       return false;
     }
 
-    PTEntry expected = (*pdpte)->load(std::memory_order_acquire);
-    while (true) {
-      if (!expected.get_present() || expected.get_huge()) {
-        return false;
-      }
+    const PhysicalAddress pd_phys = PhysicalAddress::from_pfn(expected.get_pfn_4k());
+    const auto* pd_table = DirectMap::phys_to_virt(pd_phys).as<PageTableEntry>();
+    const PTEntry slot0 = pd_table[0].load(std::memory_order_relaxed);
+    const auto first = pd_table[0].extract_address(PageSize::Size2M);
+    if (!slot0.get_present() || !slot0.get_huge() || !first || *first != phys) {
+      return false;
+    }
 
-      const PhysicalAddress pd_phys = PhysicalAddress::from_pfn(expected.get_pfn_4k());
-      const auto* pd_table = DirectMap::phys_to_virt(pd_phys).as<PageTableEntry>();
-      const PTEntry slot0 = pd_table[0].load(std::memory_order_relaxed);
-      const auto first = pd_table[0].extract_address(PageSize::Size2M);
-      if (!slot0.get_present() || !slot0.get_huge() || !first || *first != phys) {
-        return false;
-      }
-
-      if ((*pdpte)->cas(expected, PTEntry{}, std::memory_order_release,
-                        std::memory_order_acquire)) {
-        free_table_later(pd_phys);
-        return true;
-      }
+    if ((*pdpte)->cas(expected, PTEntry{}, std::memory_order_release, std::memory_order_acquire)) {
+      free_table_later(pd_phys);
+      return true;
     }
   }
+}
 
+bool PageMap::clear_if_leaf(VirtualAddress virt, PhysicalAddress phys, PageSize size) noexcept {
   const auto pte_res = walk(virt, false, size);
   if (!pte_res) {
     return false;
@@ -192,6 +199,18 @@ bool PageMap::clear_if(VirtualAddress virt, PhysicalAddress phys, PageSize size)
       return true;
     }
   }
+}
+
+bool PageMap::clear_if(VirtualAddress virt, PhysicalAddress phys, PageSize size) noexcept {
+  if (!is_valid_range(virt, get_page_bytes(size))) [[unlikely]] {
+    return false;
+  }
+
+  if (size == PageSize::Size1G) [[unlikely]] {
+    return detail::clear_if_1gb_sc(*this, virt, phys);
+  }
+
+  return clear_if_leaf(virt, phys, size);
 }
 
 void PageMap::free_table_later(PhysicalAddress table) noexcept {

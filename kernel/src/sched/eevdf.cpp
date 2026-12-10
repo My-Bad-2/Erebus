@@ -5,12 +5,28 @@
 #include "utils/assert.hpp"
 
 namespace kernel::sched {
+namespace {
+// `divq` handles 128-by-64 division in one instruction whenever quotient < 2^64.
+[[nodiscard, gnu::always_inline]] std::uint64_t div128_by_64(const __uint128_t num,
+                                                             const std::uint64_t den) noexcept {
+  const auto hi = static_cast<std::uint64_t>(num >> 64);
+  if (hi < den) [[likely]] {
+    auto lo = static_cast<std::uint64_t>(num);
+    std::uint64_t rem;
+    asm("divq %[d]" : "+a"(lo), "=d"(rem) : "d"(hi), [d] "rm"(den) : "cc");
+    return lo;
+  }
+
+  return static_cast<std::uint64_t>(num / den);
+}
+}  // namespace
+
 std::uint64_t EevdfQueue::virtual_time() const noexcept {
   if (m_total_weight == 0) {
     return m_last_virtual_time;
   }
 
-  return static_cast<std::uint64_t>(m_weighted_vruntime / m_total_weight);
+  return div128_by_64(m_weighted_vruntime, m_total_weight);
 }
 
 // vruntime <= V with V written out and multiplied through, which needs no division and has no
@@ -42,17 +58,17 @@ void EevdfQueue::account_leave(Entity& entity) noexcept {
 void EevdfQueue::place(Entity& entity) noexcept {
   const std::uint64_t now = virtual_time();
 
-  if (m_total_weight == 0) {
+  if (m_total_weight == 0 || entity.m_vlag == 0) {
     entity.m_vruntime = now;
   } else {
     // Joining drags V towards the newcomer, which would shrink the very lag being restored. Scaling
     // the lag up by (W + w) / W leaves it with exactly what it had once it is in the average.
     const std::uint64_t magnitude = entity.m_vlag < 0 ? -static_cast<std::uint64_t>(entity.m_vlag)
                                                       : static_cast<std::uint64_t>(entity.m_vlag);
-    const auto scaled =
-        static_cast<__uint128_t>(magnitude) * (m_total_weight + entity.m_weight) / m_total_weight;
-    const __uint128_t cap = ~std::uint64_t{0};
-    const std::uint64_t lag = static_cast<std::uint64_t>(std::min(scaled, cap));
+    const auto numer = static_cast<__uint128_t>(magnitude) * (m_total_weight + entity.m_weight);
+    const std::uint64_t lag = static_cast<std::uint64_t>(numer >> 64) >= m_total_weight
+                                  ? ~std::uint64_t{0}
+                                  : div128_by_64(numer, m_total_weight);
 
     if (entity.m_vlag < 0) {
       entity.m_vruntime = lag > ~std::uint64_t{0} - now ? ~std::uint64_t{0} : now + lag;
@@ -71,7 +87,7 @@ void EevdfQueue::enqueue(Entity& entity) noexcept {
   KASSERT(!entity.is_queued() && &entity != m_current);
 
   place(entity);
-  m_tree.insert(entity);
+  insert_tree(entity);
   ++m_queued;
 }
 
@@ -84,7 +100,7 @@ bool EevdfQueue::enqueue_as_current(Entity& entity) noexcept {
     return true;
   }
 
-  m_tree.insert(entity);
+  insert_tree(entity);
   ++m_queued;
   return false;
 }
@@ -92,7 +108,7 @@ bool EevdfQueue::enqueue_as_current(Entity& entity) noexcept {
 void EevdfQueue::dequeue(Entity& entity) noexcept {
   KASSERT(entity.is_queued());
 
-  m_tree.erase(entity);
+  erase_tree(entity);
   --m_queued;
   account_leave(entity);
 }
@@ -100,7 +116,7 @@ void EevdfQueue::dequeue(Entity& entity) noexcept {
 void EevdfQueue::set_current(Entity& entity) noexcept {
   KASSERT(m_current == nullptr && entity.is_queued());
 
-  m_tree.erase(entity);
+  erase_tree(entity);
   --m_queued;
   m_current = &entity;
 }
@@ -108,7 +124,7 @@ void EevdfQueue::set_current(Entity& entity) noexcept {
 void EevdfQueue::requeue_current() noexcept {
   KASSERT(m_current != nullptr);
 
-  m_tree.insert(*m_current);
+  insert_tree(*m_current);
   ++m_queued;
   m_current = nullptr;
 }
@@ -151,7 +167,7 @@ void EevdfQueue::reweight(Entity& entity, const std::uint32_t weight) noexcept {
 
   const bool queued = entity.is_queued();
   if (queued) {
-    m_tree.erase(entity);
+    erase_tree(entity);
   }
 
   const std::uint64_t now = virtual_time();
@@ -176,24 +192,27 @@ void EevdfQueue::reweight(Entity& entity, const std::uint32_t weight) noexcept {
 
   account_join(entity);
   if (queued) {
-    m_tree.insert(entity);
+    insert_tree(entity);
   }
 }
 
 Entity* EevdfQueue::pick() noexcept {
   Entity* best = nullptr;
 
-  // The leftmost eligible node is the one wanted. A left subtree either has an eligible node, in
-  // which case that beats this one and everything to the right, or it can be skipped altogether.
-  for (Entity* node = m_tree.root(); node != nullptr;) {
-    const Entity* left = Tree::left(*node);
-    if (left != nullptr && is_eligible_at(left->m_subtree_min_vruntime)) {
-      node = Tree::left(*node);
-    } else if (is_eligible(*node)) {
-      best = node;
-      break;
-    } else {
-      node = Tree::right(*node);
+  if (m_leftmost != nullptr && is_eligible(*m_leftmost)) [[likely]] {
+    best = m_leftmost;
+  } else {
+    // Walk down for the leftmost eligible node. Skip any left subtree whose min vruntime > V.
+    for (Entity* node = m_tree.root(); node != nullptr;) {
+      const Entity* left = Tree::left(*node);
+      if (left != nullptr && is_eligible_at(left->m_subtree_min_vruntime)) {
+        node = Tree::left(*node);
+      } else if (is_eligible(*node)) {
+        best = node;
+        break;
+      } else {
+        node = Tree::right(*node);
+      }
     }
   }
 
@@ -228,7 +247,7 @@ std::uint64_t EevdfQueue::slice_left_ns() const noexcept {
   return std::min(entity.to_real(entity.m_vdeadline - entity.m_vruntime), entity.m_slice_ns);
 }
 
-void EevdfQueue::TreeTraits::update(Entity& entity) noexcept {
+bool EevdfQueue::TreeTraits::update(Entity& entity) noexcept {
   std::uint64_t lowest = entity.m_vruntime;
 
   for (const Entity* child : {Tree::left(entity), Tree::right(entity)}) {
@@ -237,11 +256,13 @@ void EevdfQueue::TreeTraits::update(Entity& entity) noexcept {
     }
   }
 
+  const bool changed = lowest != entity.m_subtree_min_vruntime;
   entity.m_subtree_min_vruntime = lowest;
+  return changed;
 }
 
 bool EevdfQueue::is_consistent() const noexcept {
-  if (!m_tree.is_consistent()) {
+  if (!m_tree.is_consistent() || m_leftmost != m_tree.first()) {
     return false;
   }
 

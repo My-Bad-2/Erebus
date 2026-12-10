@@ -19,11 +19,9 @@ char* strtok_r(char* __restrict str, const char* __restrict delim,
     return nullptr;
   }
 
-  // We have found the start of a valid token
-  char* token = str;
-  str = strpbrk(token, delim);
-
-  if (str != nullptr) {
+  char* const token = str;
+  str += strcspn(str, delim);
+  if (*str != '\0') {
     *str = '\0';
     *saveptr = str + 1;
   } else {
@@ -35,7 +33,7 @@ char* strtok_r(char* __restrict str, const char* __restrict delim,
 
 char* strtok(char* __restrict str, const char* __restrict delim) noexcept {
 #ifdef KLIB_THREAD_LOCAL_STRTOK
-  constinit thread_local char* saved_ptr = nullptr;
+  thread_local char* saved_ptr = nullptr;
 #else
   static char* saved_ptr = nullptr;
 #endif

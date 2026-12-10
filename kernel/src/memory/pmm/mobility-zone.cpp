@@ -199,8 +199,7 @@ Page* MobilityZone::alloc_pages_locked(const std::uint8_t requested_order) noexc
   flush_deferred_frees_internal();
 
   if (Page* page = extract_block_internal(requested_order)) [[likely]] {
-    const std::uint64_t allocated = 1ul << requested_order;
-    m_total_free_pages.fetch_sub(allocated, std::memory_order_relaxed);
+    sub_free_pages(1ul << requested_order);
     return page;
   }
 
@@ -235,8 +234,8 @@ bool MobilityZone::batch_refill_pcp(PcpList& list, std::uint8_t order) noexcept 
 
     if (refilled > 0) [[likely]] {
       const std::uint64_t pages_allocated = static_cast<std::uint64_t>(refilled) << order;
-      free_after = m_total_free_pages.fetch_sub(pages_allocated, std::memory_order_relaxed) -
-                   pages_allocated;
+      free_after = m_total_free_pages.load(std::memory_order_relaxed) - pages_allocated;
+      m_total_free_pages.store(free_after, std::memory_order_relaxed);
     } else {
       free_after = get_free_pages();
     }
@@ -304,33 +303,78 @@ Page* MobilityZone::alloc_pages(std::uint8_t requested_order) noexcept {
   return list.pop_hot();
 }
 
-void MobilityZone::free_page(Page* page, std::uint8_t order) noexcept {
-  if (hw::percpu::numa_node_id() != m_parent_node->get_id()) [[unlikely]] {
+std::size_t MobilityZone::alloc_bulk(const std::uint8_t requested_order,
+                                     const std::span<Page*> out) noexcept {
+  std::size_t filled = 0;
+  if (requested_order <= PCP_MAX_ORDER && m_pcp_cache != nullptr) [[likely]] {
+    utils::IrqDisableGuard irq_guard;
+    PcpList& list = m_pcp_cache[hw::percpu::id()].lists[requested_order];
+    while (filled < out.size() && !list.empty()) {
+      out[filled++] = list.pop_hot();
+    }
+
+    if (filled == out.size()) [[likely]] {
+      return filled;
+    }
+  }
+
+  std::size_t from_buddy = 0;
+  std::uint64_t free_after;
+  {
+    utils::IrqSaveGuard guard{m_lock};
+    flush_deferred_frees_internal();
+    while (filled < out.size()) {
+      Page* page = extract_block_internal(requested_order);
+      if (!page) {
+        break;
+      }
+      out[filled++] = page;
+      ++from_buddy;
+    }
+
+    if (from_buddy > 0) [[likely]] {
+      sub_free_pages(static_cast<std::uint64_t>(from_buddy) << requested_order);
+    }
+
+    free_after = get_free_pages();
+  }
+
+  evaluate_watermarks(free_after, requested_order, filled == 0);
+  return filled;
+}
+
+void MobilityZone::free_page_irq_disabled(Page* page, const std::uint8_t order,
+                                          const std::uint32_t cpu,
+                                          const std::uint32_t local_node) noexcept {
+  if (local_node != m_parent_node->get_id()) [[unlikely]] {
     // The deferred ring only carries the descriptor, so the order has to travel inside it.
     page->set_order(order);
     if (m_deferred_frees.try_enqueue(page)) {
       return;
     }
 
-    utils::IrqSaveGuard guard{m_lock};
+    utils::NakedGuard guard{m_lock};
     free_page_locked(page, order);
     return;
   }
 
   if (order > PCP_MAX_ORDER || m_pcp_cache == nullptr) [[unlikely]] {
-    utils::IrqSaveGuard guard{m_lock};
+    utils::NakedGuard guard{m_lock};
     free_page_locked(page, order);
     return;
   }
 
-  utils::IrqDisableGuard irq_guard;
-  PcpList& list = m_pcp_cache[hw::percpu::id()].lists[order];
-
+  PcpList& list = m_pcp_cache[cpu].lists[order];
   if (list.needs_drain()) [[unlikely]] {
     batch_drain_pcp(list, order);
   }
 
   list.push_hot(page);
+}
+
+void MobilityZone::free_page(Page* page, std::uint8_t order) noexcept {
+  utils::IrqDisableGuard irq_guard;
+  free_page_irq_disabled(page, order, hw::percpu::id(), hw::percpu::numa_node_id());
 }
 
 Page* MobilityZone::extract_largest_block_for_steal(std::uint8_t min_order) noexcept {

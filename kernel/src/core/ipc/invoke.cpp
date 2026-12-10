@@ -28,12 +28,21 @@ std::expected<void, Error> send(ThreadIpcContext& ctx, CapId endpoint,
 
 std::expected<void, Error> try_send(ThreadIpcContext& ctx, CapId endpoint,
                                     const Message& message) noexcept {
-  const auto held = find<Endpoint>(ctx, endpoint, CapRights::Write);
-  if (!held) [[unlikely]] {
-    return std::unexpected(held.error());
+  if (ctx.cspace() == nullptr) [[unlikely]] {
+    return std::unexpected(Error::InvalidState);
   }
 
-  return held->object->try_send(ctx, message, held->badge, held->rights);
+  const utils::rcu::ReadGuard rcu;
+  const auto entry = ctx.cspace()->lookup(endpoint, rcu, CapRights::Write);
+  if (!entry) [[unlikely]] {
+    return std::unexpected(entry.error());
+  }
+
+  if (entry->type() != CapType::Endpoint) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
+  return entry->as<Endpoint>()->try_send(ctx, message, entry->badge, entry->rights());
 }
 
 std::expected<void, Error> call(ThreadIpcContext& ctx, CapId endpoint, const Message& request,
@@ -57,12 +66,21 @@ std::expected<void, Error> recv(ThreadIpcContext& ctx, CapId endpoint, Message& 
 
 std::expected<void, Error> try_recv(ThreadIpcContext& ctx, CapId endpoint,
                                     Message& message) noexcept {
-  const auto held = find<Endpoint>(ctx, endpoint, CapRights::Read);
-  if (!held) [[unlikely]] {
-    return std::unexpected(held.error());
+  if (ctx.cspace() == nullptr) [[unlikely]] {
+    return std::unexpected(Error::InvalidState);
   }
 
-  return held->object->try_recv(ctx, message, held->rights);
+  const utils::rcu::ReadGuard rcu;
+  const auto entry = ctx.cspace()->lookup(endpoint, rcu, CapRights::Read);
+  if (!entry) [[unlikely]] {
+    return std::unexpected(entry.error());
+  }
+
+  if (entry->type() != CapType::Endpoint) [[unlikely]] {
+    return std::unexpected(Error::InvalidArgument);
+  }
+
+  return entry->as<Endpoint>()->try_recv(ctx, message, entry->rights());
 }
 
 std::expected<void, Error> reply(ThreadIpcContext& ctx, const Message& message) noexcept {

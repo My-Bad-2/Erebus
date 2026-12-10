@@ -41,7 +41,7 @@ class [[nodiscard]] NoPreemption {
 }
 }  // namespace
 
-std::int64_t time_now(Frame&) noexcept {
+std::int64_t time_now(const Frame&) noexcept {
   return static_cast<std::int64_t>(drivers::SystemClock::now().raw_ns());
 }
 
@@ -102,7 +102,7 @@ std::int64_t arch_get_gs_base(const Frame& frame) noexcept {
   return 0;
 }
 
-std::int64_t arch_enable_amx(Frame&) noexcept {
+std::int64_t arch_enable_amx(const Frame&) noexcept {
   return to_rax(sched::current()->request_amx_context());
 }
 

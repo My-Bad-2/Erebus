@@ -325,9 +325,23 @@ class Vector {
     const auto index = m_data ? static_cast<size_type>(pos - m_data) : size_type{0};
 
     if (m_size == m_capacity) [[unlikely]] {
-      if (auto res = reserve(calculate_growth(m_size + 1)); !res) {
-        return std::unexpected(res.error());
+      const size_type new_capacity = calculate_growth(m_size + 1);
+      pointer new_data = allocate(new_capacity);
+      if (!new_data) [[unlikely]] {
+        return std::unexpected(VectorError::AllocationFailed);
       }
+
+      std::construct_at(&new_data[index], std::move(value));
+      relocate(new_data, m_data, index);
+      if (index < m_size) {
+        relocate(new_data + index + 1, m_data + index, m_size - index);
+      }
+
+      deallocate(m_data);
+      m_data = new_data;
+      m_capacity = new_capacity;
+      ++m_size;
+      return m_data + index;
     }
 
     if (index == m_size) {
@@ -412,7 +426,7 @@ class Vector {
         m_data = new_data;
         m_capacity = new_capacity;
       } else {
-        KLIB_NAMESPACE::memmove(&m_data[m_size], src, count * sizeof(T));
+        KLIB_NAMESPACE::memcpy(&m_data[m_size], src, count * sizeof(T));
       }
 
       m_size = new_size;
@@ -478,7 +492,16 @@ class Vector {
         }
       }
 
-      std::uninitialized_value_construct_n(m_data + m_size, count - m_size);
+      const size_type add = count - m_size;
+      if constexpr (std::is_scalar_v<T>) {
+        if !consteval {
+          KLIB_NAMESPACE::memset(m_data + m_size, 0, add * sizeof(T));
+        } else {
+          std::uninitialized_value_construct_n(m_data + m_size, add);
+        }
+      } else {
+        std::uninitialized_value_construct_n(m_data + m_size, add);
+      }
     }
 
     m_size = count;
@@ -518,6 +541,12 @@ class Vector {
   {
     if (m_size != other.m_size) {
       return false;
+    }
+
+    if constexpr (std::is_integral_v<T> || std::is_enum_v<T> || std::is_pointer_v<T>) {
+      if !consteval {
+        return m_size == 0 || KLIB_NAMESPACE::memcmp(m_data, other.m_data, m_size * sizeof(T)) == 0;
+      }
     }
 
     for (size_type i = 0; i < m_size; ++i) {

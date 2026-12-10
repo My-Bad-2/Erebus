@@ -209,6 +209,9 @@ void early_initialize_hw() noexcept {
   }
 
   f.levels = hw::read::cr4().get_la57() ? 5 : 4;
+  f.lower_half_end = std::uintptr_t{1} << (PAGE_SHIFT_4KB + 9 * f.levels - 1);
+  f.nx_mask = f.nx ? PTEntry{}.with_nx().raw() : 0;
+  f.pkey_mask = f.pke ? std::uint8_t{0xFu} : std::uint8_t{0u};
 }
 
 void initialize_hw() noexcept {

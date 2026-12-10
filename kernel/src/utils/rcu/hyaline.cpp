@@ -75,14 +75,12 @@ void wait_for_all_readers() noexcept {
   std::atomic_thread_fence(std::memory_order_seq_cst);
 
   // Every CPU, this one too: a thread that moves while it looks must not skip the CPU it started
-  // on.
+  // on. Each reader_word() is an acquire load, ordering all later reclamation after the exit.
   hw::smp::for_each_online([](std::uint32_t cpu) {
     if (const std::uint64_t word = reader_word(cpu); is_reading(word)) {
       wait_for_reader(cpu, word);
     }
   });
-
-  std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 [[nodiscard]] RetireBatch* new_batch(CpuState& st) noexcept {

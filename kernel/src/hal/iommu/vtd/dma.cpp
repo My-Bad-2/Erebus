@@ -428,8 +428,8 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
     const detail::Guard guard{unit.lock};
     detail::flush_write_buffer(unit);
 
-    const std::uint32_t max_am = unit.caps.mamv();
-    if (!domain.first_stage) {
+    const auto for_each_am = [&](auto&& emit) {
+      const std::uint32_t max_am = unit.caps.mamv();
       std::uint64_t cur = base;
       std::uint64_t rem = pages;
       while (rem != 0) {
@@ -437,11 +437,17 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
             static_cast<std::uint32_t>(std::countr_zero(cur >> memory::PAGE_SHIFT_4KB));
         const std::uint32_t size_bits = static_cast<std::uint32_t>(std::bit_width(rem) - 1);
         const auto am = static_cast<std::uint8_t>(std::min({max_am, page_align, size_bits}));
-        detail::invalidate_iotlb_page(unit, domain.id, cur, am);
+        emit(cur, am);
         const std::uint64_t step = std::uint64_t{1} << am;
         cur += step << memory::PAGE_SHIFT_4KB;
         rem -= step;
       }
+    };
+
+    if (!domain.first_stage) {
+      for_each_am([&](const std::uint64_t cur, const std::uint8_t am) {
+        detail::invalidate_iotlb_page(unit, domain.id, cur, am);
+      });
     }
 
     if (detail::g_scalable) {
@@ -450,10 +456,9 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
         if ((st == Stage::First || st == Stage::Nested) &&
             detail::unit_for(attachment.source) == &unit) {
           const std::uint32_t pasid = detail::pasid_of(attachment.options);
-          for (std::uint64_t p = 0; p < pages; ++p) {
-            detail::invalidate_pasid_iotlb_page(unit, domain.id, pasid,
-                                                base + (p << memory::PAGE_SHIFT_4KB), 0);
-          }
+          for_each_am([&](const std::uint64_t cur, const std::uint8_t am) {
+            detail::invalidate_pasid_iotlb_page(unit, domain.id, pasid, cur, am);
+          });
         }
         if (attachment.options.device_iotlb && detail::unit_for(attachment.source) == &unit) {
           detail::invalidate_device_tlb_range(unit, attachment.source, attachment.options, base,

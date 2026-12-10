@@ -4,6 +4,7 @@
 #include <expected>
 
 #include "core/errors.hpp"
+#include "hal/smp/percpu.hpp"
 #include "sched/numa_domain.hpp"
 #include "sched/runqueue.hpp"
 #include "sched/thread.hpp"
@@ -101,12 +102,15 @@ class Scheduler {
 
   // Requires: interrupts are off.
   static void handle_ast() noexcept;
-  static bool finish_switch() noexcept;
+  static void finish_switch() noexcept;
 
   [[nodiscard]] static std::uint32_t select_target_cpu(const Thread* thread) noexcept;
   [[nodiscard]] static std::uint32_t sync_target_cpu(const Thread* thread) noexcept;
 
-  [[nodiscard]] static RunQueue& cpu_runqueue(std::uint32_t cpu_id) noexcept;
+  [[nodiscard, gnu::always_inline]] static RunQueue& cpu_runqueue(std::uint32_t cpu_id) noexcept {
+    return hw::percpu::cpu_area(cpu_id)->runqueue;
+  }
+
   [[nodiscard]] static NumaDomain& numa_domain(std::uint32_t node_id) noexcept;
 };
 }  // namespace kernel::sched

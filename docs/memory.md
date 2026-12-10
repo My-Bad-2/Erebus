@@ -165,10 +165,12 @@ lower half is private.
 
 Page tables are walked by the hardware and changed by several CPUs at once, so every entry is
 updated with an atomic compare-and-swap, and code that loses a race reads the entry again instead
-of trusting its old value. Ranges are mapped with the largest page size the alignment allows, and
-an operation on part of a huge page splits it first. `map_1gb_sc`, `unmap_1gb_sc`, and
-`remap_1gb_sc` dispatch 1 GiB leaf pages via `StaticCall` when `Feature::GIB` is present; without
-hardware 1 GiB pages, a 1 GiB request uses a table of 2 MiB pages.
+of trusting its old value. `walk_sc` and `probe_sc` dispatch 4-level vs 5-level page-table walks via
+`StaticCall` (`memory::vmm::patch_static_calls()`). Ranges are mapped with the largest page size the
+alignment allows, and an operation on part of a huge page splits it first. `map_1gb_sc`,
+`unmap_1gb_sc`, `remap_1gb_sc`, and `clear_if_1gb_sc` dispatch 1 GiB leaf pages via `StaticCall`
+when `Feature::GIB` is present; without hardware 1 GiB pages, a 1 GiB request uses a table of 2 MiB
+pages.
 
 ### Keeping TLBs honest
 

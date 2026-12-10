@@ -170,6 +170,7 @@ void boot_services(const sys::BootInfo& bi) noexcept {
             if (acpi_ep) {
               b.grant_cap("service_ep", *acpi_ep, sys::CapRights::ServerEndpoint);
             }
+
             if (pci_raw_ep) {
               b.grant_cap("pci_raw", *pci_raw_ep, sys::CapRights::ClientCall);
             }

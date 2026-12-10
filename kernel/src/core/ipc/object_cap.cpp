@@ -80,12 +80,15 @@ std::expected<CapRef<ThreadCap>, Error> ThreadCap::attach(sched::Thread& thread,
 
 void ThreadCap::on_thread_destroyed(sched::Thread* thread, void* self) noexcept {
   auto& cap = *static_cast<ThreadCap*>(self);
+
+  // Abandon IPC state (CSpace ref, pending replies, bound notification) before clearing m_thread
+  // so any caller observing !is_alive() cannot finish CSpace teardown before m_cspace is dropped.
+  cap.m_ipc.abandon();
+
   {
     Guard guard{cap.m_lock};
     cap.m_thread = nullptr;
   }
-
-  cap.m_ipc.abandon();
 
   if (cap.m_next_hook != nullptr) {
     cap.m_next_hook(thread, cap.m_next_cookie);
@@ -606,22 +609,11 @@ std::expected<CapId, Error> ProcessCap::grant(CapRights rights, const CSpace& so
     return source.copy(cap, *m_cspace, mask);
   }
 
-  CapRights minted;
-  {
-    const utils::rcu::ReadGuard rcu;
-    const auto entry = source.lookup(cap, rcu);
-    if (!entry) [[unlikely]] {
-      return std::unexpected(entry.error());
-    }
-
-    minted = entry->rights() & mask;
-  }
-
-  return source.mint(cap, *m_cspace, minted, badge);
+  return source.mint_with_mask(cap, *m_cspace, mask, badge);
 }
 
 std::expected<void, Error> ThreadCap::set_priority(CapRights rights,
-                                                   sched::PriorityClass prio) noexcept {
+                                                   sched::PriorityClass prio) const noexcept {
   if (!has_rights(rights, CapRights::Manage)) [[unlikely]] {
     return std::unexpected(Error::AccessDenied);
   }

@@ -184,7 +184,11 @@ struct MutexWaiter;
 [[nodiscard]] Thread* current() noexcept;
 
 // Requires: prev is the calling thread and outside any FpuGuard. next is not running anywhere.
-void switch_to(Thread* prev, Thread* next, SwitchReason reason = SwitchReason::Voluntary) noexcept;
+void switch_to(Thread* prev, Thread* next, SwitchReason reason = SwitchReason::Voluntary,
+               std::uint64_t now_ns = 0) noexcept;
+// Requires: interrupts are already disabled and now_ns was read by the scheduler.
+void switch_to_locked(Thread* prev, Thread* next, SwitchReason reason,
+                      std::uint64_t now_ns) noexcept;
 
 class alignas(std::hardware_destructive_interference_size) Thread
     : public Entity,
@@ -209,7 +213,9 @@ class alignas(std::hardware_destructive_interference_size) Thread
   std::uint64_t m_expected_canary{0};
   ThreadId m_tid{INVALID_THREAD_ID};
   std::atomic<std::uint32_t> m_flags{0};
-  std::atomic<std::uint32_t> m_cpu_id{0};  // Where it runs or last ran. See Scheduler::wake().
+  std::atomic<std::uint32_t> m_cpu_id{0};       // Where it runs or last ran. See Scheduler::wake().
+  core::ipc::ThreadIpcContext* m_ipc{nullptr};  // See ipc_context().
+  std::uint64_t m_fpu_seq{0};
   ArchitecturalState m_arch{};
 
   RawEntryFn m_entry{nullptr};
@@ -220,7 +226,6 @@ class alignas(std::hardware_destructive_interference_size) Thread
   DestroyHookFn m_on_destroy{nullptr};
   void* m_destroy_cookie{nullptr};
   proc::Process* m_process{nullptr};
-  core::ipc::ThreadIpcContext* m_ipc{nullptr};  // See ipc_context().
 
   // What a user thread takes of the kernel, counted against its process's quota until it is
   // destroyed. Nothing for a kernel thread.
@@ -249,7 +254,8 @@ class alignas(std::hardware_destructive_interference_size) Thread
   MutexWaiter* m_blocked_on{nullptr};  // Its place in line for a Mutex, if it is in one.
   klib::SList<Mutex, HeldMutexTag> m_contended_mutexes{};  // Held, and someone is in line.
 
-  friend void switch_to(Thread* prev, Thread* next, SwitchReason reason) noexcept;
+  friend void switch_to_locked(Thread* prev, Thread* next, SwitchReason reason,
+                               std::uint64_t now_ns) noexcept;
   friend class Mutex;
   friend class WakeList;
 
@@ -259,6 +265,10 @@ class alignas(std::hardware_destructive_interference_size) Thread
     std::uint32_t cur = m_flags.load(std::memory_order_relaxed);
     while (true) {
       const ThreadFlags next = fn(ThreadFlags{cur});
+      if (next.raw() == cur) [[unlikely]] {
+        return;
+      }
+
       if (m_flags.compare_exchange_weak(cur, next.raw(), std::memory_order_acq_rel,
                                         std::memory_order_relaxed)) {
         break;

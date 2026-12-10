@@ -72,19 +72,6 @@ class ThreadIpcContext {
   IpcBuffer* m_kernel_buffer;  // The kernel's, whether IPC may use it at the moment or not.
   memory::VirtualAddress m_user_buffer{};
 
-  std::atomic<IpcWait> m_wait{IpcWait::Idle};
-  Error m_result{Error::Success};
-
-  // While queued on an endpoint, under its lock.
-  Endpoint* m_queued_on{nullptr};
-  ThreadIpcContext* m_prev{nullptr};
-  ThreadIpcContext* m_next{nullptr};
-  const Message* m_outgoing{nullptr};   // A sender's message.
-  Message* m_incoming{nullptr};         // A receiver's place for one.
-  std::uint64_t m_badge{0};             // A sender's badge, from its capability.
-  CapRights m_rights{CapRights::None};  // A sender's rights on the endpoint.
-  bool m_is_call{false};
-
   // A caller's side of a call.
   Message* m_reply_buffer{nullptr};
   bool m_reply_may_grant{false};  // Its capability had GrantReply.
@@ -103,6 +90,21 @@ class ThreadIpcContext {
   }
 
   std::atomic<Notification*> m_bound{nullptr};
+
+  // Partner-handoff and queue fields kept on a second cache line so remote delivery does not
+  // bounce the owner's thread/CSpace/buffer metadata.
+  alignas(std::hardware_destructive_interference_size) std::atomic<IpcWait> m_wait{IpcWait::Idle};
+  Error m_result{Error::Success};
+  bool m_is_call{false};
+  CapRights m_rights{CapRights::None};  // A sender's rights on the endpoint.
+  std::uint64_t m_badge{0};             // A sender's badge, from its capability.
+
+  // While queued on an endpoint, under its lock.
+  Endpoint* m_queued_on{nullptr};
+  ThreadIpcContext* m_prev{nullptr};
+  ThreadIpcContext* m_next{nullptr};
+  const Message* m_outgoing{nullptr};  // A sender's message.
+  Message* m_incoming{nullptr};        // A receiver's place for one.
 };
 
 class alignas(std::hardware_destructive_interference_size) Endpoint final
@@ -142,7 +144,7 @@ class alignas(std::hardware_destructive_interference_size) Endpoint final
                                                              const Message& message) noexcept;
 
   [[nodiscard]] std::uint64_t delivered() const noexcept {
-    return m_delivered.load(std::memory_order_relaxed);
+    return __atomic_load_n(&m_delivered, __ATOMIC_RELAXED);
   }
 
   void on_unreachable() noexcept;
@@ -209,7 +211,7 @@ class alignas(std::hardware_destructive_interference_size) Endpoint final
   ThreadIpcContext* m_tail{nullptr};
   bool m_senders_queued{false};  // What the queue holds, when it holds anything.
   bool m_closed{false};
-  std::atomic<std::uint64_t> m_delivered{0};
+  std::uint64_t m_delivered{0};
 };
 
 class alignas(16) Reply final : public TypedCapObject<Reply, CapType::Reply> {

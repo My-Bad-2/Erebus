@@ -41,7 +41,9 @@ Negative numbers keep their sign in every base: `{:x}` of -26 is `-1a`.
 
 `kprint()` writes at most `size - 1` characters plus a terminator, and returns the length the full
 output would have had, like `snprintf()`. A result of `size` or more means it was cut short.
-`format_to()` writes into any sink that has `push(char)` and `append(std::string_view)`.
+`format_to()` writes into any sink that has `push(char)` and `append(std::string_view)`, emitting
+contiguous literal spans in bulk (`StringBuffer` backs `append()`, `append_fill()`, and
+`advance()` with `memcpy()`/`memset()`).
 
 Beyond the basic types, it can print:
 
@@ -102,9 +104,13 @@ take the lowest free slot or the lowest free run of slots. Operations that find 
 `string.h`, `stdlib.h`, `ctype.h` and `assert.h` follow ISO C (using `KLIB_NOEXCEPT` in shared C/C++
 headers rather than redefining `noexcept`), with a few notes:
 
-- `memcpy()` and `memmove()` use unrolled overlapping loads and stores up to 64 bytes and fall back
-  to `rep movsb` (and a backward copy when overlapping in `memmove()`) above 64 bytes.
-- `memchr()` scans aligned 8-byte words without crossing a page boundary past the first match.
+- `memcpy()`, `memmove()`, and `memset()` use unrolled SSE2 loops up to 512 bytes when `__SSE2__`
+  is enabled (`ulib` user builds) or unrolled 64-bit GPR loops up to 256 bytes in
+  `-mgeneral-regs-only` kernel `klib` builds, falling back to `rep movsb`/`rep stosb` (and backward
+  copies for overlapping `memmove()`) above those thresholds.
+- `memchr()`, `memcmp()`, `strlen()`, `strchr()`, and `strcmp()` scan 16–64 bytes per iteration
+  under `__SSE2__` (`ulib`) and use aligned 8-byte SWAR word scans in `klib` without crossing a
+  page boundary past a match or terminator.
 - `qsort()` is introsort, so O(n log n) in the worst case. It isn't stable.
 - `bsearch()` gallops from the front first with overflow-safe bounds, so keys near the start take
   fewer comparisons.

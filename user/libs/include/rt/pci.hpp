@@ -415,7 +415,8 @@ class DeviceHandle {
 
   [[nodiscard]] sys::Result<FindCapReply> find_cap(std::uint16_t cap_id,
                                                    bool extended = false) const noexcept {
-    const FindCapReq req{.cap_id = cap_id, .extended = extended ? std::uint8_t{1} : std::uint8_t{0}};
+    const FindCapReq req{.cap_id = cap_id,
+                         .extended = extended ? std::uint8_t{1} : std::uint8_t{0}};
     return rpc::call<FindCapReply>(m_ep, std::to_underlying(Op::FindCap), req);
   }
 
@@ -488,8 +489,9 @@ class Client {
   [[nodiscard]] static sys::Result<Client> connect() noexcept {
     if (const auto* si = rt::startup_info()) {
       if (const sys::CapId ep = si->find_cap("pci"); !ep.is_null()) {
-        return sys::cap::copy(sys::NULL_CAP, ep, sys::NULL_CAP)
-            .transform([](const sys::CapId dup) { return Client{dup}; });
+        return sys::cap::copy(sys::NULL_CAP, ep, sys::NULL_CAP).transform([](const sys::CapId dup) {
+          return Client{dup};
+        });
       }
     }
 

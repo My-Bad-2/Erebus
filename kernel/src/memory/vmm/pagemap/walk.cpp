@@ -2,6 +2,7 @@
 #include "memory/pmm.hpp"
 #include "memory/vmm/pagemap/pagemap.hpp"
 #include "memory/vmm/pagemap/tlb.hpp"
+#include "patch/static_call.hpp"
 #include "utils/lock.hpp"
 
 namespace kernel::memory::vmm {
@@ -129,10 +130,41 @@ std::expected<PageTableEntry*, Error> PageMap::walk_impl(VirtualAddress virt, bo
   return &curr_table[virt.pt_index(target_lvl)];
 }
 
+struct detail::WalkOps {
+  using WalkResult = std::expected<PageTableEntry*, Error>;
+  using ProbeResult = PageMap::Probe;
+
+  static WalkResult walk_4(PageMap& map, VirtualAddress virt, bool alloc,
+                           PageSize target_size) noexcept {
+    return map.walk_impl<4>(virt, alloc, target_size);
+  }
+
+  static WalkResult walk_5(PageMap& map, VirtualAddress virt, bool alloc,
+                           PageSize target_size) noexcept {
+    return map.walk_impl<5>(virt, alloc, target_size);
+  }
+
+  static ProbeResult probe_4(const PageMap& map, VirtualAddress virt) noexcept {
+    return map.probe_impl<4>(virt);
+  }
+
+  static ProbeResult probe_5(const PageMap& map, VirtualAddress virt) noexcept {
+    return map.probe_impl<5>(virt);
+  }
+};
+
+namespace detail {
+using WalkResult = std::expected<PageTableEntry*, Error>;
+DECLARE_STATIC_CALL(WalkResult, walk_sc, PageMap&, VirtualAddress, bool, PageSize);
+DEFINE_STATIC_CALL(walk_sc, detail::WalkOps::walk_4);
+
+DECLARE_STATIC_CALL(WalkOps::ProbeResult, probe_sc, const PageMap&, VirtualAddress);
+DEFINE_STATIC_CALL(probe_sc, detail::WalkOps::probe_4);
+}  // namespace detail
+
 std::expected<PageTableEntry*, Error> PageMap::walk(VirtualAddress virt, bool alloc,
                                                     PageSize target_size) noexcept {
-  return m_lvls == 4 ? walk_impl<4>(virt, alloc, target_size)
-                     : walk_impl<5>(virt, alloc, target_size);
+  return detail::walk_sc(*this, virt, alloc, target_size);
 }
 
 template <std::uint8_t Levels>
@@ -154,7 +186,17 @@ PageMap::Probe PageMap::probe_impl(VirtualAddress virt) const noexcept {
 }
 
 PageMap::Probe PageMap::probe(VirtualAddress virt) const noexcept {
-  return m_lvls == 4 ? probe_impl<4>(virt) : probe_impl<5>(virt);
+  return detail::probe_sc(*this, virt);
+}
+
+void patch_static_calls() noexcept {
+  if (g_paging_features.levels == 5) {
+    const std::array ops{
+        patch::make_patch_op(&detail::walk_sc, &detail::WalkOps::walk_5),
+        patch::make_patch_op(&detail::probe_sc, &detail::WalkOps::probe_5),
+    };
+    (void)patch::StaticCallPatcher::patch(ops);
+  }
 }
 
 std::optional<TranslationResult> PageMap::translate(VirtualAddress virt) const noexcept {

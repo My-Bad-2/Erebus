@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "internal/compiler.h"
+#include "string.h"
 
 namespace KLIB_NAMESPACE {
 namespace detail {
@@ -103,9 +104,11 @@ class RingBuffer {
       const auto diff = static_cast<std::ptrdiff_t>(seq - head);
 
       if (diff == 0) {
-        if (m_head.compare_exchange_weak(head, head + 1, std::memory_order_relaxed)) {
+        if (m_head.compare_exchange_weak(head, head + 1, std::memory_order_relaxed)) [[likely]] {
           return {.ptr = &slot.data, .head = head};
         }
+
+        detail::cpu_pause();
       } else if (diff < 0) {
         return {.ptr = nullptr, .head = 0};  // Buffer full
       } else {
@@ -146,27 +149,34 @@ class RingBuffer {
   [[nodiscard]] bool try_dequeue_with(ConsumeFn&& consume) noexcept {
     std::size_t tail = m_tail.load(std::memory_order_relaxed);
 
+    if constexpr (!MultiConsumer) {
+      Slot& slot = m_slots[tail & Mask];
+      const std::size_t seq = slot.sequence.load(std::memory_order_acquire);
+      if (seq != tail + 1) {
+        return false;
+      }
+
+      consume(slot.data);
+      std::destroy_at(&slot.data);
+      slot.sequence.store(tail + Capacity, std::memory_order_release);
+      m_tail.store(tail + 1, std::memory_order_relaxed);
+      return true;
+    }
+
     for (;;) {
       Slot& slot = m_slots[tail & Mask];
       const std::size_t seq = slot.sequence.load(std::memory_order_acquire);
       const auto diff = static_cast<std::ptrdiff_t>(seq - (tail + 1));
 
       if (diff == 0) {
-        if constexpr (MultiConsumer) {
-          if (!m_tail.compare_exchange_weak(tail, tail + 1, std::memory_order_relaxed)) {
-            detail::cpu_pause();
-            continue;
-          }
+        if (!m_tail.compare_exchange_weak(tail, tail + 1, std::memory_order_relaxed)) {
+          detail::cpu_pause();
+          continue;
         }
 
         consume(slot.data);
         std::destroy_at(&slot.data);
         slot.sequence.store(tail + Capacity, std::memory_order_release);
-
-        if constexpr (!MultiConsumer) {
-          m_tail.store(tail + 1, std::memory_order_relaxed);
-        }
-
         return true;
       }
 
@@ -343,11 +353,33 @@ class RingDeque {
     requires std::is_nothrow_copy_constructible_v<T>
   {
     const std::size_t to_write = std::min(items.size(), Capacity - size());
-
-    for (std::size_t i = 0; i < to_write; ++i) {
-      std::construct_at(ptr(m_tail++), items[i]);
+    if (to_write == 0) [[unlikely]] {
+      return 0;
     }
 
+    const std::size_t start = m_tail & Mask;
+    const std::size_t first = std::min(to_write, Capacity - start);
+    const std::size_t second = to_write - first;
+
+    if constexpr (std::is_trivially_copyable_v<T>) {
+      if !consteval {
+        KLIB_NAMESPACE::memcpy(ptr(start), items.data(), first * sizeof(T));
+        if (second > 0) {
+          KLIB_NAMESPACE::memcpy(ptr(0), items.data() + first, second * sizeof(T));
+        }
+
+        m_tail += to_write;
+        return to_write;
+      }
+    }
+
+    for (std::size_t i = 0; i < first; ++i) {
+      std::construct_at(ptr(start + i), items[i]);
+    }
+    for (std::size_t i = 0; i < second; ++i) {
+      std::construct_at(ptr(i), items[first + i]);
+    }
+    m_tail += to_write;
     return to_write;
   }
 
@@ -355,14 +387,39 @@ class RingDeque {
     requires std::is_nothrow_move_assignable_v<T>
   {
     const std::size_t to_read = std::min(out.size(), size());
-
-    for (std::size_t i = 0; i < to_read; ++i) {
-      T* p = ptr(m_head);
-      out[i] = std::move(*p);
-      std::destroy_at(p);
-      ++m_head;
+    if (to_read == 0) [[unlikely]] {
+      return 0;
     }
 
+    const std::size_t start = m_head & Mask;
+    const std::size_t first = std::min(to_read, Capacity - start);
+    const std::size_t second = to_read - first;
+
+    if constexpr (std::is_trivially_copyable_v<T>) {
+      if !consteval {
+        KLIB_NAMESPACE::memcpy(out.data(), ptr(start), first * sizeof(T));
+        if (second > 0) {
+          KLIB_NAMESPACE::memcpy(out.data() + first, ptr(0), second * sizeof(T));
+        }
+
+        m_head += to_read;
+        return to_read;
+      }
+    }
+
+    for (std::size_t i = 0; i < first; ++i) {
+      T* p = ptr(start + i);
+      out[i] = std::move(*p);
+      std::destroy_at(p);
+    }
+
+    for (std::size_t i = 0; i < second; ++i) {
+      T* p = ptr(i);
+      out[first + i] = std::move(*p);
+      std::destroy_at(p);
+    }
+
+    m_head += to_read;
     return to_read;
   }
 

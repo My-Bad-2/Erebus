@@ -1,5 +1,6 @@
 #include "sched/runqueue.hpp"
 
+#include <algorithm>
 #include <utility>
 
 #include "sched/numa_domain.hpp"
@@ -127,8 +128,9 @@ void RunQueue::update_clock_locked(const std::uint64_t now_ns) noexcept {
     if (running != nullptr && rt_level(*running) == BUDGETED_RT_LEVEL) {
       if (m_rt_period_end_ns != 0 && now_ns >= m_rt_period_end_ns) {
         const std::uint64_t overshoot = now_ns - m_rt_period_end_ns;
-        m_rt_used_ns = overshoot < RT_PERIOD_NS ? overshoot : elapsed;
-        m_rt_period_end_ns = now_ns + RT_PERIOD_NS;
+        const std::uint64_t in_period = overshoot % RT_PERIOD_NS;
+        m_rt_used_ns = std::min(elapsed, in_period);
+        m_rt_period_end_ns = (now_ns - in_period) + RT_PERIOD_NS;
         m_charged_until_ns = now_ns;
         return;
       }
@@ -335,7 +337,7 @@ Thread* RunQueue::pick_next_locked(Thread& prev, const PickMode mode) noexcept {
   }
 
   // The thread its waker blocks on, as long as that is fair to everyone else here.
-  Entity* chosen = nullptr;
+  Entity* chosen;
   if (hint != nullptr && !runnable && m_fair.current() == nullptr && hint->is_queued() &&
       rt_level(*hint) >= RT_LEVELS && m_fair.is_eligible(*hint)) {
     chosen = hint;
@@ -374,8 +376,8 @@ Thread* RunQueue::hand_over_locked(Thread& prev, Thread& next) noexcept {
 
   m_next_hint = nullptr;
   m_fair.retire_current();
-  next.mark_queued();
   if (!m_fair.enqueue_as_current(next)) {
+    next.mark_queued();
     account_added(next);  // It waits in line, like anyone woken here.
     return pick_next_locked(prev, PickMode::Voluntary);
   }

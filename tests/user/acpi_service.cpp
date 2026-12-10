@@ -71,8 +71,8 @@ class AcpiHarness {
     }
 
     auto rt_th = rt::Thread::spawn(
-        "acpi-test-reg", [](void* raw) noexcept { static_cast<root::ServiceRegistry*>(raw)->run(); },
-        m_registry);
+        "acpi-test-reg",
+        [](void* raw) noexcept { static_cast<root::ServiceRegistry*>(raw)->run(); }, m_registry);
     if (!rt_th) {
       (void)sys::mem::unmap(*mapped);
       return std::unexpected(rt_th.error());

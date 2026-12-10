@@ -24,7 +24,6 @@ namespace {
 namespace maths = ulib::maths;
 
 using namespace ulib::literals;
-
 constexpr std::size_t PAGE_SIZE = 4096;
 constexpr std::uint64_t ONE_US = (1_us).to_ns();
 constexpr std::uint64_t ONE_MS = (1_ms).to_ns();
@@ -72,7 +71,7 @@ struct AcpiSemaphore {
   std::uint32_t waiters{0};
 
   explicit AcpiSemaphore(std::uint32_t initial) noexcept : units(initial) {
-    if (auto cap = sys::cap::create_notification()) {
+    if (const auto cap = sys::cap::create_notification()) {
       bell = *cap;
     }
   }
@@ -92,6 +91,7 @@ struct AcpiSemaphore {
       if (units < ~std::uint32_t{0}) {
         ++units;
       }
+
       if (waiters > 0 && !bell.is_null()) {
         wake = true;
         target = bell;
@@ -108,11 +108,14 @@ struct AcpiSemaphore {
       rt::LockGuard guard{lock};
       if (units > 0) {
         --units;
+
         if (units > 0 && waiters > 0 && !bell.is_null()) {
           (void)sys::ipc::signal(bell);
         }
+
         return true;
       }
+
       return false;
     };
 
@@ -131,11 +134,14 @@ struct AcpiSemaphore {
           rt::LockGuard guard{lock};
           if (units > 0) {
             --units;
+
             if (units > 0 && waiters > 0 && !bell.is_null()) {
               (void)sys::ipc::signal(bell);
             }
+
             return UACPI_STATUS_OK;
           }
+
           ++waiters;
           target = bell;
         }
@@ -232,6 +238,7 @@ class WorkQueue {
         } else {
           sys::thread::yield();
         }
+
         continue;
       }
 
@@ -257,10 +264,11 @@ class WorkQueue {
 
  public:
   [[nodiscard]] sys::Result<void> start() noexcept {
-    if (auto b = sys::cap::create_notification()) {
+    if (const auto b = sys::cap::create_notification()) {
       m_work_bell = *b;
     }
-    if (auto b = sys::cap::create_notification()) {
+
+    if (const auto b = sys::cap::create_notification()) {
       m_idle_bell = *b;
     }
 
@@ -271,10 +279,12 @@ class WorkQueue {
         (void)sys::cap::remove(sys::NULL_CAP, m_work_bell);
         m_work_bell = sys::NULL_CAP;
       }
+
       if (!m_idle_bell.is_null()) {
         (void)sys::cap::remove(sys::NULL_CAP, m_idle_bell);
         m_idle_bell = sys::NULL_CAP;
       }
+
       return std::unexpected(t.error());
     }
 
@@ -287,7 +297,7 @@ class WorkQueue {
       return;
     }
 
-    sys::CapId bell = sys::NULL_CAP;
+    sys::CapId bell;
     {
       rt::LockGuard guard{m_lock};
       if (m_stopping || item->queued) [[unlikely]] {
@@ -304,6 +314,7 @@ class WorkQueue {
       } else {
         m_head = item;
       }
+
       m_tail = item;
       bell = m_work_bell;
     }
@@ -327,8 +338,10 @@ class WorkQueue {
           if (m_idle_waiters > 0 && !m_idle_bell.is_null()) {
             (void)sys::ipc::signal(m_idle_bell);
           }
+
           return;
         }
+
         ++m_idle_waiters;
         bell = m_idle_bell;
       }
@@ -347,7 +360,7 @@ class WorkQueue {
   }
 
   void stop() noexcept {
-    sys::CapId bell = sys::NULL_CAP;
+    sys::CapId bell;
     {
       rt::LockGuard guard{m_lock};
       m_stopping = true;
@@ -357,6 +370,7 @@ class WorkQueue {
     if (!bell.is_null()) {
       (void)sys::ipc::signal(bell);
     }
+
     if (m_thread.joinable()) {
       (void)m_thread.join();
     }
@@ -365,6 +379,7 @@ class WorkQueue {
       (void)sys::cap::remove(sys::NULL_CAP, m_work_bell);
       m_work_bell = sys::NULL_CAP;
     }
+
     if (!m_idle_bell.is_null()) {
       (void)sys::cap::remove(sys::NULL_CAP, m_idle_bell);
       m_idle_bell = sys::NULL_CAP;
@@ -405,9 +420,11 @@ struct IrqBinding {
       if (self->active_irqs != nullptr) {
         self->active_irqs->fetch_add(1, std::memory_order_acquire);
       }
+
       if (self->handler != nullptr) {
         (void)self->handler(self->ctx);
       }
+
       if (self->active_irqs != nullptr) {
         self->active_irqs->fetch_sub(1, std::memory_order_release);
       }
@@ -505,23 +522,22 @@ struct ResolvedSci {
   struct IsoCtx {
     std::uint32_t irq;
     ResolvedSci out;
-  } ctx{irq, resolved};
+  } ctx{.irq = irq, .out = resolved};
 
   (void)uacpi_for_each_subtable(
-      madt_tbl.hdr, sizeof(struct acpi_madt),
-      [](uacpi_handle user, struct acpi_entry_hdr* hdr) noexcept -> uacpi_iteration_decision {
+      madt_tbl.hdr, sizeof(acpi_madt),
+      [](uacpi_handle user, acpi_entry_hdr* hdr) noexcept -> uacpi_iteration_decision {
         if (hdr->type != ACPI_MADT_ENTRY_TYPE_INTERRUPT_SOURCE_OVERRIDE ||
-            hdr->length < sizeof(struct acpi_madt_interrupt_source_override)) {
+            hdr->length < sizeof(acpi_madt_interrupt_source_override)) {
           return UACPI_ITERATION_DECISION_CONTINUE;
         }
 
         auto* c = static_cast<IsoCtx*>(user);
-        const auto* iso = reinterpret_cast<const struct acpi_madt_interrupt_source_override*>(hdr);
+        const auto* iso = reinterpret_cast<const acpi_madt_interrupt_source_override*>(hdr);
         if (iso->bus == 0 && iso->source == c->irq) {
           c->out.gsi = iso->gsi;
 
-          const bool edge =
-              (iso->flags & ACPI_MADT_TRIGGERING_MASK) == ACPI_MADT_TRIGGERING_EDGE;
+          const bool edge = (iso->flags & ACPI_MADT_TRIGGERING_MASK) == ACPI_MADT_TRIGGERING_EDGE;
           const bool active_high =
               (iso->flags & ACPI_MADT_POLARITY_MASK) == ACPI_MADT_POLARITY_ACTIVE_HIGH;
 
@@ -530,9 +546,11 @@ struct ResolvedSci {
           if (!edge) {
             f = f | sys::GsiFlags::Level;
           }
+
           if (!active_high) {
             f = f | sys::GsiFlags::ActiveLow;
           }
+
           c->out.flags = f;
           return UACPI_ITERATION_DECISION_BREAK;
         }
@@ -581,7 +599,7 @@ template <typename T>
     return UACPI_STATUS_INVALID_ARGUMENT;
   }
 
-  acpi::osal::PciOps ops;
+  osal::PciOps ops;
   {
     rt::LockGuard guard{g_state.pci_lock};
     ops = g_state.pci_ops;
@@ -608,7 +626,7 @@ template <typename T>
     return UACPI_STATUS_INVALID_ARGUMENT;
   }
 
-  acpi::osal::PciOps ops;
+  osal::PciOps ops;
   {
     rt::LockGuard guard{g_state.pci_lock};
     ops = g_state.pci_ops;
@@ -664,6 +682,7 @@ void shutdown() noexcept {
     to_stop = std::move(g_state.irqs);
     g_state.irqs.clear();
   }
+
   for (IrqBinding* binding : to_stop.view()) {
     binding->teardown();
     binding->~IrqBinding();
@@ -749,8 +768,8 @@ void* uacpi_kernel_map(uacpi_phys_addr addr, uacpi_size len) {
     return UACPI_MAP_FAILED;
   }
 
-  auto mmio_cap = sys::dev::memory_create(g_state.device_memory, phys_base, *map_size,
-                                          sys::CacheMode::Uncacheable);
+  const auto mmio_cap = sys::dev::memory_create(g_state.device_memory, phys_base, *map_size,
+                                                sys::CacheMode::Uncacheable);
   if (!mmio_cap) [[unlikely]] {
     return UACPI_MAP_FAILED;
   }
@@ -1071,11 +1090,12 @@ uacpi_status uacpi_kernel_install_interrupt_handler(uacpi_u32 irq, uacpi_interru
 
   binding->thread = std::move(*thread);
 
-  bool pushed = false;
+  bool pushed;
   {
     rt::LockGuard guard{g_state.irq_lock};
     pushed = g_state.irqs.push_back(binding).has_value();
   }
+
   if (!pushed) [[unlikely]] {
     // Teardown unlocked so joining the IRQ thread cannot contend on irq_lock.
     destroy_binding();
@@ -1140,9 +1160,9 @@ uacpi_status uacpi_kernel_wait_for_work_completion() {
     while (g_state.active_irqs.load(std::memory_order_acquire) != 0) {
       sys::thread::yield();
     }
+
     g_state.work_queue.wait_for_completion();
-    if (g_state.active_irqs.load(std::memory_order_acquire) == 0 &&
-        g_state.work_queue.is_idle()) {
+    if (g_state.active_irqs.load(std::memory_order_acquire) == 0 && g_state.work_queue.is_idle()) {
       return UACPI_STATUS_OK;
     }
   }
@@ -1155,6 +1175,7 @@ uacpi_interrupt_state uacpi_kernel_disable_interrupts() {
 void uacpi_kernel_restore_interrupts(uacpi_interrupt_state) {
   std::uint32_t cur = g_state.irq_disable_depth.load(std::memory_order_relaxed);
   while (cur > 0 && !g_state.irq_disable_depth.compare_exchange_weak(
-                        cur, cur - 1, std::memory_order_release, std::memory_order_relaxed)) {}
+                        cur, cur - 1, std::memory_order_release, std::memory_order_relaxed)) {
+  }
 }
 }

@@ -18,13 +18,15 @@ It reads whichever counter is best on this machine:
 | ACPI PM timer | no HPET either | slow, and only 24 bits wide on older chipsets |
 | none | nothing usable | time doesn't advance |
 
-The clock backend (`clock_raw_ticks`) is a `StaticCall` patched by `SystemClock::initialize()` to
-the chosen counter, so `now()` never branches on clock source. The TSC's frequency comes from CPUID
-or model-specific registers when the CPU reports it, and is measured against the HPET or the PM
-timer when it doesn't. It's read via the `hw::read_tsc` static call—`RDTSCP` when supported, or
-`LFENCE; RDTSC` on the `x86-64-v2` baseline (or hypervisors that hide `RDTSCP`). Either way the
-read waits for everything before it. Turning ticks into nanoseconds is one 128-bit multiply and a
-shift (`FrequencyScaler`), with no division.
+The clock backend (`clock_raw_ticks`) is a `StaticCall` patched by `SystemClock::initialize()` and
+`SystemClock::patch_static_calls()` to the chosen counter, so `now()` never branches on clock source.
+The TSC's frequency comes from CPUID or model-specific registers when the CPU reports it, and is
+measured against the HPET or the PM timer when it doesn't. Both `hw::read_tsc` and `clock_raw_ticks`
+default to `MFENCE; RDTSC` (serializing on both Intel and AMD, since `LFENCE` is not guaranteed
+serializing on all AMD CPUs without `DE_CFG[1]`), narrow to `LFENCE; RDTSC` on Intel CPUs without
+`RDTSCP` (`hw::patch_static_calls()` / `SystemClock::patch_static_calls()`), and upgrade to `RDTSCP`
+when supported. Either way the read waits for everything before it. Turning ticks into nanoseconds is
+one 128-bit multiply and a shift (`FrequencyScaler`), with no division.
 
 `spin_wait()` busy-waits for a while. It returns at once if there's no working clock, so it can't
 hang a machine without one.

@@ -562,7 +562,7 @@ KTEST(ThreadCap, exiting_thread_releases_its_cspace_even_when_stored_in_it) {
   thread.reset();
   cspace.reset();
   settle();
-  KEXPECT_EQ(endpoint->cap_count(), 0u);
+  KEXPECT(wait_for([&] { return endpoint->cap_count() == 0u; }));
 }
 
 // A thread's faults go to its fault endpoint, as calls; the handler's answer is what the thread

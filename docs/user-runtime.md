@@ -1,13 +1,14 @@
 # User space
 
-Userland is split into three parts under `user/`:
+Userland is organized under `user/`:
 
-| Directory             | Namespace    | What it is                                                                                                                      |
-|-----------------------|--------------|---------------------------------------------------------------------------------------------------------------------------------|
-| `user/libs/` (`sys/`) | `user::sys`  | thin `x86-64` system call wrappers returning `Result<T>`                                                                        |
-| `user/libs/` (`rt/`)  | `user::rt`   | runtime: `_start`, TLS, threads, heap, sync, `IoRing`, RPC, `tar`, ELF loader, `ProcessBuilder`, `StartupInfo`, registry client |
-| `user/root/`          | `user::root` | the root task (`user.elf`), running the service registry, fault monitor, and `initrd.tar` launcher                              |
-| `../user/pci`         | `user`       | example `initrd` ELF binary packed by `add_initrd_elf()`                                                                        |
+| Directory             | Namespace    | What it is                                                                                                                                      |
+|-----------------------|--------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
+| `user/libs/` (`sys/`) | `user::sys`  | thin `x86-64` system call wrappers returning `Result<T>`                                                                                        |
+| `user/libs/` (`rt/`)  | `user::rt`   | runtime: `_start`, TLS, threads, heap, sync, `IoRing`, RPC, `tar`, ELF loader, `ProcessBuilder`, `StartupInfo`, registry, `pci`/`acpi` clients |
+| `user/root/`          | `user::root` | the root task (`user.elf`), running the service registry, fault monitor, and `initrd.tar` launcher                                              |
+| `user/pci/`           | `user::pci`  | PCI/PCIe bus service (`pci.elf` packed into `initrd.tar`)                                                                                       |
+| `user/acpi/`          | `user::acpi` | ACPI/uACPI service (`acpi.elf` packed into `initrd.tar`)                                                                                        |
 
 A program defines `user::main() noexcept`. The runtime calls it once TLS and the initial thread's
 IPC buffer are ready, and its return value becomes the exit status.
@@ -85,9 +86,13 @@ master template is never modified in place, and exports `__tls_align` as an abso
 
 ## Synchronization
 
-`rt::Mutex`, `rt::LockGuard`, `rt::CondVar`, and `rt::Semaphore` (`rt/sync.hpp`, `src/rt/sync.cpp`)
-use spinning for short contention (`MAX_SPINS = 64`) and park waiters on a lazy per-thread kernel
+`rt::SpinLock`, `rt::Mutex`, `rt::LockGuard`, `rt::CondVar`, and `rt::Semaphore` (`rt/sync.hpp`,
+`src/rt/sync.cpp`) handle user synchronization. `rt::SpinLock` and `rt::Mutex` use spinning for short
+contention (`MAX_SPINS = 64`), and `Mutex` / `CondVar` park waiters on a lazy per-thread kernel
 `Notification` stored in `tls::Tcb::park_bell` (falling back to `yield()` if allocation fails).
+`rt::Semaphore` packs its 32-bit count and 32-bit waiter count into one 64-bit atomic word so
+uncontended `try_acquire()`, `acquire()`, and `release()` stay lock-free, falling back to `Mutex`
+and `CondVar` only when waiters are present.
 
 ## Threads
 
@@ -186,11 +191,55 @@ When built without `EREBUS_USER_TESTS`, `user/root/src/main.cpp` spawns two supe
   messages (`PageFault`, `UserException`, `CapFault`) and returns `Error::PageFault` so faulting
   children terminate cleanly.
 
-`boot_services()` maps `bi.initrd`, scans safe `.elf` entries via `rt::tar::for_each`, launches each
-binary through `ProcessBuilder` with a unique badge on both fault and registry endpoints (granting
-`iommu`, `irq_control`, `device_memory`, and `pci_configs` to `"pci"`, and `rsdp_phys`,
-`device_memory`, `io_port`, and `irq_control` to `"acpi"`), waits on `ANY_CHILD` until `NotFound`,
-then revokes/removes supervisor endpoints and joins both supervisor threads.
+`boot_services()` maps `bi.initrd`, scans safe `.elf` entries via `rt::tar::for_each`, and pre-creates
+`pci_ep`, `pci_raw_ep`, and `acpi_ep` before launching binaries through `ProcessBuilder` with a
+unique badge (`>= 2`) on both fault and registry endpoints:
+
+- `"pci"` receives `iommu`, `irq_control`, `device_memory`, `pci_configs`, and `service_ep` /
+  `raw_ep` (`ServerEndpoint`).
+- `"acpi"` receives `rsdp_phys`, `device_memory`, `io_port`, `irq_control`, `service_ep`
+  (`ServerEndpoint`), and `pci_raw` (`ClientCall` to `pci_raw_ep`).
+- Other children receive a badged `"pci"` discovery capability (`ClientCall | Grant`, badge equal to
+  the child's badge) so `ReleaseOwner` tracks their device claims.
+
+`root_task` then waits on `ANY_CHILD` until `NotFound`; when a child exits, `cleanup_child()` probes
+`pci` liveness before invoking `ReleaseOwner` so an already-dead `pci` service never blocks reaping,
+removes its registry entries, and releases its thread and process capabilities before joining both
+supervisor threads.
+
+## Core user-space services
+
+### PCI service (`user/pci/`, `rt/pci.hpp`)
+
+`pci.elf` maps delegated ECAM windows (`EcamSpace`), enumerates buses, bridges, BARs, and extended
+capabilities (`Topology`), and tunes common `MaxPayloadSize` and Relaxed Ordering across the PCIe
+tree (`tune_pcie_tree()`). Clients talk to it via `rt::pci::Client`:
+
+- **Discovery and claiming**: `Count`, `GetByIndex`, `Find`, `Claim` (returns a badged device
+  endpoint), `Release`, and supervisor-only (`badge == 0`) `ReleaseOwner`.
+- **Device control (badged device handle)**: `GetBar`, `SetupDma` (second/first-stage domains,
+  PASID, ATS, nested translation), `EnableBusMaster`, `AllocMsix` / `AllocMsi` / `AllocGsi` /
+  `EnableIntx` / `MoveIrq` / `MaskIrq` / `ReleaseIrqs`, `ReadConfig` / `WriteConfig` / `FindCap` /
+  `GetVendorCap`, `ResetFlr`, `SetPower`, `SetMrrs`, `SwizzleIntx`, and `EnableSriov`.
+
+It publishes `"pci"` in `ServiceRegistry` with a non-zero public badge (`1`) so registry clients
+cannot invoke `ReleaseOwner`, runs two worker threads on `service_ep` to avoid head-of-line blocking,
+and serves `RawConfigRead` / `RawConfigWrite` for ACPI on a separate `raw_ep` worker so
+`pci -> acpi` (`_PRT` routing) cannot deadlock against `acpi -> pci` config-space callbacks.
+
+### ACPI service (`user/acpi/`, `rt/acpi.hpp`)
+
+`acpi.elf` links full `uacpi::user` (`third_party/uacpi-wrapper/CMakeLists.txt`: AML interpreter,
+namespace, GPEs, and fixed events) over a user-space OSAL (`kernel_api.cpp`) built on
+`DeviceMemory`, `IoPort`, `IrqControl`, `StartupInfo::rsdp_phys`, and the `pci_raw` endpoint
+(`pci_bridge.cpp`).
+
+It publishes `"acpi"` in `ServiceRegistry` with a non-zero public badge (`1`) and serves
+`rt::acpi::Client`: `GetInfo`, `RoutePciIrq` (`_PRT`), `ListDevices`, `FindDeviceByHid`,
+`GetDeviceResources`, `GetTable`, and `SubscribeEvents` / `UnsubscribeEvents` (delivering power and
+sleep button events to a subscriber `Notification`). `EvalInteger` and `SetPowerState` (`Shutdown`
+S5 and `Reboot`; `SleepS3` currently returns `NotImplemented`) are restricted to unbadged
+(`badge == 0`) callers.
 
 ## Printing
 
@@ -200,11 +249,12 @@ lines at `MAX_LOG_BYTES` (512 bytes).
 ## Tests
 
 The user test image is built from `user_objects` + `user/root/src/main.cpp` + `tests/user/` +
-`tests/klib/`, with `EREBUS_USER_TESTS` defined. `ninja -C build check` (and `qemu_iommu` behind
-Intel VT-d / AMD-Vi) boots `kernel_test` with `user_test` as its root task and expects exit status
-
-0. `KTEST_ALL_CPUS` runs on one `rt::Thread` per online CPU (`sys::thread::cpu_count()`, up to 64);
-   `KTEST_LAST` and `KTEST_DESTRUCTIVE` run single-CPU cleanup and teardown tests after `Normal` tests.
+`tests/klib/`, with `EREBUS_USER_TESTS` defined. `tests/user/` covers syscalls, runtime, capabilities,
+IPC rings, `acpi_service.cpp`, `pci_service.cpp`, and cycle-accurate microbenchmarks (`bench.cpp`
+using `tests/framework/bench.hpp`). `ninja -C build check` (and `qemu_iommu` behind Intel VT-d /
+AMD-Vi) boots `kernel_test` with `user_test` as its root task and expects exit status 0.
+`KTEST_ALL_CPUS` runs on one `rt::Thread` per online CPU (`sys::thread::cpu_count()`, up to 64);
+`KTEST_LAST` and `KTEST_DESTRUCTIVE` run single-CPU cleanup and teardown tests after `Normal` tests.
 
 ## Things that bite
 
@@ -227,10 +277,11 @@ Intel VT-d / AMD-Vi) boots `kernel_test` with `user_test` as its root task and e
 | `user/libs/include/rt/runtime.hpp`, `thread.hpp`, `sync.hpp`                    | `_start`/`exit`, `rt::Thread`, blocking sync                                                                 |
 | `user/libs/include/rt/heap.hpp`, `user/libs/src/rt/heap.cpp`                    | per-thread slab and large/aligned allocator                                                                  |
 | `user/libs/include/rt/io_ring.hpp`                                              | shared-memory `IoRingClient` / `IoRingDriver`                                                                |
-| `user/libs/include/rt/rpc.hpp`, `registry.hpp`                                  | RPC framing/server loop and registry client                                                                  |
+| `user/libs/include/rt/rpc.hpp`, `registry.hpp`, `pci.hpp`, `acpi.hpp`             | RPC framing/server loop, registry, PCI, and ACPI clients                                                     |
 | `user/libs/include/rt/tar.hpp`, `elf.hpp`, `startup.hpp`, `process_builder.hpp` | `tar`, W^X ELF loader, child `StartupInfo`, `ProcessBuilder`                                                 |
 | `user/libs/src/rt/`                                                             | `start.cpp`, `tls.cpp`, `thread.cpp`, `sync.cpp`, `heap.cpp`, `elf.cpp`, `process_builder.cpp`, `cxxabi.cpp` |
 | `user/root/include/registry.hpp`, `fault_monitor.hpp`                           | `ServiceRegistry` and child fault monitor                                                                    |
 | `user/root/src/main.cpp`                                                        | root task entry, `initrd` service spawner, `user_test` host                                                  |
-| `../user/pci`                                                                   | `initrd` driver binary template                                                                              |
+| `user/pci/`                                                                     | PCI/PCIe bus service (`ecam`, `topology`, `bar`, `caps`, `irq`, `acpi_irq`, `iommu`, `power`, `sriov`)       |
+| `user/acpi/`                                                                    | ACPI/uACPI service (`osal`, `kernel_api`, `pci_bridge`, `service`)                                           |
 | `user/linker/linker.ld`                                                         | ELF segment layout and `__tls_align` export                                                                  |

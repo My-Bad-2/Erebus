@@ -56,6 +56,9 @@ struct ThreadHeap;
 struct alignas(64) PageHeader : ulib::SListNode<PageHeader> {
   std::uint64_t magic;
   FreeNode* local_free;
+  // Kept on cache line 0 alongside local_free so local free() never touches remote_free's line.
+  std::atomic<ThreadHeap*> owner;
+  SegmentHeader* segment;  // null if backed by a standalone 4 KiB VMA
   std::uint16_t size_class;
   std::uint16_t slot_size;
   std::uint16_t capacity;
@@ -63,23 +66,21 @@ struct alignas(64) PageHeader : ulib::SListNode<PageHeader> {
   std::uint16_t used;
   std::uint16_t slice_index;
 
-  alignas(64) std::atomic<ThreadHeap*> owner;
-  std::atomic<FreeNode*> remote_free;
-  SegmentHeader* segment;  // null if backed by a standalone 4 KiB VMA
+  alignas(64) std::atomic<FreeNode*> remote_free;
 
   PageHeader(std::uint64_t magic_val, std::uint16_t cls, std::uint16_t slot, std::uint16_t cap,
              std::uint16_t slice, ThreadHeap* owner_heap, SegmentHeader* seg) noexcept
       : magic(magic_val),
         local_free(nullptr),
+        owner(owner_heap),
+        segment(seg),
         size_class(cls),
         slot_size(slot),
         capacity(cap),
         bumped(0),
         used(0),
         slice_index(slice),
-        owner(owner_heap),
-        remote_free(nullptr),
-        segment(seg) {}
+        remote_free(nullptr) {}
 };
 static_assert(sizeof(PageHeader) == 128);
 
@@ -93,12 +94,68 @@ static_assert(sizeof(LargeHeader) == 64);
 
 struct CachedMapping : ulib::SListNode<CachedMapping> {};
 
-[[nodiscard]] constexpr std::size_t class_index(std::size_t size) noexcept {
-  if (size <= 128) return (size <= 16) ? 0 : ((size - 1) >> 4);
-  if (size <= 256) return 8 + ((size - 129) >> 5);
-  if (size <= 512) return 12 + ((size - 257) >> 6);
-  if (size <= 1024) return 16 + ((size - 513) >> 7);
-  return (size <= 1312) ? 20 : 21;
+constexpr auto CLASS_LUT = []() consteval {
+  std::array<std::uint8_t, (MAX_SLAB_SIZE >> 4)> lut{};
+  std::size_t cls = 0;
+  for (std::size_t i = 0; i < lut.size(); ++i) {
+    const std::size_t sz = (i + 1) << 4;
+    while (cls + 1 < CLASS_COUNT && CLASS_SIZES[cls] < sz) {
+      ++cls;
+    }
+    lut[i] = static_cast<std::uint8_t>(cls);
+  }
+  return lut;
+}();
+
+struct ClassMeta {
+  std::uint16_t slot_size;
+  std::uint16_t max_offset;
+  std::uint32_t inv_div16;
+};
+
+constexpr auto CLASS_META = []() consteval {
+  std::array<ClassMeta, CLASS_COUNT> meta{};
+  for (std::size_t i = 0; i < CLASS_COUNT; ++i) {
+    const std::uint64_t slot = CLASS_SIZES[i];
+    const std::uint16_t cap = static_cast<std::uint16_t>((PAGE_SIZE - sizeof(PageHeader)) / slot);
+    const std::uint64_t d = slot >> 4;
+    const std::uint32_t inv =
+        d == 1 ? 0xFFFFFFFFu : static_cast<std::uint32_t>(((std::uint64_t{1} << 32) + d - 1) / d);
+    meta[i] = ClassMeta{
+        .slot_size = static_cast<std::uint16_t>(slot),
+        .max_offset = static_cast<std::uint16_t>(cap * slot),
+        .inv_div16 = inv,
+    };
+  }
+  return meta;
+}();
+
+constexpr auto CLASS_CAPACITIES = []() consteval {
+  std::array<std::uint16_t, CLASS_COUNT> caps{};
+  for (std::size_t i = 0; i < CLASS_COUNT; ++i) {
+    caps[i] = static_cast<std::uint16_t>((PAGE_SIZE - sizeof(PageHeader)) / CLASS_SIZES[i]);
+  }
+  return caps;
+}();
+
+consteval bool verify_div_table() noexcept {
+  for (std::size_t cls = 0; cls < CLASS_COUNT; ++cls) {
+    const std::uint32_t d = CLASS_SIZES[cls] >> 4;
+    const std::uint32_t c = CLASS_META[cls].inv_div16;
+    const std::uint32_t max_q = (PAGE_SIZE - sizeof(PageHeader)) >> 4;
+    for (std::uint32_t q = 0; q <= max_q; ++q) {
+      const bool fast = d == 1 ? true : (static_cast<std::uint32_t>(q * c) < c);
+      if (fast != ((q % d) == 0)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+static_assert(verify_div_table());
+
+[[nodiscard, gnu::always_inline]] constexpr std::size_t class_index(std::size_t size) noexcept {
+  return CLASS_LUT[(size - 1) >> 4];
 }
 
 std::atomic<std::size_t> g_active_pages{0};
@@ -338,6 +395,10 @@ struct ThreadHeap {
   std::array<ulib::SList<PageHeader>, CLASS_COUNT> pages{};
 
   static void collect_remote(PageHeader* page) noexcept {
+    if (page->remote_free.load(std::memory_order_relaxed) == nullptr) [[likely]] {
+      return;
+    }
+
     FreeNode* list = page->remote_free.exchange(nullptr, std::memory_order_acquire);
     while (list != nullptr) {
       FreeNode* next = list->next;
@@ -367,7 +428,7 @@ struct ThreadHeap {
     return nullptr;
   }
 
-  void retire_page(PageHeader* page) noexcept {
+  [[gnu::noinline]] void retire_page(PageHeader* page) noexcept {
     const std::size_t cls = page->size_class;
     if (page->is_linked()) {
       (void)pages[cls].remove(*page);
@@ -398,7 +459,7 @@ struct ThreadHeap {
     }
   }
 
-  [[nodiscard]] void* alloc_slow(std::size_t cls) noexcept {
+  [[nodiscard, gnu::cold, gnu::noinline]] void* alloc_slow(std::size_t cls) noexcept {
     // Reclaim remote frees across existing pages of this class.
     auto it = pages[cls].begin();
     while (it != pages[cls].end()) {
@@ -438,7 +499,7 @@ struct ThreadHeap {
     }
 
     const std::uint16_t slot_size = CLASS_SIZES[cls];
-    const std::uint16_t cap = ((PAGE_SIZE - sizeof(PageHeader)) / slot_size);
+    const std::uint16_t cap = CLASS_CAPACITIES[cls];
 
     auto* page = new (raw.addr)
         PageHeader(PAGE_MAGIC, cls, slot_size, cap, raw.slice_index, this, raw.segment);
@@ -470,7 +531,8 @@ struct ThreadHeap {
 
 thread_local ThreadHeap t_heap{};
 
-[[nodiscard]] void* alloc_large(std::size_t size, std::size_t alignment, bool zeroed) noexcept {
+[[nodiscard, gnu::cold, gnu::noinline]] void* alloc_large(std::size_t size, std::size_t alignment,
+                                                          bool zeroed) noexcept {
   std::size_t eff_align = std::max(alignment, alignof(LargeHeader));
   std::size_t overhead = sizeof(LargeHeader) + (eff_align - 1);
 
@@ -528,27 +590,30 @@ thread_local ThreadHeap t_heap{};
   return result;
 }
 
-[[nodiscard]] PageHeader* find_page_header(const void* ptr) noexcept {
+[[nodiscard, gnu::always_inline]] PageHeader* find_page_header(const void* ptr) noexcept {
   const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
   const std::size_t page_off = addr & (PAGE_SIZE - 1);
-  if (page_off < sizeof(PageHeader)) {
+  if (page_off < sizeof(PageHeader) || (addr & 15u) != 0) [[unlikely]] {
     return nullptr;
   }
 
-  auto* page = reinterpret_cast<PageHeader*>(ulib::maths::align_down(addr, PAGE_SIZE));
-  if (page->magic != PAGE_MAGIC || page->size_class >= CLASS_COUNT) {
+  auto* page = reinterpret_cast<PageHeader*>(addr & ~(PAGE_SIZE - 1));
+  const std::uint16_t cls = page->size_class;
+  if (page->magic != PAGE_MAGIC || cls >= CLASS_COUNT) [[unlikely]] {
     return nullptr;
   }
 
-  const std::size_t slot_size = CLASS_SIZES[page->size_class];
+  const ClassMeta meta = CLASS_META[cls];
   const std::size_t slot_off = page_off - sizeof(PageHeader);
-
-  const bool wrong_slot_size = (page->slot_size != slot_size);
-  const bool out_of_bounds = (slot_off >= std::size_t{page->capacity} * slot_size);
-  const bool unaligned = (slot_off % slot_size) != 0;
-
-  if (wrong_slot_size || out_of_bounds || unaligned) [[unlikely]] {
+  if (page->slot_size != meta.slot_size || slot_off >= meta.max_offset) [[unlikely]] {
     return nullptr;
+  }
+
+  if (cls != 0) {
+    const auto q = static_cast<std::uint32_t>(slot_off >> 4);
+    if (static_cast<std::uint32_t>(q * meta.inv_div16) >= meta.inv_div16) [[unlikely]] {
+      return nullptr;
+    }
   }
 
   return page;
@@ -572,6 +637,30 @@ thread_local ThreadHeap t_heap{};
   }
 
   return hdr;
+}
+[[gnu::noinline]] void free_remote(PageHeader* page, FreeNode* node) noexcept {
+  FreeNode* head = page->remote_free.load(std::memory_order_relaxed);
+  do {
+    node->next = head;
+  } while (!page->remote_free.compare_exchange_weak(head, node, std::memory_order_release,
+                                                    std::memory_order_relaxed));
+}
+
+[[gnu::cold, gnu::noinline]] void free_large(void* ptr) noexcept {
+  LargeHeader* hdr = find_large_header(ptr);
+  if (hdr == nullptr) [[unlikely]] {
+    abort();
+  }
+
+  void* base = hdr->mapping_base;
+  const std::size_t bytes = hdr->mapping_bytes;
+  hdr->magic = 0;
+  g_active_large.fetch_sub(1, std::memory_order_relaxed);
+
+  if (!g_large_cache.try_push(base, bytes)) {
+    (void)sys::mem::unmap(base);
+    g_mapped_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+  }
 }
 }  // namespace
 
@@ -602,7 +691,7 @@ void* alloc_aligned(std::size_t alignment, std::size_t raw_size) noexcept {
   if (alignment <= MAX_SLAB_ALIGN && size <= MAX_SLAB_SIZE) {
     std::size_t aligned_size = alignment <= 16 ? size : ulib::maths::align_up(size, alignment);
     if (aligned_size <= MAX_SLAB_SIZE &&
-        (CLASS_SIZES[class_index(aligned_size)] % alignment) == 0) {
+        (CLASS_SIZES[class_index(aligned_size)] & (alignment - 1)) == 0) {
       return alloc(aligned_size);
     }
   }
@@ -653,29 +742,11 @@ void free(void* ptr) noexcept {
       return;
     }
 
-    // Remote free: lock-free MPSC push onto page->remote_free.
-    FreeNode* head = page->remote_free.load(std::memory_order_relaxed);
-    do {
-      node->next = head;
-    } while (!page->remote_free.compare_exchange_weak(head, node, std::memory_order_release,
-                                                      std::memory_order_relaxed));
+    free_remote(page, node);
     return;
   }
 
-  LargeHeader* hdr = find_large_header(ptr);
-  if (hdr == nullptr) [[unlikely]] {
-    abort();
-  }
-
-  void* base = hdr->mapping_base;
-  const std::size_t bytes = hdr->mapping_bytes;
-  hdr->magic = 0;
-  g_active_large.fetch_sub(1, std::memory_order_relaxed);
-
-  if (!g_large_cache.try_push(base, bytes)) {
-    (void)sys::mem::unmap(base);
-    g_mapped_bytes.fetch_sub(bytes, std::memory_order_relaxed);
-  }
+  free_large(ptr);
 }
 
 std::size_t usable_size(const void* ptr) noexcept {

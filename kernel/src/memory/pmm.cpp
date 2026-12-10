@@ -347,10 +347,38 @@ void free_pages(PhysicalAddress phys, std::uint8_t order) noexcept {
 }
 
 void free_pages_bulk(std::span<const PhysicalAddress> addresses, std::uint8_t order) noexcept {
+  if (order > MAX_ORDER) [[unlikely]] {
+    utils::logger::fatal("PMM: bulk free with order {} out of range!\n", order);
+  }
+
+  constexpr std::size_t CHUNK_SIZE = 64;
+  std::array<Page*, CHUNK_SIZE> page_chunk{};
+  std::size_t chunk_count = 0;
+
   for (const auto& phys : addresses) {
-    if (phys.value() != 0) [[likely]] {
-      free_pages(phys, order);
+    if (phys.value() == 0) [[unlikely]] {
+      continue;
     }
+
+    if (!phys.is_aligned(PAGE_SIZE << order)) [[unlikely]] {
+      utils::logger::fatal("PMM: free of {} with order {} is misaligned!\n", phys, order);
+    }
+
+    Page* page = phys_to_page(phys);
+    const std::uint32_t prev = page->ref_count.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev == 1) [[likely]] {
+      page_chunk[chunk_count++] = page;
+      if (chunk_count == CHUNK_SIZE) {
+        g_router.free_bulk(std::span{page_chunk.data(), chunk_count}, order);
+        chunk_count = 0;
+      }
+    } else if (prev == 0) [[unlikely]] {
+      utils::logger::fatal("PMM: double free of PFN {} ({})!\n", page_to_pfn(page), phys);
+    }
+  }
+
+  if (chunk_count > 0) {
+    g_router.free_bulk(std::span{page_chunk.data(), chunk_count}, order);
   }
 }
 

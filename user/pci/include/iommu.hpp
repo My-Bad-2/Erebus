@@ -55,7 +55,8 @@ class DeviceIommu {
                                                const DomainRequest& req) noexcept;
 
   // Re-enables ATS/PASID config space state after a device reset (FLR / D3hot->D0).
-  void resync_after_reset(const EcamSpace& ecam, Bdf bdf, const DeviceCapabilities& caps) noexcept;
+  void resync_after_reset(const EcamSpace& ecam, Bdf bdf,
+                          const DeviceCapabilities& caps) const noexcept;
 
   // Revokes driver caps, disables ATS/PASID in config space, and detaches/removes all domains.
   void detach_all(const EcamSpace& ecam, sys::CapId iommu_cap, Bdf bdf,

@@ -74,6 +74,7 @@ class AvlTree {
     if (node == nullptr) {
       return nullptr;
     }
+
     if constexpr (AvlMemberNode<Traits, T>) {
       return Traits::item(node);
     } else {
@@ -155,12 +156,17 @@ class AvlTree {
 
   constexpr void rebalance_upwards(AvlNode* node, const AvlNode* must_visit = nullptr) noexcept {
     while (node != nullptr) {
-      if (node == must_visit) {
+      const bool replaced_erased = (node == must_visit);
+      if (replaced_erased) {
         must_visit = nullptr;
       }
 
       const std::int8_t old_height = node->m_height;
       bool aug_changed = refresh(node);
+      if constexpr (AvlHasUpdate<Traits, T>) {
+        // Spliced successor checks against its own pre-splice value, so force one parent walk.
+        aug_changed |= replaced_erased;
+      }
 
       const int balance = height(node->m_left) - height(node->m_right);
       if (balance > 1) {
@@ -173,7 +179,9 @@ class AvlTree {
         }
 
         node = rotate_right(node);
-        aug_changed = true;
+        if constexpr (AvlHasUpdate<Traits, T>) {
+          aug_changed = true;
+        }
       } else if (balance < -1) {
         if !consteval {
           assert(node->m_right != nullptr);
@@ -184,7 +192,9 @@ class AvlTree {
         }
 
         node = rotate_left(node);
-        aug_changed = true;
+        if constexpr (AvlHasUpdate<Traits, T>) {
+          aug_changed = true;
+        }
       }
 
       if (must_visit == nullptr && !aug_changed && node->m_height == old_height) {
@@ -405,9 +415,14 @@ class AvlTree {
     node->m_parent = parent;
     node->m_left = nullptr;
     node->m_right = nullptr;
+    node->m_height = 1;
     *link = node;
 
-    rebalance_upwards(node);
+    if constexpr (AvlHasUpdate<Traits, T>) {
+      Traits::update(*item_of(node));
+    }
+
+    rebalance_upwards(parent);
   }
 
   constexpr void erase(const T& item) noexcept {
@@ -498,12 +513,9 @@ class AvlTree {
     AvlNode* curr = self.m_root;
     AvlNode* result = nullptr;
     while (curr != nullptr) {
-      if (less_fn(*const_item_of(curr), key)) {
-        curr = curr->m_right;
-      } else {
-        result = curr;
-        curr = curr->m_left;
-      }
+      const bool go_right = less_fn(*const_item_of(curr), key);
+      result = go_right ? result : curr;
+      curr = go_right ? curr->m_right : curr->m_left;
     }
 
     if constexpr (std::is_const_v<Self>) {

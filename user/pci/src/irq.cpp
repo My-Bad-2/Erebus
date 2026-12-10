@@ -447,9 +447,10 @@ sys::Result<void> DeviceIrq::move_vector(const EcamSpace& ecam, Bdf bdf,
     if (!ctrl) [[unlikely]] {
       return std::unexpected(ctrl.error());
     }
-    const auto mme_log2 = static_cast<std::uint8_t>((*ctrl >> 4) & 0x7u);
-    auto prog = program_msi_config(ecam, bdf, caps.msi, moved->address, moved->data, mme_log2,
-                                   m_msi_mask);
+
+    const auto mme_log2 = static_cast<std::uint8_t>((*ctrl >> 4) & 0x7);
+    auto prog =
+        program_msi_config(ecam, bdf, caps.msi, moved->address, moved->data, mme_log2, m_msi_mask);
     if (!prog) [[unlikely]] {
       return prog;
     }
@@ -482,7 +483,7 @@ sys::Result<void> DeviceIrq::set_masked(const EcamSpace& ecam, Bdf bdf,
     const std::uint16_t mask_reg = caps.msi.offset + off;
     const std::uint32_t bit = 1u << vector_index;
 
-    const auto res = ecam.modify<std::uint32_t>(
+    auto res = ecam.modify<std::uint32_t>(
         bdf, mask_reg, [bit, masked](std::uint32_t v) { return masked ? (v | bit) : (v & ~bit); });
     if (res) {
       if (masked) {
@@ -491,6 +492,7 @@ sys::Result<void> DeviceIrq::set_masked(const EcamSpace& ecam, Bdf bdf,
         m_msi_mask &= ~bit;
       }
     }
+
     return res;
   }
 

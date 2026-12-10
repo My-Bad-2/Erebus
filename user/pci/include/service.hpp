@@ -48,9 +48,9 @@ class PciService {
   [[nodiscard]] rt::pci::DeviceInfo describe(std::size_t idx) const noexcept;
   [[nodiscard]] bool is_write_allowed(const DeviceDescriptor& dev, std::uint16_t offset,
                                       std::uint8_t width) const noexcept;
-  void release_slot_locked(std::size_t idx, Slot& slot) noexcept;
+  void release_slot_locked(std::size_t idx, Slot& slot) const noexcept;
 
-  [[nodiscard]] rt::rpc::Reply handle_raw_config(const rt::rpc::Request& req) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_raw_config(const rt::rpc::Request& req) const noexcept;
   [[nodiscard]] rt::rpc::Reply handle_discovery(const rt::rpc::Request& req) noexcept;
   [[nodiscard]] rt::rpc::Reply handle_device(std::size_t idx, std::uint32_t expected_gen,
                                              const rt::rpc::Request& req) noexcept;
@@ -66,6 +66,6 @@ class PciService {
 
   [[nodiscard]] sys::Result<void> init() noexcept;
   void run() noexcept;
-  void run_raw() noexcept;
+  void run_raw() const noexcept;
 };
 }  // namespace user::pci

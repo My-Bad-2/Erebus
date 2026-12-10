@@ -2,8 +2,147 @@
 #include "string.h"
 
 namespace KLIB_NAMESPACE {
-// Up to 64 bytes: overlapping loads and stores from both ends, no loop. Beyond that rep movsb,
-// the fastest copy on CPUs with ERMS/FSRM.
+namespace {
+template <std::size_t W, bool NonTemporal>
+[[gnu::always_inline]] void copy_large_simd(std::uintptr_t d, std::uintptr_t s,
+                                            std::size_t count) noexcept {
+  using S = string::Simd<W>;
+  constexpr std::size_t kStride = 4 * W;
+
+  const std::uintptr_t d_end = d + count;
+  const std::uintptr_t s_end = s + count;
+
+  // Copy unaligned head, then advance `d` to a W-byte boundary.
+  S::copy(d, s, 0);
+  const std::size_t step = W - (d & (W - 1));
+  d += step;
+  s += step;
+  std::size_t rem = count - step;
+
+  auto store_vec = [](void* dst, typename S::Vec v) noexcept {
+    if constexpr (NonTemporal) {
+      S::stream_store(dst, v);
+    } else {
+      S::store_aligned(dst, v);
+    }
+  };
+
+  for (; rem >= kStride; d += kStride, s += kStride, rem -= kStride) {
+    const std::array v = {
+        S::load(reinterpret_cast<const void*>(s + 0 * W)),
+        S::load(reinterpret_cast<const void*>(s + 1 * W)),
+        S::load(reinterpret_cast<const void*>(s + 2 * W)),
+        S::load(reinterpret_cast<const void*>(s + 3 * W)),
+    };
+
+    store_vec(reinterpret_cast<void*>(d + 0 * W), v[0]);
+    store_vec(reinterpret_cast<void*>(d + 1 * W), v[1]);
+    store_vec(reinterpret_cast<void*>(d + 2 * W), v[2]);
+    store_vec(reinterpret_cast<void*>(d + 3 * W), v[3]);
+  }
+
+  for (; rem >= W; d += W, s += W, rem -= W) {
+    store_vec(reinterpret_cast<void*>(d), S::load(reinterpret_cast<const void*>(s)));
+  }
+
+  if constexpr (NonTemporal) {
+    string::sfence();
+  }
+
+  if (rem > 0) {
+    S::copy(d_end - W, s_end - W, 0);
+  }
+}
+
+template <std::size_t W>
+[[gnu::always_inline]] void memcpy_simd(std::uintptr_t d, std::uintptr_t s,
+                                        std::size_t count) noexcept {
+  using S = string::Simd<W>;
+
+  if (count <= W) {
+    if constexpr (string::isa::kCurrent.avx512) {
+      S::copy_masked(d, s, 0, string::low_bits(static_cast<std::uint32_t>(count)));
+    } else if constexpr (W > 16) {
+      string::Simd<W / 2>::copy(d, s, 0);
+      string::Simd<W / 2>::copy(d, s, count - (W / 2));
+    }
+
+    return;
+  }
+
+  if (count <= 2 * W) {
+    S::copy(d, s, 0);
+    S::copy(d, s, count - W);
+    return;
+  }
+
+  if (count <= 4 * W) {
+    S::copy(d, s, 0);
+    S::copy(d, s, W);
+    S::copy(d, s, count - 2 * W);
+    S::copy(d, s, count - W);
+    return;
+  }
+
+  if (count < string::isa::kTuning.nt_threshold) [[likely]] {
+    copy_large_simd<W, false>(d, s, count);
+  } else {
+    copy_large_simd<W, true>(d, s, count);
+  }
+}
+
+[[gnu::always_inline]] void memcpy_scalar(void* dest, const void* src, std::uintptr_t d,
+                                          std::uintptr_t s, std::size_t count) noexcept {
+  using string::copy_chunk;
+
+  if (count <= 32) {
+    copy_chunk<std::uint64_t>(d, s, 0);
+    copy_chunk<std::uint64_t>(d, s, 8);
+    copy_chunk<std::uint64_t>(d, s, count - 16);
+    copy_chunk<std::uint64_t>(d, s, count - 8);
+    return;
+  }
+
+  if (count <= 64) {
+    copy_chunk<std::uint64_t>(d, s, 0);
+    copy_chunk<std::uint64_t>(d, s, 8);
+    copy_chunk<std::uint64_t>(d, s, 16);
+    copy_chunk<std::uint64_t>(d, s, 24);
+    copy_chunk<std::uint64_t>(d, s, count - 32);
+    copy_chunk<std::uint64_t>(d, s, count - 24);
+    copy_chunk<std::uint64_t>(d, s, count - 16);
+    copy_chunk<std::uint64_t>(d, s, count - 8);
+    return;
+  }
+
+  if (count <= 256) {
+    const std::uintptr_t d_end = d + count;
+    const std::uintptr_t s_end = s + count;
+    for (std::size_t rem = count; rem > 32; d += 32, s += 32, rem -= 32) {
+      const std::array v = {
+          string::load<std::uint64_t>(reinterpret_cast<const void*>(s + 0)),
+          string::load<std::uint64_t>(reinterpret_cast<const void*>(s + 8)),
+          string::load<std::uint64_t>(reinterpret_cast<const void*>(s + 16)),
+          string::load<std::uint64_t>(reinterpret_cast<const void*>(s + 24)),
+      };
+
+      string::store(reinterpret_cast<void*>(d + 0), v[0]);
+      string::store(reinterpret_cast<void*>(d + 8), v[1]);
+      string::store(reinterpret_cast<void*>(d + 16), v[2]);
+      string::store(reinterpret_cast<void*>(d + 24), v[3]);
+    }
+
+    copy_chunk<std::uint64_t>(d_end - 32, s_end - 32, 0);
+    copy_chunk<std::uint64_t>(d_end - 32, s_end - 32, 8);
+    copy_chunk<std::uint64_t>(d_end - 32, s_end - 32, 16);
+    copy_chunk<std::uint64_t>(d_end - 32, s_end - 32, 24);
+    return;
+  }
+
+  string::rep_movsb(dest, src, count);
+}
+}  // namespace
+
 void* memcpy(void* __restrict dest, const void* __restrict src, const std::size_t count) noexcept {
   using string::copy_chunk;
 
@@ -27,27 +166,12 @@ void* memcpy(void* __restrict dest, const void* __restrict src, const std::size_
     return dest;
   }
 
-  if (count <= 32) {
-    copy_chunk<std::uint64_t>(d, s, 0);
-    copy_chunk<std::uint64_t>(d, s, 8);
-    copy_chunk<std::uint64_t>(d, s, count - 16);
-    copy_chunk<std::uint64_t>(d, s, count - 8);
-    return dest;
+  if constexpr (string::isa::kTuning.vec_width >= 16) {
+    memcpy_simd<string::isa::kTuning.vec_width>(d, s, count);
+  } else {
+    memcpy_scalar(dest, src, d, s, count);
   }
 
-  if (count <= 64) {
-    copy_chunk<std::uint64_t>(d, s, 0);
-    copy_chunk<std::uint64_t>(d, s, 8);
-    copy_chunk<std::uint64_t>(d, s, 16);
-    copy_chunk<std::uint64_t>(d, s, 24);
-    copy_chunk<std::uint64_t>(d, s, count - 32);
-    copy_chunk<std::uint64_t>(d, s, count - 24);
-    copy_chunk<std::uint64_t>(d, s, count - 16);
-    copy_chunk<std::uint64_t>(d, s, count - 8);
-    return dest;
-  }
-
-  string::rep_movsb(dest, src, count);
   return dest;
 }
 }  // namespace KLIB_NAMESPACE

@@ -17,9 +17,13 @@ using Guard = utils::PreemptGuard<utils::QSpinlock>;
 // The bits of ctx's bound notification, taken if explicitly asked, or just looked at. Whoever binds
 // may be another thread, so the notification is only looked at in a read section.
 [[nodiscard]] std::uint64_t bound_bits(const ThreadIpcContext& ctx, bool take) noexcept {
+  if (ctx.bound_notification() == nullptr) [[likely]] {
+    return 0;
+  }
+
   const utils::rcu::ReadGuard rcu;
   Notification* bound = ctx.bound_notification();
-  if (bound == nullptr) {
+  if (bound == nullptr) [[unlikely]] {
     return 0;
   }
 
@@ -30,18 +34,7 @@ using Guard = utils::PreemptGuard<utils::QSpinlock>;
 [[nodiscard]] std::expected<CapId, Error> copy_or_mint(const CSpace& from, CSpace& to,
                                                        const CapTransferItem& item) noexcept {
   if (item.new_badge != 0) {
-    CapRights masked;
-    {
-      const utils::rcu::ReadGuard rcu;
-      const auto entry = from.lookup(item.src_cap, rcu);
-      if (!entry) [[unlikely]] {
-        return std::unexpected(entry.error());
-      }
-
-      masked = entry->rights() & item.rights_mask;
-    }
-
-    return from.mint(item.src_cap, to, masked, item.new_badge);
+    return from.mint_with_mask(item.src_cap, to, item.rights_mask, item.new_badge);
   }
 
   return from.copy(item.src_cap, to, item.rights_mask);
@@ -124,18 +117,13 @@ ThreadIpcContext* Endpoint::pop_locked() noexcept {
 }
 
 void Endpoint::finish(ThreadIpcContext& ctx, Error result, bool sync) noexcept {
-  // Only an operation someone took over ends this way, and only once.
-  KASSERT(ctx.m_wait.load(std::memory_order_relaxed) == IpcWait::Matched ||
-          ctx.m_wait.load(std::memory_order_relaxed) == IpcWait::AwaitingReply);
-  KASSERT(ctx.m_queued_on == nullptr);
-
-  // The thread is kept until it is woken: once it sees Done it may return and be gone.
+  // Retain and publish Done before waking directly. Using WakeList here before storing Done
+  // lets a concurrent Notification::signal() holding Thread::m_wake_next drop this wakeup and
+  // run Scheduler::wake() before Done is visible.
   hw::percpu::preempt_disable();
-  sched::WakeList wakes;
-  wakes.add(*ctx.m_thread);
-  ctx.m_result = result;
-  ctx.m_wait.store(IpcWait::Done, std::memory_order_seq_cst);
-  wakes.wake_all(sync);
+  sched::Thread* const thread = publish(ctx, result);
+  (void)sched::Scheduler::wake(thread, sync);
+  thread->release();
   hw::percpu::preempt_enable();
 }
 
@@ -148,14 +136,14 @@ sched::Thread* Endpoint::publish(ThreadIpcContext& ctx, const Error result) noex
   sched::Thread* thread = ctx.m_thread;
   thread->retain();
   ctx.m_result = result;
-  ctx.m_wait.store(IpcWait::Done, std::memory_order_seq_cst);
+  ctx.m_wait.store(IpcWait::Done, std::memory_order_release);
   return thread;
 }
 
 namespace {
-void wake_partner(sched::Thread*& partner) noexcept {
+void wake_partner(sched::Thread*& partner, const bool sync = false) noexcept {
   if (sched::Thread* thread = std::exchange(partner, nullptr)) {
-    (void)sched::Scheduler::wake(thread, true);
+    (void)sched::Scheduler::wake(thread, sync);
     thread->release();
   }
 }
@@ -214,11 +202,11 @@ void Endpoint::deliver(const ThreadIpcContext& sender, const Message& message, s
 
   const std::uint8_t caps = std::min(message.tag.get_extra_caps(), MsgTag::MAX_EXTRA_CAPS);
   into.tag.set_extra_caps(caps);
-  if (receiver.m_buffer != nullptr) {
+  if (receiver.m_buffer != nullptr && receiver.m_buffer->received_cap_count != 0) [[unlikely]] {
     receiver.m_buffer->received_cap_count = 0;
   }
 
-  if (caps == 0) {
+  if (caps == 0) [[likely]] {
     return;
   }
 
@@ -293,6 +281,11 @@ Error Endpoint::wait_done(ThreadIpcContext& ctx, Message* notification_into,
 
   auto result = Error::Success;
   while (true) {
+    if (ctx.m_wait.load(std::memory_order_acquire) == IpcWait::Done) [[unlikely]] {
+      result = ctx.m_result;
+      break;
+    }
+
     sched::Scheduler::prepare_to_block();
 
     const IpcWait state = ctx.m_wait.load(std::memory_order_seq_cst);
@@ -403,7 +396,7 @@ std::expected<void, Error> Endpoint::send_impl(ThreadIpcContext& ctx, const Mess
     if (m_head != nullptr && !m_senders_queued) {
       receiver = pop_locked();
       receiver->m_wait.store(IpcWait::Matched, std::memory_order_relaxed);
-      m_delivered.fetch_add(1, std::memory_order_relaxed);
+      ++m_delivered;
     } else if (!wait) {
       return std::unexpected(Error::WouldBlock);
     } else {
@@ -412,7 +405,7 @@ std::expected<void, Error> Endpoint::send_impl(ThreadIpcContext& ctx, const Mess
       ctx.m_rights = rights;
       ctx.m_is_call = false;
       ctx.m_result = Error::Success;
-      ctx.m_wait.store(IpcWait::Sending, std::memory_order_seq_cst);
+      ctx.m_wait.store(IpcWait::Sending, std::memory_order_relaxed);
       m_senders_queued = true;
       push_locked(ctx);
     }
@@ -462,16 +455,16 @@ std::expected<void, Error> Endpoint::call(ThreadIpcContext& ctx, const Message& 
     if (m_head != nullptr && !m_senders_queued) {
       server = pop_locked();
       server->m_wait.store(IpcWait::Matched, std::memory_order_relaxed);
-      m_delivered.fetch_add(1, std::memory_order_relaxed);
+      ++m_delivered;
 
       // Before the server can see the call: it may answer the moment it is woken.
-      ctx.m_wait.store(IpcWait::AwaitingReply, std::memory_order_seq_cst);
+      ctx.m_wait.store(IpcWait::AwaitingReply, std::memory_order_release);
     } else {
       ctx.m_outgoing = &request;
       ctx.m_badge = badge;
       ctx.m_rights = rights;
       ctx.m_is_call = true;
-      ctx.m_wait.store(IpcWait::Sending, std::memory_order_seq_cst);
+      ctx.m_wait.store(IpcWait::Sending, std::memory_order_relaxed);
       m_senders_queued = true;
       push_locked(ctx);
     }
@@ -525,7 +518,7 @@ std::expected<void, Error> Endpoint::recv_impl(ThreadIpcContext& ctx, Message& m
       if (m_head != nullptr && m_senders_queued) {
         sender = pop_locked();
         sender->m_wait.store(IpcWait::Matched, std::memory_order_relaxed);
-        m_delivered.fetch_add(1, std::memory_order_relaxed);
+        ++m_delivered;
       } else if (!wait) {
         wake_partner(partner);
         return std::unexpected(Error::WouldBlock);
@@ -550,7 +543,7 @@ std::expected<void, Error> Endpoint::recv_impl(ThreadIpcContext& ctx, Message& m
         // still Matched, as it can't leave then.
         hold_caller(*sender);
         ctx.m_reply_to = sender;
-        sender->m_wait.store(IpcWait::AwaitingReply, std::memory_order_seq_cst);
+        sender->m_wait.store(IpcWait::AwaitingReply, std::memory_order_release);
       } else {
         finish(*sender, Error::Success);
       }
@@ -617,22 +610,11 @@ std::expected<void, Error> Endpoint::reply_recv(ThreadIpcContext& ctx, const Mes
     return std::unexpected(Error::AccessDenied);
   }
 
-  // With nobody queued, the server blocks in recv() next, and the caller gets its CPU straight
-  // away. With callers queued it carries on with the next, and the one answered is better off
-  // elsewhere.
+  // Answer first without taking m_lock twice; recv_impl() wakes partner asynchronously if another
+  // sender is already queued, or passes it to wait_done() for direct CPU handoff when blocking.
   sched::Thread* partner = nullptr;
   if (ctx.m_reply_to != nullptr) {
-    bool idle;
-    {
-      Guard guard{m_lock};
-      idle = m_head == nullptr || !m_senders_queued;
-    }
-
-    if (idle) {
-      partner = answer(ctx, reply).value_or(nullptr);
-    } else {
-      (void)Endpoint::reply(ctx, reply, false);
-    }
+    partner = answer(ctx, reply).value_or(nullptr);
   }
 
   return recv_impl(ctx, next, rights, true, partner);

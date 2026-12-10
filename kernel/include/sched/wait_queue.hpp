@@ -41,7 +41,7 @@ class WaitQueue {
   Waiter* m_tail{nullptr};
 
   void link_locked(Waiter& waiter) noexcept;
-  void unlink_locked(Waiter& waiter) noexcept;
+  void unlink_locked(const Waiter& waiter) noexcept;
   std::uint32_t collect_locked(WakeList& wakes, std::uint32_t max) noexcept;
 
  public:
@@ -119,8 +119,11 @@ class WaitQueue {
   bool finish(Waiter& waiter) noexcept;
 
   std::uint32_t wake(std::uint32_t count) noexcept;
+  // Same as wake(), when the caller already issued a seq_cst RMW/fence after updating state.
+  std::uint32_t wake_ordered(std::uint32_t count) noexcept;
 
   std::uint32_t wake_one() noexcept { return wake(1); }
+  std::uint32_t wake_one_ordered() noexcept { return wake_ordered(1); }
   std::uint32_t wake_all() noexcept { return wake(ALL); }
 
   template <std::invocable Update>

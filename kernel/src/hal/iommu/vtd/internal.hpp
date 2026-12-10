@@ -39,7 +39,7 @@ struct Function {
   std::uint32_t tagged{0};
 };
 
-struct Unit {
+struct alignas(std::hardware_destructive_interference_size) Unit {
   MmioResource regs{};
   std::uint16_t segment{0};
   bool include_all{false};
@@ -57,6 +57,7 @@ struct Unit {
   std::uint32_t function_count{0};
   std::uint32_t function_capacity{0};
 
+  alignas(std::hardware_destructive_interference_size) utils::QSpinlock lock{};
   std::uint64_t* queue{nullptr};
   std::uint32_t tail{0};
   std::uint32_t unwaited{0};
@@ -68,8 +69,7 @@ struct Unit {
   std::uint32_t irt_entries{0};
   std::uint64_t* irt_used{nullptr};
 
-  utils::QSpinlock lock{};
-  utils::QSpinlock fault_lock{};
+  alignas(std::hardware_destructive_interference_size) utils::QSpinlock fault_lock{};
 };
 
 using Guard = utils::PreemptGuard<utils::QSpinlock>;
@@ -125,6 +125,13 @@ DECLARE_STATIC_CALL(void, flush_unit_mem, const Unit&, const void*, std::size_t)
 DECLARE_STATIC_CALL(void, sync_write_buffer, const Unit&);
 DECLARE_STATIC_CALL(VoidResult, attach_unit, Unit&, Domain&, Source, const AttachOptions&);
 DECLARE_STATIC_CALL(void, detach_unit, Unit&, const Domain&, Source, const AttachOptions&);
+DECLARE_STATIC_CALL(void, qi_enqueue_sc, Unit&, std::uint64_t, std::uint64_t);
+DECLARE_STATIC_CALL(void, qi_commit_sc, Unit&);
+
+void qi_enqueue_16(Unit& unit, std::uint64_t low, std::uint64_t high) noexcept;
+void qi_enqueue_32(Unit& unit, std::uint64_t low, std::uint64_t high) noexcept;
+void qi_commit_16(Unit& unit) noexcept;
+void qi_commit_32(Unit& unit) noexcept;
 
 inline void flush(const Unit& unit, const void* at, std::size_t bytes) noexcept {
   flush_unit_mem(unit, at, bytes);

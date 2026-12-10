@@ -93,7 +93,7 @@ std::int64_t thread_spawn(const Frame& frame) noexcept {
   return to_rax(inserted);
 }
 
-std::int64_t thread_exit(Frame& frame) noexcept {
+std::int64_t thread_exit(const Frame& frame) noexcept {
   const auto thread_id = frame.cap_arg<0>();
   if (!thread_id) [[unlikely]] {
     return encode_error(thread_id.error());
@@ -109,7 +109,7 @@ std::int64_t thread_exit(Frame& frame) noexcept {
   }));
 }
 
-std::int64_t thread_configure(Frame& frame) noexcept {
+std::int64_t thread_configure(const Frame& frame) noexcept {
   const auto target_id = frame.cap_arg<0>();
   const auto notification_id = frame.cap_arg<1>();
   const auto fault_id = frame.cap_arg<2>();
@@ -173,16 +173,16 @@ std::int64_t thread_configure(Frame& frame) noexcept {
                                                     resolved_badge));
 }
 
-std::int64_t thread_yield(Frame&) noexcept {
+std::int64_t thread_yield(const Frame&) noexcept {
   sched::Scheduler::yield();
   return 0;
 }
 
-std::int64_t thread_id(Frame&) noexcept {
+std::int64_t thread_id(const Frame&) noexcept {
   return static_cast<std::int64_t>(sched::current()->tid());
 }
 
-std::int64_t thread_cpus(Frame&) noexcept { return hw::smp::online_cpus(); }
+std::int64_t thread_cpus(const Frame&) noexcept { return hw::smp::online_cpus(); }
 
 std::int64_t thread_stats(const Frame& frame) noexcept {
   const auto thread_id = frame.cap_arg<0>();
@@ -205,7 +205,7 @@ std::int64_t thread_stats(const Frame& frame) noexcept {
       stats.and_then([out](const sched::ThreadStats& value) { return copy_to_user(out, value); }));
 }
 
-std::int64_t thread_set_priority(Frame& frame) noexcept {
+std::int64_t thread_set_priority(const Frame& frame) noexcept {
   const auto thread_id = frame.cap_arg<0>();
   const auto prio = parse_user_priority(frame.arg<1>());
   const Error error = first_error(thread_id, prio);

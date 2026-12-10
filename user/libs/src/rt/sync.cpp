@@ -66,13 +66,27 @@ void wake_waiter(Waiter* waiter) noexcept {
 }  // namespace
 }  // namespace detail
 
-void SpinLock::lock() noexcept {
-  while (m_locked.exchange(true, std::memory_order_acquire)) {
-    std::uint32_t spins = 0;
-    while (m_locked.load(std::memory_order_relaxed)) {
-      if (++spins < detail::MAX_SPINS) {
+void SpinLock::lock_slow() noexcept {
+  std::uint32_t backoff = 1;
+  while (true) {
+    if (!m_locked.load(std::memory_order_relaxed) &&
+        !m_locked.exchange(true, std::memory_order_acquire)) [[likely]] {
+      return;
+    }
+
+    if (backoff < detail::MAX_SPINS) {
+      for (std::uint32_t i = 0; i < backoff; ++i) {
         asm volatile("pause");
-      } else {
+      }
+      backoff <<= 1;
+    } else {
+      for (std::uint32_t i = 0; i < detail::MAX_SPINS; ++i) {
+        if (!m_locked.load(std::memory_order_relaxed)) {
+          break;
+        }
+        asm volatile("pause");
+      }
+      if (m_locked.load(std::memory_order_relaxed)) {
         sys::thread::yield();
       }
     }
@@ -81,7 +95,11 @@ void SpinLock::lock() noexcept {
 
 void Mutex::lock_slow() noexcept {
   for (std::uint32_t i = 0; i < detail::MAX_SPINS; ++i) {
-    if ((m_state.load(std::memory_order_relaxed) & LOCKED) == 0 && try_lock()) {
+    const std::uint32_t state = m_state.load(std::memory_order_relaxed);
+    if ((state & CONTENDED) != 0) {
+      break;
+    }
+    if ((state & LOCKED) == 0 && try_lock()) {
       return;
     }
 
@@ -176,32 +194,17 @@ void CondVar::notify_all() noexcept {
   }
 }
 
-void Semaphore::acquire() noexcept {
+void Semaphore::acquire_slow() noexcept {
   LockGuard guard{m_mutex};
-  m_cv.wait(m_mutex, [this] { return m_count > 0; });
-  --m_count;
+  m_state.fetch_add(WAITER_ONE, std::memory_order_seq_cst);
+  while (!try_acquire()) {
+    m_cv.wait(m_mutex);
+  }
+  m_state.fetch_sub(WAITER_ONE, std::memory_order_relaxed);
 }
 
-bool Semaphore::try_acquire() noexcept {
+void Semaphore::release_wake(std::uint32_t count) noexcept {
   LockGuard guard{m_mutex};
-  if (m_count == 0) {
-    return false;
-  }
-
-  --m_count;
-  return true;
-}
-
-void Semaphore::release(std::uint32_t count) noexcept {
-  if (count == 0) {
-    return;
-  }
-
-  {
-    LockGuard guard{m_mutex};
-    m_count += count;
-  }
-
   if (count == 1) {
     m_cv.notify_one();
   } else {

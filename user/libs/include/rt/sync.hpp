@@ -11,12 +11,21 @@ struct Waiter;
 class SpinLock {
   std::atomic<bool> m_locked{false};
 
+  [[gnu::cold]] void lock_slow() noexcept;
+
  public:
   constexpr SpinLock() noexcept = default;
   SpinLock(const SpinLock&) = delete;
   SpinLock& operator=(const SpinLock&) = delete;
 
-  void lock() noexcept;
+  void lock() noexcept {
+    if (!m_locked.load(std::memory_order_relaxed) &&
+        !m_locked.exchange(true, std::memory_order_acquire)) [[likely]] {
+      return;
+    }
+
+    lock_slow();
+  }
   [[nodiscard]] bool try_lock() noexcept {
     return !m_locked.load(std::memory_order_relaxed) &&
            !m_locked.exchange(true, std::memory_order_acquire);
@@ -104,17 +113,49 @@ class CondVar {
 };
 
 class Semaphore {
+  static constexpr std::uint64_t COUNT_MASK = 0xFFFF'FFFFull;
+  static constexpr std::uint64_t WAITER_ONE = std::uint64_t{1} << 32;
+
+  std::atomic<std::uint64_t> m_state;
   Mutex m_mutex{};
   CondVar m_cv{};
-  std::uint32_t m_count;
+
+  void acquire_slow() noexcept;
+  void release_wake(std::uint32_t count) noexcept;
 
  public:
-  constexpr explicit Semaphore(std::uint32_t initial = 0) noexcept : m_count(initial) {}
+  constexpr explicit Semaphore(std::uint32_t initial = 0) noexcept : m_state(initial) {}
   Semaphore(const Semaphore&) = delete;
   Semaphore& operator=(const Semaphore&) = delete;
 
-  void acquire() noexcept;
-  [[nodiscard]] bool try_acquire() noexcept;
-  void release(std::uint32_t count = 1) noexcept;
+  void acquire() noexcept {
+    if (try_acquire()) [[likely]] {
+      return;
+    }
+    acquire_slow();
+  }
+
+  [[nodiscard]] bool try_acquire() noexcept {
+    std::uint64_t cur = m_state.load(std::memory_order_relaxed);
+    while ((cur & COUNT_MASK) != 0) {
+      if (m_state.compare_exchange_weak(cur, cur - 1, std::memory_order_acquire,
+                                        std::memory_order_relaxed)) [[likely]] {
+        return true;
+      }
+      asm volatile("pause");
+    }
+    return false;
+  }
+
+  void release(std::uint32_t count = 1) noexcept {
+    if (count == 0) [[unlikely]] {
+      return;
+    }
+
+    const std::uint64_t prev = m_state.fetch_add(count, std::memory_order_seq_cst);
+    if ((prev >> 32) != 0) [[unlikely]] {
+      release_wake(count);
+    }
+  }
 };
 }  // namespace user::rt

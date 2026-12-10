@@ -42,6 +42,24 @@ class ActivePcidTracker {
     return (m_mask[cpu_id / 64].load(std::memory_order_acquire) & (1ul << (cpu_id % 64))) != 0;
   }
 
+  [[nodiscard]] bool has_other_cpus(const std::uint32_t my_cpu) const noexcept {
+    const std::uint32_t my_block = my_cpu / 64;
+    const std::uint64_t self_bit = 1ul << (my_cpu % 64);
+
+    for (std::uint32_t i = 0; i < m_blocks; ++i) {
+      std::uint64_t block = m_mask[i].load(std::memory_order_acquire);
+      if (i == my_block) {
+        block &= ~self_bit;
+      }
+
+      if (block != 0) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   template <typename Func>
   void for_each_active_cpu(Func&& callback) const noexcept {
     for (std::uint32_t i = 0; i < m_blocks; ++i) {

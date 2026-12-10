@@ -29,6 +29,7 @@ PciService::~PciService() noexcept {
       if (slot->claimed.load(std::memory_order_relaxed)) {
         release_slot_locked(i, *slot);
       }
+
       delete slot;
       m_slots[i] = nullptr;
     }
@@ -48,6 +49,7 @@ sys::Result<void> PciService::init() noexcept {
       for (Slot* s : m_slots.view()) {
         delete s;
       }
+
       m_slots.clear();
       return std::unexpected(sys::Error::OutOfMemory);
     }
@@ -81,8 +83,8 @@ rt::pci::DeviceInfo PciService::describe(std::size_t idx) const noexcept {
       .ats_capable = d.caps.ats.present() ? std::uint8_t{1} : std::uint8_t{0},
       .pasid_width = d.caps.pasid.max_pasid_width,
       .vendor_cap_count = static_cast<std::uint8_t>(d.caps.vendor_caps.size()),
-      .claimed = m_slots[idx]->claimed.load(std::memory_order_acquire) ? std::uint8_t{1}
-                                                                       : std::uint8_t{0},
+      .claimed =
+          m_slots[idx]->claimed.load(std::memory_order_acquire) ? std::uint8_t{1} : std::uint8_t{0},
   };
 
   for (std::size_t i = 0; i < MAX_BARS; ++i) {
@@ -128,7 +130,7 @@ bool PciService::is_write_allowed(const DeviceDescriptor& dev, std::uint16_t off
   return false;
 }
 
-void PciService::release_slot_locked(std::size_t idx, Slot& slot) noexcept {
+void PciService::release_slot_locked(std::size_t idx, Slot& slot) const noexcept {
   const DeviceDescriptor& dev = m_topo.devices()[idx];
 
   // Quiesce DMA and interrupts.
@@ -150,13 +152,13 @@ void PciService::release_slot_locked(std::size_t idx, Slot& slot) noexcept {
   slot.generation.fetch_add(1, std::memory_order_release);
 }
 
-rt::rpc::Reply PciService::handle_raw_config(const rt::rpc::Request& req) noexcept {
+rt::rpc::Reply PciService::handle_raw_config(const rt::rpc::Request& req) const noexcept {
   using namespace rt::pci;
   req.release_caps(0);
 
   switch (static_cast<Op>(req.label())) {
     case Op::RawConfigRead: {
-      auto args = req.read<RawConfigReq>();
+      const auto args = req.read<RawConfigReq>();
       if (!args || args->device >= 32 || args->function >= 8 ||
           (args->width != 1 && args->width != 2 && args->width != 4) ||
           args->offset > CONFIG_SPACE_BYTES - args->width ||
@@ -171,24 +173,27 @@ rt::rpc::Reply PciService::handle_raw_config(const rt::rpc::Request& req) noexce
           .function = args->function,
       };
 
-      std::uint32_t val = 0;
+      std::uint32_t val;
       if (args->width == 1) {
         auto res = m_ecam.read<std::uint8_t>(bdf, args->offset);
         if (!res) {
           return rt::rpc::Reply::error(res.error());
         }
+
         val = *res;
       } else if (args->width == 2) {
         auto res = m_ecam.read<std::uint16_t>(bdf, args->offset);
         if (!res) {
           return rt::rpc::Reply::error(res.error());
         }
+
         val = *res;
       } else {
         auto res = m_ecam.read<std::uint32_t>(bdf, args->offset);
         if (!res) {
           return rt::rpc::Reply::error(res.error());
         }
+
         val = *res;
       }
 
@@ -196,7 +201,7 @@ rt::rpc::Reply PciService::handle_raw_config(const rt::rpc::Request& req) noexce
     }
 
     case Op::RawConfigWrite: {
-      auto args = req.read<RawConfigReq>();
+      const auto args = req.read<RawConfigReq>();
       if (!args || args->device >= 32 || args->function >= 8 ||
           (args->width != 1 && args->width != 2 && args->width != 4) ||
           args->offset > CONFIG_SPACE_BYTES - args->width ||
@@ -215,8 +220,8 @@ rt::rpc::Reply PciService::handle_raw_config(const rt::rpc::Request& req) noexce
       if (args->width == 1) {
         res = m_ecam.write<std::uint8_t>(bdf, args->offset, static_cast<std::uint8_t>(args->value));
       } else if (args->width == 2) {
-        res = m_ecam.write<std::uint16_t>(bdf, args->offset,
-                                          static_cast<std::uint16_t>(args->value));
+        res =
+            m_ecam.write<std::uint16_t>(bdf, args->offset, static_cast<std::uint16_t>(args->value));
       } else {
         res = m_ecam.write<std::uint32_t>(bdf, args->offset, args->value);
       }
@@ -302,8 +307,7 @@ rt::rpc::Reply PciService::handle_discovery(const rt::rpc::Request& req) noexcep
 
         slot.owner_badge = req.badge();
         slot.claimed.store(true, std::memory_order_release);
-        const std::uint64_t badge =
-            make_badge(i, slot.generation.load(std::memory_order_relaxed));
+        const std::uint64_t badge = make_badge(i, slot.generation.load(std::memory_order_relaxed));
         return rt::rpc::Reply::ok_cap(m_endpoint, sys::CapRights::ClientCall, badge);
       }
 
@@ -723,7 +727,7 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
         return rt::rpc::Reply::error(sys::Error::AccessDenied);
       }
 
-      sys::Result<void> res = std::unexpected(sys::Error::InvalidArgument);
+      sys::Result<> res = std::unexpected(sys::Error::InvalidArgument);
       if (args->width == 1) {
         res = m_ecam.write<std::uint8_t>(dev.bdf, args->offset,
                                          static_cast<std::uint8_t>(args->value));
@@ -733,8 +737,8 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
       } else if (args->width == 4) {
         res = m_ecam.write<std::uint32_t>(dev.bdf, args->offset, args->value);
       }
-      slot.lock.unlock();
 
+      slot.lock.unlock();
       return res ? rt::rpc::Reply::ok() : rt::rpc::Reply::error(res.error());
     }
 
@@ -749,6 +753,7 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
       if (res) {
         slot.iommu.resync_after_reset(m_ecam, dev.bdf, dev.caps);
       }
+
       slot.lock.unlock();
       return res ? rt::rpc::Reply::ok() : rt::rpc::Reply::error(res.error());
     }
@@ -858,11 +863,13 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
           .shared = routed->shared,
           .pin = swizzled.root_pin,
       };
+
       const sys::CapTransfer xfer{
           .src_cap = *irq_cap,
           .rights_mask = sys::CapRights::Read | sys::CapRights::Manage,
           .move = 1,
       };
+
       return rt::rpc::Reply::ok(reply, std::span{&xfer, 1});
     }
 
@@ -892,7 +899,7 @@ void PciService::run() noexcept {
   (void)server.run([this](const rt::rpc::Request& req) { return handle(req); });
 }
 
-void PciService::run_raw() noexcept {
+void PciService::run_raw() const noexcept {
   if (m_raw_endpoint.is_null()) {
     return;
   }

@@ -29,6 +29,7 @@ struct QSpinlockWord {
 };
 
 constexpr std::uint32_t LOCKED_VAL = QSpinlockWord{}.with_locked(1).raw();
+static_assert(LOCKED_VAL == 1u);
 constexpr std::uint32_t PENDING_VAL = QSpinlockWord{}.with_pending().raw();
 constexpr std::uint32_t LOCKED_PENDING_MASK =
     QSpinlockWord{}.with_locked(0xFF).with_pending().raw();
@@ -36,17 +37,16 @@ constexpr std::uint32_t TAIL_MASK = ~LOCKED_PENDING_MASK;
 
 static_assert(hw::smp::MAX_CPUS <= QSpinlock::MAX_CPUS, "the tail cannot name every CPU");
 static_assert(QSpinlock::MAX_CPUS ==
-              QSpinlockWord{}.with_tail_cpu_plus_one(0xFFFF'FFFFu).get_tail_cpu_plus_one());
+              QSpinlockWord{}.with_tail_cpu_plus_one(0xFFFFFFFF).get_tail_cpu_plus_one());
 static_assert(QSpinlock::MAX_NESTING <= 4, "the tail has two bits for the node index");
 
 constexpr std::uint32_t PENDING_LOOPS = 512;
 
-[[nodiscard]] constexpr std::uint32_t encode_tail(const std::uint32_t cpu,
-                                                  const std::uint32_t idx) noexcept {
+[[nodiscard]] constexpr std::uint32_t encode_tail(std::uint32_t cpu, std::uint32_t idx) noexcept {
   return QSpinlockWord{}.with_tail_cpu_plus_one(cpu + 1u).with_tail_idx(idx).raw();
 }
 
-[[nodiscard]] McsNode* decode_tail(const std::uint32_t raw) noexcept {
+[[nodiscard]] McsNode* decode_tail(std::uint32_t raw) noexcept {
   const QSpinlockWord word{raw};
   return &hw::percpu::cpu_area(word.get_tail_cpu_plus_one() - 1u)->qnodes[word.get_tail_idx()];
 }
@@ -67,27 +67,6 @@ template <typename Pred>
   return val;
 }
 }  // namespace
-
-bool QSpinlock::try_lock() noexcept {
-  std::uint32_t val = m_val.load(std::memory_order_relaxed);
-  return val == 0 && m_val.compare_exchange_strong(val, LOCKED_VAL, std::memory_order_acquire,
-                                                   std::memory_order_relaxed);
-}
-
-void QSpinlock::lock() noexcept {
-  std::uint32_t val = 0;
-  if (m_val.compare_exchange_strong(val, LOCKED_VAL, std::memory_order_acquire,
-                                    std::memory_order_relaxed)) [[likely]] {
-    return;
-  }
-
-  slow_path_lock(val);
-}
-
-void QSpinlock::unlock() noexcept {
-  // Nobody but the holder touches the locked byte, so this cannot disturb the other fields.
-  m_val.fetch_sub(LOCKED_VAL, std::memory_order_release);
-}
 
 void QSpinlock::slow_path_lock(std::uint32_t val) noexcept {
   // Pending set but no owner means a waiter is in the middle of taking the lock. Give it a
@@ -132,13 +111,13 @@ void QSpinlock::queue_and_lock() noexcept {
   McsNode* nodes = self->qnodes.data();
 
   // Only accessed on this CPU; an IRQ may nest and restore count before returning.
-  const std::uint32_t idx = nodes[0].count.load(std::memory_order_relaxed);
-  nodes[0].count.store(idx + 1u, std::memory_order_relaxed);
+  const std::uint32_t idx = self->qnode_count.load(std::memory_order_relaxed);
+  self->qnode_count.store(idx + 1u, std::memory_order_relaxed);
   std::atomic_signal_fence(std::memory_order_seq_cst);
 
   const auto release_node = [&] {
     std::atomic_signal_fence(std::memory_order_seq_cst);
-    nodes[0].count.store(idx, std::memory_order_relaxed);
+    self->qnode_count.store(idx, std::memory_order_relaxed);
   };
 
   if (idx >= MAX_NESTING) [[unlikely]] {
@@ -176,12 +155,12 @@ void QSpinlock::queue_and_lock() noexcept {
 
     // Wait to be handed the front of the queue, spinning on our own cache line.
     (void)wait_until(
-        node->locked, [](const std::uint32_t v) { return v != 0; }, std::memory_order_acquire);
+        node->locked, [](std::uint32_t v) { return v != 0; }, std::memory_order_acquire);
     next = node->next.load(std::memory_order_acquire);
   }
 
   std::uint32_t val = wait_until(
-      m_val, [](const std::uint32_t v) { return !QSpinlockWord{v}.locked_or_pending(); },
+      m_val, [](std::uint32_t v) { return !QSpinlockWord{v}.locked_or_pending(); },
       std::memory_order_acquire);
 
   // Retry while still the tail if a transient pending waiter raced with our CAS.
@@ -194,7 +173,7 @@ void QSpinlock::queue_and_lock() noexcept {
 
     if ((val & TAIL_MASK) == tail && QSpinlockWord{val}.locked_or_pending()) {
       val = wait_until(
-          m_val, [](const std::uint32_t v) { return !QSpinlockWord{v}.locked_or_pending(); },
+          m_val, [](std::uint32_t v) { return !QSpinlockWord{v}.locked_or_pending(); },
           std::memory_order_acquire);
     }
   }

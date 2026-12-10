@@ -1,3 +1,4 @@
+#include "memory/vmm/pagemap/tlb.hpp"
 #include "memory/vmm/vma/vma.hpp"
 
 namespace kernel::memory::vmm {
@@ -44,6 +45,8 @@ std::expected<void, Error> AddressSpace::protect(VirtualAddress addr, std::size_
     return std::unexpected(Error::AccessDenied);
   }
 
+  const bool multi_vma = (*first)->next_vma != nullptr && (*first)->next_vma->start < end_addr;
+  VirtualAddress flushed_end = addr;
   std::expected<void, Error> result{};
 
   for (VMArea* vma = *first; vma && vma->start < end_addr; vma = vma->next_vma) {
@@ -53,12 +56,18 @@ std::expected<void, Error> AddressSpace::protect(VirtualAddress addr, std::size_
     const AccessFlags updated = (old_access & ~PROTECTION_FLAGS) | (new_flags & PROTECTION_FLAGS);
 
     // Page tables first, so that a failure leaves this VMA consistent with its mappings.
-    result = m_pagemap.protect_virtual_range(vma->start, vma->size_bytes(), updated);
+    result = m_pagemap.protect_virtual_range(vma->start, vma->size_bytes(), updated, !multi_vma);
     if (!result) [[unlikely]] {
       break;
     }
 
     vma->flags.set_access(updated);
+    flushed_end = vma->end;
+  }
+
+  if (multi_vma && flushed_end > addr) {
+    tlb::ShootdownCoordinator::broadcast(&m_pagemap, addr,
+                                         static_cast<std::size_t>(flushed_end - addr));
   }
 
   coalesce_range(end_vma, addr);

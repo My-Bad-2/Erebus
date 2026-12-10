@@ -81,7 +81,8 @@ static_assert(offsetof(FredFrame, cs_info) - offsetof(FredFrame, rip) == 8);
 
 void dispatch_legacy(LegacyFrame* frame) noexcept;
 void dispatch_legacy_ist(LegacyFrame* frame) noexcept;
-void dispatch_fred(FredFrame* frame) noexcept;
+void dispatch_fred_ring0(FredFrame* frame) noexcept;
+void dispatch_fred_ring3(FredFrame* frame) noexcept;
 
 enum class EventClass : std::uint8_t {
   Interrupt,  // Timer, Keyboard, etc.

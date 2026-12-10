@@ -12,20 +12,23 @@
 #include "utils/rcu/rcu_ptr.hpp"
 
 namespace kernel::core::ipc {
-struct alignas(16) CapSlot {
+struct alignas(32) CapSlot {
   std::atomic<std::uint64_t> header{0};
   std::atomic<std::uint64_t> badge{0};
+  std::atomic<std::uint64_t> epoch{0};  // See CapObject::epoch().
+  std::atomic<std::uint16_t> generation{0};
 };
-static_assert(sizeof(CapSlot) == 16);
+static_assert(sizeof(CapSlot) == 32);
 
 struct alignas(std::hardware_destructive_interference_size) CapTableNode {
   static constexpr std::uint32_t SLOTS = 256;
   static constexpr std::uint32_t WORDS = SLOTS / 64;
 
   std::array<CapSlot, SLOTS> slots{};
-  std::array<std::atomic<std::uint64_t>, SLOTS> epochs{};  // See CapObject::epoch().
-  std::array<std::atomic<std::uint16_t>, SLOTS> generations{};
-  std::array<std::uint64_t, WORDS> used{};  // Under the CSpace's lock. Taken slots are set.
+  // Separate cache line so slot allocations/empties do not false-share with lookup reads on
+  // slots[0..1].
+  alignas(std::hardware_destructive_interference_size)
+      std::array<std::uint64_t, WORDS> used{};  // Under the CSpace's lock. Taken slots are set.
 };
 
 class alignas(std::hardware_destructive_interference_size) CSpace final
@@ -89,13 +92,12 @@ class alignas(std::hardware_destructive_interference_size) CSpace final
                                                  std::uint64_t badge = 0,
                                                  CapFlags extra = CapFlags::None) const noexcept;
 
+  [[nodiscard]] std::expected<CapId, Error> mint_with_mask(CapId src, CSpace& dest, CapRights mask,
+                                                           std::uint64_t badge = 0) const noexcept;
   [[nodiscard]] std::expected<CapId, Error> copy(CapId src, CSpace& dest,
                                                  CapRights mask = CapRights::All) const noexcept;
-
   [[nodiscard]] std::expected<CapId, Error> move(CapId src, CSpace& dest) noexcept;
-
   [[nodiscard]] std::expected<void, Error> remove(CapId id) noexcept;
-
   [[nodiscard]] std::expected<std::uint32_t, Error> revoke(CapId id) noexcept;
 
   template <typename T>
@@ -106,10 +108,12 @@ class alignas(std::hardware_destructive_interference_size) CSpace final
       return std::unexpected(taken.error());
     }
 
-    return Held<T>{.object = CapRef<T>::adopt(static_cast<T*>(taken->object())),
-                   .rights = taken->rights(),
-                   .flags = taken->flags(),
-                   .badge = taken->badge};
+    return Held<T>{
+        .object = CapRef<T>::adopt(static_cast<T*>(taken->object())),
+        .rights = taken->rights(),
+        .flags = taken->flags(),
+        .badge = taken->badge,
+    };
   }
 
   void clear() noexcept;
@@ -150,17 +154,17 @@ class alignas(std::hardware_destructive_interference_size) CSpace final
     const std::uint64_t raw = slot.header.load(std::memory_order_acquire);
     const CapHeader header{raw};
     if (header.is_null() || header.get_gen_low() != (generation & 0xFu) ||
-        node->generations[i].load(std::memory_order_relaxed) != generation) [[unlikely]] {
+        slot.generation.load(std::memory_order_relaxed) != generation) [[unlikely]] {
       return std::unexpected(Error::NotFound);
     }
 
     const std::uint64_t badge = slot.badge.load(std::memory_order_relaxed);
-    const std::uint64_t epoch = node->epochs[i].load(std::memory_order_relaxed);
+    const std::uint64_t epoch = slot.epoch.load(std::memory_order_relaxed);
 
     // Re-check header and generation together so an ABA slot reuse cannot slip past the fence.
     std::atomic_thread_fence(std::memory_order_acquire);
     if (slot.header.load(std::memory_order_relaxed) != raw ||
-        node->generations[i].load(std::memory_order_relaxed) != generation) [[unlikely]] {
+        slot.generation.load(std::memory_order_relaxed) != generation) [[unlikely]] {
       return std::unexpected(Error::NotFound);
     }
 
@@ -201,13 +205,14 @@ class alignas(std::hardware_destructive_interference_size) CSpace final
   [[nodiscard]] std::expected<CapEntry, Error> take_one_shot(CapId id, CapType type,
                                                              CapRights required) noexcept;
 
-  // The table grows by whole nodes, from node 0 up. A node with room has its bit set here.
-  mutable utils::QSpinlock m_lock{};
+  // Lookup-hot m_nodes comes first so writers mutating m_lock/m_active do not contend with
+  // concurrent RCU lookups.
+  std::array<utils::rcu::Ptr<CapTableNode>, MAX_NODES> m_nodes{};
+
+  alignas(std::hardware_destructive_interference_size) mutable utils::QSpinlock m_lock{};
   bool m_cleared{false};
   std::uint32_t m_node_count{0};
   std::array<std::uint64_t, MAX_NODES / 64> m_room{};
   std::atomic<std::uint32_t> m_active{0};
-
-  std::array<utils::rcu::Ptr<CapTableNode>, MAX_NODES> m_nodes{};
 };
 }  // namespace kernel::core::ipc

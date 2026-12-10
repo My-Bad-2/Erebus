@@ -32,8 +32,6 @@ class Mutex : public klib::SListNode<Mutex, HeldMutexTag> {
     [[nodiscard]] static bool less(const MutexWaiter& a, const MutexWaiter& b) noexcept {
       return a.priority > b.priority;
     }
-
-    static void update(MutexWaiter&) noexcept {}
   };
 
   using Line = klib::AvlTree<MutexWaiter, Order>;

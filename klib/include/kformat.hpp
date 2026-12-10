@@ -168,10 +168,15 @@ constexpr void format_to(Sink& sink, format_string<Args...> fmt, Args&&... args)
         arg_idx = auto_idx++;
       }
 
-      FormatSpec spec;
-      pos = detail::parse_spec(view, pos, spec);
-
-      detail::dispatch_arg(arg_idx, sink, spec, std::forward<Args>(args)...);
+      if (pos < view.size() && view[pos] == '}') {
+        ++pos;
+        static constexpr FormatSpec DEFAULT_SPEC{};
+        detail::dispatch_arg(arg_idx, sink, DEFAULT_SPEC, std::forward<Args>(args)...);
+      } else {
+        FormatSpec spec;
+        pos = detail::parse_spec(view, pos, spec);
+        detail::dispatch_arg(arg_idx, sink, spec, std::forward<Args>(args)...);
+      }
     } else if (view[pos] == '}') {
       // Escaped '}'
       if (pos + 1 < view.size() && view[pos + 1] == '}') {
@@ -181,7 +186,13 @@ constexpr void format_to(Sink& sink, format_string<Args...> fmt, Args&&... args)
         ++pos;  // Malformed unescaped brace.
       }
     } else {
-      sink.push(view[pos++]);
+      const std::size_t lit_start = pos;
+      ++pos;
+      while (pos < view.size() && view[pos] != '{' && view[pos] != '}') {
+        ++pos;
+      }
+
+      sink.append(view.substr(lit_start, pos - lit_start));
     }
   }
 }

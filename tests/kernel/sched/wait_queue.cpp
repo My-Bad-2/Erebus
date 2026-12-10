@@ -26,13 +26,17 @@ struct Waiter {
   std::atomic<std::uint32_t>* gate{nullptr};
   std::uint32_t wanted{1};
   std::atomic<std::uint32_t>* tickets{nullptr};
+  std::atomic<std::uint32_t> checks{0};
   std::atomic<std::uint32_t> ticket{~0u};
   std::atomic<bool> done{false};
 };
 
 void wait_on_the_gate(Waiter* waiter) noexcept {
-  waiter->queue->wait(
-      [waiter] { return waiter->gate->load(std::memory_order_acquire) >= waiter->wanted; });
+  waiter->queue->wait([waiter] {
+    const bool open = waiter->gate->load(std::memory_order_acquire) >= waiter->wanted;
+    waiter->checks.fetch_add(1, std::memory_order_release);
+    return open;
+  });
 
   if (waiter->tickets != nullptr) {
     waiter->ticket.store(waiter->tickets->fetch_add(1, std::memory_order_acq_rel),
@@ -162,7 +166,8 @@ KTEST(WaitQueue, a_wake_gets_a_thread_going) {
   Waiter waiter{.queue = &queue, .gate = &gate};
 
   KREQUIRE(start("wq", &wait_on_the_gate, &waiter) != nullptr);
-  KREQUIRE(wait_for([&] { return queue.waiters() == 1; }));
+  KREQUIRE(wait_for(
+      [&] { return queue.waiters() == 1 && waiter.checks.load(std::memory_order_acquire) >= 2; }));
   KEXPECT(!waiter.done.load());
 
   gate.store(1, std::memory_order_release);
@@ -207,7 +212,9 @@ KTEST(WaitQueue, waiters_leave_in_the_order_they_came) {
     waiters[i].tickets = &tickets;
 
     KREQUIRE(start("wq", &wait_on_the_gate, &waiters[i], support::pinned_to(cpu)) != nullptr);
-    KREQUIRE(wait_for([&] { return queue.waiters() == i + 1; }));
+    KREQUIRE(wait_for([&] {
+      return queue.waiters() == i + 1 && waiters[i].checks.load(std::memory_order_acquire) >= 2;
+    }));
   }
 
   for (std::uint32_t i = 0; i < WAITERS; ++i) {
@@ -235,7 +242,9 @@ KTEST(WaitQueue, wake_takes_as_many_as_it_is_told) {
     waiters[i].gate = &gate;
     waiters[i].wanted = i < WAITERS - 1 ? 2 : 3;
     KREQUIRE(start("wq", &wait_on_the_gate, &waiters[i]) != nullptr);
-    KREQUIRE(wait_for([&] { return queue.waiters() == i + 1; }));
+    KREQUIRE(wait_for([&] {
+      return queue.waiters() == i + 1 && waiters[i].checks.load(std::memory_order_acquire) >= 2;
+    }));
   }
 
   gate.store(2, std::memory_order_release);

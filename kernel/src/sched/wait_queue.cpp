@@ -20,7 +20,7 @@ void WaitQueue::link_locked(Waiter& waiter) noexcept {
   m_count.store(m_count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
-void WaitQueue::unlink_locked(Waiter& waiter) noexcept {
+void WaitQueue::unlink_locked(const Waiter& waiter) noexcept {
   if (waiter.m_prev != nullptr) {
     waiter.m_prev->m_next = waiter.m_next;
   } else {
@@ -91,15 +91,13 @@ bool WaitQueue::finish(Waiter& waiter) noexcept {
   return false;
 }
 
-std::uint32_t WaitQueue::wake(const std::uint32_t count) noexcept {
-  std::atomic_thread_fence(std::memory_order_seq_cst);
-
+std::uint32_t WaitQueue::wake_ordered(const std::uint32_t count) noexcept {
   if (m_count.load(std::memory_order_relaxed) == 0) {
     return 0;
   }
 
   WakeList wakes;
-  std::uint32_t woken = 0;
+  std::uint32_t woken;
 
   hw::percpu::preempt_disable();
   {
@@ -110,5 +108,10 @@ std::uint32_t WaitQueue::wake(const std::uint32_t count) noexcept {
   wakes.wake_all();
   hw::percpu::preempt_enable();
   return woken;
+}
+
+std::uint32_t WaitQueue::wake(std::uint32_t count) noexcept {
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  return wake_ordered(count);
 }
 }  // namespace kernel::sched

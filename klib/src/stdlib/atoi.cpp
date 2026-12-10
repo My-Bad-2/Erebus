@@ -1,4 +1,4 @@
-#include <cstdint>
+#include <concepts>
 #include <type_traits>
 
 #include "ctype.h"
@@ -6,9 +6,8 @@
 
 namespace KLIB_NAMESPACE {
 namespace {
-template <typename T>
-  requires std::is_integral_v<T> && std::is_signed_v<T>
-[[gnu::always_inline]] constexpr T atoX(const char* str) noexcept {
+template <std::signed_integral T>
+[[nodiscard, gnu::always_inline]] constexpr T atoX(const char* str) noexcept {
   while (isspace(static_cast<unsigned char>(*str))) {
     ++str;
   }
@@ -24,13 +23,17 @@ template <typename T>
   using U = std::make_unsigned_t<T>;
   U res = 0;
 
-  std::uint8_t c = static_cast<std::uint8_t>(*str - '0');
-  while (c < 10) {
-    res = res * 10 + c;
-    c = static_cast<std::uint8_t>(*(++str) - '0');
+  while (true) {
+    const auto d = static_cast<unsigned>(static_cast<unsigned char>(*str)) - '0';
+    if (d >= 10) {
+      break;
+    }
+
+    res = res * 10 + d;
+    ++str;
   }
 
-  return static_cast<T>(neg ? -res : res);
+  return static_cast<T>(neg ? U{0} - res : res);
 }
 }  // namespace
 

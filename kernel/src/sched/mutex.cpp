@@ -20,9 +20,15 @@ static_assert(alignof(Thread) >= 4, "The flags of a Mutex live in the low bits o
 // The owner may unlock and exit any time, so its memory isn't touched: its address is compared
 // with what each CPU runs. If it moved CPUs, that says no and the waiter sleeps.
 bool Mutex::spin_on_owner() noexcept {
-  for (std::uint32_t spin = 0; spin < MAX_SPINS; ++spin) {
-    const std::uintptr_t state = m_state.load(std::memory_order_relaxed);
+  std::uint32_t cached_cpu = ~0u;
+  const RunQueue* cached_rq = nullptr;
 
+  for (std::uint32_t spin = 0; spin < MAX_SPINS; ++spin) {
+    if (hw::percpu::ast_pending()) [[unlikely]] {
+      return false;
+    }
+
+    const std::uintptr_t state = m_state.load(std::memory_order_relaxed);
     if (state == 0) {
       if (try_lock()) {
         return true;
@@ -38,7 +44,16 @@ bool Mutex::spin_on_owner() noexcept {
     }
 
     const std::uint32_t cpu = m_owner_cpu.load(std::memory_order_relaxed);
-    if (!hw::smp::is_online(cpu) || Scheduler::cpu_runqueue(cpu).current() != owner) {
+    if (cpu != cached_cpu) {
+      if (!hw::smp::is_online(cpu)) {
+        return false;
+      }
+
+      cached_cpu = cpu;
+      cached_rq = &Scheduler::cpu_runqueue(cpu);
+    }
+
+    if (cached_rq->current() != owner) {
       return false;
     }
 

@@ -68,8 +68,8 @@ sys::Result<void> configure_sriov(const EcamSpace& ecam, Bdf pf_bdf, const Devic
     return std::unexpected(sys::Error::NotImplemented);
   }
 
-  res = ecam.write<std::uint32_t>(pf_bdf, caps.sriov.offset + SRIOV_SYS_PAGE_SIZE,
-                                  SRIOV_PAGE_4K_BIT);
+  res =
+      ecam.write<std::uint32_t>(pf_bdf, caps.sriov.offset + SRIOV_SYS_PAGE_SIZE, SRIOV_PAGE_4K_BIT);
   if (!res) [[unlikely]] {
     return res;
   }
@@ -111,7 +111,8 @@ sys::Result<void> configure_sriov(const EcamSpace& ecam, Bdf pf_bdf, const Devic
 
   // Re-read First VF Offset and VF Stride since hardware may adjust them after NumVFs / ARI.
   const auto vf_off = ecam.read<std::uint16_t>(pf_bdf, caps.sriov.offset + SRIOV_FIRST_VF_OFFSET);
-  const auto vf_stride = ecam.read<std::uint16_t>(pf_bdf, caps.sriov.offset + SRIOV_VF_STRIDE_OFFSET);
+  const auto vf_stride =
+      ecam.read<std::uint16_t>(pf_bdf, caps.sriov.offset + SRIOV_VF_STRIDE_OFFSET);
   if (!vf_off || !vf_stride || *vf_off == 0 || (num_vfs > 1 && *vf_stride == 0)) [[unlikely]] {
     cleanup_hw();
     return std::unexpected(sys::Error::InvalidState);
@@ -120,7 +121,7 @@ sys::Result<void> configure_sriov(const EcamSpace& ecam, Bdf pf_bdf, const Devic
   const std::uint32_t pf_rid = (std::uint32_t{pf_bdf.bus} << 8) | pf_bdf.ari_function();
   for (std::uint16_t i = 0; i < num_vfs; ++i) {
     const std::uint32_t vf_rid = pf_rid + *vf_off + std::uint32_t{i} * *vf_stride;
-    if (vf_rid > 0xFFFFu) [[unlikely]] {
+    if (vf_rid > 0xFFFF) [[unlikely]] {
       out_vf_bdfs.clear();
       cleanup_hw();
       return std::unexpected(sys::Error::OutOfBounds);

@@ -83,7 +83,7 @@ class alignas(std::hardware_destructive_interference_size) ThreadCap final
                                                       std::uint64_t rip) noexcept;
 
   [[nodiscard]] std::expected<void, Error> set_priority(CapRights rights,
-                                                        sched::PriorityClass prio) noexcept;
+                                                        sched::PriorityClass prio) const noexcept;
 
  private:
   static void on_thread_destroyed(sched::Thread* thread, void* self) noexcept;

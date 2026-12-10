@@ -279,6 +279,10 @@ bool initialize(Status& status) noexcept {
                          : patch::make_patch_op(&detail::attach_unit, &detail::attach_legacy_impl),
       detail::g_scalable ? patch::make_patch_op(&detail::detach_unit, &detail::detach_scalable_impl)
                          : patch::make_patch_op(&detail::detach_unit, &detail::detach_legacy_impl),
+      detail::g_scalable ? patch::make_patch_op(&detail::qi_enqueue_sc, &detail::qi_enqueue_32)
+                         : patch::make_patch_op(&detail::qi_enqueue_sc, &detail::qi_enqueue_16),
+      detail::g_scalable ? patch::make_patch_op(&detail::qi_commit_sc, &detail::qi_commit_32)
+                         : patch::make_patch_op(&detail::qi_commit_sc, &detail::qi_commit_16),
   };
 
   (void)patch::StaticCallPatcher::patch(mode_ops);

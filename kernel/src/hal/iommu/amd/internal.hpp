@@ -31,7 +31,7 @@ struct IoApic {
   std::uint16_t device;
 };
 
-struct Unit {
+struct alignas(std::hardware_destructive_interference_size) Unit {
   MmioResource regs{};
   std::uint16_t segment{0};
   std::uint16_t device_id{0};
@@ -43,15 +43,16 @@ struct Unit {
   std::array<Range, MAX_RANGES> ranges{};
   std::size_t range_count{0};
 
+  alignas(std::hardware_destructive_interference_size) utils::QSpinlock lock{};
   std::uint64_t* commands{nullptr};
   std::uint32_t command_tail{0};
   std::uint32_t unwaited{0};
+  volatile std::uint64_t* wait_word{nullptr};
+  memory::PhysicalAddress wait_word_phys{};
+
   std::uint64_t* events{nullptr};
   std::uint32_t event_head{0};
-  volatile std::uint64_t* wait_word{nullptr};
-
-  utils::QSpinlock lock{};
-  utils::QSpinlock fault_lock{};
+  alignas(std::hardware_destructive_interference_size) utils::QSpinlock fault_lock{};
 };
 
 struct RemapTable {
@@ -183,6 +184,8 @@ void invalidate_domain(Unit& unit, std::uint16_t domain) noexcept;
 void invalidate_pasid(Unit& unit, std::uint16_t domain, std::uint32_t pasid) noexcept;
 void invalidate_page(Unit& unit, std::uint16_t domain, std::uint64_t iova, std::uint32_t pasid,
                      bool guest) noexcept;
+void invalidate_range(Unit& unit, std::uint16_t domain, std::uint64_t base, std::uint64_t pages,
+                      std::uint32_t pasid, bool guest) noexcept;
 void invalidate_all_fast(Unit& unit, const Domain* domain) noexcept;
 void invalidate_all_or_domain_fallback(Unit& unit, const Domain* domain) noexcept;
 inline void invalidate_all_or_domain(Unit& unit, const Domain* domain) noexcept {

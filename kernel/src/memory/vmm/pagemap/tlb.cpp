@@ -291,7 +291,7 @@ void ShootdownCoordinator::local_invalidate(const PageMap* pmap, VirtualAddress 
   // The kernel half is present in every map and its leaves are global, so INVLPG reaches it
   // whatever this CPU has loaded. For user maps it matters whether the map is the live one.
   const bool kernel = pmap->is_kernel() || virt.is_upper_half();
-  const bool current = kernel || hw::read::cr3().extract_address() == pmap->root_phys();
+  const bool current = kernel || pcids.active() == pmap;
   const std::uint16_t pcid = current ? 0 : pcids.get_active_pcid(pmap);
 
   if (!current && pcid == 0) {
@@ -382,11 +382,22 @@ void ShootdownCoordinator::broadcast(PageMap* pmap, VirtualAddress virt, std::si
     return;
   }
 
+  if (hw::smp::online_cpus() <= 1) {
+    local_invalidate(pmap, virt, size_bytes, stride);
+    return;
+  }
+
   // The fence pairs with PcidManager::load() (writing CR3 / marking tracker) before checking active
   // CPUs.
   hw::percpu::preempt_disable();
   std::atomic_thread_fence(std::memory_order_seq_cst);
   const std::uint32_t my_cpu = hw::percpu::id();
+
+  if (!pmap->is_kernel() && !virt.is_upper_half() && !pmap->cpu_tracker().has_other_cpus(my_cpu)) {
+    local_invalidate(pmap, virt, size_bytes, stride);
+    hw::percpu::preempt_enable();
+    return;
+  }
 
   detail::tlb_remote_shootdown(pmap, virt, size_bytes, stride, my_cpu);
 

@@ -14,12 +14,12 @@ space, through capabilities the root task hands down.
 ```text
   root task
     |  gets at boot: IrqControl, DeviceMemory, IommuControl, IoPort, PCI config windows, RSDP
-    v
-  PCI bus driver           walks the buses, sizes BARs, finds capabilities
-    |  hands each driver: its 4 KiB of config space, MmioRegions for its BARs,
-    |                     an IrqHandler, a DmaDomain or DmaPool
-    v
-  device driver            programs the device
+    +---> ACPI service     runs AML/uACPI, power events, routes _PRT INTx (via raw PCI config)
+    +---> PCI bus driver   walks the buses, sizes BARs, finds capabilities, queries ACPI _PRT
+            |  hands each driver: its 4 KiB of config space, MmioRegions for its BARs,
+            |                     an IrqHandler, a DmaDomain or DmaPool
+            v
+          device driver    programs the device
 ```
 
 ## PCI configuration space
@@ -197,15 +197,15 @@ Domains are second-stage tables in both modes, unless they're made first-stage o
 two kinds"), which scalable mode does when the units walk first-stage tables. Units that walk only
 those, like QEMU with `fsts=on`, get first-stage domains whatever was asked.
 
-Every cache a unit keeps is invalidated through its invalidation queue, and each batch ends with a
-wait that writes a word to memory. So a change is in effect when the function that made it
-returns. Units without a queue are left alone. Every VT-d of the last decade has one, and interrupt
-remapping needs it.
+Every cache a unit keeps is invalidated through its invalidation queue: batches enqueue descriptors
+without touching `IQT` and advance the doorbell once per completion wait (a wait that writes a word
+to memory, so a change is in effect when the function that made it returns). Units without a queue
+are left alone. Every VT-d of the last decade has one, and interrupt remapping needs it.
 
 VT-d also dispatches its own mode-specific paths through internal `StaticCall`s patched during
 initialization (`flush_unit_mem` for all-coherent NOP, all-noncoherent `clflush`, or mixed per-unit
-flushes; `sync_write_buffer` for `RWBF`; `attach_unit` and `detach_unit` for legacy vs scalable
-mode). During `take_over()`, register windows are expanded dynamically when `CAP.FRO` or
+flushes; `sync_write_buffer` for `RWBF`; `qi_enqueue_sc` and `qi_commit_sc` for 16-byte legacy vs
+32-byte scalable QI descriptors; and `attach_unit` / `detach_unit` for legacy vs scalable mode). During `take_over()`, register windows are expanded dynamically when `CAP.FRO` or
 `ECAP.IRO` offsets fall past the initial DRHD mapping, and any failure rolls back `QIE`, `IRE`, or
 `TE`.
 
@@ -236,10 +236,11 @@ also GCR3TRPMode. QEMU's AMD-Vi says it has GTSup but doesn't emulate it: a devi
 translation goes through untranslated there. It has no GIoSup, which the kernel requires as well,
 so on QEMU the kernel never uses guest translation.
 
-The command ring has 256 entries. A batch of commands that would fill it waits for what's in it
-first, as some flushes send a command per attachment. When every unit advertises `EFR.IASup`, the
-`invalidate_all_or_domain_sc` static call patches directly to `INVALIDATE_IOMMU_ALL`, falling back
-per-unit to domain/device invalidations otherwise.
+The command ring has 256 entries. A batch of commands writes its entries and advances the command
+buffer tail register once before the completion wait; a batch that would fill the ring waits for
+what's in it first, as some flushes send a command per attachment. When every unit advertises
+`EFR.IASup`, the `invalidate_all_or_domain_sc` static call patches directly to
+`INVALIDATE_IOMMU_ALL`, falling back per-unit to domain/device invalidations otherwise.
 
 A device that has interrupts remapped gets an interrupt table of its own. Entries are 128 bits
 when the unit can name 32-bit x2APIC IDs, and 32 bits otherwise; `write_irte_sc`, `move_irte_sc`,
@@ -299,10 +300,10 @@ another device from sending the same message, just as nothing stops its DMA.
 ### INTx lines and shared pins
 
 A PCI function without MSI raises its interrupt on an INTx line, which the board wires to an I/O
-APIC pin. Which pin is written down in ACPI's `_PRT`, in AML. The kernel doesn't run AML, so that
-lookup belongs to an ACPI service in user space, which then asks `IrqControl` for the pin by its
-GSI number. Nothing in user space runs AML yet, so for now a driver has to know its pin some other
-way.
+APIC pin. Which pin is written down in ACPI's `_PRT`, in AML. The kernel doesn't run AML, so
+`user/acpi` runs full uACPI/AML in user space (`Op::RoutePciIrq`), and `user/pci`
+(`acpi_irq.cpp`) queries it to resolve `_PRT` routing and allocate the pin from `IrqControl` by its
+GSI number.
 
 INTx lines are shared: several functions can sit on one pin. So a pin is a line that handlers
 join, one per function:
@@ -429,5 +430,6 @@ business, not that of everyone who can map the memory.
 | `kernel/src/hal/iommu/vtd/`                  | Intel VT-d backend (`init`, `dmar`, `qi`, `dma`, `irq`, `regs`)                                                                                                                      |
 | `kernel/src/hal/iommu/amd/`                  | AMD-Vi backend (`init`, `ivrs`, `cmd`, `dma`, `irq`, `regs`)                                                                                                                         |
 | `kernel/include/memory/vmm/io_pagetable.hpp` | device page tables                                                                                                                                                                   |
-| `kernel/include/core/ipc/driver_caps.hpp`    | `IrqHandler`, `MmioRegion`, `DmaPool`, `DmaDomain`, `SharedVmObject`, `IommuControl`, `IrqControl`, `DeviceMemory` (implemented in `kernel/src/core/ipc/{dma,irq,mmio,vmo}_cap.cpp`) |
-| `kernel/src/core/syscall/device.cpp`         | the device system calls                                                                                                                                                              |
+| `kernel/include/core/ipc/driver_caps.hpp`    | `IrqHandler`, `MmioRegion`, `DmaPool`, `DmaDomain`, `SharedVmObject`, `IommuControl`, `IrqControl`, `DeviceMemory`, `IoPort` (implemented in `kernel/src/core/ipc/{dma,ioport,irq,mmio,vmo}_cap.cpp`) |
+| `kernel/src/core/syscall/device.cpp`         | the device system calls |
+| `user/pci/`, `user/acpi/`                    | user-space PCI/PCIe bus service and ACPI/uACPI service (see [user-runtime.md](user-runtime.md)) |

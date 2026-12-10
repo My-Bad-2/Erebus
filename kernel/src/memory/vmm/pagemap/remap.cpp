@@ -164,17 +164,24 @@ std::expected<void, Error> PageMap::remap(VirtualAddress virt, PhysicalAddress n
 }
 
 namespace {
-constexpr std::size_t MAX_LOG_PTES = 508;
+constexpr std::size_t INLINE_LOG_PTES = 16;
 
 struct UndoLogNode {
-  UndoLogNode* prev;
-  VirtualAddress base_virt;
-  std::uint32_t count;
-  PageSize page_size;
-  PTEntry original_ptes[MAX_LOG_PTES];
+  UndoLogNode* prev{nullptr};
+  VirtualAddress base_virt{};
+  std::uint32_t count{0};
+  PageSize page_size{PageSize::Size4K};
+  bool heap_allocated{false};
+  PTEntry* entries{nullptr};
 };
 
-static_assert(sizeof(UndoLogNode) <= PAGE_SIZE);
+template <std::size_t Cap>
+struct UndoLogStorage : UndoLogNode {
+  PTEntry storage[Cap];
+};
+
+constexpr std::size_t MAX_LOG_PTES = (PAGE_SIZE - sizeof(UndoLogNode)) / sizeof(PTEntry);
+static_assert(sizeof(UndoLogStorage<MAX_LOG_PTES>) <= PAGE_SIZE);
 }  // namespace
 
 // Owns a range operation's undo log: on failure restores every entry, newest first, and frees
@@ -183,21 +190,37 @@ struct RollbackGuard {
   PageMap& pmap;
   UndoLogNode* tail_log{nullptr};
   bool success{false};
+  bool inline_used{false};
   VirtualAddress start_virt;
   std::size_t attempted_bytes{0};
+  UndoLogStorage<INLINE_LOG_PTES> inline_node;
 
   RollbackGuard(PageMap& map, VirtualAddress start) noexcept : pmap(map), start_virt(start) {}
 
   RollbackGuard(const RollbackGuard&) = delete;
   RollbackGuard& operator=(const RollbackGuard&) = delete;
 
-  [[nodiscard]] UndoLogNode* begin(VirtualAddress base_virt, PageSize size) noexcept {
-    const auto log_page = pmm::alloc_pages(pmm::PageMobility::Unmovable, 0);
-    if (!log_page) [[unlikely]] {
-      return nullptr;
+  [[nodiscard]] UndoLogNode* begin(VirtualAddress base_virt, PageSize size,
+                                   const std::size_t max_entries) noexcept {
+    UndoLogNode* node;
+
+    if (!inline_used && max_entries <= INLINE_LOG_PTES) {
+      inline_used = true;
+      inline_node.entries = inline_node.storage;
+      inline_node.heap_allocated = false;
+      node = &inline_node;
+    } else {
+      const auto log_page = pmm::alloc_pages(pmm::PageMobility::Unmovable, 0);
+      if (!log_page) [[unlikely]] {
+        return nullptr;
+      }
+
+      auto* page_node = DirectMap::phys_to_virt(*log_page).as<UndoLogStorage<MAX_LOG_PTES>>();
+      page_node->entries = page_node->storage;
+      page_node->heap_allocated = true;
+      node = page_node;
     }
 
-    auto* node = DirectMap::phys_to_virt(*log_page).as<UndoLogNode>();
     node->prev = tail_log;
     node->base_virt = base_virt;
     node->count = 0;
@@ -216,7 +239,7 @@ struct RollbackGuard {
         if (auto pt_res = pmap.walk(node->base_virt, false, node->page_size)) {
           PageTableEntry* pte = *pt_res;
           for (std::uint32_t i = 0; i < node->count; ++i) {
-            pte[i].store(node->original_ptes[i], std::memory_order_release);
+            pte[i].store(node->entries[i], std::memory_order_release);
           }
         }
       }
@@ -228,8 +251,10 @@ struct RollbackGuard {
 
     while (tail_log) {
       UndoLogNode* prev = tail_log->prev;
-      if (const auto phys = DirectMap::virt_to_phys(VirtualAddress{tail_log})) {
-        pmm::free_pages(*phys, 0);
+      if (tail_log->heap_allocated) {
+        if (const auto phys = DirectMap::virt_to_phys(VirtualAddress{tail_log})) {
+          pmm::free_pages(*phys, 0);
+        }
       }
 
       tail_log = prev;
@@ -292,13 +317,14 @@ std::expected<void, Error> PageMap::remap_range(VirtualAddress start_virt,
       return std::unexpected(pt_res.error());
     }
 
-    UndoLogNode* log = guard.begin(curr_virt, target_size);
+    const std::size_t batch_count = batch_bytes / step_size;
+    UndoLogNode* log = guard.begin(curr_virt, target_size, batch_count);
     if (!log) [[unlikely]] {
       return std::unexpected(Error::OutOfMemory);
     }
 
     PageTableEntry* pte = *pt_res;
-    for (std::size_t i = 0; i < batch_bytes / step_size; ++i) {
+    for (std::size_t i = 0; i < batch_count; ++i) {
       PTEntry expected = pte[i].load(std::memory_order_acquire);
 
       const PhysicalAddress offset_phys =
@@ -319,7 +345,7 @@ std::expected<void, Error> PageMap::remap_range(VirtualAddress start_virt,
           break;
         }
 
-        log->original_ptes[log->count] = expected;
+        log->entries[log->count] = expected;
         if (pte[i].cas(expected, desired, std::memory_order_release, std::memory_order_acquire))
             [[likely]] {
           break;
@@ -347,8 +373,8 @@ std::expected<void, Error> PageMap::remap_range(VirtualAddress start_virt,
 }
 
 std::expected<void, Error> PageMap::protect_virtual_range(VirtualAddress start_virt,
-                                                          std::size_t size_bytes,
-                                                          AccessFlags flags) noexcept {
+                                                          std::size_t size_bytes, AccessFlags flags,
+                                                          const bool flush) noexcept {
   if (!is_valid_range(start_virt, size_bytes)) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -363,6 +389,7 @@ std::expected<void, Error> PageMap::protect_virtual_range(VirtualAddress start_v
   }
 
   RollbackGuard guard{*this, start_virt};
+  bool changed = false;
 
   const bool prot_none = (flags & PROTECTION_FLAGS) == AccessFlags::None;
   const bool writable = has_flag(flags, AccessFlags::Write);
@@ -400,7 +427,7 @@ std::expected<void, Error> PageMap::protect_virtual_range(VirtualAddress start_v
                   MAX_LOG_PTES * coverage}) /
         coverage;
 
-    UndoLogNode* log = guard.begin(curr, static_cast<PageSize>(lvl));
+    UndoLogNode* log = guard.begin(curr, static_cast<PageSize>(lvl), batch_pages);
     if (!log) [[unlikely]] {
       return std::unexpected(Error::OutOfMemory);
     }
@@ -413,7 +440,7 @@ std::expected<void, Error> PageMap::protect_virtual_range(VirtualAddress start_v
         break;
       }
 
-      log->original_ptes[log->count] = expected;
+      log->entries[log->count] = expected;
 
       while (expected.get_present()) {
         PTEntry desired{};
@@ -425,12 +452,16 @@ std::expected<void, Error> PageMap::protect_virtual_range(VirtualAddress start_v
           desired.set_user(user);
         }
 
-        if (desired.raw() == expected.raw() ||
-            entry[i].cas(expected, desired, std::memory_order_release, std::memory_order_acquire)) {
+        if (desired.raw() == expected.raw()) {
           break;
         }
 
-        log->original_ptes[log->count] = expected;
+        if (entry[i].cas(expected, desired, std::memory_order_release, std::memory_order_acquire)) {
+          changed = true;
+          break;
+        }
+
+        log->entries[log->count] = expected;
       }
 
       log->count++;
@@ -442,7 +473,9 @@ std::expected<void, Error> PageMap::protect_virtual_range(VirtualAddress start_v
   }
 
   guard.success = true;
-  tlb::ShootdownCoordinator::broadcast(this, start_virt, size_bytes);
+  if (changed && flush) {
+    tlb::ShootdownCoordinator::broadcast(this, start_virt, size_bytes);
+  }
 
   return {};
 }

@@ -139,6 +139,17 @@ class NumaDomain {
   void release() noexcept;
 
   [[nodiscard]] std::uint32_t node_id() const noexcept { return m_node_id; }
+
+  [[nodiscard]] bool has_idle_cpus() const noexcept {
+    for (std::uint32_t word = 0; word < m_words; ++word) {
+      if (m_idle_cpus[word].snapshot() != 0) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   [[nodiscard]] std::uint32_t cpu_count() const noexcept { return m_cpu_count; }
   [[nodiscard]] std::uint32_t core_count() const noexcept { return m_core_count; }
   [[nodiscard]] std::uint32_t cpu_at(const std::uint32_t slot) const noexcept {

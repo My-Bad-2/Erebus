@@ -88,43 +88,23 @@ struct PageTableEntry {
                                             CacheMode cache, PageSize size,
                                             std::uint8_t pkey = 0) noexcept {
     // Matches the PAT layout programmed by initialize_hw(): index = PAT*4 + PCD*2 + PWT.
-    bool pwt = false, pcd = false, pat = false;
-    switch (cache) {
-      case CacheMode::WriteBack:
-        break;
-      case CacheMode::WriteThrough:
-        pwt = true;
-        break;
-      case CacheMode::UncacheableMinus:
-        pcd = true;
-        break;
-      case CacheMode::Uncacheable:
-        pwt = pcd = true;
-        break;
-      case CacheMode::WriteCombining:
-        pat = true;
-        break;
-      case CacheMode::WriteProtected:
-        pwt = pat = true;
-        break;
-    }
-
+    static constexpr std::array<std::uint8_t, 6> CACHE_PAT_BITS = {0, 1, 2, 3, 4, 5};
+    const std::uint8_t cache_bits = CACHE_PAT_BITS[static_cast<std::size_t>(cache)];
+    const bool pwt = (cache_bits & 1u) != 0;
+    const bool pcd = (cache_bits & 2u) != 0;
+    const bool pat = (cache_bits & 4u) != 0;
     const bool cow = has_flag(flags, AccessFlags::CopyOnWrite);
 
     PTEntry entry{};
-
     entry.set_present(!has_flag(flags, AccessFlags::Swapped));
     entry.set_rw(has_flag(flags, AccessFlags::Write) && !cow);
     entry.set_user(has_flag(flags, AccessFlags::User));
     entry.set_global(has_flag(flags, AccessFlags::Global));
-
-    // Without EFER.NXE bit 63 is reserved and setting it faults.
-    entry.set_nx(g_paging_features.nx && !has_flag(flags, AccessFlags::Execute));
     entry.set_cow(cow);
     entry.set_shared(has_flag(flags, AccessFlags::Shared));
     entry.set_swapped(has_flag(flags, AccessFlags::Swapped));
     entry.set_stack(has_flag(flags, AccessFlags::Stack));
-    entry.set_pkey(g_paging_features.pke ? (pkey & 0xFu) : 0u);
+    entry.set_pkey(pkey & g_paging_features.pkey_mask);
     entry.set_pwt(pwt);
     entry.set_pcd(pcd);
 
@@ -141,7 +121,9 @@ struct PageTableEntry {
       entry.set_pfn_1g(phys.value() >> PAGE_SHIFT_1GB);
     }
 
-    return entry;
+    // Without EFER.NXE bit 63 is reserved and setting it faults.
+    std::uint64_t nx_bit = has_flag(flags, AccessFlags::Execute) ? 0 : g_paging_features.nx_mask;
+    return PTEntry{entry.raw() | nx_bit};
   }
 };
 }  // namespace kernel::memory::vmm

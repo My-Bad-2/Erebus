@@ -395,7 +395,9 @@ template <Payload Req>
 [[nodiscard]] inline sys::Result<void> call_void(
     sys::CapId endpoint, std::uint32_t label,
     std::span<const sys::CapTransfer> caps = {}) noexcept {
-  return call_bytes(endpoint, label, {}, caps).transform([](const Reader& r) { r.release_caps(0); });
+  return call_bytes(endpoint, label, {}, caps).transform([](const Reader& r) {
+    r.release_caps(0);
+  });
 }
 
 template <Payload Req>

@@ -54,7 +54,7 @@ std::int64_t mem_allocate(const Frame& frame) noexcept {
   }));
 }
 
-std::int64_t mem_protect(Frame& frame) noexcept {
+std::int64_t mem_protect(const Frame& frame) noexcept {
   const auto proc_id = frame.cap_arg<0>();
   const memory::VirtualAddress address = frame.address<1>();
   const auto size = size_arg(frame.arg<2>());
@@ -174,7 +174,7 @@ std::int64_t mem_derive_object(const Frame& frame) noexcept {
   return to_rax((*cspace)->insert(**slice, *rights & held->rights));
 }
 
-std::int64_t mem_resize_object(Frame& frame) noexcept {
+std::int64_t mem_resize_object(const Frame& frame) noexcept {
   const auto obj_id = frame.cap_arg<0>();
   if (!obj_id) [[unlikely]] {
     return encode_error(obj_id.error());
@@ -184,7 +184,7 @@ std::int64_t mem_resize_object(Frame& frame) noexcept {
       [&](const auto& held) { return held.object->resize(held.rights, frame.arg<1>()); }));
 }
 
-std::int64_t mem_translate_object(Frame& frame) noexcept {
+std::int64_t mem_translate_object(const Frame& frame) noexcept {
   const auto obj_id = frame.cap_arg<0>();
   if (!obj_id) [[unlikely]] {
     return encode_error(obj_id.error());
@@ -194,7 +194,7 @@ std::int64_t mem_translate_object(Frame& frame) noexcept {
       [&](const auto& held) { return held.object->translate(held.rights, frame.arg<1>()); }));
 }
 
-std::int64_t mem_info(Frame& frame) noexcept {
+std::int64_t mem_info(const Frame& frame) noexcept {
   const memory::pmm::MemoryInfo machine = memory::pmm::memory_info();
   MemoryInfo info{
       .total_bytes = machine.total_bytes(),

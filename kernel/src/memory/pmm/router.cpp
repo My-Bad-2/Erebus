@@ -126,25 +126,10 @@ Page* Router::alloc_single(std::uint32_t preferred_node, PageMobility mobility,
 
 std::size_t Router::fill_from_node(std::uint32_t node_id, PageMobility mobility, std::uint8_t order,
                                    std::span<Page*> out) const noexcept {
-  std::size_t filled = 0;
-
-  // Fast path: grab as much as the zone has under a single lock acquisition.
-  {
-    MobilityZone& zone = m_routing_table[node_id].node->get_zone(mobility);
-    utils::IrqSaveGuard guard{zone.get_lock()};
-
-    while (filled < out.size()) {
-      Page* p = zone.alloc_pages_locked(order);
-      if (!p) {
-        break;
-      }
-
-      out[filled++] = p;
-    }
-  }
+  std::size_t filled = m_routing_table[node_id].node->get_zone(mobility).alloc_bulk(order, out);
 
   // The zone ran dry. Go through the node so it can steal from sibling zones. This has to happen
-  // after the zone lock is dropped since stealing takes zone locks itself.
+  // after the zone's lock is dropped since stealing takes zone locks itself.
   while (filled < out.size()) {
     Page* p = try_node(node_id, mobility, order);
     if (!p) {
@@ -186,6 +171,24 @@ void Router::free_single(Page* page, std::uint8_t order) const noexcept {
 
   if (is_node_starved(node_id)) {
     clear_node_starved(node_id);
+  }
+}
+
+void Router::free_bulk(const std::span<Page* const> pages,
+                       const std::uint8_t order) const noexcept {
+  utils::IrqDisableGuard irq_guard;
+  const std::uint32_t cpu = hw::percpu::id();
+  const std::uint32_t local_node = hw::percpu::numa_node_id();
+
+  for (Page* page : pages) {
+    const std::uint32_t node_id = page->get_numa_node();
+    m_routing_table[node_id]
+        .node->get_zone(page->get_mobility())
+        .free_page_irq_disabled(page, order, cpu, local_node);
+
+    if (is_node_starved(node_id)) [[unlikely]] {
+      clear_node_starved(node_id);
+    }
   }
 }
 }  // namespace kernel::memory::pmm

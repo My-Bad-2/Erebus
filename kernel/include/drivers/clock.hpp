@@ -106,5 +106,6 @@ class SystemClock {
   }
 
   static void initialize() noexcept;
+  static void patch_static_calls() noexcept;
 };
 }  // namespace kernel::drivers

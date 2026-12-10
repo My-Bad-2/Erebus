@@ -9,7 +9,6 @@
 namespace kernel::drivers {
 namespace detail {
 struct ClockOps {
-  static std::uint64_t from_tsc() noexcept { return hw::read_tsc(); }
   static std::uint64_t from_hpet64() noexcept { return SystemClock::read_hpet(); }
   static std::uint64_t from_hpet32() noexcept {
     return SystemClock::widen(SystemClock::read_hpet());
@@ -21,7 +20,7 @@ struct ClockOps {
 };
 }  // namespace detail
 
-DEFINE_STATIC_CALL(clock_raw_ticks, detail::ClockOps::from_tsc);
+DEFINE_STATIC_CALL(clock_raw_ticks, hw::detail::read_tsc_mfence);
 
 namespace {
 constexpr std::uint64_t FS_PER_SEC = 1'000'000'000'000'000ul;
@@ -222,5 +221,20 @@ void SystemClock::initialize() noexcept {
 
   utils::logger::info("Clock: {} at {} kHz ({})\n", to_string(s_backend), s_scaler.freq_hz / 1000,
                       to_string(s_calib_src));
+}
+
+void SystemClock::patch_static_calls() noexcept {
+  if (s_backend != ClockBackend::InvariantTsc) {
+    return;
+  }
+
+  const hw::CpuInfo* cpu = hw::profile_manager.get_current();
+  if (cpu->has<hw::Feature::RDTSCP>()) {
+    const std::array ops{patch::make_patch_op(&clock_raw_ticks, &hw::detail::read_tsc_rdtscp)};
+    (void)patch::StaticCallPatcher::patch(ops);
+  } else if (cpu->vendor() == hw::Vendor::Intel) {
+    const std::array ops{patch::make_patch_op(&clock_raw_ticks, &hw::detail::read_tsc_lfence)};
+    (void)patch::StaticCallPatcher::patch(ops);
+  }
 }
 }  // namespace kernel::drivers

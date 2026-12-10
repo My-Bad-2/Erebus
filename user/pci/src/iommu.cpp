@@ -185,7 +185,7 @@ sys::Result<sys::CapId> DeviceIommu::attach(const EcamSpace& ecam, sys::CapId io
 }
 
 void DeviceIommu::resync_after_reset(const EcamSpace& ecam, Bdf bdf,
-                                     const DeviceCapabilities& caps) noexcept {
+                                     const DeviceCapabilities& caps) const noexcept {
   if (m_ats_enabled) {
     set_ats_enable(ecam, bdf, caps.ats, true);
   }

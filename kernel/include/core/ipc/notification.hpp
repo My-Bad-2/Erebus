@@ -46,6 +46,6 @@ class alignas(std::hardware_destructive_interference_size) Notification final
   sched::WaitQueue m_waiters{};
 
   utils::QSpinlock m_lock{};  // For the binding. Signals take it from interrupt handlers.
-  ThreadIpcContext* m_bound{nullptr};
+  std::atomic<ThreadIpcContext*> m_bound{nullptr};
 };
 }  // namespace kernel::core::ipc

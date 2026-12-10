@@ -1,3 +1,4 @@
+#include "core/syscall/syscall.hpp"
 #include "hal/hal.hpp"
 #include "hal/interrupts/interrupt_manager.hpp"
 #include "hal/interrupts/interrupts.hpp"
@@ -90,31 +91,27 @@ constexpr std::uint32_t IDT_ERROR_CODE = 1u << 1;
                : "memory");
 }
 
+// FRED enters from ring 0 at +0 and from ring 3 at +256; separating the two keeps ring-3
+// syscalls off translate_event/route_event and lets each exit with ERETS/ERETU directly.
 [[gnu::naked, gnu::section(".text.fred"), gnu::aligned(4096)]] void fred_entrypoint() noexcept {
   asm volatile(
       "0:\n\t"
-      "jmp 1f\n\t"
-      ".org 0b + 256, 0xcc\n\t"
-      "1:\n\t"
-      "pushq $0\n\t"  // Keeps the stack 16-byte aligned for the call
-
-      ASM_PUSH_ALL_REGISTERS
-
+      "pushq $0\n\t" ASM_PUSH_ALL_REGISTERS
       "cld\n\t"
       "movq %%rsp, %%rdi\n\t"
-      "call %P0\n\t"
-
-      ASM_POP_ALL_REGISTERS
-
-      // Drop both alignment padding and FRED's error_code so RSP points at RIP for ERETS/ERETU.
+      "call %P[ring0]\n\t" ASM_POP_ALL_REGISTERS
       "addq $16, %%rsp\n\t"
-      "testb $3, 8(%%rsp)\n\t"  // CPL of the interrupted context, from saved CS at [RSP + 8]
-      "jnz 2f\n\t"
       "erets\n\t"
-      "2:\n\t"
+
+      ".org 0b + 256, 0xcc\n\t"
+      "pushq $0\n\t" ASM_PUSH_ALL_REGISTERS
+      "cld\n\t"
+      "movq %%rsp, %%rdi\n\t"
+      "call %P[ring3]\n\t" ASM_POP_ALL_REGISTERS
+      "addq $16, %%rsp\n\t"
       "eretu\n\t"
       :
-      : "s"(&dispatch_fred)
+      : [ring0] "s"(&dispatch_fred_ring0), [ring3] "s"(&dispatch_fred_ring3)
       : "memory");
 }
 
@@ -340,14 +337,27 @@ void dispatch_legacy_ist(LegacyFrame* frame) noexcept {
   InterruptManager::route_event(event);
 }
 
-void dispatch_fred(FredFrame* frame) noexcept {
+void dispatch_fred_ring0(FredFrame* frame) noexcept {
   user::clear_ac();
   const Event event = translate_event(frame);
-  const bool from_user = event.cpl == EventCpl::Ring3;
+  InterruptManager::route_event(event);
+}
 
+void dispatch_fred_ring3(FredFrame* frame) noexcept {
+  user::clear_ac();
+  if (frame->event_info.get_type() == fred::EventType::OtherEvent &&
+      frame->event_info.get_vector() == FRED_SYSCALL_VECTOR && frame->event_info.get_long_mode())
+      [[likely]] {
+    core::syscall::handle(frame->gprs,
+                          {.rip = frame->rip, .rsp = frame->rsp, .rflags = frame->rflags});
+    sched::Scheduler::return_to_user();
+    return;
+  }
+
+  const Event event = translate_event(frame);
   InterruptManager::route_event(event);
 
-  if (from_user && event.category != EventClass::NMI) {
+  if (event.category != EventClass::NMI) {
     sched::Scheduler::return_to_user();
   }
 }

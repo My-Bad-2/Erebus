@@ -97,6 +97,7 @@ namespace {
 
   constexpr std::size_t WORDS_PER_LINE = 64 / sizeof(std::uint64_t);
   unit.wait_word = &g_wait_page[index_of(unit) * WORDS_PER_LINE];
+  unit.wait_word_phys = phys_of(unit.wait_word);
 
   const std::uint64_t* devices = device_table_for(unit.segment);
   if (devices == nullptr) [[unlikely]] {

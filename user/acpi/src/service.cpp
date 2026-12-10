@@ -170,6 +170,7 @@ uacpi_iteration_decision link_crs_cb(void* user, uacpi_resource* res) noexcept {
               }
             }
           }
+
           if (irq_num == 0) {
             return UACPI_ITERATION_DECISION_CONTINUE;
           }
@@ -178,7 +179,7 @@ uacpi_iteration_decision link_crs_cb(void* user, uacpi_resource* res) noexcept {
           dst->irq = res->irq;
           dst->irq.num_irqs = 1;
           dst->irq.irqs[0] = irq_num;
-          const std::size_t raw = offsetof(uacpi_resource, irq.irqs) + sizeof(uacpi_u8);
+          constexpr std::size_t raw = offsetof(uacpi_resource, irq.irqs) + sizeof(uacpi_u8);
           dst->length = static_cast<uacpi_u32>(ulib::maths::align_up(raw, alignof(uacpi_resource)));
           p->first_bytes = dst->length;
           p->picked = true;
@@ -198,6 +199,7 @@ uacpi_iteration_decision link_crs_cb(void* user, uacpi_resource* res) noexcept {
               }
             }
           }
+
           if (gsi == 0) {
             return UACPI_ITERATION_DECISION_CONTINUE;
           }
@@ -207,7 +209,8 @@ uacpi_iteration_decision link_crs_cb(void* user, uacpi_resource* res) noexcept {
           dst->extended_irq.source = {};
           dst->extended_irq.num_irqs = 1;
           dst->extended_irq.irqs[0] = gsi;
-          const std::size_t raw = offsetof(uacpi_resource, extended_irq.irqs) + sizeof(uacpi_u32);
+          constexpr std::size_t raw =
+              offsetof(uacpi_resource, extended_irq.irqs) + sizeof(uacpi_u32);
           dst->length = static_cast<uacpi_u32>(ulib::maths::align_up(raw, alignof(uacpi_resource)));
           p->first_bytes = dst->length;
           p->picked = true;
@@ -316,8 +319,8 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
     case UACPI_RESOURCE_TYPE_ADDRESS16: {
       if (res->address16.common.type == UACPI_RANGE_MEMORY ||
           res->address16.common.type == UACPI_RANGE_IO) {
-        const auto base = ulib::maths::checked_add<std::uint64_t>(
-            res->address16.minimum, res->address16.translation_offset);
+        auto base = ulib::maths::checked_add<std::uint64_t>(res->address16.minimum,
+                                                            res->address16.translation_offset);
         if (base) {
           const bool writable = res->address16.common.type == UACPI_RANGE_MEMORY &&
                                 res->address16.common.attribute.memory.write_status != 0;
@@ -328,6 +331,7 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
               .base = *base,
               .length = res->address16.address_length,
           };
+
           c->emit(resource);
         }
       }
@@ -337,8 +341,9 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
     case UACPI_RESOURCE_TYPE_ADDRESS32: {
       if (res->address32.common.type == UACPI_RANGE_MEMORY ||
           res->address32.common.type == UACPI_RANGE_IO) {
-        const auto base = ulib::maths::checked_add<std::uint64_t>(
-            res->address32.minimum, res->address32.translation_offset);
+        auto base = ulib::maths::checked_add<std::uint64_t>(res->address32.minimum,
+                                                            res->address32.translation_offset);
+
         if (base) {
           const bool writable = res->address32.common.type == UACPI_RANGE_MEMORY &&
                                 res->address32.common.attribute.memory.write_status != 0;
@@ -349,6 +354,7 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
               .base = *base,
               .length = res->address32.address_length,
           };
+
           c->emit(resource);
         }
       }
@@ -359,8 +365,8 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
     case UACPI_RESOURCE_TYPE_ADDRESS64: {
       if (res->address64.common.type == UACPI_RANGE_MEMORY ||
           res->address64.common.type == UACPI_RANGE_IO) {
-        const auto base = ulib::maths::checked_add<std::uint64_t>(
-            res->address64.minimum, res->address64.translation_offset);
+        auto base = ulib::maths::checked_add<std::uint64_t>(res->address64.minimum,
+                                                            res->address64.translation_offset);
         if (base) {
           const bool writable = res->address64.common.type == UACPI_RANGE_MEMORY &&
                                 res->address64.common.attribute.memory.write_status != 0;
@@ -371,6 +377,7 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
               .base = *base,
               .length = res->address64.address_length,
           };
+
           c->emit(resource);
         }
       }
@@ -381,11 +388,12 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
     case UACPI_RESOURCE_TYPE_ADDRESS64_EXTENDED: {
       if (res->address64_extended.common.type == UACPI_RANGE_MEMORY ||
           res->address64_extended.common.type == UACPI_RANGE_IO) {
-        const auto base = ulib::maths::checked_add<std::uint64_t>(
+        auto base = ulib::maths::checked_add<std::uint64_t>(
             res->address64_extended.minimum, res->address64_extended.translation_offset);
         if (base) {
           const bool writable = res->address64_extended.common.type == UACPI_RANGE_MEMORY &&
                                 res->address64_extended.common.attribute.memory.write_status != 0;
+
           const Resource resource{
               .kind = res->address64_extended.common.type == UACPI_RANGE_MEMORY
                           ? ResourceKind::Mmio
@@ -394,9 +402,11 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
               .base = *base,
               .length = res->address64_extended.address_length,
           };
+
           c->emit(resource);
         }
       }
+
       break;
     }
 
@@ -485,11 +495,13 @@ AcpiService::~AcpiService() noexcept {
   for (uacpi_namespace_node* node : m_power_button_nodes.view()) {
     (void)uacpi_uninstall_notify_handler(node, &AcpiService::on_power_button_notify);
   }
+
   m_power_button_nodes.clear();
 
   for (uacpi_namespace_node* node : m_sleep_button_nodes.view()) {
     (void)uacpi_uninstall_notify_handler(node, &AcpiService::on_sleep_button_notify);
   }
+
   m_sleep_button_nodes.clear();
 
   rt::LockGuard guard{m_sub_lock};
@@ -527,15 +539,25 @@ void AcpiService::install_event_handlers() noexcept {
         (void)uacpi_uninstall_notify_handler(node, c->fn);
       }
     }
+
     return UACPI_ITERATION_DECISION_CONTINUE;
   };
 
   if (m_power_button_nodes.empty()) {
-    NotifyInstallCtx ctx{this, &AcpiService::on_power_button_notify, &m_power_button_nodes};
+    NotifyInstallCtx ctx{
+        .svc = this,
+        .fn = &AcpiService::on_power_button_notify,
+        .nodes = &m_power_button_nodes,
+    };
     (void)uacpi_find_devices("PNP0C0C", install_cb, &ctx);
   }
+
   if (m_sleep_button_nodes.empty()) {
-    NotifyInstallCtx ctx{this, &AcpiService::on_sleep_button_notify, &m_sleep_button_nodes};
+    NotifyInstallCtx ctx{
+        .svc = this,
+        .fn = &AcpiService::on_sleep_button_notify,
+        .nodes = &m_sleep_button_nodes,
+    };
     (void)uacpi_find_devices("PNP0C0E", install_cb, &ctx);
   }
 }
@@ -555,6 +577,7 @@ uacpi_status AcpiService::on_power_button_notify(uacpi_handle ctx, uacpi_namespa
   if (value == 0x80) {
     static_cast<AcpiService*>(ctx)->notify_event(rt::acpi::EVENT_POWER_BUTTON);
   }
+
   return UACPI_STATUS_OK;
 }
 
@@ -563,6 +586,7 @@ uacpi_status AcpiService::on_sleep_button_notify(uacpi_handle ctx, uacpi_namespa
   if (value == 0x80) {
     static_cast<AcpiService*>(ctx)->notify_event(rt::acpi::EVENT_SLEEP_BUTTON);
   }
+
   return UACPI_STATUS_OK;
 }
 
@@ -576,8 +600,7 @@ void AcpiService::notify_event(std::uint64_t event_bit) noexcept {
       continue;
     }
 
-    const sys::CapId target =
-        (event_bit == rt::acpi::EVENT_POWER_BUTTON) ? s.power_cap : s.sleep_cap;
+    sys::CapId target = (event_bit == rt::acpi::EVENT_POWER_BUTTON) ? s.power_cap : s.sleep_cap;
     if (target.is_null() || !sys::ipc::signal(target)) {
       destroy_subscriber(s);
       m_subscribers.swap_erase(m_subscribers.begin() + i);
@@ -674,11 +697,13 @@ rt::rpc::Reply AcpiService::handle_route_pci_irq(const rt::rpc::Reader& req) noe
           if (uacpi_namespace_node_find(node, "_PRT", &prt_node) != UACPI_STATUS_OK) {
             return UACPI_ITERATION_DECISION_CONTINUE;
           }
-          uacpi_u64 bbn = ~0ull;
+
+          uacpi_u64 bbn = ~0ul;
           if (uacpi_eval_simple_integer(node, "_BBN", &bbn) == UACPI_STATUS_OK && bbn == c->bus &&
               uacpi_get_pci_routing_table(node, &c->prt) == UACPI_STATUS_OK && c->prt != nullptr) {
             return UACPI_ITERATION_DECISION_BREAK;
           }
+
           return UACPI_ITERATION_DECISION_CONTINUE;
         },
         nullptr, UACPI_OBJECT_DEVICE_BIT, UACPI_MAX_DEPTH_ANY, &local);
@@ -766,7 +791,6 @@ rt::rpc::Reply AcpiService::handle_list_devices(const rt::rpc::Reader& req) noex
 
   (void)uacpi_namespace_for_each_child(uacpi_namespace_root(), cb, nullptr, UACPI_OBJECT_DEVICE_BIT,
                                        UACPI_MAX_DEPTH_ANY, &ctx);
-
   return ctx.found ? rt::rpc::Reply::ok(ctx.info) : rt::rpc::Reply::error(sys::Error::NotFound);
 }
 
@@ -828,7 +852,8 @@ rt::rpc::Reply AcpiService::handle_eval_integer(const rt::rpc::Reader& req) noex
   }
 
   const auto args = req.read<rt::acpi::PathReq>();
-  if (!args || args->path[0] == '\0' || ulib::strnlen(args->path, rt::acpi::MAX_PATH_LEN) >= rt::acpi::MAX_PATH_LEN) {
+  if (!args || args->path[0] == '\0' ||
+      ulib::strnlen(args->path, rt::acpi::MAX_PATH_LEN) >= rt::acpi::MAX_PATH_LEN) {
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
 
@@ -909,6 +934,7 @@ rt::rpc::Reply AcpiService::handle_get_table(const rt::rpc::Reader& req) noexcep
   if (chunk > 0) {
     ulib::memcpy(reply.data.data(), static_cast<const std::byte*>(tbl.ptr) + args->offset, chunk);
   }
+
   reply.chunk_length = static_cast<std::uint32_t>(chunk);
 
   (void)uacpi_table_unref(&tbl);
@@ -925,6 +951,7 @@ rt::rpc::Reply AcpiService::handle_subscribe(const rt::rpc::Reader& req) noexcep
     if (!notif.is_null()) {
       (void)sys::cap::remove(sys::NULL_CAP, notif);
     }
+
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
 
@@ -940,6 +967,7 @@ rt::rpc::Reply AcpiService::handle_subscribe(const rt::rpc::Reader& req) noexcep
       (void)sys::cap::remove(sys::NULL_CAP, notif);
       return rt::rpc::Reply::error(p.error());
     }
+
     sub.power_cap = *p;
   }
 
@@ -951,6 +979,7 @@ rt::rpc::Reply AcpiService::handle_subscribe(const rt::rpc::Reader& req) noexcep
       (void)sys::cap::remove(sys::NULL_CAP, notif);
       return rt::rpc::Reply::error(s.error());
     }
+
     sub.sleep_cap = *s;
   }
 
@@ -988,6 +1017,7 @@ rt::rpc::Reply AcpiService::handle_unsubscribe(const rt::rpc::Reader& req) noexc
       (void)sys::cap::remove(sys::NULL_CAP, s.power_cap);
       s.power_cap = sys::NULL_CAP;
     }
+
     if ((s.mask & rt::acpi::EVENT_SLEEP_BUTTON) == 0 && !s.sleep_cap.is_null()) {
       (void)sys::cap::remove(sys::NULL_CAP, s.sleep_cap);
       s.sleep_cap = sys::NULL_CAP;

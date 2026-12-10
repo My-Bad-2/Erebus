@@ -79,13 +79,14 @@ class EevdfQueue {
       return a.m_vdeadline < b.m_vdeadline;
     }
 
-    static void update(Entity& entity) noexcept;
+    static bool update(Entity& entity) noexcept;
   };
 
   using Tree = klib::AvlTree<Entity, TreeTraits>;
 
   Tree m_tree{};
   Entity* m_current{nullptr};
+  Entity* m_leftmost{nullptr};  // Earliest-deadline node in m_tree for O(1) pick().
 
   // Sum of weight * vruntime over the tree and the current entity, the numerator of V. A full 128
   // bits, since that is what the product of a large weight and a large virtual runtime can reach.
@@ -103,6 +104,21 @@ class EevdfQueue {
   // Where a joining entity starts: its lag back, and into the average.
   void place(Entity& entity) noexcept;
   void account_leave(Entity& entity) noexcept;
+
+  void insert_tree(Entity& entity) noexcept {
+    m_tree.insert(entity);
+    if (m_leftmost == nullptr || TreeTraits::less(entity, *m_leftmost)) {
+      m_leftmost = &entity;
+    }
+  }
+
+  void erase_tree(Entity& entity) noexcept {
+    if (m_leftmost == &entity) {
+      m_leftmost = Tree::next(entity);
+    }
+
+    m_tree.erase(entity);
+  }
 
  public:
   constexpr EevdfQueue() noexcept = default;
