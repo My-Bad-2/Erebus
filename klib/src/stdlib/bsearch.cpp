@@ -1,6 +1,6 @@
 #include <cstddef>
 
-#include "../include/string.hpp"
+#include "simd.hpp"
 #include "stdlib.h"
 
 namespace KLIB_NAMESPACE {
@@ -20,8 +20,8 @@ void* bsearch(const void* key, const void* ptr, std::size_t count, std::size_t s
     const std::size_t half = len >> 1;
     const char* mid = base + half * size;
     const std::size_t next_half = (len - half) >> 1;
-    string::prefetch_read(base + next_half * size);
-    string::prefetch_read(mid + next_half * size);
+    simd::prefetch_read(base + next_half * size);
+    simd::prefetch_read(mid + next_half * size);
 
     base = compar(key, mid) >= 0 ? mid : base;
     len -= half;

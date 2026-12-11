@@ -376,11 +376,31 @@ auto AddressSpace::map_mmio(PhysicalAddress phys_base, std::size_t size_bytes, A
 
   WriteGuard guard{*this};
 
+  // Promote 2 MiB VA alignment when a 4KiB MMIO mapping can cover atleast one aligned 2 MiB frame;
+  // fallback to 4 KiB alignment if the virtual address space is fragmented.
+  const std::size_t phys_2m_head = phys_base.align_up(PAGE_SIZE_2MB) - phys_base;
+  const bool can_use_2m = page_size == PageSize::Size4K && aligned_size >= phys_2m_head &&
+                          (aligned_size - phys_2m_head) >= PAGE_SIZE_2MB;
+
   VirtualAddress addr = hint;
-  if (hint ? !range_is_free(hint, *hint_end)
-           : !((addr = find_free_gap(aligned_size, bytes_per_page)))) [[unlikely]] {
-    release_vma(vma);
-    return std::unexpected(hint ? Error::AlreadyMapped : Error::OutOfMemory);
+  if (hint) {
+    if (!range_is_free(hint, *hint_end)) [[unlikely]] {
+      release_vma(vma);
+      return std::unexpected(Error::AlreadyMapped);
+    }
+  } else {
+    if (can_use_2m && phys_base.is_aligned(PAGE_SIZE_2MB)) {
+      addr = find_free_gap(aligned_size, PAGE_SIZE_2MB);
+    }
+
+    if (!addr) {
+      addr = find_free_gap(aligned_size, bytes_per_page);
+    }
+
+    if (!addr) [[unlikely]] {
+      release_vma(vma);
+      return std::unexpected(Error::OutOfMemory);
+    }
   }
 
   const AccessFlags final_access = access | AccessFlags::Mmio;
@@ -388,15 +408,27 @@ auto AddressSpace::map_mmio(PhysicalAddress phys_base, std::size_t size_bytes, A
            NUMAPolicy::StrictLocal, pkey);
   vma->flags.set_is_wired(true);
 
-  for (std::size_t i = 0; i < aligned_size; i += bytes_per_page) {
-    const auto offset = static_cast<VirtualAddress::OffsetType>(i);
-    if (auto map_res =
-            m_pagemap.map(addr + offset, phys_base + offset, final_access, cache, pkey, page_size);
-        !map_res) [[unlikely]] {
-      [[maybe_unused]] auto _ = m_pagemap.unmap_range(addr, i);
+  std::size_t mapped = 0;
+  while (mapped < aligned_size) {
+    const std::size_t remaining = aligned_size - mapped;
+    const VirtualAddress::OffsetType offset = mapped;
+    const VirtualAddress curr_virt = addr + offset;
+    const PhysicalAddress curr_phys = phys_base + offset;
+
+    PageSize step = page_size;
+    if (page_size == PageSize::Size4K && remaining >= PAGE_SIZE_2MB &&
+        curr_virt.is_aligned(PAGE_SIZE_2MB) && curr_phys.is_aligned(PAGE_SIZE_2MB)) {
+      step = PageSize::Size2M;
+    }
+
+    auto map_res = m_pagemap.map(curr_virt, curr_phys, final_access, cache, pkey, step);
+    if (!map_res) [[unlikely]] {
+      [[maybe_unused]] auto _ = m_pagemap.unmap_range(addr, mapped);
       release_vma(vma);
       return std::unexpected(map_res.error());
     }
+
+    mapped += get_page_bytes(step);
   }
 
   if (!m_vma_tree.insert(addr.value(), vma)) [[unlikely]] {

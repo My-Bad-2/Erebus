@@ -4,6 +4,7 @@
 #include <maths.hpp>
 
 #include "rt/runtime.hpp"
+#include "rt/startup.hpp"
 #include "rt/sync.hpp"
 #include "sys/syscalls.hpp"
 #include "tls.hpp"
@@ -106,6 +107,10 @@ const sys::BootInfo* boot_info() noexcept {
   }
 
   if (info->initrd.is_null() != (info->initrd_size == 0)) {
+    return nullptr;
+  }
+
+  if (info->has_framebuffer() && !validate_framebuffer(info->framebuffer)) [[unlikely]] {
     return nullptr;
   }
 

@@ -46,15 +46,21 @@ inline std::uint8_t pack_bytes(std::span<const std::byte> data, sys::Message& ms
     return 0;
   }
 
-  std::array<std::uint64_t, sys::MsgTag::MAX_TOTAL_WORDS> staging{};
-  ulib::memcpy(staging.data(), data.data(), data.size());
+  constexpr std::size_t INLINE_BYTES = sys::MsgTag::MAX_INLINE_WORDS * sizeof(std::uint64_t);
+  const std::size_t inline_bytes = std::min(data.size(), INLINE_BYTES);
+  if ((inline_bytes % sizeof(std::uint64_t)) != 0) {
+    msg.words[inline_bytes / sizeof(std::uint64_t)] = 0;
+  }
 
-  const std::size_t inline_words = std::min(total_words, sys::MsgTag::MAX_INLINE_WORDS);
-  std::copy_n(staging.begin(), inline_words, msg.words.begin());
+  ulib::memcpy(msg.words.data(), data.data(), inline_bytes);
 
-  if (total_words > sys::MsgTag::MAX_INLINE_WORDS) {
-    const std::size_t extra = total_words - sys::MsgTag::MAX_INLINE_WORDS;
-    std::copy_n(staging.begin() + sys::MsgTag::MAX_INLINE_WORDS, extra, overflow_out.begin());
+  if (data.size() > inline_bytes) {
+    const std::size_t extra_bytes = data.size() - inline_bytes;
+    if ((extra_bytes % sizeof(std::uint64_t)) != 0) {
+      overflow_out[extra_bytes / sizeof(std::uint64_t)] = 0;
+    }
+
+    ulib::memcpy(overflow_out.data(), data.data() + inline_bytes, extra_bytes);
   }
 
   return total_words;
@@ -154,6 +160,47 @@ class Reader {
     }
   }
 
+  // Unpacks raw bytes starting at `byte_offset` directly from message/overflow words.
+  [[nodiscard]] sys::Result<void> read_bytes(std::span<std::byte> out,
+                                             std::size_t byte_offset = 0) const noexcept {
+    if (out.empty()) {
+      return {};
+    }
+
+    if (byte_offset > MAX_PAYLOAD_BYTES || out.size() > MAX_PAYLOAD_BYTES - byte_offset)
+        [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    const std::size_t total_bytes = byte_offset + out.size();
+    if (word_count() < detail::words_for_bytes(total_bytes)) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    constexpr std::size_t INLINE_BYTES = sys::MsgTag::MAX_INLINE_WORDS * sizeof(std::uint64_t);
+    std::size_t copied = 0;
+
+    if (byte_offset < INLINE_BYTES) {
+      const std::size_t chunk = std::min(out.size(), INLINE_BYTES - byte_offset);
+      ulib::memcpy(out.data(), reinterpret_cast<const std::byte*>(m_msg.words.data()) + byte_offset,
+                   chunk);
+      copied = chunk;
+    }
+
+    if (copied < out.size()) {
+      if (m_buf == nullptr) [[unlikely]] {
+        return std::unexpected(sys::Error::InvalidState);
+      }
+
+      const std::size_t ov_off = byte_offset + copied - INLINE_BYTES;
+      ulib::memcpy(out.data() + copied,
+                   reinterpret_cast<const std::byte*>(m_buf->overflow_words.data()) + ov_off,
+                   out.size() - copied);
+    }
+
+    return {};
+  }
+
   // Unpacks a trivially-copyable Payload struct from the message words.
   template <Payload T>
   [[nodiscard]] sys::Result<T> read() const noexcept {
@@ -162,22 +209,20 @@ class Reader {
       return std::unexpected(sys::Error::InvalidArgument);
     }
 
-    std::array<std::uint64_t, sys::MsgTag::MAX_TOTAL_WORDS> staging{};
-    const std::size_t inline_words = std::min<std::size_t>(needed, sys::MsgTag::MAX_INLINE_WORDS);
-    std::copy_n(m_msg.words.begin(), inline_words, staging.begin());
-
-    if (needed > sys::MsgTag::MAX_INLINE_WORDS) {
-      if (m_buf == nullptr) [[unlikely]] {
-        return std::unexpected(sys::Error::InvalidState);
-      }
-
-      const std::size_t extra = needed - sys::MsgTag::MAX_INLINE_WORDS;
-      std::copy_n(m_buf->overflow_words.begin(), extra,
-                  staging.begin() + sys::MsgTag::MAX_INLINE_WORDS);
+    if (needed > sys::MsgTag::MAX_INLINE_WORDS && m_buf == nullptr) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidState);
     }
 
     T value{};
-    ulib::memcpy(&value, staging.data(), sizeof(T));
+    constexpr std::size_t INLINE_BYTES = sys::MsgTag::MAX_INLINE_WORDS * sizeof(std::uint64_t);
+    const std::size_t inline_bytes = std::min(sizeof(T), INLINE_BYTES);
+    ulib::memcpy(&value, m_msg.words.data(), inline_bytes);
+
+    if (sizeof(T) > inline_bytes) {
+      ulib::memcpy(reinterpret_cast<std::byte*>(&value) + inline_bytes,
+                   m_buf->overflow_words.data(), sizeof(T) - inline_bytes);
+    }
+
     return value;
   }
 };

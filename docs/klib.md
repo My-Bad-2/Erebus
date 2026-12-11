@@ -123,7 +123,7 @@ headers rather than redefining `noexcept`), with a few notes:
 - `assert()` calls `__assert_fail`, which the kernel and user runtime define to halt or abort with
   the condition and its location. `NDEBUG` compiles the checks out.
 
-## Shared containers, math, and ELF definitions
+## Shared containers, math, SIMD, and ELF definitions
 
 Kernel-independent containers and helpers live in `klib/include/` under `KLIB_NAMESPACE` (`klib::`
 in the kernel, `ulib::` in user space):
@@ -133,6 +133,10 @@ in the kernel, `ulib::` in user space):
   [data-structures.md](data-structures.md).
 - `maths.hpp`: overflow-checked arithmetic (`checked_add`, `checked_mul`, `align_up_checked`),
   rounding alignment/division (`align_up`, `align_down`, `div_round_up`), and power-of-two helpers.
+- `simd.hpp` (with `internal/detail/isa.hpp` and `internal/detail/arch_x86.hpp`): compile-time ISA
+  tuning (`isa::kTuning`), SWAR/BMI helpers, non-temporal fences (`sfence`), and `Simd<N>` /
+  `NativeSimd` (16/32/64-byte SSE2/AVX2/AVX-512 primitives including `broadcast_u32` and
+  `expand_bits_u32`, falling back to `x86-64-v2`-safe paths when newer ISA extensions are absent).
 - `elf.h`: ELF64 structures and constants shared by `kernel/src/proc/elf.cpp` and
   `user/libs/src/rt/elf.cpp`.
 
@@ -143,6 +147,7 @@ in the kernel, `ulib::` in user space):
 | `klib/include/internal/compiler.h` | `KLIB_NAMESPACE` (`klib`/`ulib`) and `KLIB_NOEXCEPT` |
 | `klib/include/avl_tree.hpp`, `linked_list.hpp`, `ring_buffer.hpp`, `vector.hpp` | shared freestanding containers |
 | `klib/include/maths.hpp` | overflow-checked math and alignment |
+| `klib/include/simd.hpp` | `Simd<N>`, `NativeSimd`, SWAR/BMI helpers, `sfence()` |
 | `klib/include/elf.h` | shared ELF64 definitions |
 | `klib/include/kformat.hpp` | `kprint()`, `format_to()` |
 | `klib/include/kformat/formatters.hpp` | `klib::formatter<T>` and the built-in ones |

@@ -9,7 +9,7 @@
 #include "internal/compiler.h"
 #include "maths.hpp"
 
-namespace KLIB_NAMESPACE::string::detail {
+namespace KLIB_NAMESPACE::simd::detail {
 template <std::size_t N>
 struct ArchOps;
 
@@ -48,6 +48,10 @@ struct ArchOps<16> {
     return _mm_set1_epi8(static_cast<char>(b));
   }
 
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec broadcast_u32(std::uint32_t v) noexcept {
+    return _mm_set1_epi32(static_cast<int>(v));
+  }
+
   [[nodiscard, gnu::const, gnu::always_inline]] static Mask movemask(Vec v) noexcept {
     return static_cast<Mask>(_mm_movemask_epi8(v));
   }
@@ -73,6 +77,24 @@ struct ArchOps<16> {
     return _mm_testz_si128(v, v) != 0;
 #else
     return eq_mask(v, zero()) == 0xFFFF;
+#endif
+  }
+
+  // Expands low 4 bits of `mask` (bit i -> lane i) into 4x 32-bit pixels.
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec expand_bits_u32(std::uint16_t mask,
+                                                                           Vec on,
+                                                                           Vec off) noexcept {
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+    return _mm_mask_blend_epi32(static_cast<__mmask8>(mask), off, on);
+#else
+    const Vec v = _mm_set1_epi32(static_cast<int>(mask));
+    const Vec bits = _mm_setr_epi32(1 << 0, 1 << 1, 1 << 2, 1 << 3);
+    const Vec eq = _mm_cmpeq_epi32(_mm_and_si128(v, bits), bits);
+#ifdef __SSE4_1__
+    return _mm_blendv_epi8(off, on, eq);
+#else
+    return _mm_or_si128(_mm_and_si128(eq, on), _mm_andnot_si128(eq, off));
+#endif
 #endif
   }
 
@@ -130,6 +152,10 @@ struct ArchOps<32> {
     return _mm256_set1_epi8(static_cast<char>(b));
   }
 
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec broadcast_u32(std::uint32_t v) noexcept {
+    return _mm256_set1_epi32(static_cast<int>(v));
+  }
+
   [[nodiscard, gnu::const, gnu::always_inline]] static Mask movemask(Vec v) noexcept {
     return static_cast<Mask>(_mm256_movemask_epi8(v));
   }
@@ -152,6 +178,20 @@ struct ArchOps<32> {
 
   [[nodiscard, gnu::const, gnu::always_inline]] static bool is_all_zero(Vec v) noexcept {
     return _mm256_testz_si256(v, v) != 0;
+  }
+
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec expand_bits_u32(std::uint16_t mask,
+                                                                           Vec on,
+                                                                           Vec off) noexcept {
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+    return _mm256_mask_blend_epi32(static_cast<__mmask8>(mask), off, on);
+#else
+    const Vec v = _mm256_set1_epi32(static_cast<int>(mask));
+    const Vec bits =
+        _mm256_setr_epi32(1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7);
+    const Vec eq = _mm256_cmpeq_epi32(_mm256_and_si256(v, bits), bits);
+    return _mm256_blendv_epi8(off, on, eq);
+#endif
   }
 
 #if defined(__AVX512BW__) && defined(__AVX512VL__)
@@ -223,6 +263,16 @@ struct ArchOps<64> {
     _mm512_mask_storeu_epi8(p, m, v);
   }
 
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec broadcast_u32(std::uint32_t v) noexcept {
+    return _mm512_set1_epi32(static_cast<int>(v));
+  }
+
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec expand_bits_u32(std::uint16_t mask,
+                                                                           Vec on,
+                                                                           Vec off) noexcept {
+    return _mm512_mask_blend_epi32(static_cast<__mmask16>(mask), off, on);
+  }
+
 #ifdef __AVX512VBMI__
   [[nodiscard, gnu::const, gnu::always_inline]] static Vec permute(Vec idx, Vec table) noexcept {
     return _mm512_permutexvar_epi8(idx, table);
@@ -236,4 +286,4 @@ struct ArchOps<64> {
 #endif
 };
 #endif
-}  // namespace KLIB_NAMESPACE::string::detail
+}  // namespace KLIB_NAMESPACE::simd::detail

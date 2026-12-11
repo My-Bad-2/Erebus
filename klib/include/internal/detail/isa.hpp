@@ -4,7 +4,7 @@
 
 #include "internal/compiler.h"
 
-namespace KLIB_NAMESPACE::string::isa {
+namespace KLIB_NAMESPACE::simd::isa {
 struct Features {
   bool sse2 = false;
   bool sse41 = false;
@@ -84,4 +84,4 @@ struct Tuning {
 };
 
 inline constexpr Tuning kTuning{};
-}  // namespace KLIB_NAMESPACE::string::isa
+}  // namespace KLIB_NAMESPACE::simd::isa

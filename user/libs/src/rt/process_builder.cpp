@@ -25,7 +25,8 @@ ProcessBuilder::ProcessBuilder(ProcessBuilder&& other) noexcept
       m_registry(std::exchange(other.m_registry, sys::NULL_CAP)),
       m_rsdp_phys(std::exchange(other.m_rsdp_phys, 0)),
       m_caps(std::move(other.m_caps)),
-      m_pci(std::move(other.m_pci)) {}
+      m_pci(std::move(other.m_pci)),
+      m_framebuffer(std::exchange(other.m_framebuffer, {})) {}
 
 ProcessBuilder& ProcessBuilder::operator=(ProcessBuilder&& other) noexcept {
   if (this != &other) {
@@ -39,6 +40,7 @@ ProcessBuilder& ProcessBuilder::operator=(ProcessBuilder&& other) noexcept {
     m_rsdp_phys = std::exchange(other.m_rsdp_phys, 0);
     m_caps = std::move(other.m_caps);
     m_pci = std::move(other.m_pci);
+    m_framebuffer = std::exchange(other.m_framebuffer, {});
   }
 
   return *this;
@@ -236,7 +238,7 @@ sys::Result<elf::Spawned> ProcessBuilder::spawn() && noexcept {
 
   const auto vmo_bytes =
       total_bytes ? maths::align_up_checked(*total_bytes, PAGE_SIZE) : std::nullopt;
-  if (!vmo_bytes || *total_bytes > ~std::uint32_t{0}) [[unlikely]] {
+  if (!vmo_bytes || *total_bytes > ~0u) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfMemory);
   }
 
@@ -251,6 +253,7 @@ sys::Result<elf::Spawned> ProcessBuilder::spawn() && noexcept {
       .pci_config_offset = static_cast<std::uint32_t>(*pci_offset),
       .reserved = 0,
       .rsdp_phys = m_rsdp_phys,
+      .framebuffer = m_framebuffer,
   };
 
   auto vmo = sys::cap::create_vmo(*vmo_bytes);
@@ -300,6 +303,7 @@ sys::Result<elf::Spawned> ProcessBuilder::spawn() && noexcept {
 ProcessBuilder& ProcessBuilder::with_rsdp(std::uint64_t rsdp_phys) noexcept {
   if (m_process.is_null()) [[unlikely]] {
     m_error = sys::Error::InvalidState;
+    return *this;
   }
 
   if (m_error != sys::Error::Success || rsdp_phys == 0) {
@@ -312,6 +316,40 @@ ProcessBuilder& ProcessBuilder::with_rsdp(std::uint64_t rsdp_phys) noexcept {
   }
 
   m_rsdp_phys = rsdp_phys;
+  return *this;
+}
+
+ProcessBuilder& ProcessBuilder::with_framebuffer(const sys::BootInfo& bi,
+                                                 sys::CapRights mask) noexcept {
+  if (m_process.is_null()) [[unlikely]] {
+    m_error = sys::Error::InvalidState;
+    return *this;
+  }
+
+  if (m_error != sys::Error::Success || !bi.has_framebuffer()) {
+    return *this;
+  }
+
+  if (m_framebuffer.valid()) [[unlikely]] {
+    m_error = sys::Error::InvalidState;
+    return *this;
+  }
+
+  const auto& fb = bi.framebuffer;
+  if (bi.magic != sys::BootInfo::MAGIC || bi.version != sys::BootInfo::VERSION ||
+      bi.size < sizeof(sys::BootInfo) || !validate_framebuffer(fb)) [[unlikely]] {
+    m_error = sys::Error::InvalidArgument;
+    return *this;
+  }
+
+  const auto granted = sys::proc::grant(m_process, fb.mmio, mask);
+  if (!granted) [[unlikely]] {
+    m_error = granted.error();
+    return *this;
+  }
+
+  m_framebuffer = fb;
+  m_framebuffer.mmio = *granted;
   return *this;
 }
 }  // namespace user::rt

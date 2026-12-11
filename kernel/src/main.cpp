@@ -34,6 +34,145 @@
 
 namespace kernel {
 namespace {
+struct EdidDimensionsMm {
+  std::uint16_t width_mm{0};
+  std::uint16_t height_mm{0};
+};
+
+// Extracts physical panel dimensions from an EDID 1.x base block.
+[[nodiscard]] constexpr EdidDimensionsMm parse_edid_dimensions(
+    std::span<const std::uint8_t> edid) noexcept {
+  constexpr std::size_t EDID_BLOCK_SIZE = 128;
+  constexpr std::array<std::uint8_t, 8> MAGIC = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+
+  if (edid.size() < EDID_BLOCK_SIZE) {
+    return {};
+  }
+
+  for (std::size_t i = 0; i < MAGIC.size(); ++i) {
+    if (edid[i] != MAGIC[i]) {
+      return {};
+    }
+  }
+
+  std::uint8_t checksum = 0;
+  for (std::size_t i = 0; i < EDID_BLOCK_SIZE; ++i) {
+    checksum = static_cast<std::uint8_t>(checksum + edid[i]);
+  }
+
+  if (checksum != 0) {
+    return {};
+  }
+
+  // Detailed Timing Descriptor 1 at bytes 54..71: non-zero pixel clock indicates a valid timing.
+  const std::uint16_t pixel_clock =
+      static_cast<std::uint16_t>(edid[54]) | (static_cast<std::uint16_t>(edid[55]) << 8);
+  if (pixel_clock != 0) {
+    const std::uint16_t w_mm =
+        static_cast<std::uint16_t>(edid[66]) | (static_cast<std::uint16_t>(edid[68] & 0xF0) << 4);
+    const std::uint16_t h_mm =
+        static_cast<std::uint16_t>(edid[67]) | (static_cast<std::uint16_t>(edid[68] & 0x0F) << 8);
+    if (w_mm != 0 && h_mm != 0) {
+      return {.width_mm = w_mm, .height_mm = h_mm};
+    }
+  }
+
+  // Fallback: bytes 21 and 22 store width/height in cm only when both are non-zero.
+  if (edid[21] != 0 && edid[22] != 0) {
+    return {
+        .width_mm = static_cast<std::uint16_t>(edid[21] * 10),
+        .height_mm = static_cast<std::uint16_t>(edid[22] * 10),
+    };
+  }
+
+  return {};
+}
+
+std::expected<void, Error> populate_framebuffer(
+    core::ipc::CSpace& cspace, core::syscall::BootInfo::Framebuffer& out) noexcept {
+  const limine_framebuffer_response* resp = boot::framebuffer_request.response;
+  if (resp == nullptr || resp->framebuffer_count == 0 || resp->framebuffers == nullptr ||
+      resp->framebuffers[0] == nullptr) {
+    return {};
+  }
+
+  const limine_framebuffer& fb = *resp->framebuffers[0];
+  if (fb.address == nullptr || fb.memory_model != LIMINE_FRAMEBUFFER_RGB || fb.width == 0 ||
+      fb.height == 0 || (fb.bpp != 16 && fb.bpp != 24 && fb.bpp != 32)) {
+    utils::logger::warn("init: ignoring unsupported Limine framebuffer ({}x{} bpp={} model={})",
+                        fb.width, fb.height, fb.bpp, fb.memory_model);
+    return {};
+  }
+
+  const std::uint64_t min_pitch = fb.width * (fb.bpp / 8);
+  if (fb.pitch < min_pitch || fb.width > ~0u || fb.height > ~0u || fb.pitch > ~0u) [[unlikely]] {
+    return {};
+  }
+
+  const auto raw_bytes = klib::maths::checked_mul<std::uint64_t>(fb.pitch, fb.height);
+  if (!raw_bytes || *raw_bytes == 0) [[unlikely]] {
+    return {};
+  }
+
+  const auto addr = reinterpret_cast<std::uintptr_t>(fb.address);
+  const std::uintptr_t hhdm = boot::hhdm_request.response->offset;
+  const std::uint64_t phys_raw = addr >= hhdm ? addr - hhdm : addr;
+  const std::uint64_t phys_aligned = klib::maths::align_down(phys_raw, memory::PAGE_SIZE);
+  const std::uint64_t page_offset = phys_raw - phys_aligned;
+
+  const auto span_bytes = klib::maths::checked_add(page_offset, *raw_bytes);
+  const auto mapped_bytes =
+      span_bytes ? klib::maths::align_up_checked(*span_bytes, memory::PAGE_SIZE) : std::nullopt;
+  if (!mapped_bytes || *mapped_bytes > ~std::uint32_t{0}) [[unlikely]] {
+    return std::unexpected(Error::OutOfBounds);
+  }
+
+  auto region = core::ipc::MmioRegion::create(memory::PhysicalAddress{phys_aligned}, *mapped_bytes,
+                                              memory::vmm::CacheMode::WriteCombining);
+  if (!region) [[unlikely]] {
+    utils::logger::warn("init: failed to create framebuffer MmioRegion: {:#x}",
+                        std::to_underlying(region.error()));
+    return {};
+  }
+
+  constexpr auto FB_RIGHTS = core::ipc::CapRights::Read | core::ipc::CapRights::Write |
+                             core::ipc::CapRights::Mint | core::ipc::CapRights::Revoke;
+  const auto cap_id = cspace.insert(**region, FB_RIGHTS);
+  if (!cap_id) [[unlikely]] {
+    return std::unexpected(cap_id.error());
+  }
+
+  EdidDimensionsMm dims{};
+  if (fb.edid != nullptr && fb.edid_size >= 128) {
+    dims = parse_edid_dimensions(
+        {static_cast<const std::uint8_t*>(fb.edid), static_cast<std::size_t>(fb.edid_size)});
+  }
+
+  out = core::syscall::BootInfo::Framebuffer{
+      .mmio = cap_id->raw(),
+      .page_offset = static_cast<std::uint32_t>(page_offset),
+      .mapped_bytes = static_cast<std::uint32_t>(*mapped_bytes),
+      .width = static_cast<std::uint32_t>(fb.width),
+      .height = static_cast<std::uint32_t>(fb.height),
+      .pitch = static_cast<std::uint32_t>(fb.pitch),
+      .bpp = fb.bpp,
+      .red_mask_size = fb.red_mask_size,
+      .red_mask_shift = fb.red_mask_shift,
+      .green_mask_size = fb.green_mask_size,
+      .green_mask_shift = fb.green_mask_shift,
+      .blue_mask_size = fb.blue_mask_size,
+      .blue_mask_shift = fb.blue_mask_shift,
+      .edid_width_mm = dims.width_mm,
+      .edid_height_mm = dims.height_mm,
+      .rotation = resp->revision >= 2 && fb.upright_rotation <= 3
+                      ? static_cast<std::uint8_t>(fb.upright_rotation)
+                      : std::uint8_t{0},
+      .reserved = {},
+  };
+
+  return {};
+}
+
 std::expected<void, Error> give_ipc_context(sched::Thread& thread, void*) noexcept {
   auto cspace = core::ipc::CSpace::create_charged(thread.process()->quota());
   if (!cspace) [[unlikely]] {
@@ -130,6 +269,11 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
     const auto addr = reinterpret_cast<std::uintptr_t>(rsdp->address);
     const std::uintptr_t hhdm = boot::hhdm_request.response->offset;
     info.rsdp_phys = addr >= hhdm ? addr - hhdm : addr;
+  }
+
+  const auto fb_res = populate_framebuffer(*cspace, info.framebuffer);
+  if (!fb_res) [[unlikely]] {
+    return fb_res;
   }
 
   const auto* modules = boot::module_request.response;

@@ -4,8 +4,8 @@
 #include <limits>
 #include <type_traits>
 
-#include "../include/string.hpp"
 #include "ctype.h"
+#include "simd.hpp"
 #include "stdlib.h"
 
 namespace KLIB_NAMESPACE {
@@ -77,7 +77,7 @@ void scan_decimal(const char*& s, U limit, U cutoff, std::uint8_t cutlim, U& acc
   if constexpr (sizeof(U) >= 8) {
     const U chunk_limit = limit / 100'000'000;
     while (acc < chunk_limit && (reinterpret_cast<std::uintptr_t>(s) & 4095) <= 4088) {
-      const auto raw = string::load<std::uint64_t>(s);
+      const auto raw = simd::load<std::uint64_t>(s);
       if (!is_8_digits(raw)) {
         break;
       }

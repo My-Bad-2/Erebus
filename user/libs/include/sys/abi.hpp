@@ -437,7 +437,7 @@ static_assert(sizeof(MemoryInfo) == 40);
 
 struct BootInfo {
   static constexpr std::uint64_t MAGIC = 0x4F464E49544F4F42;  // "BOOTINFO"
-  static constexpr std::uint32_t VERSION = 4;
+  static constexpr std::uint32_t VERSION = 5;
 
   struct PciConfig {
     CapId mmio;  // To the piece, uncached.
@@ -446,6 +446,28 @@ struct BootInfo {
     std::uint8_t end_bus;    // The window's last bus.
     std::uint64_t offset;    // Where in the window the piece starts.
     std::uint64_t bytes;
+  };
+
+  struct Framebuffer {
+    CapId mmio;                  // WriteCombining MmioRegion capability, or null if absent.
+    std::uint32_t page_offset;   // Byte offset from aligned MMIO base to pixel (0, 0).
+    std::uint32_t mapped_bytes;  // Page-aligned total size of the MmioRegion.
+    std::uint32_t width;
+    std::uint32_t height;
+    std::uint32_t pitch;  // Bytes per scanline.
+    std::uint16_t bpp;    // Bits per pixel (16, 24, or 32).
+    std::uint8_t red_mask_size;
+    std::uint8_t red_mask_shift;
+    std::uint8_t green_mask_size;
+    std::uint8_t green_mask_shift;
+    std::uint8_t blue_mask_size;
+    std::uint8_t blue_mask_shift;
+    std::uint16_t edid_width_mm;   // Physical panel width in mm (from EDID), or 0.
+    std::uint16_t edid_height_mm;  // Physical panel height in mm (from EDID), or 0.
+    std::uint8_t rotation;         // 0=0°, 1=90°, 2=180°, 3=270°.
+    std::uint8_t reserved[3];
+
+    [[nodiscard]] constexpr bool valid() const noexcept { return !mmio.is_null(); }
   };
 
   std::uint64_t magic;
@@ -462,7 +484,9 @@ struct BootInfo {
   CapId io_port;              // IoPort capability
   std::uint64_t initrd_size;  // Exact byte length of the archive.
   std::uint64_t rsdp_phys;    // Physical address of ACPI RSDP, or 0 if absent.
+  Framebuffer framebuffer;
 
+  [[nodiscard]] constexpr bool has_framebuffer() const noexcept { return framebuffer.valid(); }
   [[nodiscard]] std::span<const PciConfig> pci_config() const noexcept {
     return {
         reinterpret_cast<const PciConfig*>(reinterpret_cast<const std::byte*>(this) +
@@ -471,8 +495,9 @@ struct BootInfo {
     };
   }
 };
-static_assert(sizeof(BootInfo) == 64);
+static_assert(sizeof(BootInfo) == 104);
 static_assert(sizeof(BootInfo::PciConfig) == 24);
+static_assert(sizeof(BootInfo::Framebuffer) == 40);
 
 enum class FaultLabel : std::uint32_t {
   PageFault = 0xFA01u,      // words: [0]=fault_addr, [1]=access_flags, [2]=rip, [3]=tid

@@ -319,6 +319,7 @@ SAME_BOOT_FIELD(initrd)
 SAME_BOOT_FIELD(io_port)
 SAME_BOOT_FIELD(initrd_size)
 SAME_BOOT_FIELD(rsdp_phys)
+SAME_BOOT_FIELD(framebuffer)
 #undef SAME_BOOT_FIELD
 
 static_assert(sizeof(usys::CapId) == sizeof(std::uint32_t), "a raw CapId in the kernel's");
@@ -335,6 +336,31 @@ SAME_PCI_FIELD(end_bus)
 SAME_PCI_FIELD(offset)
 SAME_PCI_FIELD(bytes)
 #undef SAME_PCI_FIELD
+
+static_assert(sizeof(ksys::BootInfo::Framebuffer) == sizeof(usys::BootInfo::Framebuffer));
+static_assert(alignof(ksys::BootInfo::Framebuffer) == alignof(usys::BootInfo::Framebuffer));
+#define SAME_FB_FIELD(name)                                                                       \
+  static_assert(                                                                                  \
+      offsetof(ksys::BootInfo::Framebuffer, name) == offsetof(usys::BootInfo::Framebuffer, name), \
+      #name);
+SAME_FB_FIELD(mmio)
+SAME_FB_FIELD(page_offset)
+SAME_FB_FIELD(mapped_bytes)
+SAME_FB_FIELD(width)
+SAME_FB_FIELD(height)
+SAME_FB_FIELD(pitch)
+SAME_FB_FIELD(bpp)
+SAME_FB_FIELD(red_mask_size)
+SAME_FB_FIELD(red_mask_shift)
+SAME_FB_FIELD(green_mask_size)
+SAME_FB_FIELD(green_mask_shift)
+SAME_FB_FIELD(blue_mask_size)
+SAME_FB_FIELD(blue_mask_shift)
+SAME_FB_FIELD(edid_width_mm)
+SAME_FB_FIELD(edid_height_mm)
+SAME_FB_FIELD(rotation)
+SAME_FB_FIELD(reserved)
+#undef SAME_FB_FIELD
 
 static_assert(sizeof(kernel::sched::ThreadStats) == sizeof(usys::ThreadStats));
 static_assert(offsetof(kernel::sched::ThreadStats, switch_count) ==

@@ -53,6 +53,9 @@ class ProcessBuilder {
   // Passes the physical RSDP address in StartupInfo (for the ACPI service only).
   ProcessBuilder& with_rsdp(std::uint64_t rsdp_phys) noexcept;
 
+  ProcessBuilder& with_framebuffer(const sys::BootInfo& bi,
+                                   sys::CapRights mask = sys::CapRights::ReadWrite) noexcept;
+
   [[nodiscard]] sys::Error error() const noexcept { return m_error; }
   [[nodiscard]] bool ok() const noexcept {
     return !m_process.is_null() && m_error == sys::Error::Success;
@@ -72,5 +75,6 @@ class ProcessBuilder {
   std::uint64_t m_rsdp_phys{0};
   ulib::Vector<StartupInfo::NamedCap> m_caps{};
   ulib::Vector<sys::BootInfo::PciConfig> m_pci{};
+  sys::BootInfo::Framebuffer m_framebuffer{};
 };
 }  // namespace user::rt

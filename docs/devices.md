@@ -13,13 +13,14 @@ space, through capabilities the root task hands down.
 
 ```text
   root task
-    |  gets at boot: IrqControl, DeviceMemory, IommuControl, IoPort, PCI config windows, RSDP
+    |  gets at boot: IrqControl, DeviceMemory, IommuControl, IoPort, PCI config windows, RSDP, framebuffer
     +---> ACPI service     runs AML/uACPI, power events, routes _PRT INTx (via raw PCI config)
     +---> PCI bus driver   walks the buses, sizes BARs, finds capabilities, queries ACPI _PRT
-            |  hands each driver: its 4 KiB of config space, MmioRegions for its BARs,
-            |                     an IrqHandler, a DmaDomain or DmaPool
-            v
-          device driver    programs the device
+    |       |  hands each driver: its 4 KiB of config space, MmioRegions for its BARs,
+    |       |                     an IrqHandler, a DmaDomain or DmaPool
+    |       v
+    |     device driver    programs the device
+    +---> FB service       maps the boot framebuffer (WC), renders VT100 console & client surfaces
 ```
 
 ## PCI configuration space
@@ -432,4 +433,4 @@ business, not that of everyone who can map the memory.
 | `kernel/include/memory/vmm/io_pagetable.hpp` | device page tables                                                                                                                                                                   |
 | `kernel/include/core/ipc/driver_caps.hpp`    | `IrqHandler`, `MmioRegion`, `DmaPool`, `DmaDomain`, `SharedVmObject`, `IommuControl`, `IrqControl`, `DeviceMemory`, `IoPort` (implemented in `kernel/src/core/ipc/{dma,ioport,irq,mmio,vmo}_cap.cpp`) |
 | `kernel/src/core/syscall/device.cpp`         | the device system calls |
-| `user/pci/`, `user/acpi/`                    | user-space PCI/PCIe bus service and ACPI/uACPI service (see [user-runtime.md](user-runtime.md)) |
+| `user/pci/`, `user/acpi/`, `user/fb/`          | user-space PCI/PCIe, ACPI/uACPI, and framebuffer services (see [user-runtime.md](user-runtime.md)); `pci` marks active boot display controllers (`class == 0x03`, `Command.MemorySpace == 1`) as protected against unprivileged claims |

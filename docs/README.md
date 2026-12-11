@@ -34,7 +34,7 @@ don't need.
 ## The big picture
 
 ```text
-  user space    root task -> PCI & ACPI services -> device drivers, servers, programs
+  user space    root task -> PCI, ACPI & FB services -> device drivers, servers, programs
                     |  capabilities, messages, shared memory
   ------------------+-------------------------------------------------------------
   kernel        system calls -> capabilities and IPC -> processes

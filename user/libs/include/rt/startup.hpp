@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
 #include <maths.hpp>
 #include <optional>
 #include <span>
@@ -11,9 +9,33 @@
 #include "sys/abi.hpp"
 
 namespace user::rt {
+[[nodiscard]] constexpr bool validate_framebuffer(const sys::BootInfo::Framebuffer& fb) noexcept {
+  if (!fb.valid() || fb.width == 0 || fb.height == 0 ||
+      (fb.bpp != 16 && fb.bpp != 24 && fb.bpp != 32) || fb.page_offset >= 4096u ||
+      (fb.mapped_bytes % 4096u) != 0 || fb.rotation > 3) {
+    return false;
+  }
+
+  const auto min_pitch = ulib::maths::checked_mul<std::uint64_t>(fb.width, fb.bpp / 8u);
+  const auto raw_bytes = ulib::maths::checked_mul<std::uint64_t>(fb.pitch, fb.height);
+  const auto needed = raw_bytes
+                          ? ulib::maths::checked_add<std::uint64_t>(fb.page_offset, *raw_bytes)
+                          : std::nullopt;
+  if (!min_pitch || fb.pitch < *min_pitch || !needed || *needed > fb.mapped_bytes) {
+    return false;
+  }
+
+  const auto valid_mask = [bpp = fb.bpp](std::uint8_t shift, std::uint8_t size) constexpr noexcept {
+    return static_cast<std::uint32_t>(shift) + size <= bpp;
+  };
+  return valid_mask(fb.red_mask_shift, fb.red_mask_size) &&
+         valid_mask(fb.green_mask_shift, fb.green_mask_size) &&
+         valid_mask(fb.blue_mask_shift, fb.blue_mask_size);
+}
+
 struct StartupInfo {
   static constexpr std::uint64_t MAGIC = 0x4F464E4954525453ul;  // "STRTINFO"
-  static constexpr std::uint32_t VERSION = 2;
+  static constexpr std::uint32_t VERSION = 3;
 
   struct NamedCap {
     static constexpr std::size_t MAX_NAME = 24;
@@ -42,7 +64,9 @@ struct StartupInfo {
   std::uint32_t pci_config_offset;
   std::uint32_t reserved;
   std::uint64_t rsdp_phys;  // Physical address of ACPI RSDP (non-zero only for acpi_service).
+  sys::BootInfo::Framebuffer framebuffer;
 
+  [[nodiscard]] constexpr bool has_framebuffer() const noexcept { return framebuffer.valid(); }
   [[nodiscard]] std::span<const NamedCap> caps() const noexcept {
     if (cap_count == 0) {
       return {};
@@ -82,7 +106,7 @@ struct StartupInfo {
 
   [[nodiscard]] sys::CapId registry_cap() const noexcept { return sys::CapId{registry}; }
 };
-static_assert(sizeof(StartupInfo) == 48);
+static_assert(sizeof(StartupInfo) == 88);
 static_assert(alignof(StartupInfo) == 8);
 static_assert(alignof(StartupInfo::NamedCap) == 4);
 static_assert(alignof(sys::BootInfo::PciConfig) == 8);
@@ -141,6 +165,10 @@ static_assert(sizeof(StartupInfo::NamedCap) % alignof(sys::BootInfo::PciConfig) 
 
   if (info->cap_count > 0 && info->pci_config_count > 0 && info->cap_offset < pci_end &&
       info->pci_config_offset < cap_end) {
+    return nullptr;
+  }
+
+  if (info->has_framebuffer() && !validate_framebuffer(info->framebuffer)) [[unlikely]] {
     return nullptr;
   }
 

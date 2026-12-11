@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <span>
 
 #include "power.hpp"
@@ -10,6 +11,20 @@
 #include "sys/syscalls.hpp"
 
 namespace user::pci {
+namespace {
+constexpr std::uint8_t CLASS_DISPLAY = 0x03;
+
+[[nodiscard]] bool is_active_boot_display(const EcamSpace& ecam,
+                                          const DeviceDescriptor& dev) noexcept {
+  if (dev.kind() != HeaderKind::Endpoint || dev.class_code != CLASS_DISPLAY) {
+    return false;
+  }
+
+  const auto cmd_raw = ecam.read<std::uint16_t>(dev.bdf, reg::COMMAND);
+  return cmd_raw && CommandReg{*cmd_raw}.get_memory_space();
+}
+}  // namespace
+
 PciService::PciService(const EcamSpace& ecam, const Topology& topo, sys::CapId endpoint,
                        sys::CapId raw_endpoint, sys::CapId iommu, sys::CapId irq_control,
                        sys::CapId device_memory) noexcept
@@ -42,8 +57,9 @@ sys::Result<void> PciService::init() noexcept {
     return std::unexpected(sys::Error::OutOfMemory);
   }
 
+  const auto devs = m_topo.devices();
   for (std::size_t i = 0; i < count; ++i) {
-    Slot* const slot = new Slot{};
+    Slot* const slot = new (std::nothrow_t{}) Slot{};
     if (slot == nullptr || !m_slots.push_back(slot)) [[unlikely]] {
       delete slot;
       for (Slot* s : m_slots.view()) {
@@ -52,6 +68,13 @@ sys::Result<void> PciService::init() noexcept {
 
       m_slots.clear();
       return std::unexpected(sys::Error::OutOfMemory);
+    }
+
+    if (is_active_boot_display(m_ecam, devs[i])) {
+      slot->boot_display = true;
+      sys::debug::print("pci: protecting active boot display {:04x}:{:02x}:{:02x}.{}\n",
+                        devs[i].bdf.segment, devs[i].bdf.bus, devs[i].bdf.device,
+                        devs[i].bdf.function);
     }
   }
 
@@ -84,7 +107,9 @@ rt::pci::DeviceInfo PciService::describe(std::size_t idx) const noexcept {
       .pasid_width = d.caps.pasid.max_pasid_width,
       .vendor_cap_count = static_cast<std::uint8_t>(d.caps.vendor_caps.size()),
       .claimed =
-          m_slots[idx]->claimed.load(std::memory_order_acquire) ? std::uint8_t{1} : std::uint8_t{0},
+          (m_slots[idx]->claimed.load(std::memory_order_acquire) || m_slots[idx]->boot_display)
+              ? std::uint8_t{1}
+              : std::uint8_t{0},
   };
 
   for (std::size_t i = 0; i < MAX_BARS; ++i) {
@@ -297,6 +322,10 @@ rt::rpc::Reply PciService::handle_discovery(const rt::rpc::Request& req) noexcep
 
         Slot& slot = *m_slots[i];
         rt::LockGuard guard{slot.lock};
+        if (slot.boot_display) {
+          return rt::rpc::Reply::error(sys::Error::AccessDenied);
+        }
+
         if (slot.claimed.load(std::memory_order_relaxed)) {
           return rt::rpc::Reply::error(sys::Error::InvalidState);
         }

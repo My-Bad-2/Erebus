@@ -261,7 +261,9 @@ thread's unmap could free the page while the copy is still writing to it.
 local APIC, PCI's ECAM windows) and claims them for good. User code that could map them would take
 the hardware away from the kernel, so the `DeviceMemory` capability refuses claimed ranges. A
 temporary mapping, such as a test's, goes through `kernel_space()->map_mmio()` instead, or the
-range stays out of every driver's reach for the rest of the boot.
+range stays out of every driver's reach for the rest of the boot. When an unhinted 4 KiB MMIO
+mapping covers at least one aligned 2 MiB physical frame, `AddressSpace::map_mmio()` aligns the
+virtual base to 2 MiB and maps 2 MiB pages where virtual and physical addresses align.
 
 ## Moving pages
 

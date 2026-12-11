@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "../include/string.hpp"
+#include "simd.hpp"
 
 namespace KLIB_NAMESPACE {
 namespace {
@@ -16,8 +16,8 @@ template <std::unsigned_integral Mask>
 template <std::unsigned_integral Mask>
 [[nodiscard, gnu::always_inline]] char* resolve_strchr(std::uintptr_t base, Mask hit,
                                                        Mask end) noexcept {
-  const auto hit_bit = string::first_set_bit(hit);
-  return hit_bit <= string::first_set_bit(end) ? reinterpret_cast<char*>(base + hit_bit) : nullptr;
+  const auto hit_bit = simd::first_set_bit(hit);
+  return hit_bit <= simd::first_set_bit(end) ? reinterpret_cast<char*>(base + hit_bit) : nullptr;
 }
 
 [[nodiscard, gnu::always_inline]] char* byte_at(std::uintptr_t word, unsigned bit) noexcept {
@@ -26,7 +26,7 @@ template <std::unsigned_integral Mask>
 
 template <std::size_t W>
 [[nodiscard]] char* strchr_simd(const char* str, std::uint8_t byte) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
   constexpr std::size_t kStride = 4 * W;
 
   const auto pattern = S::broadcast(byte);
@@ -83,30 +83,30 @@ template <std::size_t W>
 }
 
 [[nodiscard]] char* strchr_scalar(const char* str, std::uint8_t byte) noexcept {
-  using string::has_zero_byte;
+  using simd::has_zero_byte;
 
-  const auto pattern = string::broadcast_byte(byte);
+  const auto pattern = simd::broadcast_byte(byte);
   auto word = maths::align_down(reinterpret_cast<std::uintptr_t>(str), 8u);
 
-  const auto garbage = string::low_bytes(string::word_offset(str));
-  auto w = string::load_aligned<std::uint64_t>(str);
+  const auto garbage = simd::low_bytes(simd::word_offset(str));
+  auto w = simd::load_aligned<std::uint64_t>(str);
   auto hit = has_zero_byte((w ^ pattern) | garbage);
   auto end = has_zero_byte(w | garbage);
 
   while ((hit | end) == 0) {
     word += 8;
-    w = string::load_aligned<std::uint64_t>(reinterpret_cast<const void*>(word));
+    w = simd::load_aligned<std::uint64_t>(reinterpret_cast<const void*>(word));
     hit = has_zero_byte(w ^ pattern);
     end = has_zero_byte(w);
   }
 
-  const auto hit_bit = string::first_set_bit(hit);
-  return hit_bit <= string::first_set_bit(end) ? byte_at(word, hit_bit) : nullptr;
+  const auto hit_bit = simd::first_set_bit(hit);
+  return hit_bit <= simd::first_set_bit(end) ? byte_at(word, hit_bit) : nullptr;
 }
 
 template <std::size_t W>
 [[nodiscard]] char* strrchr_simd(const char* str, std::uint8_t byte) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
   using Mask = typename S::Mask;
 
   const auto pattern = S::broadcast(byte);
@@ -143,14 +143,14 @@ template <std::size_t W>
 }
 
 [[nodiscard]] char* strrchr_scalar(const char* str, std::uint8_t byte) noexcept {
-  using string::has_zero_byte;
-  using string::zero_bytes;
+  using simd::has_zero_byte;
+  using simd::zero_bytes;
 
-  const auto pattern = string::broadcast_byte(byte);
+  const auto pattern = simd::broadcast_byte(byte);
   auto word = maths::align_down(reinterpret_cast<std::uintptr_t>(str), 8u);
 
-  const auto valid = ~string::low_bytes(string::word_offset(str));
-  auto w = string::load_aligned<std::uint64_t>(str);
+  const auto valid = ~simd::low_bytes(simd::word_offset(str));
+  auto w = simd::load_aligned<std::uint64_t>(str);
   auto hit = zero_bytes(w ^ pattern) & valid;
   auto end = zero_bytes(w) & valid;
 
@@ -164,11 +164,11 @@ template <std::size_t W>
     }
 
     word += 8;
-    w = string::load_aligned<std::uint64_t>(reinterpret_cast<const void*>(word));
+    w = simd::load_aligned<std::uint64_t>(reinterpret_cast<const void*>(word));
     // Cheap filter avoids exact `zero_bytes()` calculation on non-matching words.
     while ((has_zero_byte(w ^ pattern) | has_zero_byte(w)) == 0) {
       word += 8;
-      w = string::load_aligned<std::uint64_t>(reinterpret_cast<const void*>(word));
+      w = simd::load_aligned<std::uint64_t>(reinterpret_cast<const void*>(word));
     }
 
     hit = zero_bytes(w ^ pattern);
@@ -186,8 +186,8 @@ template <std::size_t W>
 
 char* strchr(const char* str, int ch) noexcept {
   const auto byte = static_cast<std::uint8_t>(ch);
-  if constexpr (string::isa::kTuning.vec_width >= 16) {
-    return strchr_simd<string::isa::kTuning.vec_width>(str, byte);
+  if constexpr (simd::isa::kTuning.vec_width >= 16) {
+    return strchr_simd<simd::isa::kTuning.vec_width>(str, byte);
   } else {
     return strchr_scalar(str, byte);
   }
@@ -195,8 +195,8 @@ char* strchr(const char* str, int ch) noexcept {
 
 char* strrchr(const char* str, int ch) noexcept {
   const auto byte = static_cast<std::uint8_t>(ch);
-  if constexpr (string::isa::kTuning.vec_width >= 16) {
-    return strrchr_simd<string::isa::kTuning.vec_width>(str, byte);
+  if constexpr (simd::isa::kTuning.vec_width >= 16) {
+    return strrchr_simd<simd::isa::kTuning.vec_width>(str, byte);
   } else {
     return strrchr_scalar(str, byte);
   }

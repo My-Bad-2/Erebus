@@ -1,12 +1,12 @@
-#include "../include/string.hpp"
+#include "simd.hpp"
 #include "string.h"
 
 namespace KLIB_NAMESPACE {
 namespace {
 template <std::size_t W, bool NonTemporal>
-[[gnu::always_inline]] void fill_large_simd(std::uintptr_t d, typename string::Simd<W>::Vec v,
+[[gnu::always_inline]] void fill_large_simd(std::uintptr_t d, typename simd::Simd<W>::Vec v,
                                             std::size_t count) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
   constexpr std::size_t kStride = 4 * W;
   const std::uintptr_t d_end = d + count;
 
@@ -36,7 +36,7 @@ template <std::size_t W, bool NonTemporal>
   }
 
   if constexpr (NonTemporal) {
-    string::sfence();
+    simd::sfence();
   }
 
   if (rem > 0) {
@@ -47,16 +47,16 @@ template <std::size_t W, bool NonTemporal>
 template <std::size_t W>
 [[gnu::always_inline]] void memset_simd(std::uintptr_t d, std::uint8_t byte,
                                         std::size_t count) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
   const auto v = S::broadcast(byte);
 
   if (count <= W) {
-    if constexpr (string::isa::kCurrent.avx512) {
-      S::store_masked_at(d, 0, v, string::low_bits(static_cast<std::uint32_t>(count)));
+    if constexpr (simd::isa::kCurrent.avx512) {
+      S::store_masked_at(d, 0, v, simd::low_bits(static_cast<std::uint32_t>(count)));
     } else if constexpr (W > 16) {
-      const auto v_half = string::Simd<W / 2>::broadcast(byte);
-      string::Simd<W / 2>::store_at(d, 0, v_half);
-      string::Simd<W / 2>::store_at(d, count - (W / 2), v_half);
+      const auto v_half = simd::Simd<W / 2>::broadcast(byte);
+      simd::Simd<W / 2>::store_at(d, 0, v_half);
+      simd::Simd<W / 2>::store_at(d, count - (W / 2), v_half);
     }
 
     return;
@@ -76,7 +76,7 @@ template <std::size_t W>
     return;
   }
 
-  if (count < string::isa::kTuning.nt_threshold) [[likely]] {
+  if (count < simd::isa::kTuning.nt_threshold) [[likely]] {
     fill_large_simd<W, false>(d, v, count);
   } else {
     fill_large_simd<W, true>(d, v, count);
@@ -85,9 +85,9 @@ template <std::size_t W>
 
 [[gnu::always_inline]] void memset_scalar(void* dest, std::uintptr_t d, std::uint8_t byte,
                                           std::size_t count) noexcept {
-  const auto v = string::broadcast_byte(byte);
+  const auto v = simd::broadcast_byte(byte);
   const auto store64 = [v](std::uintptr_t at) noexcept {
-    string::store<std::uint64_t>(reinterpret_cast<void*>(at), v);
+    simd::store<std::uint64_t>(reinterpret_cast<void*>(at), v);
   };
 
   if (count <= 32) {
@@ -126,7 +126,7 @@ template <std::size_t W>
     return;
   }
 
-  string::rep_stosb(dest, byte, count);
+  simd::rep_stosb(dest, byte, count);
 }
 }  // namespace
 
@@ -140,26 +140,26 @@ void* memset(void* dest, int ch, std::size_t count) noexcept {
 
   if (count <= 16) [[likely]] {
     if (count >= 8) {
-      const auto v64 = string::broadcast_byte(byte);
-      string::store<std::uint64_t>(reinterpret_cast<void*>(d), v64);
-      string::store<std::uint64_t>(reinterpret_cast<void*>(d + count - 8), v64);
+      const auto v64 = simd::broadcast_byte(byte);
+      simd::store<std::uint64_t>(reinterpret_cast<void*>(d), v64);
+      simd::store<std::uint64_t>(reinterpret_cast<void*>(d + count - 8), v64);
     } else if (count >= 4) {
       const std::uint32_t v32 = std::uint32_t{byte} * 0x0101'0101;
-      string::store<std::uint32_t>(reinterpret_cast<void*>(d), v32);
-      string::store<std::uint32_t>(reinterpret_cast<void*>(d + count - 4), v32);
+      simd::store<std::uint32_t>(reinterpret_cast<void*>(d), v32);
+      simd::store<std::uint32_t>(reinterpret_cast<void*>(d + count - 4), v32);
     } else if (count >= 2) {
       const auto v16 = static_cast<std::uint16_t>(std::uint16_t{byte} * 0x0101);
-      string::store<std::uint16_t>(reinterpret_cast<void*>(d), v16);
-      string::store<std::uint16_t>(reinterpret_cast<void*>(d + count - 2), v16);
+      simd::store<std::uint16_t>(reinterpret_cast<void*>(d), v16);
+      simd::store<std::uint16_t>(reinterpret_cast<void*>(d + count - 2), v16);
     } else {
-      string::store<std::uint8_t>(reinterpret_cast<void*>(d), byte);
+      simd::store<std::uint8_t>(reinterpret_cast<void*>(d), byte);
     }
 
     return dest;
   }
 
-  if constexpr (string::isa::kTuning.vec_width >= 16) {
-    memset_simd<string::isa::kTuning.vec_width>(d, byte, count);
+  if constexpr (simd::isa::kTuning.vec_width >= 16) {
+    memset_simd<simd::isa::kTuning.vec_width>(d, byte, count);
   } else {
     memset_scalar(dest, d, byte, count);
   }

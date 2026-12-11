@@ -14,6 +14,7 @@ extern volatile limine_mp_request mp_request;
 extern volatile limine_executable_address_request executable_address_request;
 extern volatile limine_executable_file_request executable_file_request;
 extern volatile limine_module_request module_request;
+extern volatile limine_framebuffer_request framebuffer_request;
 
 void validate() noexcept;
 }  // namespace kernel::boot

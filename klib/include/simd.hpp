@@ -8,10 +8,10 @@
 #include <type_traits>
 #include <utility>
 
-#include "detail/arch_x86.hpp"
-#include "detail/isa.hpp"
+#include "internal/detail/arch_x86.hpp"
+#include "internal/detail/isa.hpp"
 
-namespace KLIB_NAMESPACE::string {
+namespace KLIB_NAMESPACE::simd {
 template <typename T>
   requires std::is_trivially_copyable_v<T>
 [[nodiscard, gnu::always_inline]] T load(const void* ptr) noexcept {
@@ -209,9 +209,19 @@ struct Simd : detail::ArchOps<N> {
                                                      M m) noexcept {
     Ops::store_masked(reinterpret_cast<void*>(d + off), v, m);
   }
+
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec broadcast_u32(std::uint32_t v) noexcept {
+    return Ops::broadcast_u32(v);
+  }
+
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec expand_bits_u32(std::uint16_t mask,
+                                                                           Vec on,
+                                                                           Vec off) noexcept {
+    return Ops::expand_bits_u32(mask, on, off);
+  }
 };
 
 #ifdef __SSE2__
 using NativeSimd = Simd<isa::kTuning.vec_width>;
 #endif
-}  // namespace KLIB_NAMESPACE::string
+}  // namespace KLIB_NAMESPACE::simd

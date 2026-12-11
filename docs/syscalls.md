@@ -373,9 +373,9 @@ struct memory_info {        // 40 bytes
 When the root task starts, RDI points at read-only pages that no other process gets:
 
 ```c
-struct boot_info {               // 64 bytes, at a page boundary (BootInfo v4)
+struct boot_info {               // 104 bytes, at a page boundary (BootInfo v5)
   uint64_t magic;                // 0x4F464E49544F4F42, "BOOTINFO"
-  uint32_t version;              // 4
+  uint32_t version;              // 5
   uint32_t size;                 // of all of it, the pieces below included
   cap_t    iommu;                // dev_domain_*; 0 without an IOMMU that translates DMA
   cap_t    irq_control;          // dev_irq_create_msi, dev_irq_create_gsi
@@ -387,6 +387,25 @@ struct boot_info {               // 64 bytes, at a page boundary (BootInfo v4)
   cap_t    io_port;              // root IoPort [0, 65536) (DriverFull)
   uint64_t initrd_size;          // exact byte length of the archive
   uint64_t rsdp_phys;            // physical address of ACPI RSDP, or 0 if absent
+  struct framebuffer {           // 40 bytes, inline framebuffer descriptor
+    cap_t    mmio;               // WriteCombining MmioRegion capability, or 0 if absent
+    uint32_t page_offset;        // byte offset from aligned MMIO base to pixel (0, 0)
+    uint32_t mapped_bytes;       // page-aligned total size of the MmioRegion
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;              // bytes per scanline
+    uint16_t bpp;                // bits per pixel (16, 24, or 32)
+    uint8_t  red_mask_size;
+    uint8_t  red_mask_shift;
+    uint8_t  green_mask_size;
+    uint8_t  green_mask_shift;
+    uint8_t  blue_mask_size;
+    uint8_t  blue_mask_shift;
+    uint16_t edid_width_mm;      // physical panel width in mm (from EDID), or 0
+    uint16_t edid_height_mm;     // physical panel height in mm (from EDID), or 0
+    uint8_t  rotation;           // 0=0°, 1=90°, 2=180°, 3=270°
+    uint8_t  reserved[3];
+  } framebuffer;
 };
 
 struct pci_config {              // 24 bytes, pci_config_count of them in a row
@@ -400,8 +419,9 @@ struct pci_config {              // 24 bytes, pci_config_count of them in a row
 ```
 
 The hardware capabilities (`iommu`, `irq_control`, `device_memory`, `io_port`) and ECAM `mmio` caps carry `DriverFull`
-(`Read`, `Write`, `Mint`, `Revoke`, `Manage`). `initrd` carries `Read | Mint | Revoke` (or `0` when no `initrd` module
-was provided, with `initrd_size == 0`).
+(`Read`, `Write`, `Mint`, `Revoke`, `Manage`). `framebuffer.mmio` carries `Read | Write | Mint | Revoke`
+over a `WriteCombining` `MmioRegion` (or `0` when no usable RGB framebuffer was provided). `initrd`
+carries `Read | Mint | Revoke` (or `0` when no `initrd` module was provided, with `initrd_size == 0`).
 
 The pieces are PCI configuration space: the ECAM windows from the MCFG table, whole or split
 around PCI functions the kernel keeps for itself. (An AMD-Vi unit is a PCI function, and anyone

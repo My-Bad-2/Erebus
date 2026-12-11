@@ -1,13 +1,13 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "../include/string.hpp"
+#include "simd.hpp"
 
 namespace KLIB_NAMESPACE {
 namespace {
 [[gnu::always_inline]] void transfer_tiny(std::uintptr_t d, std::uintptr_t s,
                                           std::size_t count) noexcept {
-  using string::transfer;
+  using simd::transfer;
 
   if (count >= 8) {
     transfer<std::uint64_t>(d, s, 0, count - 8);
@@ -23,7 +23,7 @@ namespace {
 template <std::size_t W>
 [[gnu::always_inline]] void transfer_small_simd(std::uintptr_t d, std::uintptr_t s,
                                                 std::size_t count) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
 
   if (count <= 16) {
     transfer_tiny(d, s, count);
@@ -31,10 +31,10 @@ template <std::size_t W>
   }
 
   if (count <= W) {
-    if constexpr (string::isa::kCurrent.avx512) {
-      S::copy_masked(d, s, 0, string::low_bits(static_cast<std::uint32_t>(count)));
+    if constexpr (simd::isa::kCurrent.avx512) {
+      S::copy_masked(d, s, 0, simd::low_bits(static_cast<std::uint32_t>(count)));
     } else if constexpr (W > 16) {
-      string::Simd<W / 2>::transfer(d, s, 0, count - (W / 2));
+      simd::Simd<W / 2>::transfer(d, s, 0, count - (W / 2));
     }
 
     return;
@@ -50,7 +50,7 @@ template <std::size_t W>
 
 [[gnu::always_inline]] void transfer_small_scalar(std::uintptr_t d, std::uintptr_t s,
                                                   std::size_t count) noexcept {
-  using string::transfer;
+  using simd::transfer;
 
   if (count <= 16) {
     transfer_tiny(d, s, count);
@@ -64,7 +64,7 @@ template <std::size_t W>
 template <std::size_t W>
 [[gnu::always_inline]] void memmove_overlap_simd(std::uintptr_t d, std::uintptr_t s,
                                                  std::size_t count) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
   constexpr std::size_t kStride = 4 * W;
 
   std::size_t rem = count;
@@ -93,7 +93,7 @@ template <std::size_t W>
 
 [[gnu::always_inline]] void memmove_overlap_scalar(std::uintptr_t d, std::uintptr_t s,
                                                    std::size_t count) noexcept {
-  using string::transfer;
+  using simd::transfer;
 
   std::size_t rem = count;
   if (d < s) {
@@ -131,10 +131,10 @@ void* memmove(void* dest, const void* src, std::size_t count) noexcept {
   }
 
   constexpr std::size_t kSmallLimit =
-      string::isa::kTuning.vec_width >= 16 ? (4 * string::isa::kTuning.vec_width) : 64;
+      simd::isa::kTuning.vec_width >= 16 ? (4 * simd::isa::kTuning.vec_width) : 64;
   if (count <= kSmallLimit) {
-    if constexpr (string::isa::kTuning.vec_width >= 16) {
-      transfer_small_simd<string::isa::kTuning.vec_width>(d, s, count);
+    if constexpr (simd::isa::kTuning.vec_width >= 16) {
+      transfer_small_simd<simd::isa::kTuning.vec_width>(d, s, count);
     } else {
       transfer_small_scalar(d, s, count);
     }
@@ -148,8 +148,8 @@ void* memmove(void* dest, const void* src, std::size_t count) noexcept {
     return memcpy(dest, src, count);
   }
 
-  if constexpr (string::isa::kTuning.vec_width >= 16) {
-    memmove_overlap_simd<string::isa::kTuning.vec_width>(d, s, count);
+  if constexpr (simd::isa::kTuning.vec_width >= 16) {
+    memmove_overlap_simd<simd::isa::kTuning.vec_width>(d, s, count);
   } else {
     memmove_overlap_scalar(d, s, count);
   }

@@ -65,6 +65,13 @@ volatile limine_module_request module_request = {
     .internal_modules = nullptr,
 };
 
+[[gnu::used, gnu::section(".limine_requests")]]
+volatile limine_framebuffer_request framebuffer_request = {
+    .id = LIMINE_FRAMEBUFFER_REQUEST_ID,
+    .revision = 2,
+    .response = nullptr,
+};
+
 void validate() noexcept {
   if (!LIMINE_BASE_REVISION_SUPPORTED(base_revision)) [[unlikely]] {
     utils::logger::fatal("Boot: the bootloader does not support Limine base revision {}.\n",

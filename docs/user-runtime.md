@@ -5,10 +5,11 @@ Userland is organized under `user/`:
 | Directory             | Namespace    | What it is                                                                                                                                      |
 |-----------------------|--------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
 | `user/libs/` (`sys/`) | `user::sys`  | thin `x86-64` system call wrappers returning `Result<T>`                                                                                        |
-| `user/libs/` (`rt/`)  | `user::rt`   | runtime: `_start`, TLS, threads, heap, sync, `IoRing`, RPC, `tar`, ELF loader, `ProcessBuilder`, `StartupInfo`, registry, `pci`/`acpi` clients |
+| `user/libs/` (`rt/`)  | `user::rt`   | runtime: `_start`, TLS, threads, heap, sync, `IoRing`, RPC, `tar`, ELF loader, `ProcessBuilder`, `StartupInfo`, registry, `pci`/`acpi`/`fb` clients |
 | `user/root/`          | `user::root` | the root task (`user.elf`), running the service registry, fault monitor, and `initrd.tar` launcher                                              |
 | `user/pci/`           | `user::pci`  | PCI/PCIe bus service (`pci.elf` packed into `initrd.tar`)                                                                                       |
 | `user/acpi/`          | `user::acpi` | ACPI/uACPI service (`acpi.elf` packed into `initrd.tar`)                                                                                        |
+| `user/fb/`            | `user::fb`   | Framebuffer console and surface compositor service (`fb.elf` packed into `initrd.tar`)                                                          |
 
 A program defines `user::main() noexcept`. The runtime calls it once TLS and the initial thread's
 IPC buffer are ready, and its return value becomes the exit status.
@@ -146,19 +147,24 @@ a `SharedVmObject` with `driver_doorbell` and `client_doorbell` notifications:
 
 ### `BootInfo` and `StartupInfo`
 
-The root task receives a read-only `sys::BootInfo` v4 page in RDI, validated by `rt::boot_info()`.
+The root task receives a read-only `sys::BootInfo` v5 page in RDI, validated by `rt::boot_info()`.
 Besides hardware capabilities (`iommu`, `irq_control`, `device_memory`, `io_port`) and
-`pci_config()`, v4 includes `initrd` (a read-only `SharedVmObject` capability), `initrd_size`, and
-`rsdp_phys` (the physical address of the ACPI RSDP).
+`pci_config()`, v5 includes `initrd` (a read-only `SharedVmObject` capability), `initrd_size`,
+`rsdp_phys` (the physical address of the ACPI RSDP), and `framebuffer` (`BootInfo::Framebuffer`,
+carrying a `WriteCombining` `MmioRegion` capability, geometry, pixel masks, EDID dimensions, and
+rotation).
 
-Child services launched by `rt::ProcessBuilder` receive a read-only `rt::StartupInfo` page (`STRTINFO` v2, validated by
-`rt::startup_info()` in `rt/startup.hpp`) containing:
+Child services launched by `rt::ProcessBuilder` receive a read-only `rt::StartupInfo` page
+(`STRTINFO` v3, validated by `rt::startup_info()` in `rt/startup.hpp`, which also runs
+`rt::validate_framebuffer()` on any framebuffer descriptor) containing:
 
 - `registry_cap()`: minted endpoint to `ServiceRegistry` (`ClientCall | Grant` by default).
 - `caps()` / `find_cap()` / `find_cap_entry()` / `has_cap()`: table of `NamedCap` descriptors
   granted into the child's CSpace.
 - `pci_configs()`: slice of `BootInfo::PciConfig` windows granted to hardware drivers.
 - `rsdp_phys`: physical ACPI RSDP address (non-zero only for the ACPI service).
+- `framebuffer`: `BootInfo::Framebuffer` granted via `ProcessBuilder::with_framebuffer()` (for the
+  framebuffer service).
 
 ### `rt::tar`, `rt::elf`, and `rt::ProcessBuilder`
 
@@ -173,39 +179,47 @@ Child services launched by `rt::ProcessBuilder` receive a read-only `rt::Startup
   `PT_LOAD` segment, unmapping partial segments on error.
 - **`rt::ProcessBuilder`** (`rt/process_builder.hpp`, `src/rt/process_builder.cpp`): builds a child
   process from an ELF image, configures fault/registry endpoints, optional `rsdp_phys`
-  (`with_rsdp()`), and named/PCI capabilities (checking for duplicate cap names and overflowing
-  bounds), maps its `StartupInfo` page, and starts its initial thread.
+  (`with_rsdp()`), optional framebuffer (`with_framebuffer()`), and named/PCI capabilities
+  (checking for duplicate cap names and overflowing bounds), maps its `StartupInfo` page, and starts
+  its initial thread.
 
-### Root task initialization
+### Root task architecture
 
-When built without `EREBUS_USER_TESTS`, `user/root/src/main.cpp` spawns two supervisor threads:
+When built without `EREBUS_USER_TESTS`, `user/root/` splits supervisor setup, service policy, and
+process lifecycle across focused modules (`root_objects` library linked into `user` and `user_test`):
 
-- `root::ServiceRegistry` (`user/root/include/registry.hpp`): serves `Register`, `Lookup`,
-  `WaitLookup` (blocking callers via `save_reply()` until registration), `Unregister` (enforcing
-  exact owner-badge matching so neither another child nor an unbadged cap can unpublish a badged
-  service), and `UnregisterOwner` (unbadged supervisor only, removing every entry published by a
-  given owner badge). Rejects excess capacities (`MAX_ENTRIES = 256`, `MAX_WAITERS = 256`),
-  releases unconsumed received caps on every path, and replies with `InvalidState` to any remaining
-  waiters on destruction.
-- `root::run_fault_monitor` (`user/root/include/fault_monitor.hpp`): logs child `FaultLabel`
-  messages (`PageFault`, `UserException`, `CapFault`) and returns `Error::PageFault` so faulting
-  children terminate cleanly.
-
-`boot_services()` maps `bi.initrd`, scans safe `.elf` entries via `rt::tar::for_each`, and pre-creates
-`pci_ep`, `pci_raw_ep`, and `acpi_ep` before launching binaries through `ProcessBuilder` with a
-unique badge (`>= 2`) on both fault and registry endpoints:
-
-- `"pci"` receives `iommu`, `irq_control`, `device_memory`, `pci_configs`, and `service_ep` /
-  `raw_ep` (`ServerEndpoint`).
-- `"acpi"` receives `rsdp_phys`, `device_memory`, `io_port`, `irq_control`, `service_ep`
-  (`ServerEndpoint`), and `pci_raw` (`ClientCall` to `pci_raw_ep`).
-- Other children receive a badged `"pci"` discovery capability (`ClientCall | Grant`, badge equal to
-  the child's badge) so `ReleaseOwner` tracks their device claims.
-
-`root_task` then waits on `ANY_CHILD` until `NotFound`; when a child exits, `cleanup_child()` probes
-`pci` liveness before invoking `ReleaseOwner` so an already-dead `pci` service never blocks reaping,
-removes its registry entries, and releases its thread and process capabilities before joining both
-supervisor threads.
+- `root::ServiceRegistry` (`include/registry.hpp`, `src/registry.cpp`): stores registered entries
+  and deferred `WaitLookup` waiters in intrusive `ulib::AvlTree` trees keyed by service name (and
+  monotonic sequence for FIFO wakeups). Serves `Register`, `Lookup`, `WaitLookup` (blocking callers
+  via `save_reply()` until registration), `Unregister` (enforcing exact owner-badge matching), and
+  `UnregisterOwner` (unbadged supervisor only). Enforces `MAX_ENTRIES = 256` and
+  `MAX_WAITERS = 256`, validates NUL termination of wire names, allocates nodes before consuming
+  reply caps, and replies with `InvalidState` to remaining waiters on destruction.
+- `root::run_fault_monitor` (`include/fault_monitor.hpp`, `src/fault_monitor.cpp`): logs child
+  `FaultLabel` messages (`PageFault`, `UserException`, `CapFault`) and returns `Error::PageFault`
+  so faulting children terminate cleanly.
+- `root::Supervisors` (`include/supervisors.hpp`, `src/supervisors.cpp`): owns `registry_ep`,
+  `fault_ep`, `ServiceRegistry`, and both supervisor threads, revoking and closing endpoints before
+  joining threads on teardown or partial startup failure.
+- `root::ServiceContext` & `configure_child_caps()` (`include/service_policy.hpp`,
+  `src/service_policy.cpp`): pre-creates endpoints (`pci`, `fb` when a framebuffer is present,
+  `pci_raw_ep`, `acpi_ep`) and grants per-service capabilities plus badged client handles for
+  owner-tracked services (`pci`, `fb`) so `ReleaseOwner` revokes claims when a client exits:
+  - `"pci"` receives `iommu`, `irq_control`, `device_memory`, `pci_configs`, `service_ep`, and
+    `raw_ep` (`ServerEndpoint`).
+  - `"acpi"` receives `rsdp_phys`, `device_memory`, `io_port`, `irq_control`, `service_ep`
+    (`ServerEndpoint`), and `pci_raw` (`ClientCall` to `pci_raw_ep`).
+  - `"fb"` receives `framebuffer` (`ReadWrite`) and `service_ep` (`ServerEndpoint`).
+  - Other children receive badged `"pci"` and `"fb"` discovery handles (`ClientCall | Grant`, badge
+    equal to the child's badge).
+- `root::ProcessManager` (`include/launcher.hpp`, `src/launcher.cpp`): maps `bi.initrd`, launches
+  safe `.elf` entries via `rt::tar::for_each` and `ProcessBuilder` with unique badges (`>= 2`),
+  tracks live children in an intrusive `ulib::AvlTree` keyed by `ProcessId`, drops ephemeral and
+  unlaunched endpoints after the scan, and reaps `ANY_CHILD` until empty. On child exit,
+  `cleanup_pid()` runs an iterative worklist that probes tracked services (`pci`, `fb`) for liveness
+  before calling `ReleaseOwner`, unpublishes the child's registry entries, and releases its thread
+  and process capabilities.
+- `cap_util.hpp`: `close_cap()` and `revoke_and_close()` capability cleanup helpers.
 
 ## Core user-space services
 
@@ -223,9 +237,11 @@ tree (`tune_pcie_tree()`). Clients talk to it via `rt::pci::Client`:
   `GetVendorCap`, `ResetFlr`, `SetPower`, `SetMrrs`, `SwizzleIntx`, and `EnableSriov`.
 
 It publishes `"pci"` in `ServiceRegistry` with a non-zero public badge (`1`) so registry clients
-cannot invoke `ReleaseOwner`, runs two worker threads on `service_ep` to avoid head-of-line blocking,
-and serves `RawConfigRead` / `RawConfigWrite` for ACPI on a separate `raw_ep` worker so
-`pci -> acpi` (`_PRT` routing) cannot deadlock against `acpi -> pci` config-space callbacks.
+cannot invoke `ReleaseOwner`, protects active boot display controllers (`class == 0x03` with
+`Command.MemorySpace` enabled) from unprivileged claims, runs two worker threads on `service_ep` to
+avoid head-of-line blocking, and serves `RawConfigRead` / `RawConfigWrite` for ACPI on a separate
+`raw_ep` worker so `pci -> acpi` (`_PRT` routing) cannot deadlock against `acpi -> pci` config-space
+callbacks.
 
 ### ACPI service (`user/acpi/`, `rt/acpi.hpp`)
 
@@ -241,6 +257,23 @@ sleep button events to a subscriber `Notification`). `EvalInteger` and `SetPower
 S5 and `Reboot`; `SleepS3` currently returns `NotImplemented`) are restricted to unbadged
 (`badge == 0`) callers.
 
+### Framebuffer service (`user/fb/`, `rt/fb.hpp`)
+
+`fb.elf` maps `StartupInfo::framebuffer` Write-Combining via `LimineFbBackend`, publishes `"fb"` in
+`ServiceRegistry` with public badge `1` (`ClientCall | Grant`), and runs two RPC workers alongside a
+60 Hz VT100/ANSI console thread (`Console`, `VtParser`, `TextGrid` with 512-line scrollback,
+`ConsoleRenderer`, and PSF2 `BitmapFont` / `FontRenderer`):
+
+- **Blitting and SIMD** (`blitter.hpp`, `dirty.hpp`): `DirtyRegion<16>` coalesces dirty rectangles;
+  `stream_copy()` and `stream_swap_rb()` stream Write-Back surfaces to Write-Combining VRAM using
+  `ulib::simd::NativeSimd` non-temporal stores followed by `sfence()`, with scalar conversion staging
+  for 24-bpp and custom-mask formats.
+- **Client surfaces and console** (`rt::fb::Client`, `rt::fb::Surface`, `FbService`): clients attach
+  read-only `SharedVmObject` BGRX8888 surfaces (`AttachSurface`, `DetachSurface`, `Present`), write
+  to or clear the console (`ConsoleWrite`, `ConsoleClear`), and query panel geometry (`GetInfo`).
+  Active client presents suppress console flushing until all surfaces detach or `ReleaseOwner`
+  (supervisor badge `0` only) reclaims an exited owner's surfaces.
+
 ## Printing
 
 `sys::debug::print()` formats with `ulib` (`kformat`) and writes to the kernel log, truncating
@@ -250,8 +283,8 @@ lines at `MAX_LOG_BYTES` (512 bytes).
 
 The user test image is built from `user_objects` + `user/root/src/main.cpp` + `tests/user/` +
 `tests/klib/`, with `EREBUS_USER_TESTS` defined. `tests/user/` covers syscalls, runtime, capabilities,
-IPC rings, `acpi_service.cpp`, `pci_service.cpp`, and cycle-accurate microbenchmarks (`bench.cpp`
-using `tests/framework/bench.hpp`). `ninja -C build check` (and `qemu_iommu` behind Intel VT-d /
+IPC rings, `acpi_service.cpp`, `pci_service.cpp`, `fb_blitter.cpp`, `fb_service.cpp`, and
+cycle-accurate microbenchmarks (`bench.cpp`, `fb_bench.cpp` using `tests/framework/bench.hpp`). `ninja -C build check` (and `qemu_iommu` behind Intel VT-d /
 AMD-Vi) boots `kernel_test` with `user_test` as its root task and expects exit status 0.
 `KTEST_ALL_CPUS` runs on one `rt::Thread` per online CPU (`sys::thread::cpu_count()`, up to 64);
 `KTEST_LAST` and `KTEST_DESTRUCTIVE` run single-CPU cleanup and teardown tests after `Normal` tests.
@@ -277,11 +310,11 @@ AMD-Vi) boots `kernel_test` with `user_test` as its root task and expects exit s
 | `user/libs/include/rt/runtime.hpp`, `thread.hpp`, `sync.hpp`                    | `_start`/`exit`, `rt::Thread`, blocking sync                                                                 |
 | `user/libs/include/rt/heap.hpp`, `user/libs/src/rt/heap.cpp`                    | per-thread slab and large/aligned allocator                                                                  |
 | `user/libs/include/rt/io_ring.hpp`                                              | shared-memory `IoRingClient` / `IoRingDriver`                                                                |
-| `user/libs/include/rt/rpc.hpp`, `registry.hpp`, `pci.hpp`, `acpi.hpp`             | RPC framing/server loop, registry, PCI, and ACPI clients                                                     |
+| `user/libs/include/rt/rpc.hpp`, `registry.hpp`, `pci.hpp`, `acpi.hpp`, `fb.hpp`     | RPC framing/server loop, registry, PCI, ACPI, and framebuffer clients                                        |
 | `user/libs/include/rt/tar.hpp`, `elf.hpp`, `startup.hpp`, `process_builder.hpp` | `tar`, W^X ELF loader, child `StartupInfo`, `ProcessBuilder`                                                 |
 | `user/libs/src/rt/`                                                             | `start.cpp`, `tls.cpp`, `thread.cpp`, `sync.cpp`, `heap.cpp`, `elf.cpp`, `process_builder.cpp`, `cxxabi.cpp` |
-| `user/root/include/registry.hpp`, `fault_monitor.hpp`                           | `ServiceRegistry` and child fault monitor                                                                    |
-| `user/root/src/main.cpp`                                                        | root task entry, `initrd` service spawner, `user_test` host                                                  |
+| `user/root/include/`, `user/root/src/`                                          | `root_objects`: `registry`, `fault_monitor`, `supervisors`, `service_policy`, `launcher`, `cap_util`, `main` |
 | `user/pci/`                                                                     | PCI/PCIe bus service (`ecam`, `topology`, `bar`, `caps`, `irq`, `acpi_irq`, `iommu`, `power`, `sriov`)       |
 | `user/acpi/`                                                                    | ACPI/uACPI service (`osal`, `kernel_api`, `pci_bridge`, `service`)                                           |
+| `user/fb/`                                                                      | Framebuffer service (`limine_backend`, `blitter`, `dirty`, `service`, `console/`, `font/`)                   |
 | `user/linker/linker.ld`                                                         | ELF segment layout and `__tls_align` export                                                                  |

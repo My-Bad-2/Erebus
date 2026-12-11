@@ -57,9 +57,11 @@ present and non-empty, `make_initrd_vmo()` copies its bytes into a `SharedVmObje
 | Revoke`) so user space can map the archive directly without reading Limine memory.
 
 The root task is the only process that gets something straight from the kernel: a read-only
-`BootInfo` page with the capabilities to drive hardware (`IrqControl`, `DeviceMemory`,
-`IommuControl`, `IoPort`), the PCI configuration space the kernel doesn't keep, `rsdp_phys`, and
-`initrd`/`initrd_size`. Its address comes in RDI. The layout is in [syscalls.md](syscalls.md), and
+`BootInfo` v5 page with the capabilities to drive hardware (`IrqControl`, `DeviceMemory`,
+`IommuControl`, `IoPort`), the PCI configuration space the kernel doesn't keep, `rsdp_phys`,
+`initrd`/`initrd_size`, and—when Limine provides a valid RGB framebuffer—a `WriteCombining`
+`MmioRegion` capability plus geometry, pixel masks, EDID physical panel dimensions, and upright
+rotation in `framebuffer`. Its address comes in RDI. The layout is in [syscalls.md](syscalls.md), and
 what the root task does with it is in [user-runtime.md](user-runtime.md). Every other process gets
 only what its parent hands down.
 

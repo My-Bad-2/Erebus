@@ -123,7 +123,7 @@ static_assert(sizeof(MemoryInfo) == 40, "user code has the same layout");
 
 struct BootInfo {
   static constexpr std::uint64_t MAGIC = 0x4F464E49544F4F42;  // "BOOTINFO"
-  static constexpr std::uint32_t VERSION = 4;
+  static constexpr std::uint32_t VERSION = 5;
 
   struct PciConfig {
     std::uint32_t mmio;  // An Mmio capability to the piece, uncached.
@@ -132,6 +132,26 @@ struct BootInfo {
     std::uint8_t end_bus;    // The window's last bus.
     std::uint64_t offset;    // Where in the window the piece starts.
     std::uint64_t bytes;
+  };
+
+  struct Framebuffer {
+    std::uint32_t mmio;          // WriteCombining MmioRegion capability, or 0 if absent.
+    std::uint32_t page_offset;   // Byte offset from aligned MMIO base to pixel (0, 0).
+    std::uint32_t mapped_bytes;  // Page-aligned total size of the MmioRegion.
+    std::uint32_t width;
+    std::uint32_t height;
+    std::uint32_t pitch;  // Bytes per scanline.
+    std::uint16_t bpp;    // Bits per pixel (16, 24, or 32).
+    std::uint8_t red_mask_size;
+    std::uint8_t red_mask_shift;
+    std::uint8_t green_mask_size;
+    std::uint8_t green_mask_shift;
+    std::uint8_t blue_mask_size;
+    std::uint8_t blue_mask_shift;
+    std::uint16_t edid_width_mm;   // Physical panel width in mm (from EDID), or 0.
+    std::uint16_t edid_height_mm;  // Physical panel height in mm (from EDID), or 0.
+    std::uint8_t rotation;         // 0=0°, 1=90°, 2=180°, 3=270°.
+    std::uint8_t reserved[3];
   };
 
   std::uint64_t magic;
@@ -148,9 +168,11 @@ struct BootInfo {
   std::uint32_t io_port;      // Root IoPort [0, 65536) capability (DriverFull)
   std::uint64_t initrd_size;  // Exact byte length of the archive.
   std::uint64_t rsdp_phys;    // Physical address of ACPI RSDP, or 0 if absent.
+  Framebuffer framebuffer;    // Boot GOP framebuffer, zeroed when headless.
 };
-static_assert(sizeof(BootInfo) == 64, "user code has the same");
+static_assert(sizeof(BootInfo) == 104, "user code has the same");
 static_assert(sizeof(BootInfo::PciConfig) == 24, "user code has the same");
+static_assert(sizeof(BootInfo::Framebuffer) == 40, "user code has the same");
 
 [[nodiscard]] constexpr Family family_of(const Syscall call) noexcept {
   return static_cast<Family>(std::to_underlying(call) >> FUNCTION_BITS);

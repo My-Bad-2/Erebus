@@ -1,21 +1,21 @@
-#include "../include/string.hpp"
+#include "simd.hpp"
 #include "string.h"
 
 namespace KLIB_NAMESPACE {
 namespace {
 template <std::size_t W>
 [[nodiscard]] void* memchr_simd(const void* ptr, std::uint8_t byte, std::size_t count) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
   constexpr std::size_t kStride = 4 * W;
 
   const auto pattern = S::broadcast(byte);
   const auto base = reinterpret_cast<std::uintptr_t>(ptr);
 
-  if constexpr (string::isa::kCurrent.avx512) {
+  if constexpr (simd::isa::kCurrent.avx512) {
     if (count <= W) {
-      const auto valid = string::low_bits(static_cast<std::uint32_t>(count));
+      const auto valid = simd::low_bits(static_cast<std::uint32_t>(count));
       const auto hit = S::eq_mask(S::load_masked(ptr, valid), pattern) & valid;
-      return hit != 0 ? reinterpret_cast<void*>(base + string::first_set_bit(hit)) : nullptr;
+      return hit != 0 ? reinterpret_cast<void*>(base + simd::first_set_bit(hit)) : nullptr;
     }
   }
 
@@ -24,7 +24,7 @@ template <std::size_t W>
 
   if (auto mask =
           S::eq_mask(S::load_aligned(reinterpret_cast<const void*>(addr)), pattern) >> misalign) {
-    const std::size_t pos = string::first_set_bit(mask);
+    const std::size_t pos = simd::first_set_bit(mask);
     return pos < count ? reinterpret_cast<void*>(base + pos) : nullptr;
   }
 
@@ -40,7 +40,7 @@ template <std::size_t W>
   if constexpr (W < 64) {
     while ((addr & 63) != 0) {
       if (auto mask = S::eq_mask(S::load_aligned(reinterpret_cast<const void*>(addr)), pattern)) {
-        const std::size_t idx = string::first_set_bit(mask);
+        const std::size_t idx = simd::first_set_bit(mask);
         return idx < remaining ? reinterpret_cast<void*>(addr + idx) : nullptr;
       }
 
@@ -64,7 +64,7 @@ template <std::size_t W>
     if (((masks[0] | masks[1]) | (masks[2] | masks[3])) != 0) [[unlikely]] {
       for (std::size_t i = 0; i < 4; ++i) {
         if (masks[i] != 0) {
-          return reinterpret_cast<void*>(addr + i * W + string::first_set_bit(masks[i]));
+          return reinterpret_cast<void*>(addr + i * W + simd::first_set_bit(masks[i]));
         }
       }
     }
@@ -73,7 +73,7 @@ template <std::size_t W>
   // Aligned tail.
   while (remaining > 0) {
     if (auto mask = S::eq_mask(S::load_aligned(reinterpret_cast<const void*>(addr)), pattern)) {
-      const std::size_t idx = string::first_set_bit(mask);
+      const std::size_t idx = simd::first_set_bit(mask);
       return idx < remaining ? reinterpret_cast<void*>(addr + idx) : nullptr;
     }
 
@@ -89,16 +89,16 @@ template <std::size_t W>
 }
 
 [[nodiscard]] void* memchr_scalar(const void* ptr, std::uint8_t byte, std::size_t count) noexcept {
-  using string::has_zero_byte;
+  using simd::has_zero_byte;
 
-  const auto pattern = string::broadcast_byte(byte);
+  const auto pattern = simd::broadcast_byte(byte);
   const auto base = reinterpret_cast<std::uintptr_t>(ptr);
-  const auto offset = string::word_offset(ptr);
+  const auto offset = simd::word_offset(ptr);
   auto word = maths::align_down(base, 8u);
 
-  const auto first = string::load_aligned<std::uint64_t>(ptr);
-  if (const auto match = has_zero_byte((first ^ pattern) | string::low_bytes(offset))) {
-    const std::size_t pos = (string::first_set_bit(match) / 8) - offset;
+  const auto first = simd::load_aligned<std::uint64_t>(ptr);
+  if (const auto match = has_zero_byte((first ^ pattern) | simd::low_bytes(offset))) {
+    const std::size_t pos = (simd::first_set_bit(match) / 8) - offset;
     return pos < count ? reinterpret_cast<void*>(base + pos) : nullptr;
   }
 
@@ -111,9 +111,9 @@ template <std::size_t W>
   word += 8;
 
   while ((word & 31) != 0) {
-    const auto w = string::load_aligned<std::uint64_t>(reinterpret_cast<const void*>(word));
+    const auto w = simd::load_aligned<std::uint64_t>(reinterpret_cast<const void*>(word));
     if (const auto match = has_zero_byte(w ^ pattern)) {
-      const std::size_t idx = string::first_set_bit(match) / 8;
+      const std::size_t idx = simd::first_set_bit(match) / 8;
       return idx < remaining ? reinterpret_cast<void*>(word + idx) : nullptr;
     }
 
@@ -137,16 +137,16 @@ template <std::size_t W>
     if (((masks[0] | masks[1]) | (masks[2] | masks[3])) != 0) [[unlikely]] {
       for (std::size_t i = 0; i < 4; ++i) {
         if (masks[i] != 0) {
-          return reinterpret_cast<void*>(word + i * 8 + (string::first_set_bit(masks[i]) / 8));
+          return reinterpret_cast<void*>(word + i * 8 + (simd::first_set_bit(masks[i]) / 8));
         }
       }
     }
   }
 
   while (remaining > 0) {
-    const auto w = string::load_aligned<std::uint64_t>(reinterpret_cast<const void*>(word));
+    const auto w = simd::load_aligned<std::uint64_t>(reinterpret_cast<const void*>(word));
     if (const auto match = has_zero_byte(w ^ pattern)) [[unlikely]] {
-      const std::size_t idx = string::first_set_bit(match) / 8;
+      const std::size_t idx = simd::first_set_bit(match) / 8;
       return idx < remaining ? reinterpret_cast<void*>(word + idx) : nullptr;
     }
 
@@ -168,8 +168,8 @@ void* memchr(const void* ptr, int ch, std::size_t count) noexcept {
   }
 
   const auto byte = static_cast<std::uint8_t>(ch);
-  if constexpr (string::isa::kTuning.vec_width >= 16) {
-    return memchr_simd<string::isa::kTuning.vec_width>(ptr, byte, count);
+  if constexpr (simd::isa::kTuning.vec_width >= 16) {
+    return memchr_simd<simd::isa::kTuning.vec_width>(ptr, byte, count);
   } else {
     return memchr_scalar(ptr, byte, count);
   }

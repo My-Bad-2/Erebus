@@ -2,7 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "../include/string.hpp"
+#include "simd.hpp"
 
 namespace KLIB_NAMESPACE {
 namespace {
@@ -25,16 +25,16 @@ namespace {
 template <std::unsigned_integral Mask>
 [[nodiscard, gnu::always_inline]] int resolve_simd_diff(std::uintptr_t p1, std::uintptr_t p2,
                                                         Mask neq, Mask nul) noexcept {
-  const auto neq_idx = string::first_set_bit(neq);
-  return string::first_set_bit(nul) < neq_idx ? 0 : diff_at(p1, p2, neq_idx);
+  const auto neq_idx = simd::first_set_bit(neq);
+  return simd::first_set_bit(nul) < neq_idx ? 0 : diff_at(p1, p2, neq_idx);
 }
 
 [[nodiscard, gnu::always_inline]] int resolve_scalar_diff(std::uint64_t v1, std::uint64_t v2,
                                                           std::uint64_t diff,
                                                           std::uint64_t nulls) noexcept {
-  const auto diff_byte = string::first_set_bit(diff) & ~7u;
-  const auto nul_byte = string::first_set_bit(nulls) & ~7u;
-  return nul_byte < diff_byte ? 0 : string::diff_bytes(v1, v2);
+  const auto diff_byte = simd::first_set_bit(diff) & ~7u;
+  const auto nul_byte = simd::first_set_bit(nulls) & ~7u;
+  return nul_byte < diff_byte ? 0 : simd::diff_bytes(v1, v2);
 }
 
 // Compares up to `n` bytes, advancing p1/p2. Returns true if a mismatch or '\0' ended comparison.
@@ -54,7 +54,7 @@ template <std::unsigned_integral Mask>
 
 template <std::size_t W>
 [[nodiscard]] int strncmp_simd(std::uintptr_t p1, std::uintptr_t p2, std::size_t count) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
 
   while (count >= W) {
     const std::size_t safe = page_safe_bytes(p1, p2);
@@ -93,8 +93,8 @@ template <std::size_t W>
     return 0;
   }
 
-  if constexpr (string::isa::kCurrent.avx512) {
-    const auto valid = string::low_bits(static_cast<std::uint32_t>(count));
+  if constexpr (simd::isa::kCurrent.avx512) {
+    const auto valid = simd::low_bits(static_cast<std::uint32_t>(count));
     const auto v1 = S::load_masked(reinterpret_cast<const void*>(p1), valid);
     const auto v2 = S::load_masked(reinterpret_cast<const void*>(p2), valid);
     const auto neq = S::neq_mask(v1, v2);
@@ -104,10 +104,10 @@ template <std::size_t W>
 
   // Drain 8-byte chunks
   while (count >= 8 && page_safe_bytes(p1, p2) >= 8) {
-    const auto v1 = string::load<std::uint64_t>(reinterpret_cast<const void*>(p1));
-    const auto v2 = string::load<std::uint64_t>(reinterpret_cast<const void*>(p2));
+    const auto v1 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p1));
+    const auto v2 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p2));
     const auto diff = v1 ^ v2;
-    const auto nulls = string::has_zero_byte(v1);
+    const auto nulls = simd::has_zero_byte(v1);
     if ((diff | nulls) != 0) {
       return resolve_scalar_diff(v1, v2, diff, nulls);
     }
@@ -127,10 +127,10 @@ template <std::size_t W>
     std::size_t chunk = count < safe ? count : safe;
 
     while (chunk >= 8) {
-      const auto v1 = string::load<std::uint64_t>(reinterpret_cast<const void*>(p1));
-      const auto v2 = string::load<std::uint64_t>(reinterpret_cast<const void*>(p2));
+      const auto v1 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p1));
+      const auto v2 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p2));
       const auto diff = v1 ^ v2;
-      const auto nulls = string::has_zero_byte(v1);
+      const auto nulls = simd::has_zero_byte(v1);
       if ((diff | nulls) != 0) [[unlikely]] {
         return resolve_scalar_diff(v1, v2, diff, nulls);
       }
@@ -161,7 +161,7 @@ template <std::size_t W>
 
 template <std::size_t W>
 [[nodiscard]] int strcmp_simd(std::uintptr_t p1, std::uintptr_t p2) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
 
   while (true) {
     std::size_t safe = page_safe_bytes(p1, p2);
@@ -194,10 +194,10 @@ template <bool Bounded>
     std::size_t chunk = (Bounded && count < safe) ? count : safe;
 
     while (chunk >= 8) {
-      const auto v1 = string::load<std::uint64_t>(reinterpret_cast<const void*>(p1));
-      const auto v2 = string::load<std::uint64_t>(reinterpret_cast<const void*>(p2));
+      const auto v1 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p1));
+      const auto v2 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p2));
       const auto diff = v1 ^ v2;
-      const auto nulls = string::has_zero_byte(v1);
+      const auto nulls = simd::has_zero_byte(v1);
       if ((diff | nulls) != 0) [[unlikely]] {
         return resolve_scalar_diff(v1, v2, diff, nulls);
       }
@@ -240,7 +240,7 @@ template <bool Bounded>
 template <std::size_t W, bool Bounded>
 [[nodiscard]] int compare_simd(std::uintptr_t p1, std::uintptr_t p2,
                                std::size_t count = 0) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
 
   while (!Bounded || count >= W) {
     const std::size_t safe = page_safe_bytes(p1, p2);
@@ -286,8 +286,8 @@ template <std::size_t W, bool Bounded>
       return 0;
     }
 
-    if constexpr (string::isa::kCurrent.avx512) {
-      const auto valid = string::low_bits(static_cast<std::uint32_t>(count));
+    if constexpr (simd::isa::kCurrent.avx512) {
+      const auto valid = simd::low_bits(static_cast<std::uint32_t>(count));
       const auto v1 = S::load_masked(reinterpret_cast<const void*>(p1), valid);
       const auto v2 = S::load_masked(reinterpret_cast<const void*>(p2), valid);
       const auto neq = S::neq_mask(v1, v2);
@@ -310,8 +310,8 @@ int strncmp(const char* s1, const char* s2, std::size_t count) noexcept {
   const auto p1 = reinterpret_cast<std::uintptr_t>(s1);
   const auto p2 = reinterpret_cast<std::uintptr_t>(s2);
 
-  if constexpr (string::isa::kTuning.vec_width >= 16) {
-    return compare_simd<string::isa::kTuning.vec_width, true>(p1, p2, count);
+  if constexpr (simd::isa::kTuning.vec_width >= 16) {
+    return compare_simd<simd::isa::kTuning.vec_width, true>(p1, p2, count);
   } else {
     return compare_scalar<true>(p1, p2, count);
   }
@@ -325,8 +325,8 @@ int strcmp(const char* s1, const char* s2) noexcept {
   const auto p1 = reinterpret_cast<std::uintptr_t>(s1);
   const auto p2 = reinterpret_cast<std::uintptr_t>(s2);
 
-  if constexpr (string::isa::kTuning.vec_width >= 16) {
-    return compare_simd<string::isa::kTuning.vec_width, false>(p1, p2);
+  if constexpr (simd::isa::kTuning.vec_width >= 16) {
+    return compare_simd<simd::isa::kTuning.vec_width, false>(p1, p2);
   } else {
     return compare_scalar<false>(p1, p2);
   }

@@ -1,7 +1,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "../include/string.hpp"
+#include "simd.hpp"
 #include "string.h"
 
 namespace KLIB_NAMESPACE {
@@ -20,7 +20,7 @@ namespace {
 template <std::size_t W>
 [[nodiscard]] char* strstr_simd(const char* haystack, const char* needle,
                                 std::size_t needle_len) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
 
   const auto first_byte = static_cast<std::uint8_t>(needle[0]);
   const auto last_byte = static_cast<std::uint8_t>(needle[needle_len - 1]);
@@ -42,13 +42,13 @@ template <std::size_t W>
       }
 
       while (cand != 0) {
-        const std::size_t pos = string::first_set_bit(cand);
+        const std::size_t pos = simd::first_set_bit(cand);
         if (needle_len == 2 ||
             memcmp(reinterpret_cast<const void*>(p + pos + 1), needle + 1, needle_len - 2) == 0) {
           return reinterpret_cast<char*>(p + pos);
         }
 
-        cand = string::clear_lowest_bit(cand);
+        cand = simd::clear_lowest_bit(cand);
       }
 
       if (nul != 0) {
@@ -122,7 +122,7 @@ char* strstr(const char* haystack, const char* needle) noexcept {
   }
 
   const std::size_t needle_len = strlen(needle);
-  constexpr std::size_t kW = string::isa::kTuning.vec_width;
+  constexpr std::size_t kW = simd::isa::kTuning.vec_width;
 
   if constexpr (kW >= 16) {
     if (needle_len + kW <= 4096u) {

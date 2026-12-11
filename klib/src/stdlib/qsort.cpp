@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "../include/string.hpp"
+#include "simd.hpp"
 #include "stdlib.h"
 
 namespace KLIB_NAMESPACE {
@@ -13,14 +13,14 @@ constexpr std::size_t kInsertionThreshold = 16;
 
 template <typename T>
 [[gnu::always_inline]] void swap_val(void* a, void* b) noexcept {
-  const auto tmp = string::load<T>(a);
-  string::store<T>(a, string::load<T>(b));
-  string::store<T>(b, tmp);
+  const auto tmp = simd::load<T>(a);
+  simd::store<T>(a, simd::load<T>(b));
+  simd::store<T>(b, tmp);
 }
 
 template <std::size_t W>
 [[gnu::always_inline]] void swap_simd_loop(char*& p1, char*& p2, std::size_t& size) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
   for (; size >= W; size -= W, p1 += W, p2 += W) {
     const auto t = S::load(p1);
     S::store(p1, S::load(p2));
@@ -32,10 +32,10 @@ template <std::size_t W>
 [[gnu::always_inline]] void swap_simd(char*& p1, char*& p2, std::size_t& size) noexcept {
   swap_simd_loop<W>(p1, p2, size);
 
-  if constexpr (string::isa::kCurrent.avx512) {
+  if constexpr (simd::isa::kCurrent.avx512) {
     if (size > 0) {
-      using S = string::Simd<W>;
-      const auto m = string::low_bits(static_cast<std::uint32_t>(size));
+      using S = simd::Simd<W>;
+      const auto m = simd::low_bits(static_cast<std::uint32_t>(size));
       const auto t1 = S::load_masked(p1, m);
       const auto t2 = S::load_masked(p2, m);
       S::store_masked(p1, t2, m);
@@ -55,9 +55,9 @@ template <std::size_t W>
   auto* p1 = static_cast<char*>(a);
   auto* p2 = static_cast<char*>(b);
 
-  if constexpr (string::isa::kTuning.vec_width >= 16) {
-    swap_simd<string::isa::kTuning.vec_width>(p1, p2, size);
-    if constexpr (string::isa::kCurrent.avx512) {
+  if constexpr (simd::isa::kTuning.vec_width >= 16) {
+    swap_simd<simd::isa::kTuning.vec_width>(p1, p2, size);
+    if constexpr (simd::isa::kCurrent.avx512) {
       return;
     }
   }
@@ -212,13 +212,13 @@ class Sorter {
         }
 
         char* j = cur;
-        const auto saved = string::load<FixedElem>(cur);
+        const auto saved = simd::load<FixedElem>(cur);
         do {
-          string::store<FixedElem>(j, string::load<FixedElem>(j - FixedSize));
+          simd::store<FixedElem>(j, simd::load<FixedElem>(j - FixedSize));
           j -= FixedSize;
         } while (j > m_base && less_ptr(&saved, j - FixedSize));
 
-        string::store<FixedElem>(j, saved);
+        simd::store<FixedElem>(j, saved);
       }
     } else {
       for (std::size_t i = 1; i < count; ++i) {

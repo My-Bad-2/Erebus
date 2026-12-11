@@ -22,6 +22,7 @@ class PciService {
   struct Slot {
     rt::Mutex lock{};
     std::atomic<bool> claimed{false};
+    bool boot_display{false};
     std::atomic<std::uint32_t> generation{1};
     std::uint64_t owner_badge{0};
     DeviceBarRegions bars{};
@@ -36,6 +37,7 @@ class PciService {
   sys::CapId m_iommu;
   sys::CapId m_irq_control;
   sys::CapId m_device_memory;
+
   // Heap-allocated Slot objects so worker threads hold stable Slot* pointers without reallocation.
   ulib::Vector<Slot*> m_slots{};
   AcpiIrqRouter m_acpi_irq{};

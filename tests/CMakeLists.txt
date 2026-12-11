@@ -21,7 +21,7 @@ unset(EREBUS_BUILD_HOST_TESTS CACHE)
 unset(EREBUS_TEST_SANITIZERS CACHE)
 
 set(EREBUS_KTEST_EXIT_PORT "0xf4" CACHE STRING
-    "I/O port of QEMU's isa-debug-exit device, where the test kernel reports its result; empty for none")
+        "I/O port of QEMU's isa-debug-exit device, where the test kernel reports its result; empty for none")
 
 file(GLOB_RECURSE framework_headers CONFIGURE_DEPENDS "framework/*.hpp")
 file(GLOB_RECURSE kernel_tests CONFIGURE_DEPENDS "kernel/*.cpp" "kernel/*.hpp")
@@ -33,23 +33,23 @@ file(GLOB_RECURSE klib_tests CONFIGURE_DEPENDS "klib/*.cpp" "klib/*.hpp")
 # kernel_test
 # ------------------------------------------------------------------------------
 add_kernel_image(kernel_test
-    "${PROJECT_SOURCE_DIR}/kernel/src/main.cpp"
-    framework/ktest.cpp framework/kernel.cpp ${framework_headers}
-    ${kernel_tests} ${klib_tests})
+        "${PROJECT_SOURCE_DIR}/kernel/src/main.cpp"
+        framework/ktest.cpp framework/kernel.cpp ${framework_headers}
+        ${kernel_tests} ${klib_tests})
 target_include_directories(kernel_test PRIVATE framework)
 target_compile_definitions(kernel_test PRIVATE
-    EREBUS_KERNEL_TESTS
-    "$<$<BOOL:${EREBUS_KTEST_EXIT_PORT}>:EREBUS_KTEST_EXIT_PORT=${EREBUS_KTEST_EXIT_PORT}>"
+        EREBUS_KERNEL_TESTS
+        "$<$<BOOL:${EREBUS_KTEST_EXIT_PORT}>:EREBUS_KTEST_EXIT_PORT=${EREBUS_KTEST_EXIT_PORT}>"
 )
 if (EREBUS_ARCH_LEVEL MATCHES "^(x86-64-v4|znver4|znver5)$")
-  target_compile_definitions(kernel_test PRIVATE EREBUS_USER_REQUIRES_AVX EREBUS_USER_REQUIRES_AVX512)
+    target_compile_definitions(kernel_test PRIVATE EREBUS_USER_REQUIRES_AVX EREBUS_USER_REQUIRES_AVX512)
 elseif (NOT EREBUS_ARCH_LEVEL MATCHES "^x86-64(-v2)?$")
-  target_compile_definitions(kernel_test PRIVATE EREBUS_USER_REQUIRES_AVX)
+    target_compile_definitions(kernel_test PRIVATE EREBUS_USER_REQUIRES_AVX)
 endif ()
 
 # Compares the user ABI headers with the kernel's, so it sees both.
 set_source_files_properties(kernel/core/user_abi.cpp PROPERTIES
-    INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/user/libs/include")
+        INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/user/libs/include")
 
 erebus_code_quality(kernel_test)
 
@@ -57,10 +57,11 @@ erebus_code_quality(kernel_test)
 # user_test
 # ------------------------------------------------------------------------------
 add_user_image(user_test
-    "${PROJECT_SOURCE_DIR}/user/root/src/main.cpp"
-    framework/ktest.cpp framework/user.cpp ${framework_headers}
-    ${user_tests} ${klib_tests})
-target_include_directories(user_test PRIVATE framework "${PROJECT_SOURCE_DIR}/user/root/include")
+        "${PROJECT_SOURCE_DIR}/user/root/src/main.cpp"
+        framework/ktest.cpp framework/user.cpp ${framework_headers}
+        ${user_tests} ${klib_tests})
+target_include_directories(user_test PRIVATE framework)
+target_link_libraries(user_test PRIVATE root_objects fb_objects)
 target_compile_definitions(user_test PRIVATE EREBUS_USER_TESTS)
 
 erebus_code_quality(user_test)

@@ -1,4 +1,4 @@
-#include "../include/string.hpp"
+#include "simd.hpp"
 #include "string.h"
 
 namespace KLIB_NAMESPACE {
@@ -6,7 +6,7 @@ namespace {
 template <std::size_t W, bool NonTemporal>
 [[gnu::always_inline]] void copy_large_simd(std::uintptr_t d, std::uintptr_t s,
                                             std::size_t count) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
   constexpr std::size_t kStride = 4 * W;
 
   const std::uintptr_t d_end = d + count;
@@ -46,7 +46,7 @@ template <std::size_t W, bool NonTemporal>
   }
 
   if constexpr (NonTemporal) {
-    string::sfence();
+    simd::sfence();
   }
 
   if (rem > 0) {
@@ -57,14 +57,14 @@ template <std::size_t W, bool NonTemporal>
 template <std::size_t W>
 [[gnu::always_inline]] void memcpy_simd(std::uintptr_t d, std::uintptr_t s,
                                         std::size_t count) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
 
   if (count <= W) {
-    if constexpr (string::isa::kCurrent.avx512) {
-      S::copy_masked(d, s, 0, string::low_bits(static_cast<std::uint32_t>(count)));
+    if constexpr (simd::isa::kCurrent.avx512) {
+      S::copy_masked(d, s, 0, simd::low_bits(static_cast<std::uint32_t>(count)));
     } else if constexpr (W > 16) {
-      string::Simd<W / 2>::copy(d, s, 0);
-      string::Simd<W / 2>::copy(d, s, count - (W / 2));
+      simd::Simd<W / 2>::copy(d, s, 0);
+      simd::Simd<W / 2>::copy(d, s, count - (W / 2));
     }
 
     return;
@@ -84,7 +84,7 @@ template <std::size_t W>
     return;
   }
 
-  if (count < string::isa::kTuning.nt_threshold) [[likely]] {
+  if (count < simd::isa::kTuning.nt_threshold) [[likely]] {
     copy_large_simd<W, false>(d, s, count);
   } else {
     copy_large_simd<W, true>(d, s, count);
@@ -93,7 +93,7 @@ template <std::size_t W>
 
 [[gnu::always_inline]] void memcpy_scalar(void* dest, const void* src, std::uintptr_t d,
                                           std::uintptr_t s, std::size_t count) noexcept {
-  using string::copy_chunk;
+  using simd::copy_chunk;
 
   if (count <= 32) {
     copy_chunk<std::uint64_t>(d, s, 0);
@@ -120,16 +120,16 @@ template <std::size_t W>
     const std::uintptr_t s_end = s + count;
     for (std::size_t rem = count; rem > 32; d += 32, s += 32, rem -= 32) {
       const std::array v = {
-          string::load<std::uint64_t>(reinterpret_cast<const void*>(s + 0)),
-          string::load<std::uint64_t>(reinterpret_cast<const void*>(s + 8)),
-          string::load<std::uint64_t>(reinterpret_cast<const void*>(s + 16)),
-          string::load<std::uint64_t>(reinterpret_cast<const void*>(s + 24)),
+          simd::load<std::uint64_t>(reinterpret_cast<const void*>(s + 0)),
+          simd::load<std::uint64_t>(reinterpret_cast<const void*>(s + 8)),
+          simd::load<std::uint64_t>(reinterpret_cast<const void*>(s + 16)),
+          simd::load<std::uint64_t>(reinterpret_cast<const void*>(s + 24)),
       };
 
-      string::store(reinterpret_cast<void*>(d + 0), v[0]);
-      string::store(reinterpret_cast<void*>(d + 8), v[1]);
-      string::store(reinterpret_cast<void*>(d + 16), v[2]);
-      string::store(reinterpret_cast<void*>(d + 24), v[3]);
+      simd::store(reinterpret_cast<void*>(d + 0), v[0]);
+      simd::store(reinterpret_cast<void*>(d + 8), v[1]);
+      simd::store(reinterpret_cast<void*>(d + 16), v[2]);
+      simd::store(reinterpret_cast<void*>(d + 24), v[3]);
     }
 
     copy_chunk<std::uint64_t>(d_end - 32, s_end - 32, 0);
@@ -139,12 +139,12 @@ template <std::size_t W>
     return;
   }
 
-  string::rep_movsb(dest, src, count);
+  simd::rep_movsb(dest, src, count);
 }
 }  // namespace
 
 void* memcpy(void* __restrict dest, const void* __restrict src, const std::size_t count) noexcept {
-  using string::copy_chunk;
+  using simd::copy_chunk;
 
   const auto d = reinterpret_cast<std::uintptr_t>(dest);
   const auto s = reinterpret_cast<std::uintptr_t>(src);
@@ -166,8 +166,8 @@ void* memcpy(void* __restrict dest, const void* __restrict src, const std::size_
     return dest;
   }
 
-  if constexpr (string::isa::kTuning.vec_width >= 16) {
-    memcpy_simd<string::isa::kTuning.vec_width>(d, s, count);
+  if constexpr (simd::isa::kTuning.vec_width >= 16) {
+    memcpy_simd<simd::isa::kTuning.vec_width>(d, s, count);
   } else {
     memcpy_scalar(dest, src, d, s, count);
   }

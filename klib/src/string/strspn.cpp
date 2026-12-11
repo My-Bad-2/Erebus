@@ -2,7 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "../include/string.hpp"
+#include "simd.hpp"
 
 namespace KLIB_NAMESPACE {
 namespace {
@@ -21,7 +21,7 @@ class ByteSet {
 template <std::size_t W, bool Accept>
 [[nodiscard]] std::size_t span_small_simd(const char* str, const char* chars,
                                           std::size_t set_len) noexcept {
-  using S = string::Simd<W>;
+  using S = simd::Simd<W>;
   using Mask = typename S::Mask;
   constexpr Mask kFullMask = W == 16 ? Mask{0xFFFFu} : ~Mask{0};
 
@@ -55,7 +55,7 @@ template <std::size_t W, bool Accept>
   auto addr = base & ~(W - 1);
 
   if (const Mask m = stop_mask(S::load_aligned(reinterpret_cast<const void*>(addr))) >> misalign) {
-    return string::first_set_bit(m);
+    return simd::first_set_bit(m);
   }
 
   std::size_t len = W - misalign;
@@ -63,7 +63,7 @@ template <std::size_t W, bool Accept>
 
   for (;; addr += W, len += W) {
     if (const Mask m = stop_mask(S::load_aligned(reinterpret_cast<const void*>(addr)))) {
-      return len + string::first_set_bit(m);
+      return len + simd::first_set_bit(m);
     }
   }
 }
@@ -71,7 +71,7 @@ template <std::size_t W, bool Accept>
 template <bool Accept, std::size_t W = 16>
 [[nodiscard]] std::size_t span_pcmpistri(const char* str, const char* chars,
                                          std::size_t set_len) noexcept {
-  using S16 = string::Simd<W>;
+  using S16 = simd::Simd<W>;
   constexpr int kMode = Accept ? 0x10 : 0x00;
 
   alignas(16) std::array<char, 16> set_buf{};
@@ -97,7 +97,7 @@ template <bool Accept, std::size_t W = 16>
 
       if constexpr (!Accept) {
         if (const auto nul = S16::zero_mask(v)) {
-          return len + string::first_set_bit(nul);
+          return len + simd::first_set_bit(nul);
         }
       }
 
@@ -137,12 +137,12 @@ template <bool Accept>
     ++set_len;
   }
 
-  if constexpr (string::isa::kTuning.vec_width >= 16) {
+  if constexpr (simd::isa::kTuning.vec_width >= 16) {
     if (set_len <= 4) {
-      return span_small_simd<string::isa::kTuning.vec_width, Accept>(str, chars, set_len);
+      return span_small_simd<simd::isa::kTuning.vec_width, Accept>(str, chars, set_len);
     }
 
-    if constexpr (string::isa::kCurrent.sse42) {
+    if constexpr (simd::isa::kCurrent.sse42) {
       if (set_len <= 16) {
         return span_pcmpistri<Accept>(str, chars, set_len);
       }
