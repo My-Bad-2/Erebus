@@ -323,10 +323,10 @@ sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D&
     return std::unexpected(sys::Error::Timeout);
   }
 
-  std::byte* const base = port.meta_buf.virt();
+  std::byte* base = port.meta_buf.virt();
   ulib::memcpy(base + OFF_CTBA, &fis, sizeof(fis));
 
-  auto* const prdt = reinterpret_cast<PrdtEntry*>(base + OFF_PRDT);
+  auto* prdt = reinterpret_cast<PrdtEntry*>(base + OFF_PRDT);
   const auto prdt_count = build_prdt(std::span{prdt, MAX_PRDT}, segs, byte_len, m_s64a);
   if (!prdt_count) [[unlikely]] {
     return std::unexpected(prdt_count.error());
@@ -342,6 +342,7 @@ sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D&
   if (const std::uint32_t stale = read_port_raw(port.index, port_reg::IS); stale != 0) {
     write_port_raw(port.index, port_reg::IS, stale);
   }
+
   write_hba_raw(hba_reg::IS, std::uint32_t{1} << port.index);
 
   std::atomic_thread_fence(std::memory_order_release);
@@ -364,6 +365,7 @@ sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D&
       if (final_is != 0) {
         write_port_raw(port.index, port_reg::IS, final_is);
       }
+
       write_hba_raw(hba_reg::IS, std::uint32_t{1} << port.index);
 
       if (use_irq && m_irq_is_level) {
@@ -381,39 +383,45 @@ sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D&
 
     if (spin_iters < FAST_SPIN_ITERS) {
       ++spin_iters;
-      __builtin_ia32_pause();
+      asm volatile("pause");
       continue;
     }
 
-    if (use_irq && !m_irq_notif.is_null()) {
-      if (sys::time::now() >= deadline) [[unlikely]] {
-        break;
-      }
+    std::uint64_t now = sys::time::now();
+    if (now >= deadline) [[unlikely]] {
+      break;
+    }
 
-      const auto waited = sys::ipc::wait(m_irq_notif);
+    if (use_irq && !m_irq_notif.is_null()) {
+      const auto waited = sys::ipc::wait(m_irq_notif, deadline - now);
       if (!waited) [[unlikely]] {
+        if (waited.error() == sys::Error::Timeout) {
+          break;
+        }
+
         return std::unexpected(waited.error());
       }
 
-      // If command is still in flight (e.g. spurious/shared IRQ or non-fatal status),
-      // clear non-fatal status bits and ack level-triggered INTx so it doesn't storm.
+      const std::uint32_t cur_ci = read_port_raw(port.index, port_reg::CI);
       const PortIsReg cur_is{read_port_raw(port.index, port_reg::IS)};
+      if ((cur_ci & 1u) == 0 || cur_is.has_fatal_error()) {
+        continue;
+      }
+
+      // Spurious/shared IRQ or non-fatal status while slot 0 is still active.
       const std::uint32_t clearable = cur_is.raw() & ~PortIsReg::FATAL_ERR_MASK;
       if (clearable != 0) {
         write_port_raw(port.index, port_reg::IS, clearable);
       }
-      if ((read_hba_raw(hba_reg::IS) & (std::uint32_t{1} << port.index)) != 0 &&
-          !cur_is.has_fatal_error()) {
-        write_hba_raw(hba_reg::IS, std::uint32_t{1} << port.index);
+
+      if ((read_hba_raw(hba_reg::IS) & (1u << port.index)) != 0 && !cur_is.has_fatal_error()) {
+        write_hba_raw(hba_reg::IS, 1u << port.index);
       }
+
       if (m_irq_is_level) {
         (void)sys::dev::irq_ack(m_irq);
       }
     } else {
-      if (sys::time::now() >= deadline) [[unlikely]] {
-        break;
-      }
-
       (void)sys::time::sleep_for(sleep_ns);
       sleep_ns = std::min(sleep_ns * 2u, POLL_SLEEP_NS);
     }
@@ -424,6 +432,7 @@ sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D&
   if (use_irq && m_irq_is_level) {
     (void)sys::dev::irq_ack(m_irq);
   }
+
   recover_port(port, true);
   return std::unexpected(sys::Error::Timeout);
 }
@@ -437,9 +446,11 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
       cmd.set_sud();
       cmd.set_pod();
       write_port_raw(port, port_reg::CMD, cmd.raw());
+
       (void)poll_until(SPINUP_TIMEOUT_NS, [this, port]() noexcept {
         return PortSstsReg{read_port_raw(port, port_reg::SSTS)}.get_det() == SSTS_DET_PRESENT_PHY;
       });
+
       ssts = PortSstsReg{read_port_raw(port, port_reg::SSTS)};
     }
   }
@@ -467,7 +478,8 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
     return std::unexpected(sys::Error::NotFound);
   }
 
-  if (const auto stopped = stop_port(port); !stopped) [[unlikely]] {
+  const auto stopped = stop_port(port);
+  if (!stopped) [[unlikely]] {
     return stopped;
   }
 
@@ -479,31 +491,65 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
   const std::uint64_t clb = meta->device_addr() + OFF_CLB;
   const std::uint64_t fb = meta->device_addr() + OFF_FB;
   const std::uint64_t ctba = meta->device_addr() + OFF_CTBA;
-  if (!m_s64a && (((clb + 1023u) >> 32) != 0 || ((fb + 255u) >> 32) != 0 ||
-                  ((ctba + OFF_PRDT - OFF_CTBA + MAX_PRDT * sizeof(PrdtEntry) - 1u) >> 32) != 0))
+  if (!m_s64a && (((clb + 1023) >> 32) != 0 || ((fb + 255) >> 32) != 0 ||
+                  ((ctba + OFF_PRDT - OFF_CTBA + MAX_PRDT * sizeof(PrdtEntry) - 1) >> 32) != 0))
       [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  auto* const hdr = reinterpret_cast<CmdHeader*>(meta->virt() + OFF_CLB);
+  auto* hdr = reinterpret_cast<CmdHeader*>(meta->virt() + OFF_CLB);
   hdr[0].ctba = static_cast<std::uint32_t>(ctba);
-  hdr[0].ctbau = m_s64a ? static_cast<std::uint32_t>(ctba >> 32) : 0u;
+  hdr[0].ctbau = m_s64a ? static_cast<std::uint32_t>(ctba >> 32) : 0;
 
   write_port_raw(port, port_reg::CLB, static_cast<std::uint32_t>(clb));
-  write_port_raw(port, port_reg::CLBU, m_s64a ? static_cast<std::uint32_t>(clb >> 32) : 0u);
+  write_port_raw(port, port_reg::CLBU, m_s64a ? static_cast<std::uint32_t>(clb >> 32) : 0);
   write_port_raw(port, port_reg::FB, static_cast<std::uint32_t>(fb));
-  write_port_raw(port, port_reg::FBU, m_s64a ? static_cast<std::uint32_t>(fb >> 32) : 0u);
+  write_port_raw(port, port_reg::FBU, m_s64a ? static_cast<std::uint32_t>(fb >> 32) : 0);
 
-  write_port_raw(port, port_reg::SERR, 0xFFFF'FFFFu);
-  write_port_raw(port, port_reg::IS, 0xFFFF'FFFFu);
+  write_port_raw(port, port_reg::SERR, 0xFFFFFFFF);
+  write_port_raw(port, port_reg::IS, 0xFFFFFFFF);
   write_port_raw(port, port_reg::IE, 0);
 
-  if (const auto started = start_port(port); !started) {
+  // Enable FRE before checking pxSIG so cold-spun-up ports can receive the initial D2H Register FIS
+  // into PxFB and latch the device signature.
+  PortCmdReg fre_cmd{read_port_raw(port, port_reg::CMD)};
+  fre_cmd.clear_atapi();
+  fre_cmd.clear_alpe();
+  fre_cmd.set_fre();
+  write_port_raw(port, port_reg::CMD, fre_cmd.raw());
+
+  if (!wait_port_ready(port)) {
+    if (!comreset_port(port)) [[unlikely]] {
+      (void)stop_port(port);
+      return std::unexpected(sys::Error::Timeout);
+    }
+
+    fre_cmd = PortCmdReg{read_port_raw(port, port_reg::CMD)};
+    fre_cmd.clear_atapi();
+    fre_cmd.clear_alpe();
+    fre_cmd.set_fre();
+    write_port_raw(port, port_reg::CMD, fre_cmd.raw());
+
+    if (const auto ready = wait_port_ready(port); !ready) [[unlikely]] {
+      (void)stop_port(port);
+      return ready;
+    }
+  }
+
+  const std::uint32_t sig2 = read_port_raw(port, port_reg::SIG);
+  if (sig2 != SATA_SIG_ATA) {
+    (void)stop_port(port);
+    return std::unexpected(sys::Error::NotFound);
+  }
+
+  const auto started = start_port(port);
+  if (!started) {
     if (started.error() != sys::Error::Timeout || !comreset_port(port)) [[unlikely]] {
       return started;
     }
 
-    if (const auto restarted = start_port(port); !restarted) [[unlikely]] {
+    const auto restarted = start_port(port);
+    if (!restarted) [[unlikely]] {
       return restarted;
     }
   }
@@ -545,6 +591,7 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
   if (ident->supports_flush || ident->supports_flush_ext) {
     flags = flags | rt::blk::DeviceFlags::SupportsFlush;
   }
+
   if (ident->supports_trim) {
     flags = flags | rt::blk::DeviceFlags::SupportsDiscard;
   }

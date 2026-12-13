@@ -196,6 +196,7 @@ sys::Result<std::uint32_t> NvmeController::submit_sync(QueuePair& qp, SqEntry& c
   if (qp.next_cid == 0) {
     qp.next_cid = 1;
   }
+
   cmd.cid = cid;
 
   auto* const sq = reinterpret_cast<SqEntry*>(qp.sq_buf.virt());
@@ -205,7 +206,7 @@ sys::Result<std::uint32_t> NvmeController::submit_sync(QueuePair& qp, SqEntry& c
   std::atomic_thread_fence(std::memory_order_release);
   write32(sq_doorbell_off(qp.qid), qp.sq_tail);
 
-  auto* const cq = reinterpret_cast<volatile CqEntry*>(qp.cq_buf.virt());
+  auto* cq = reinterpret_cast<volatile CqEntry*>(qp.cq_buf.virt());
   const std::uint64_t deadline = sys::time::now() + m_timeout_ns;
   std::uint64_t sleep_ns = (50_us).to_ns();
   std::uint32_t spin_iters = 0;
@@ -244,17 +245,22 @@ sys::Result<std::uint32_t> NvmeController::submit_sync(QueuePair& qp, SqEntry& c
 
     if (spin_iters < FAST_SPIN_ITERS) {
       ++spin_iters;
-      __builtin_ia32_pause();
+      asm volatile("pause");
       continue;
     }
 
-    if (use_irq && !m_irq_notif.is_null()) {
-      if (sys::time::now() >= deadline) [[unlikely]] {
-        break;
-      }
+    std::uint64_t now = sys::time::now();
+    if (now >= deadline) [[unlikely]] {
+      break;
+    }
 
-      const auto waited = sys::ipc::wait(m_irq_notif);
+    if (use_irq && !m_irq_notif.is_null()) {
+      const auto waited = sys::ipc::wait(m_irq_notif, deadline - now);
       if (!waited) [[unlikely]] {
+        if (waited.error() == sys::Error::Timeout) {
+          break;
+        }
+
         return std::unexpected(waited.error());
       }
 
@@ -263,10 +269,6 @@ sys::Result<std::uint32_t> NvmeController::submit_sync(QueuePair& qp, SqEntry& c
         (void)sys::dev::irq_ack(m_irq);
       }
     } else {
-      if (sys::time::now() >= deadline) [[unlikely]] {
-        break;
-      }
-
       (void)sys::time::sleep_for(sleep_ns);
       sleep_ns = std::min(sleep_ns * 2u, POLL_SLEEP_NS);
     }

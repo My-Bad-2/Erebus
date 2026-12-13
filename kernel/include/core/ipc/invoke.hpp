@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono.hpp>
 #include <cstdint>
 #include <expected>
 
@@ -40,6 +41,10 @@ namespace kernel::core::ipc {
 
 [[nodiscard]] std::expected<std::uint64_t, Error> wait(const ThreadIpcContext& ctx,
                                                        CapId notification) noexcept;
+
+[[nodiscard]] std::expected<std::uint64_t, Error> wait_for(const ThreadIpcContext& ctx,
+                                                           CapId notification,
+                                                           klib::Duration timeout) noexcept;
 
 [[nodiscard]] std::expected<std::uint64_t, Error> poll(const ThreadIpcContext& ctx,
                                                        CapId notification) noexcept;

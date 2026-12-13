@@ -134,6 +134,16 @@ std::expected<std::uint64_t, Error> wait(const ThreadIpcContext& ctx, CapId noti
   return held->object->wait();
 }
 
+std::expected<std::uint64_t, Error> wait_for(const ThreadIpcContext& ctx, CapId notification,
+                                             klib::Duration timeout) noexcept {
+  const auto held = find<Notification>(ctx, notification, CapRights::Read);
+  if (!held) [[unlikely]] {
+    return std::unexpected(held.error());
+  }
+
+  return held->object->wait_for(timeout);
+}
+
 std::expected<std::uint64_t, Error> poll(const ThreadIpcContext& ctx, CapId notification) noexcept {
   if (ctx.cspace() == nullptr) [[unlikely]] {
     return std::unexpected(Error::InvalidState);

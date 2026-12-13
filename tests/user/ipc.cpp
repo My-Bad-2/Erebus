@@ -410,4 +410,18 @@ KTEST(Ipc, io_ring_round_trip_and_rejects_corrupted_peer_indices) {
   KEXPECT_OK(sys::cap::remove(sys::NULL_CAP, *driver_bell));
   KEXPECT_OK(sys::cap::remove(sys::NULL_CAP, *vmo));
 }
+
+KTEST(Ipc, notification_wait_timeout) {
+  const auto notif = sys::cap::create_notification();
+  KREQUIRE_OK(notif);
+
+  KEXPECT_ERROR(sys::ipc::wait(*notif, 5'000'000ull), sys::Error::Timeout);
+
+  KREQUIRE_OK(sys::ipc::signal(*notif));
+  const auto bits = sys::ipc::wait(*notif, 50'000'000ull);
+  KREQUIRE_OK(bits);
+  KEXPECT(*bits != 0u);
+
+  (void)sys::cap::remove(sys::NULL_CAP, *notif);
+}
 }  // namespace user::testing

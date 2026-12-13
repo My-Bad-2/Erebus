@@ -21,7 +21,7 @@ namespace ipc {
 [[nodiscard]] Result<void> reply(const Message& msg, CapId saved_reply = NULL_CAP) noexcept;
 [[nodiscard]] Result<CapId> save_reply() noexcept;
 [[nodiscard]] Result<void> signal(CapId notification) noexcept;
-[[nodiscard]] Result<std::uint64_t> wait(CapId notification) noexcept;
+[[nodiscard]] Result<std::uint64_t> wait(CapId notification, std::uint64_t timeout_ns = 0) noexcept;
 [[nodiscard]] Result<std::uint64_t> poll(CapId notification) noexcept;
 [[nodiscard]] Result<void> set_buffer(IpcBuffer* buffer) noexcept;
 
@@ -91,10 +91,9 @@ namespace dev {
                                               CapId domain = NULL_CAP) noexcept;
 [[nodiscard]] Result<void> dma_free(CapId pool, void* buffer) noexcept;
 
-[[nodiscard]] constexpr std::uint64_t pci_function(const std::uint16_t segment,
-                                                   const std::uint8_t bus,
-                                                   const std::uint8_t device,
-                                                   const std::uint8_t function) noexcept {
+[[nodiscard]] constexpr std::uint64_t pci_function(std::uint16_t segment, std::uint8_t bus,
+                                                   std::uint8_t device,
+                                                   std::uint8_t function) noexcept {
   return (std::uint64_t{segment} << 16) | (std::uint64_t{bus} << 8) |
          (std::uint64_t{device & 0x1Fu} << 3) | (function & 0x7u);
 }

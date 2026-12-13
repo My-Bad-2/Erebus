@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -14,15 +13,21 @@
 namespace user::dma {
 inline constexpr std::size_t PAGE_SIZE = 4096;
 
+class DmaContext;
+
+namespace detail {
+struct DmaState;
+}  // namespace detail
+
 class DmaBuffer {
+  detail::DmaState* m_state{nullptr};
   sys::CapId m_vmo{sys::NULL_CAP};
-  sys::CapId m_domain{sys::NULL_CAP};
   std::byte* m_virt{nullptr};
   std::size_t m_size{0};
   std::uint64_t m_first_addr{0};
   ulib::Vector<sys::DmaSegment> m_segments{};
 
-  DmaBuffer(sys::CapId vmo, sys::CapId domain, std::byte* virt, std::size_t size,
+  DmaBuffer(detail::DmaState* state, sys::CapId vmo, std::byte* virt, std::size_t size,
             std::uint64_t first_addr, ulib::Vector<sys::DmaSegment>&& segments) noexcept;
 
   friend class DmaContext;
@@ -46,15 +51,9 @@ class DmaBuffer {
 };
 
 class DmaContext {
-  static constexpr std::uint64_t IOVA_BASE = 1ull << 20;
+  detail::DmaState* m_state{nullptr};
 
-  sys::CapId m_domain{sys::NULL_CAP};
-  std::size_t m_quota_bytes{0};
-  mutable std::atomic<std::uint64_t> m_next_iova{IOVA_BASE};
-  bool m_valid{false};
-
-  DmaContext(sys::CapId domain, std::size_t quota_bytes) noexcept
-      : m_domain(domain), m_quota_bytes(quota_bytes), m_valid(true) {}
+  explicit DmaContext(detail::DmaState* state) noexcept : m_state(state) {}
 
  public:
   DmaContext() noexcept = default;
@@ -69,8 +68,8 @@ class DmaContext {
   [[nodiscard]] static sys::Result<DmaContext> create(const rt::pci::DeviceHandle& dev,
                                                       std::size_t pool_quota_bytes) noexcept;
 
-  [[nodiscard]] bool has_iommu() const noexcept { return !m_domain.is_null(); }
-  [[nodiscard]] sys::CapId domain() const noexcept { return m_domain; }
+  [[nodiscard]] bool has_iommu() const noexcept;
+  [[nodiscard]] sys::CapId domain() const noexcept;
 
   [[nodiscard]] sys::Result<DmaBuffer> alloc(
       std::size_t size_bytes, sys::CacheMode cache = sys::CacheMode::WriteBack) const noexcept;

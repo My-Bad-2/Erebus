@@ -95,7 +95,9 @@ struct LogLocStr {
 // falls back automatically to `sys::debug::print()` whenever `fb` is unavailable or disconnects.
 class Logger {
   mutable rt::Mutex m_lock{};
+  rt::CondVar m_fb_cv{};
   sys::CapId m_fb_ep{sys::NULL_CAP};
+  std::uint32_t m_fb_users{0};
   bool m_owns_fb_ep{false};
   sys::CapId m_registry_ep{sys::NULL_CAP};
   std::uint64_t m_retry_interval_ns{DEFAULT_RETRY_INTERVAL_NS};
@@ -106,6 +108,7 @@ class Logger {
   std::size_t m_tag_len{0};
 
   [[nodiscard]] bool try_probe_fb_locked(bool force) noexcept;
+  void wait_fb_idle_locked() noexcept;
   void drop_fb_locked() noexcept;
 
  public:

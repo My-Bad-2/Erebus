@@ -82,8 +82,8 @@ Result<void> signal(const CapId notification) noexcept {
   return SyscallInvoker::invoke_as<void>(Syscall::IpcSignal, notification);
 }
 
-Result<std::uint64_t> wait(const CapId notification) noexcept {
-  return SyscallInvoker::invoke_dual(Syscall::IpcWait, notification)
+Result<std::uint64_t> wait(const CapId notification, std::uint64_t timeout_ns) noexcept {
+  return SyscallInvoker::invoke_dual(Syscall::IpcWait, notification, timeout_ns)
       .transform([](const DualReturn& r) { return r.rdi; });
 }
 

@@ -247,7 +247,29 @@ std::int64_t ipc_signal(const Frame& frame) noexcept {
       [&](const ipc::ThreadIpcContext* ctx) { return ipc::signal(*ctx, *id); }));
 }
 
-std::int64_t ipc_wait(const Frame& frame) noexcept { return wait_with(frame, &ipc::wait); }
+std::int64_t ipc_wait(const Frame& frame) noexcept {
+  const auto id = frame.cap_arg<0>();
+  if (!id) [[unlikely]] {
+    return encode_error(id.error());
+  }
+
+  const std::uint64_t timeout = frame.arg<1>();
+  const auto bits = caller_context().and_then([&](const ipc::ThreadIpcContext* ctx) {
+    if (timeout == 0) {
+      return ipc::wait(*ctx, *id);
+    }
+
+    return ipc::wait_for(*ctx, *id, nanoseconds(timeout));
+  });
+
+  if (!bits) [[unlikely]] {
+    return encode_error(bits.error());
+  }
+
+  frame.set_second_result(*bits);
+  return 0;
+}
+
 std::int64_t ipc_poll(const Frame& frame) noexcept { return wait_with(frame, &ipc::poll); }
 
 std::int64_t ipc_set_buffer(const Frame& frame) noexcept {

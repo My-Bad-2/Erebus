@@ -98,6 +98,10 @@ void Logger::drop_fb_locked() noexcept {
   m_next_probe_ns = (m_retry_interval_ns == 0) ? 0 : (sys::time::now() + m_retry_interval_ns);
 }
 
+void Logger::wait_fb_idle_locked() noexcept {
+  m_fb_cv.wait(m_lock, [this]() noexcept { return m_fb_users == 0; });
+}
+
 bool Logger::try_probe_fb_locked(bool force) noexcept {
   if (m_debug_only) {
     return false;
@@ -175,8 +179,11 @@ void Logger::set_retry_interval(std::uint64_t interval_ns) noexcept {
 
 void Logger::set_framebuffer(sys::CapId fb_ep, bool take_ownership) noexcept {
   LockGuard guard{m_lock};
-  if (m_owns_fb_ep && !m_fb_ep.is_null() && m_fb_ep != fb_ep) {
-    (void)sys::cap::remove(sys::NULL_CAP, m_fb_ep);
+  if (m_fb_ep != fb_ep) {
+    wait_fb_idle_locked();
+    if (m_owns_fb_ep && !m_fb_ep.is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, m_fb_ep);
+    }
   }
 
   m_fb_ep = fb_ep;
@@ -186,6 +193,7 @@ void Logger::set_framebuffer(sys::CapId fb_ep, bool take_ownership) noexcept {
 
 void Logger::detach_framebuffer() noexcept {
   LockGuard guard{m_lock};
+  wait_fb_idle_locked();
   if (m_owns_fb_ep && !m_fb_ep.is_null()) {
     (void)sys::cap::remove(sys::NULL_CAP, m_fb_ep);
   }
@@ -211,14 +219,32 @@ Sink Logger::write(std::string_view text) noexcept {
     return (!m_debug_only && !m_fb_ep.is_null()) ? Sink::Framebuffer : Sink::Debug;
   }
 
+  sys::CapId fb_ep{sys::NULL_CAP};
   {
     LockGuard guard{m_lock};
     if (try_probe_fb_locked(false)) {
-      if (fb::Client{m_fb_ep}.console_write(text)) {
-        return Sink::Framebuffer;
+      fb_ep = m_fb_ep;
+      ++m_fb_users;
+    }
+  }
+
+  if (!fb_ep.is_null()) {
+    const bool ok = static_cast<bool>(fb::Client{fb_ep}.console_write(text));
+    {
+      LockGuard guard{m_lock};
+      --m_fb_users;
+      if (m_fb_users == 0) {
+        m_fb_cv.notify_all();
       }
 
-      drop_fb_locked();
+      if (ok) return Sink::Framebuffer;
+
+      if (m_fb_ep == fb_ep) {
+        wait_fb_idle_locked();
+        if (m_fb_ep == fb_ep) {
+          drop_fb_locked();
+        }
+      }
     }
   }
 
@@ -230,6 +256,7 @@ Sink Logger::write_leveled(Level level, std::string_view file, std::uint_least32
                            std::string_view msg) noexcept {
   std::array<char, MAX_TAG_LEN + 1> tag_copy{};
   std::size_t tag_len = 0;
+  sys::CapId fb_ep{sys::NULL_CAP};
 
   {
     LockGuard guard{m_lock};
@@ -243,15 +270,33 @@ Sink Logger::write_leveled(Level level, std::string_view file, std::uint_least32
     }
 
     if (try_probe_fb_locked(false)) {
-      char styled_mem[LINE_BUFFER_SIZE + 32];
-      ulib::StringBuffer styled_buf{styled_mem, sizeof(styled_mem)};
-      const std::string_view styled_line = format_styled_line(
-          styled_buf, level, std::string_view{tag_copy.data(), tag_len}, file, line, msg);
-      if (fb::Client{m_fb_ep}.console_write(styled_line)) {
-        return Sink::Framebuffer;
+      fb_ep = m_fb_ep;
+      ++m_fb_users;
+    }
+  }
+
+  if (!fb_ep.is_null()) {
+    char styled_mem[LINE_BUFFER_SIZE + 32];
+    ulib::StringBuffer styled_buf{styled_mem, sizeof(styled_mem)};
+    const std::string_view styled_line = format_styled_line(
+        styled_buf, level, std::string_view{tag_copy.data(), tag_len}, file, line, msg);
+    const bool ok = static_cast<bool>(fb::Client{fb_ep}.console_write(styled_line));
+
+    {
+      LockGuard guard{m_lock};
+      --m_fb_users;
+      if (m_fb_users == 0) {
+        m_fb_cv.notify_all();
       }
 
-      drop_fb_locked();
+      if (ok) return Sink::Framebuffer;
+
+      if (m_fb_ep == fb_ep) {
+        wait_fb_idle_locked();
+        if (m_fb_ep == fb_ep) {
+          drop_fb_locked();
+        }
+      }
     }
   }
 

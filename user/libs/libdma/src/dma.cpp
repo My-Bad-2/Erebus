@@ -2,24 +2,121 @@
 
 #include <string.h>
 
+#include <atomic>
 #include <maths.hpp>
+#include <new>
 #include <utility>
 
+#include "rt/sync.hpp"
 #include "sys/syscalls.hpp"
 
 namespace user::dma {
-DmaBuffer::DmaBuffer(sys::CapId vmo, sys::CapId domain, std::byte* virt, std::size_t size,
+namespace detail {
+struct IovaRange {
+  std::uint64_t base{0};
+  std::size_t size{0};
+};
+
+struct DmaState {
+  static constexpr std::uint64_t IOVA_BASE = 1ull << 20;
+
+  std::atomic<std::uint32_t> refs{1};
+  rt::Mutex lock{};
+  sys::CapId domain{sys::NULL_CAP};
+  std::size_t quota_bytes{0};
+  std::size_t allocated_bytes{0};
+  std::uint64_t next_iova{IOVA_BASE};
+  ulib::Vector<IovaRange> free_iovas{};
+
+  DmaState(sys::CapId dom, std::size_t quota) noexcept : domain(dom), quota_bytes(quota) {}
+
+  void retain() noexcept { refs.fetch_add(1, std::memory_order_relaxed); }
+
+  void release() noexcept {
+    if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      if (!domain.is_null()) {
+        (void)sys::cap::remove(sys::NULL_CAP, domain);
+        domain = sys::NULL_CAP;
+      }
+
+      delete this;
+    }
+  }
+
+  [[nodiscard]] sys::Result<std::uint64_t> alloc_iova_locked(std::size_t size) noexcept {
+    for (std::size_t i = 0; i < free_iovas.size(); ++i) {
+      IovaRange& r = free_iovas[i];
+      if (r.size >= size) {
+        const std::uint64_t addr = r.base;
+        if (r.size == size) {
+          free_iovas[i] = free_iovas.back();
+          free_iovas.pop_back();
+        } else {
+          r.base += size;
+          r.size -= size;
+        }
+
+        return addr;
+      }
+    }
+
+    const auto end = ulib::maths::checked_add(next_iova, static_cast<std::uint64_t>(size));
+    if (!end) [[unlikely]] {
+      return std::unexpected(sys::Error::OutOfMemory);
+    }
+
+    const std::uint64_t addr = next_iova;
+    next_iova = *end;
+    return addr;
+  }
+
+  void free_iova_locked(std::uint64_t base, std::size_t size) noexcept {
+    if (base == 0 || size == 0) {
+      return;
+    }
+
+    if (base + size == next_iova) {
+      next_iova = base;
+
+      // Coalesce any trailing free ranges that now touch next_iova.
+      bool merged = true;
+      while (merged) {
+        merged = false;
+        for (std::size_t i = 0; i < free_iovas.size(); ++i) {
+          if (free_iovas[i].base + free_iovas[i].size == next_iova) {
+            next_iova = free_iovas[i].base;
+            free_iovas[i] = free_iovas.back();
+            free_iovas.pop_back();
+            merged = true;
+            break;
+          }
+        }
+      }
+
+      return;
+    }
+
+    (void)free_iovas.push_back(IovaRange{.base = base, .size = size});
+  }
+};
+}  // namespace detail
+
+DmaBuffer::DmaBuffer(detail::DmaState* state, sys::CapId vmo, std::byte* virt, std::size_t size,
                      std::uint64_t first_addr, ulib::Vector<sys::DmaSegment>&& segments) noexcept
-    : m_vmo(vmo),
-      m_domain(domain),
+    : m_state(state),
+      m_vmo(vmo),
       m_virt(virt),
       m_size(size),
       m_first_addr(first_addr),
-      m_segments(std::move(segments)) {}
+      m_segments(std::move(segments)) {
+  if (m_state != nullptr) {
+    m_state->retain();
+  }
+}
 
 DmaBuffer::DmaBuffer(DmaBuffer&& other) noexcept
-    : m_vmo(std::exchange(other.m_vmo, sys::NULL_CAP)),
-      m_domain(std::exchange(other.m_domain, sys::NULL_CAP)),
+    : m_state(std::exchange(other.m_state, nullptr)),
+      m_vmo(std::exchange(other.m_vmo, sys::NULL_CAP)),
       m_virt(std::exchange(other.m_virt, nullptr)),
       m_size(std::exchange(other.m_size, 0)),
       m_first_addr(std::exchange(other.m_first_addr, 0)),
@@ -28,8 +125,8 @@ DmaBuffer::DmaBuffer(DmaBuffer&& other) noexcept
 DmaBuffer& DmaBuffer::operator=(DmaBuffer&& other) noexcept {
   if (this != &other) {
     release();
+    m_state = std::exchange(other.m_state, nullptr);
     m_vmo = std::exchange(other.m_vmo, sys::NULL_CAP);
-    m_domain = std::exchange(other.m_domain, sys::NULL_CAP);
     m_virt = std::exchange(other.m_virt, nullptr);
     m_size = std::exchange(other.m_size, 0);
     m_first_addr = std::exchange(other.m_first_addr, 0);
@@ -42,8 +139,8 @@ DmaBuffer& DmaBuffer::operator=(DmaBuffer&& other) noexcept {
 DmaBuffer::~DmaBuffer() noexcept { release(); }
 
 void DmaBuffer::release() noexcept {
-  if (!m_domain.is_null() && m_first_addr != 0) {
-    (void)sys::dev::domain_unmap(m_domain, m_first_addr);
+  if (m_state != nullptr && !m_state->domain.is_null() && m_first_addr != 0) {
+    (void)sys::dev::domain_unmap(m_state->domain, m_first_addr);
   }
 
   if (m_virt != nullptr) {
@@ -56,26 +153,31 @@ void DmaBuffer::release() noexcept {
     m_vmo = sys::NULL_CAP;
   }
 
-  m_domain = sys::NULL_CAP;
+  if (m_state != nullptr) {
+    if (m_size > 0) {
+      rt::LockGuard guard{m_state->lock};
+      m_state->allocated_bytes -= m_size;
+      if (!m_state->domain.is_null() && m_first_addr != 0) {
+        m_state->free_iova_locked(m_first_addr, m_size);
+      }
+    }
+
+    m_state->release();
+    m_state = nullptr;
+  }
+
   m_size = 0;
   m_first_addr = 0;
   m_segments.clear();
 }
 
 DmaContext::DmaContext(DmaContext&& other) noexcept
-    : m_domain(std::exchange(other.m_domain, sys::NULL_CAP)),
-      m_quota_bytes(std::exchange(other.m_quota_bytes, 0)),
-      m_next_iova(other.m_next_iova.exchange(IOVA_BASE, std::memory_order_relaxed)),
-      m_valid(std::exchange(other.m_valid, false)) {}
+    : m_state(std::exchange(other.m_state, nullptr)) {}
 
 DmaContext& DmaContext::operator=(DmaContext&& other) noexcept {
   if (this != &other) {
     release();
-    m_domain = std::exchange(other.m_domain, sys::NULL_CAP);
-    m_quota_bytes = std::exchange(other.m_quota_bytes, 0);
-    m_next_iova.store(other.m_next_iova.exchange(IOVA_BASE, std::memory_order_relaxed),
-                      std::memory_order_relaxed);
-    m_valid = std::exchange(other.m_valid, false);
+    m_state = std::exchange(other.m_state, nullptr);
   }
 
   return *this;
@@ -84,14 +186,18 @@ DmaContext& DmaContext::operator=(DmaContext&& other) noexcept {
 DmaContext::~DmaContext() noexcept { release(); }
 
 void DmaContext::release() noexcept {
-  if (!m_domain.is_null()) {
-    (void)sys::cap::remove(sys::NULL_CAP, m_domain);
-    m_domain = sys::NULL_CAP;
+  if (m_state != nullptr) {
+    m_state->release();
+    m_state = nullptr;
   }
+}
 
-  m_quota_bytes = 0;
-  m_next_iova.store(IOVA_BASE, std::memory_order_relaxed);
-  m_valid = false;
+bool DmaContext::has_iommu() const noexcept {
+  return m_state != nullptr && !m_state->domain.is_null();
+}
+
+sys::CapId DmaContext::domain() const noexcept {
+  return m_state != nullptr ? m_state->domain : sys::NULL_CAP;
 }
 
 sys::Result<DmaContext> DmaContext::create(const rt::pci::DeviceHandle& dev,
@@ -113,14 +219,23 @@ sys::Result<DmaContext> DmaContext::create(const rt::pci::DeviceHandle& dev,
     return std::unexpected(dom_res.error());
   }
 
-  return DmaContext{domain, *aligned_quota};
+  auto* state = new detail::DmaState{domain, *aligned_quota};
+  if (state == nullptr) [[unlikely]] {
+    if (!domain.is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, domain);
+    }
+
+    return std::unexpected(sys::Error::OutOfMemory);
+  }
+
+  return DmaContext{state};
 }
 
 sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
                                          sys::CacheMode cache) const noexcept {
   (void)cache;
 
-  if (!m_valid || size_bytes == 0) [[unlikely]] {
+  if (m_state == nullptr || size_bytes == 0) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
@@ -129,12 +244,37 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  if (*aligned > m_quota_bytes) [[unlikely]] {
-    return std::unexpected(sys::Error::OutOfMemory);
+  std::uint64_t reserved_iova = 0;
+  {
+    rt::LockGuard guard{m_state->lock};
+    const auto new_total = ulib::maths::checked_add(m_state->allocated_bytes, *aligned);
+    if (!new_total || *new_total > m_state->quota_bytes) [[unlikely]] {
+      return std::unexpected(sys::Error::OutOfMemory);
+    }
+
+    if (!m_state->domain.is_null()) {
+      const auto iova = m_state->alloc_iova_locked(*aligned);
+      if (!iova) [[unlikely]] {
+        return std::unexpected(iova.error());
+      }
+
+      reserved_iova = *iova;
+    }
+
+    m_state->allocated_bytes = *new_total;
   }
+
+  const auto rollback = [&]() noexcept {
+    rt::LockGuard guard{m_state->lock};
+    m_state->allocated_bytes -= *aligned;
+    if (reserved_iova != 0) {
+      m_state->free_iova_locked(reserved_iova, *aligned);
+    }
+  };
 
   const auto vmo = sys::cap::create_vmo(*aligned);
   if (!vmo) [[unlikely]] {
+    rollback();
     return std::unexpected(vmo.error());
   }
 
@@ -142,6 +282,7 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
   const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, pages);
   if (!mapped) [[unlikely]] {
     (void)sys::cap::remove(sys::NULL_CAP, *vmo);
+    rollback();
     return std::unexpected(mapped.error());
   }
 
@@ -151,42 +292,32 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
   ulib::Vector<sys::DmaSegment> segs{};
   std::uint64_t first_addr = 0;
 
-  if (!m_domain.is_null()) {
-    std::uint64_t iova = m_next_iova.load(std::memory_order_relaxed);
-    std::uint64_t next_iova = 0;
-    do {
-      const auto end = ulib::maths::checked_add(iova, *aligned);
-      if (!end) [[unlikely]] {
-        (void)sys::mem::unmap(virt);
-        (void)sys::cap::remove(sys::NULL_CAP, *vmo);
-        return std::unexpected(sys::Error::OutOfMemory);
-      }
-
-      next_iova = *end;
-    } while (!m_next_iova.compare_exchange_weak(iova, next_iova, std::memory_order_acq_rel,
-                                                std::memory_order_relaxed));
-
-    const auto dmap = sys::dev::domain_map(m_domain, *vmo, 0, pages, iova, true);
+  if (!m_state->domain.is_null()) {
+    const auto dmap = sys::dev::domain_map(m_state->domain, *vmo, 0, pages, reserved_iova, true);
     if (!dmap) [[unlikely]] {
       (void)sys::mem::unmap(virt);
       (void)sys::cap::remove(sys::NULL_CAP, *vmo);
+      rollback();
       return std::unexpected(dmap.error());
     }
 
-    if (!segs.push_back(sys::DmaSegment{.phys_addr = iova, .size_bytes = *aligned})) [[unlikely]] {
-      (void)sys::dev::domain_unmap(m_domain, iova);
+    const sys::DmaSegment seg{.phys_addr = reserved_iova, .size_bytes = *aligned};
+    if (!segs.push_back(seg)) [[unlikely]] {
+      (void)sys::dev::domain_unmap(m_state->domain, reserved_iova);
       (void)sys::mem::unmap(virt);
       (void)sys::cap::remove(sys::NULL_CAP, *vmo);
+      rollback();
       return std::unexpected(sys::Error::OutOfMemory);
     }
 
-    first_addr = iova;
+    first_addr = reserved_iova;
   } else {
     for (std::size_t p = 0; p < pages; ++p) {
       const auto phys = sys::mem::translate_object(*vmo, p);
       if (!phys) [[unlikely]] {
         (void)sys::mem::unmap(virt);
         (void)sys::cap::remove(sys::NULL_CAP, *vmo);
+        rollback();
         return std::unexpected(phys.error());
       }
 
@@ -198,10 +329,11 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
         }
       }
 
-      if (!segs.push_back(sys::DmaSegment{.phys_addr = *phys, .size_bytes = PAGE_SIZE}))
-          [[unlikely]] {
+      const sys::DmaSegment dma_seg{.phys_addr = *phys, .size_bytes = PAGE_SIZE};
+      if (!segs.push_back(dma_seg)) [[unlikely]] {
         (void)sys::mem::unmap(virt);
         (void)sys::cap::remove(sys::NULL_CAP, *vmo);
+        rollback();
         return std::unexpected(sys::Error::OutOfMemory);
       }
     }
@@ -209,7 +341,7 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
     first_addr = segs[0].phys_addr;
   }
 
-  return DmaBuffer{*vmo, m_domain, virt, *aligned, first_addr, std::move(segs)};
+  return DmaBuffer{m_state, *vmo, virt, *aligned, first_addr, std::move(segs)};
 }
 
 MmioWindow::MmioWindow(MmioWindow&& other) noexcept
