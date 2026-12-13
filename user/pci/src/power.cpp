@@ -1,4 +1,4 @@
-#include "power.hpp"
+#include "pci/power.hpp"
 
 #include <array>
 #include <chrono.hpp>
@@ -412,21 +412,76 @@ void clear_aer_errors(const EcamSpace& ecam, Bdf bdf, const DeviceCapabilities& 
   (void)ecam.write<std::uint32_t>(bdf, caps.aer.offset + AER_CORR_STATUS_OFFSET, 0xFFFFFFFF);
 }
 
+namespace {
+[[nodiscard]] sys::Result<void> reset_pm_d3hot(const EcamSpace& ecam, Bdf bdf, HeaderKind kind,
+                                               const DeviceCapabilities& caps) noexcept {
+  if (!caps.pm.present()) [[unlikely]] {
+    return std::unexpected(sys::Error::NotImplemented);
+  }
+
+  const std::uint16_t pmcsr_reg = caps.pm.offset + PMCSR_OFFSET;
+  const auto cur_raw = ecam.read<std::uint16_t>(bdf, pmcsr_reg);
+  if (!cur_raw) [[unlikely]] {
+    return std::unexpected(cur_raw.error());
+  }
+
+  if ((*cur_raw & PMCSR_NO_SOFT_RESET) != 0) [[unlikely]] {
+    return std::unexpected(sys::Error::NotImplemented);
+  }
+
+  const SavedConfigState saved = save_config_state(ecam, bdf, kind, caps);
+  const auto quiet = CommandReg{saved.command}.without_bus_master().with_interrupt_disable();
+  if (const auto res = ecam.write<std::uint16_t>(bdf, reg::COMMAND, quiet.raw()); !res)
+      [[unlikely]] {
+    return res;
+  }
+
+  drain_pending_transactions(ecam, bdf, caps);
+
+  const auto write_state = [&](PowerState state) noexcept {
+    const auto val = static_cast<std::uint16_t>(
+        (*cur_raw & ~(PMCSR_STATE_MASK | PMCSR_PME_STATUS)) | std::to_underlying(state));
+    return ecam.write<std::uint16_t>(bdf, pmcsr_reg, val);
+  };
+
+  if (const auto res = write_state(PowerState::D3Hot); !res) [[unlikely]] {
+    return res;
+  }
+
+  (void)sys::time::sleep_for(10 * ONE_MS);
+
+  if (const auto res = write_state(PowerState::D0); !res) [[unlikely]] {
+    return res;
+  }
+
+  (void)sys::time::sleep_for(10 * ONE_MS);
+
+  if (!wait_crs_ready(ecam, bdf)) [[unlikely]] {
+    return std::unexpected(sys::Error::Timeout);
+  }
+
+  restore_config_state(ecam, bdf, kind, caps, saved);
+  return {};
+}
+}  // namespace
+
 sys::Result<void> reset_device(const EcamSpace& ecam, const Topology& topo,
                                const DeviceDescriptor& dev) noexcept {
   if (dev.caps.pcie.present() && dev.caps.pcie.flr_capable) {
     return reset_flr(ecam, dev.bdf, dev.kind(), dev.caps);
   }
 
-  // Fallback: Secondary Bus Reset on parent Type 1 bridge if `dev` is its sole descendant.
-  if (!dev.has_parent_bridge) [[unlikely]] {
-    return std::unexpected(sys::Error::NotImplemented);
-  }
+  // Fallback 1: Secondary Bus Reset on parent Type 1 bridge if `dev` is its sole descendant.
+  const DeviceDescriptor* bridge = dev.has_parent_bridge ? topo.find(dev.parent_bridge) : nullptr;
+  const bool is_pci_bridge = bridge != nullptr && bridge->kind() == HeaderKind::PciBridge;
+  if (!is_pci_bridge || !is_sole_child_of_bridge(ecam, topo, *bridge, dev.bdf)) [[unlikely]] {
+    // Fallback 2: PCI PM D3hot -> D0 soft reset when No_Soft_Reset == 0.
+    const auto pm_res = reset_pm_d3hot(ecam, dev.bdf, dev.kind(), dev.caps);
+    if (pm_res || pm_res.error() != sys::Error::NotImplemented) {
+      return pm_res;
+    }
 
-  const DeviceDescriptor* bridge = topo.find(dev.parent_bridge);
-  if (bridge == nullptr || bridge->kind() != HeaderKind::PciBridge ||
-      !is_sole_child_of_bridge(ecam, topo, *bridge, dev.bdf)) [[unlikely]] {
-    return std::unexpected(sys::Error::InvalidState);
+    return std::unexpected(is_pci_bridge ? sys::Error::InvalidState : sys::Error::NotImplemented);
   }
 
   const SavedConfigState saved = save_config_state(ecam, dev.bdf, dev.kind(), dev.caps);

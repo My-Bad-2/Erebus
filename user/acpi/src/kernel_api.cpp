@@ -13,8 +13,9 @@
 #include <utility>
 #include <vector.hpp>
 
-#include "osal.hpp"
+#include "acpi/osal.hpp"
 #include "rt/heap.hpp"
+#include "rt/log.hpp"
 #include "rt/sync.hpp"
 #include "rt/thread.hpp"
 #include "sys/syscalls.hpp"
@@ -732,26 +733,28 @@ void uacpi_kernel_log(const uacpi_log_level lvl, const uacpi_char* const str) {
     return;
   }
 
-  std::string_view tag = "info";
-  switch (lvl) {
-    case UACPI_LOG_ERROR:
-      tag = "err";
-      break;
-    case UACPI_LOG_WARN:
-      tag = "warn";
-      break;
-    case UACPI_LOG_INFO:
-      tag = "info";
-      break;
-    case UACPI_LOG_DEBUG:
-      tag = "dbg";
-      break;
-    case UACPI_LOG_TRACE:
-      tag = "trace";
-      break;
+  std::string_view msg{str};
+  while (msg.ends_with('\n')) {
+    msg.remove_suffix(1);
   }
 
-  sys::debug::print("acpi[{}]: {}", tag, str);
+  switch (lvl) {
+    case UACPI_LOG_ERROR:
+      rt::log::error("{}", msg);
+      break;
+    case UACPI_LOG_WARN:
+      rt::log::warn("{}", msg);
+      break;
+    case UACPI_LOG_INFO:
+      rt::log::info("{}", msg);
+      break;
+    case UACPI_LOG_DEBUG:
+      rt::log::debug("{}", msg);
+      break;
+    case UACPI_LOG_TRACE:
+      rt::log::trace("{}", msg);
+      break;
+  }
 }
 
 // Physical MMIO Mapping
@@ -1019,11 +1022,11 @@ uacpi_status uacpi_kernel_handle_firmware_request(uacpi_firmware_request* req) {
 
   switch (req->type) {
     case UACPI_FIRMWARE_REQUEST_TYPE_BREAKPOINT:
-      sys::debug::print("acpi[warn]: AML breakpoint encountered\n");
+      rt::log::warn("AML breakpoint encountered");
       return UACPI_STATUS_OK;
     case UACPI_FIRMWARE_REQUEST_TYPE_FATAL:
-      sys::debug::print("acpi[err]: AML fatal error type={:#x} code={:#x} arg={:#x}\n",
-                        req->fatal.type, req->fatal.code, req->fatal.arg);
+      rt::log::error("AML fatal error type={:#x} code={:#x} arg={:#x}", req->fatal.type,
+                     req->fatal.code, req->fatal.arg);
       return UACPI_STATUS_OK;
     default:
       return UACPI_STATUS_INVALID_ARGUMENT;

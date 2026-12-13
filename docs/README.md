@@ -29,12 +29,12 @@ don't need.
 | [Processes](processes.md) | the process tree, exit and wait, fork, loading ELF files |
 | [Data structures](data-structures.md) | shared (`klib`/`ulib`) and kernel containers and when to use which |
 | [klib](klib.md) | `klib`/`ulib` (`KLIB_NAMESPACE`), C library, formatted printing, shared helpers |
-| [User space](user-runtime.md) | syscalls, runtime, heap, sync, `IoRing`, RPC, `initrd` launcher, PCI/ACPI services |
+| [User space](user-runtime.md) | static libraries, syscalls, runtime, dynamic registry, `initrd` launcher, core services & block stack |
 
 ## The big picture
 
 ```text
-  user space    root task -> PCI, ACPI & FB services -> device drivers, servers, programs
+  user space    root task -> PCI, ACPI, FB & blk_mgr services -> drivers (`ramdisk`, `ahci`, `nvme`), servers
                     |  capabilities, messages, shared memory
   ------------------+-------------------------------------------------------------
   kernel        system calls -> capabilities and IPC -> processes
@@ -65,6 +65,8 @@ don't need.
 targets from `build/`:
 
 - `ninja -C build os_iso test_iso` builds the bootable kernel and test ISOs.
+- `ninja -C build qemu_nvme` and `ninja -C build qemu_sata` boot `erebus.iso` in QEMU with a raw NVMe
+  or SATA (AHCI) disk image attached (sized by `EREBUS_QEMU_DISK_SIZE`, default `1M`).
 - `ninja -C build check` boots the test ISO once in QEMU and runs all kernel (`ktest`), user
   (`utest`), and cycle-accurate microbenchmark (`tests/framework/bench.hpp`,
   `tests/{kernel,klib,user}/bench.cpp`) suites.

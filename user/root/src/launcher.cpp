@@ -1,4 +1,4 @@
-#include "launcher.hpp"
+#include "root/launcher.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -8,8 +8,10 @@
 #include <utility>
 #include <vector.hpp>
 
+#include "rt/log.hpp"
 #include "rt/process_builder.hpp"
 #include "rt/registry.hpp"
+#include "rt/rpc.hpp"
 #include "rt/tar.hpp"
 #include "sys/syscalls.hpp"
 
@@ -24,6 +26,12 @@ struct UnmapGuard {
   }
 };
 
+struct TrackerTarget {
+  std::uint64_t owner_badge{0};
+  std::uint32_t release_owner_op{0};
+  sys::CapId endpoint{sys::NULL_CAP};
+};
+
 void drop_spawned_caps(const rt::elf::Spawned& spawned) noexcept {
   (void)sys::cap::remove(sys::NULL_CAP, spawned.thread);
   (void)sys::cap::remove(sys::NULL_CAP, spawned.process);
@@ -31,17 +39,28 @@ void drop_spawned_caps(const rt::elf::Spawned& spawned) noexcept {
 }  // namespace
 
 ProcessManager::~ProcessManager() noexcept {
-  while (ChildNode* const node = m_children.first()) {
-    m_children.erase(*node);
+  while (ChildNode* node = m_by_pid.first()) {
+    m_by_pid.erase(*node);
+    m_by_badge.erase(*node);
     drop_spawned_caps(node->spawned);
     delete node;
   }
 }
 
-ProcessManager::ChildNode* ProcessManager::find_child(sys::ProcessId pid) noexcept {
-  ChildNode* const candidate = m_children.lower_bound(
+ProcessManager::ChildNode* ProcessManager::find_child_by_pid(sys::ProcessId pid) noexcept {
+  ChildNode* candidate = m_by_pid.lower_bound(
       pid, [](const ChildNode& item, sys::ProcessId key) noexcept { return item.pid < key; });
   if (candidate != nullptr && candidate->pid == pid) {
+    return candidate;
+  }
+
+  return nullptr;
+}
+
+ProcessManager::ChildNode* ProcessManager::find_child_by_badge(std::uint64_t badge) noexcept {
+  ChildNode* const candidate = m_by_badge.lower_bound(
+      badge, [](const ChildNode& item, std::uint64_t key) noexcept { return item.badge < key; });
+  if (candidate != nullptr && candidate->badge == badge) {
     return candidate;
   }
 
@@ -51,23 +70,23 @@ ProcessManager::ChildNode* ProcessManager::find_child(sys::ProcessId pid) noexce
 void ProcessManager::launch_initrd(const sys::BootInfo& bi, const Supervisors& sup,
                                    ServiceContext& ctx) noexcept {
   if (bi.initrd.is_null() || bi.initrd_size == 0) {
-    sys::debug::print("root: no initrd present\n");
+    rt::log::warn("no initrd present");
     return;
   }
 
-  const auto mapped = sys::mem::map_object(bi.initrd, sys::AccessFlags::Read);
+  auto mapped = sys::mem::map_object(bi.initrd, sys::AccessFlags::Read);
   if (!mapped) [[unlikely]] {
-    sys::debug::print("root: failed to map initrd: {}\n", sys::to_string(mapped.error()));
+    rt::log::error("failed to map initrd: {}", sys::to_string(mapped.error()));
     return;
   }
 
   UnmapGuard unmap_initrd{*mapped};
-  const std::span archive{static_cast<const std::byte*>(*mapped), bi.initrd_size};
+  std::span archive{static_cast<const std::byte*>(*mapped), bi.initrd_size};
 
   // Badge 0 is supervisor (root_task); badge 1 is anonymous ServiceRegistry/service discovery.
   std::uint64_t next_badge = 2;
 
-  const auto parsed = rt::tar::for_each(archive, [&](const rt::tar::Entry& entry) {
+  auto parsed = rt::tar::for_each(archive, [&](const rt::tar::Entry& entry) {
     if (!entry.is_regular_file() || !entry.is_safe_path() || !entry.name.ends_with(".elf")) {
       return true;
     }
@@ -82,23 +101,18 @@ void ProcessManager::launch_initrd(const sys::BootInfo& bi, const Supervisors& s
       return true;
     }
 
-    TrackedService* const tracked_svc = ctx.find_tracked(name);
-    if ((tracked_svc != nullptr && tracked_svc->seen) || (name == "acpi" && ctx.acpi_seen)) {
-      sys::debug::print("root: skipping duplicate '{}' binary '{}'\n", name, entry.name);
+    if (ctx.was_launched(name)) {
+      rt::log::warn("skipping duplicate '{}' binary '{}'", name, entry.name);
       return true;
     }
 
     auto* const node = new (std::nothrow_t{}) ChildNode{};
     if (node == nullptr) [[unlikely]] {
-      sys::debug::print("root: out of memory before launching '{}'\n", name);
+      rt::log::error("out of memory before launching '{}'", name);
       return true;
     }
 
-    if (tracked_svc != nullptr) {
-      tracked_svc->seen = true;
-    } else if (name == "acpi") {
-      ctx.acpi_seen = true;
-    }
+    ctx.record_launched(name);
 
     const std::uint64_t badge = next_badge++;
     if (next_badge <= 1) {
@@ -113,14 +127,14 @@ void ProcessManager::launch_initrd(const sys::BootInfo& bi, const Supervisors& s
 
     if (!spawned) [[unlikely]] {
       delete node;
-      sys::debug::print("root: failed to launch '{}': {}\n", name, sys::to_string(spawned.error()));
+      rt::log::error("failed to launch '{}': {}", name, sys::to_string(spawned.error()));
       return true;
     }
 
     const auto pid = sys::proc::id(spawned->process);
-    if (!pid || *pid == 0 || find_child(*pid) != nullptr) [[unlikely]] {
+    if (!pid || *pid == 0 || find_child_by_pid(*pid) != nullptr) [[unlikely]] {
       delete node;
-      sys::debug::print("root: failed to query pid for '{}', terminating child\n", name);
+      rt::log::error("failed to query pid for '{}', terminating child", name);
       (void)sys::proc::exit(-1, spawned->process);
       drop_spawned_caps(*spawned);
       return true;
@@ -129,26 +143,21 @@ void ProcessManager::launch_initrd(const sys::BootInfo& bi, const Supervisors& s
     node->pid = *pid;
     node->badge = badge;
     node->spawned = *spawned;
-    m_children.insert(*node);
+    m_by_pid.insert(*node);
+    m_by_badge.insert(*node);
 
-    if (tracked_svc != nullptr) {
-      tracked_svc->pid = *pid;
-    }
-
-    sys::debug::print("root: launched '{}' (pid {}, entry {:#x})\n", name, *pid, spawned->entry);
+    rt::log::info("launched '{}' (pid {}, entry {:#x})", name, *pid, spawned->entry);
     return true;
   });
 
   if (!parsed) {
-    sys::debug::print("root: initrd parse error: {}\n", sys::to_string(parsed.error()));
+    rt::log::error("initrd parse error: {}", sys::to_string(parsed.error()));
   }
 
   ctx.drop_ephemeral();
-  ctx.drop_unlaunched();
 }
 
-void ProcessManager::cleanup_pid(sys::ProcessId target_pid, ServiceContext& ctx,
-                                 sys::CapId registry_ep) noexcept {
+void ProcessManager::cleanup_pid(sys::ProcessId target_pid, sys::CapId registry_ep) noexcept {
   ulib::Vector<sys::ProcessId> worklist;
   if (!worklist.push_back(target_pid)) [[unlikely]] {
     return;
@@ -156,67 +165,92 @@ void ProcessManager::cleanup_pid(sys::ProcessId target_pid, ServiceContext& ctx,
 
   for (std::size_t idx = 0; idx < worklist.size(); ++idx) {
     const sys::ProcessId pid = worklist[idx];
-    ChildNode* const node = find_child(pid);
+    ChildNode* const node = find_child_by_pid(pid);
     if (node == nullptr) {
       continue;
     }
 
     const std::uint64_t badge = node->badge;
     const rt::elf::Spawned spawned = node->spawned;
-    m_children.erase(*node);
+    m_by_pid.erase(*node);
+    m_by_badge.erase(*node);
     delete node;
 
-    for (TrackedService& svc : ctx.tracked) {
-      if (svc.pid == pid) {
-        svc.close();
-      }
-    }
-
-    for (TrackedService& svc : ctx.tracked) {
-      if (svc.pid == 0 || svc.ep.is_null()) {
-        continue;
-      }
-
-      // Non-blocking liveness probe avoids an infinite RPC send if the service died just before
-      // this child was reaped; if it is already dead/reaped, close it and enqueue its cleanup.
-      int svc_status = 0;
-      const auto probe = sys::proc::wait(svc.pid, &svc_status, 1);
-      if (!probe && probe.error() == sys::Error::Timeout) {
-        svc.release_owner(svc.ep, badge);
-      } else {
-        const sys::ProcessId dead_pid = svc.pid;
-        if (probe) {
-          sys::debug::print("root: child pid {} exited with status {}\n", *probe, svc_status);
-        }
-
-        svc.close();
-        (void)worklist.push_back(dead_pid);
-      }
-    }
-
     (void)rt::registry::unpublish_owner(badge, registry_ep);
+
+    // Snapshot all active owner-tracking services before dispatching ReleaseOwner RPCs.
+    ulib::Vector<TrackerTarget> trackers;
+    std::uint32_t cursor = 0;
+    while (true) {
+      auto batch = rt::registry::query_trackers(cursor, registry_ep);
+      if (!batch || batch->count == 0) {
+        break;
+      }
+
+      for (std::uint32_t i = 0; i < batch->count; ++i) {
+        const TrackerTarget target{
+            .owner_badge = batch->entries[i].owner_badge,
+            .release_owner_op = batch->entries[i].release_owner_op,
+            .endpoint = batch->endpoints[i],
+        };
+
+        if (!target.endpoint.is_null()) {
+          if (!trackers.push_back(target)) {
+            (void)sys::cap::remove(sys::NULL_CAP, target.endpoint);
+          }
+        }
+      }
+
+      cursor += batch->count;
+      if (cursor >= batch->total) {
+        break;
+      }
+    }
+
+    for (const TrackerTarget& t : trackers) {
+      if (ChildNode* svc = find_child_by_badge(t.owner_badge)) {
+        // Non-blocking liveness probe avoids an infinite RPC send if the service died just
+        // before this child was reaped.
+        int svc_status = 0;
+        auto probe = sys::proc::wait(svc->pid, &svc_status, 1);
+        if (!probe && probe.error() == sys::Error::Timeout) {
+          (void)rt::rpc::call_void(t.endpoint, t.release_owner_op,
+                                   rt::registry::OwnerPayload{.owner_badge = badge});
+        } else {
+          if (probe) {
+            rt::log::info("child pid {} exited with status {}", *probe, svc_status);
+          }
+
+          (void)worklist.push_back(svc->pid);
+        }
+      }
+
+      (void)sys::cap::remove(sys::NULL_CAP, t.endpoint);
+    }
+
     drop_spawned_caps(spawned);
   }
 }
 
-void ProcessManager::reap_all(ServiceContext& ctx, sys::CapId registry_ep) noexcept {
-  while (!m_children.empty()) {
+void ProcessManager::reap_all(sys::CapId registry_ep) noexcept {
+  while (!m_by_pid.empty()) {
     int status = 0;
     const auto pid = sys::proc::wait(sys::ANY_CHILD, &status);
     if (!pid) {
       if (pid.error() != sys::Error::NotFound) {
-        sys::debug::print("root: wait error: {}\n", sys::to_string(pid.error()));
+        rt::log::error("wait error: {}", sys::to_string(pid.error()));
       }
 
       break;
     }
 
-    sys::debug::print("root: child pid {} exited with status {}\n", *pid, status);
-    cleanup_pid(*pid, ctx, registry_ep);
+    rt::log::info("child pid {} exited with status {}", *pid, status);
+    cleanup_pid(*pid, registry_ep);
   }
 
-  while (ChildNode* const node = m_children.first()) {
-    m_children.erase(*node);
+  while (ChildNode* const node = m_by_pid.first()) {
+    m_by_pid.erase(*node);
+    m_by_badge.erase(*node);
     drop_spawned_caps(node->spawned);
     delete node;
   }

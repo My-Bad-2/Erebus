@@ -433,4 +433,7 @@ business, not that of everyone who can map the memory.
 | `kernel/include/memory/vmm/io_pagetable.hpp` | device page tables                                                                                                                                                                   |
 | `kernel/include/core/ipc/driver_caps.hpp`    | `IrqHandler`, `MmioRegion`, `DmaPool`, `DmaDomain`, `SharedVmObject`, `IommuControl`, `IrqControl`, `DeviceMemory`, `IoPort` (implemented in `kernel/src/core/ipc/{dma,ioport,irq,mmio,vmo}_cap.cpp`) |
 | `kernel/src/core/syscall/device.cpp`         | the device system calls |
+| `user/libs/libdma/`, `user/libs/libblk-server/` | user-space DMA/MMIO (`DmaContext`, `DmaBuffer`, `MmioWindow`) and block server framework (`BlockDriverServer`) |
 | `user/pci/`, `user/acpi/`, `user/fb/`          | user-space PCI/PCIe, ACPI/uACPI, and framebuffer services (see [user-runtime.md](user-runtime.md)); `pci` marks active boot display controllers (`class == 0x03`, `Command.MemorySpace == 1`) as protected against unprivileged claims |
+| `user/blk_mgr/`, `user/ramdisk/`               | user-space block device manager (GPT/MBR partition prober) and VMO RAM disk driver |
+| `user/ahci/`, `user/nvme/`                     | user-space AHCI/SATA and PCIe NVMe block drivers (see [user-runtime.md](user-runtime.md)) |

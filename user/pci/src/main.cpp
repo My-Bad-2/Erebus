@@ -1,53 +1,52 @@
-#include "ecam.hpp"
-#include "power.hpp"
+#include "pci/ecam.hpp"
+#include "pci/power.hpp"
+#include "pci/service.hpp"
+#include "pci/topology.hpp"
+#include "rt/log.hpp"
 #include "rt/startup.hpp"
 #include "rt/thread.hpp"
-#include "service.hpp"
 #include "sys/syscalls.hpp"
-#include "topology.hpp"
 
 namespace user {
-namespace {
-// Non-zero badge for public "pci" clients so badge == 0 stays strictly supervisor-only.
-constexpr std::uint64_t PUBLIC_DISCOVERY_BADGE = 1;
-}  // namespace
 
 int main() noexcept {
+  rt::log::set_tag("pci");
+
   const auto* si = rt::startup_info();
   if (si == nullptr) {
-    sys::debug::print("pci: missing StartupInfo");
+    rt::log::error("missing StartupInfo");
     return 1;
   }
 
   const auto windows = si->pci_configs();
   if (windows.empty()) {
-    sys::debug::print("pci: no ECAM windows delegated");
+    rt::log::info("no ECAM windows delegated");
     return 0;
   }
 
   auto ecam = pci::EcamSpace::map_all(windows);
   if (!ecam) {
-    sys::debug::print("pci: failed to map ECAM: {}", sys::to_string(ecam.error()));
+    rt::log::error("failed to map ECAM: {}", sys::to_string(ecam.error()));
     return 1;
   }
 
   auto topo = pci::Topology::scan(*ecam);
   if (!topo) {
-    sys::debug::print("pci: topology scan failed: {}", sys::to_string(topo.error()));
+    rt::log::error("topology scan failed: {}", sys::to_string(topo.error()));
     return 1;
   }
 
   // Program the largest common MaxPayloadSize and Relaxed Ordering across the PCIe tree.
   pci::tune_pcie_tree(*ecam, *topo);
-  sys::debug::print("pci: discovered {} device(s) across {} ECAM window(s)", topo->devices().size(),
-                    ecam->windows().size());
+  rt::log::info("discovered {} device(s) across {} ECAM window(s)", topo->devices().size(),
+                ecam->windows().size());
 
   sys::CapId ep = si->find_cap("service_ep");
   bool owns_ep = false;
   if (ep.is_null()) {
     auto created = sys::cap::create_endpoint();
     if (!created) {
-      sys::debug::print("pci: failed to create endpoint: {}", sys::to_string(created.error()));
+      rt::log::error("failed to create endpoint: {}", sys::to_string(created.error()));
       return 1;
     }
 
@@ -69,7 +68,7 @@ int main() noexcept {
 
   auto ok = service.init();
   if (!ok) {
-    sys::debug::print("pci: service init failed: {}", sys::to_string(ok.error()));
+    rt::log::error("service init failed: {}", sys::to_string(ok.error()));
     if (owns_ep) {
       (void)sys::cap::remove(sys::NULL_CAP, ep);
     }
@@ -77,31 +76,20 @@ int main() noexcept {
     return 1;
   }
 
-  // Publish a badged client cap so untrusted registry clients cannot invoke Op::ReleaseOwner.
-  auto public_ep = sys::cap::mint(sys::NULL_CAP, ep, sys::NULL_CAP, sys::CapRights::ClientCall,
-                                  PUBLIC_DISCOVERY_BADGE);
-  if (!public_ep) {
-    sys::debug::print("pci: failed to mint public endpoint: {}\n",
-                      sys::to_string(public_ep.error()));
-    if (owns_ep) {
-      (void)sys::cap::remove(sys::NULL_CAP, ep);
-    }
-
-    return 1;
-  }
-
-  auto pub = rt::registry::publish("pci", *public_ep, sys::CapRights::ClientCall);
+  // Publish unbadged server cap with PerClientBadge + TrackOwner so ServiceRegistry mints
+  // per-client badged caps and Root notifies us via ReleaseOwner on client exit.
+  const auto pub = rt::registry::publish_service(
+      rt::pci::SERVICE_NAME, rt::pci::PROTOCOL_ID, ep, sys::CapRights::ClientCall,
+      rt::registry::ServiceFlags::PerClientBadge | rt::registry::ServiceFlags::TrackOwner,
+      std::to_underlying(rt::pci::Op::ReleaseOwner));
   if (!pub) {
-    sys::debug::print("pci: failed to publish service: {}\n", sys::to_string(pub.error()));
-    (void)sys::cap::remove(sys::NULL_CAP, *public_ep);
+    rt::log::error("failed to publish service: {}", sys::to_string(pub.error()));
     if (owns_ep) {
       (void)sys::cap::remove(sys::NULL_CAP, ep);
     }
 
     return 1;
   }
-
-  (void)sys::cap::remove(sys::NULL_CAP, *public_ep);
 
   // Dedicated server thread on raw_ep prevents pci <-> acpi reentrant deadlocks even when public
   // workers are busy waiting on ACPI _PRT routing.
@@ -113,8 +101,7 @@ int main() noexcept {
     if (rw) {
       raw_worker_th = std::move(*rw);
     } else {
-      sys::debug::print("pci: warning: failed to spawn raw config worker: {}\n",
-                        sys::to_string(rw.error()));
+      rt::log::warn("failed to spawn raw config worker: {}", sys::to_string(rw.error()));
     }
   }
 
@@ -125,8 +112,7 @@ int main() noexcept {
           &service)) {
     worker_th = std::move(*wk);
   } else {
-    sys::debug::print("pci: warning: failed to spawn worker thread: {}\n",
-                      sys::to_string(wk.error()));
+    rt::log::warn("failed to spawn worker thread: {}", sys::to_string(wk.error()));
   }
 
   service.run();

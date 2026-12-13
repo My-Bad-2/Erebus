@@ -35,7 +35,7 @@ What it has so far:
   page tables were loaded last instead of switching.
 - A monotonic clock on the invariant TSC, calibrated against the HPET, or the ACPI PM timer as a fallback.
 - IOMMU (Both Intel-VTD and AMD-Vi).
-- A basic root task running in ring 3.
+- A ring-3 userspace stack: root task with dynamic service registry, PCI/ACPI/framebuffer+VT console services, and a block stack (`blk_mgr`, `ramdisk`, `ahci`, `nvme`).
 
 How each part works, and why it's built that way, is explained in [docs/](docs/README.md).
 
@@ -78,6 +78,8 @@ cmake --preset debug -DLLVM_PREFIX=/usr/lib/llvm-23
 ```sh
 cmake --build --preset debug --target qemu_run        # a QEMU window + terminal as serial console
 cmake --build --preset debug --target qemu_headless   # no window.
+cmake --build --preset debug --target qemu_nvme       # boot with an attached NVMe disk image
+cmake --build --preset debug --target qemu_sata       # boot with an attached SATA (AHCI) disk image
 cmake --build --preset debug --target qemu_debug      # For debugging (duh!)
 ```
 
@@ -90,8 +92,8 @@ The guest gets 2 GiB of memory, 4 CPUs, `-cpu max`, and KVM when the host has it
 cmake --preset debug -DEREBUS_QEMU_SMP=16 -DEREBUS_QEMU_MEMORY=8G
 ```
 
-Other parameters are `EREBUS_QEMU_CPU`, `EREBUS_QEMU_ACCEL` (`auto`, `kvm`, `hvf`, `whpx`, `tcg`) and
-`EREBUS_QEMU_EXTRA_ARGS`.
+Other parameters are `EREBUS_QEMU_CPU`, `EREBUS_QEMU_ACCEL` (`auto`, `kvm`, `hvf`, `whpx`, `tcg`),
+`EREBUS_QEMU_DISK_SIZE` (default `1M`, for `qemu_nvme`/`qemu_sata`), and `EREBUS_QEMU_EXTRA_ARGS`.
 
 <p align="center">
   <img src="misc/assets/screenshot.png" alt="Demo Screenshot">
@@ -183,7 +185,7 @@ into an error. By default only the warnings that are almost always bugs stop the
 ```text
 kernel/        the kernel: boot, hal, memory, sched, proc, drivers, crypto, patch, utils
 klib/          the freestanding C library and kformat
-user/          the ring-3 root task and its runtime
+user/          the ring-3 root task, userspace libraries, services, and drivers
 docs/          how each part works and why, and the system call reference
 tests/         the in-kernel test framework, and the tests
 cmake/         build modules, the QEMU test runner, Doxygen templates

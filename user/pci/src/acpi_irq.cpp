@@ -1,4 +1,4 @@
-#include "acpi_irq.hpp"
+#include "pci/acpi_irq.hpp"
 
 #include "sys/syscalls.hpp"
 

@@ -94,7 +94,7 @@ SECTIONS {
     } :tls
 
     /* The PT_TLS segment's alignment, which the runtime needs to lay a thread's copy out the way
-     * the linker resolved its offsets (user/src/rt/tls.cpp). A value, not an address. */
+     * the linker resolved its offsets (user/libs/librt/src/tls.cpp). A value, not an address. */
     PROVIDE_HIDDEN(__tls_align = MAX(ALIGNOF(.tdata), ALIGNOF(.tbss)));
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));

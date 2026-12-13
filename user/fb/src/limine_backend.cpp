@@ -1,11 +1,11 @@
-#include "limine_backend.hpp"
+#include "fb/limine_backend.hpp"
 
 #include <algorithm>
 #include <maths.hpp>
 #include <simd.hpp>
 #include <utility>
 
-#include "blitter.hpp"
+#include "fb/blitter.hpp"
 #include "rt/startup.hpp"
 #include "sys/syscalls.hpp"
 

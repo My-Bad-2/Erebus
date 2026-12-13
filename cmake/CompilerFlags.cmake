@@ -14,14 +14,14 @@
 
 include_guard(GLOBAL)
 
-if (NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   message(FATAL_ERROR "Erebus builds with Clang and LLD; this is ${CMAKE_CXX_COMPILER_ID}.")
-endif ()
+endif()
 
 function(_erebus_migrate_option old new type)
-  if (DEFINED CACHE{${old}} AND NOT DEFINED CACHE{${new}})
+  if(DEFINED CACHE{${old}} AND NOT DEFINED CACHE{${new}})
     set(${new} "$CACHE{${old}}" CACHE ${type} "" FORCE)
-  endif ()
+  endif()
 
   unset(${old} CACHE)
 endfunction()
@@ -31,8 +31,10 @@ _erebus_migrate_option(OS_ENABLE_UBSAN EREBUS_UBSAN BOOL)
 unset(ENABLE_KERNEL_UBSAN CACHE)
 
 set(EREBUS_ARCH_LEVEL "x86-64-v2" CACHE STRING "Target x86-64 microarchitecture (-march)")
-set_property(CACHE EREBUS_ARCH_LEVEL PROPERTY STRINGS
-    x86-64-v2 x86-64-v3 x86-64-v4 znver4 znver5)
+set_property(
+  CACHE EREBUS_ARCH_LEVEL
+  PROPERTY STRINGS x86-64-v2 x86-64-v3 x86-64-v4 znver4 znver5
+)
 
 option(EREBUS_UBSAN "Trap on undefined behaviour in the kernel (UBSan, trap mode)" OFF)
 option(EREBUS_WERROR "Treat every warning in Erebus's own code as an error" OFF)
@@ -43,7 +45,9 @@ option(EREBUS_WERROR "Treat every warning in Erebus's own code as an error" OFF)
 add_library(erebus_freestanding INTERFACE)
 add_library(erebus::freestanding ALIAS erebus_freestanding)
 
-target_compile_options(erebus_freestanding INTERFACE
+target_compile_options(
+  erebus_freestanding
+  INTERFACE
     --target=x86_64-elf
     -march=${EREBUS_ARCH_LEVEL}
     -ffreestanding
@@ -52,7 +56,6 @@ target_compile_options(erebus_freestanding INTERFACE
     -fPIE
     -fcolor-diagnostics
     -ftemplate-backtrace-limit=0
-
     $<$<COMPILE_LANGUAGE:C>:-std=gnu23>
     $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++26>
     $<$<COMPILE_LANGUAGE:CXX>:-nostdlibinc>
@@ -60,9 +63,7 @@ target_compile_options(erebus_freestanding INTERFACE
     $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-threadsafe-statics>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-use-cxa-atexit>
-
     "$<$<BOOL:${EREBUS_UBSAN}>:-fsanitize=undefined;-fsanitize-trap=undefined>"
-
     # On top of CMake's own per-configuration flags (-O3 -DNDEBUG for Release and so on).
     "$<$<CONFIG:Debug>:-Og;-g3;-fno-omit-frame-pointer;-fno-optimize-sibling-calls;-fno-limit-debug-info>"
     "$<$<CONFIG:Release>:-flto=thin;-fomit-frame-pointer>"
@@ -70,7 +71,9 @@ target_compile_options(erebus_freestanding INTERFACE
     "$<$<CONFIG:RelWithDebInfo>:-fno-omit-frame-pointer>"
 )
 
-target_link_options(erebus_freestanding INTERFACE
+target_link_options(
+  erebus_freestanding
+  INTERFACE
     -fuse-ld=lld
     -nostdlib
     LINKER:--color-diagnostics
@@ -89,16 +92,13 @@ add_library(erebus_kernel_abi INTERFACE)
 add_library(erebus::kernel_abi ALIAS erebus_kernel_abi)
 
 target_link_libraries(erebus_kernel_abi INTERFACE erebus::freestanding)
-target_compile_options(erebus_kernel_abi INTERFACE
-    -mcmodel=kernel
-    -mno-red-zone
-    -mgeneral-regs-only
-    -mno-80387
+target_compile_options(
+  erebus_kernel_abi
+  INTERFACE -mcmodel=kernel -mno-red-zone -mgeneral-regs-only -mno-80387
 )
-target_link_options(erebus_kernel_abi INTERFACE
-    LINKER:-z,noexecstack
-    LINKER:-z,max-page-size=0x1000
-    LINKER:-static
+target_link_options(
+  erebus_kernel_abi
+  INTERFACE LINKER:-z,noexecstack LINKER:-z,max-page-size=0x1000 LINKER:-static
 )
 
 # ------------------------------------------------------------------------------
@@ -111,17 +111,16 @@ add_library(erebus::user_abi ALIAS erebus_user_abi)
 # zone stays: every way from ring 3 into the kernel switches stacks first, so nothing ever writes
 # below the user stack pointer behind user code's back.
 target_link_libraries(erebus_user_abi INTERFACE erebus::freestanding)
-target_compile_options(erebus_user_abi INTERFACE
-        -mcmodel=small
-        -fno-pie
-)
-target_link_options(erebus_user_abi INTERFACE
-        -no-pie
-        LINKER:-z,noexecstack
-        LINKER:-z,max-page-size=0x1000
-        LINKER:-z,separate-code
-        LINKER:-static
-        LINKER:--no-dynamic-linker
+target_compile_options(erebus_user_abi INTERFACE -mcmodel=small -fno-pie)
+target_link_options(
+  erebus_user_abi
+  INTERFACE
+    -no-pie
+    LINKER:-z,noexecstack
+    LINKER:-z,max-page-size=0x1000
+    LINKER:-z,separate-code
+    LINKER:-static
+    LINKER:--no-dynamic-linker
 )
 
 # ------------------------------------------------------------------------------
@@ -130,17 +129,17 @@ target_link_options(erebus_user_abi INTERFACE
 add_library(erebus_warnings INTERFACE)
 add_library(erebus::warnings ALIAS erebus_warnings)
 
-target_compile_options(erebus_warnings INTERFACE
+target_compile_options(
+  erebus_warnings
+  INTERFACE
     -Wall
     -Wextra
-
     # Style, or deliberate in this code base: not worth a word.
     -Wno-unused-parameter
     -Wno-missing-field-initializers
     -Wno-gnu
     # Optimizer remarks about loops it chose not to unroll.
     -Wno-pass-failed
-
     # Never intended, whatever the code looks like: always errors.
     -Werror=return-type
     -Werror=uninitialized
@@ -171,7 +170,6 @@ target_compile_options(erebus_warnings INTERFACE
     $<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>
     $<$<COMPILE_LANGUAGE:C>:-Werror=int-conversion>
     $<$<COMPILE_LANGUAGE:C>:-Werror=incompatible-pointer-types>
-
     $<$<BOOL:${EREBUS_WERROR}>:-Werror>
 )
 

@@ -1,7 +1,8 @@
-#include "fault_monitor.hpp"
+#include "root/fault_monitor.hpp"
 
 #include <cstdint>
 
+#include "rt/log.hpp"
 #include "rt/rpc.hpp"
 #include "sys/syscalls.hpp"
 
@@ -17,20 +18,20 @@ void run_fault_monitor(const sys::CapId fault_endpoint) noexcept {
 
     switch (static_cast<sys::FaultLabel>(req.label())) {
       case sys::FaultLabel::PageFault:
-        sys::debug::print("fault: child #{} (tid {}) #PF at {:#x} (access {:#x}, rip {:#x})\n",
-                          badge, tid, req.word(0), req.word(1), rip);
+        rt::log::error("fault: child #{} (tid {}) #PF at {:#x} (access {:#x}, rip {:#x})", badge,
+                       tid, req.word(0), req.word(1), rip);
         break;
       case sys::FaultLabel::UserException:
-        sys::debug::print("fault: child #{} (tid {}) exception {} (err {:#x}, rip {:#x})\n", badge,
-                          tid, req.word(0), req.word(1), rip);
+        rt::log::error("fault: child #{} (tid {}) exception {} (err {:#x}, rip {:#x})", badge, tid,
+                       req.word(0), req.word(1), rip);
         break;
       case sys::FaultLabel::CapFault:
-        sys::debug::print("fault: child #{} (tid {}) cap fault {:#x} (err {:#x}, rip {:#x})\n",
-                          badge, tid, req.word(0), req.word(1), rip);
+        rt::log::error("fault: child #{} (tid {}) cap fault {:#x} (err {:#x}, rip {:#x})", badge,
+                       tid, req.word(0), req.word(1), rip);
         break;
       default:
-        sys::debug::print("fault: child #{} (tid {}) label {:#x} (rip {:#x})\n", badge, tid,
-                          req.label(), rip);
+        rt::log::error("fault: child #{} (tid {}) label {:#x} (rip {:#x})", badge, tid, req.label(),
+                       rip);
         break;
     }
 

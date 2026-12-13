@@ -12,9 +12,9 @@ set(CMAKE_SYSTEM_PROCESSOR x86_64)
 set(LLVM_PREFIX "" CACHE PATH "Root of the LLVM installation to use (empty: search PATH)")
 
 set(_llvm_hints "")
-if (LLVM_PREFIX)
+if(LLVM_PREFIX)
   set(_llvm_hints HINTS "${LLVM_PREFIX}/bin" NO_DEFAULT_PATH)
-endif ()
+endif()
 
 find_program(CMAKE_C_COMPILER NAMES clang ${_llvm_hints} REQUIRED)
 find_program(CMAKE_CXX_COMPILER NAMES clang++ ${_llvm_hints} REQUIRED)

@@ -1,0 +1,53 @@
+#:schema https://raw.githubusercontent.com/clice-io/clice/main/docs/public/clice-config.schema.json
+
+cache_dir = ".clice/cache"
+
+# Vendored submodules and single-header imports: skip function bodies and linting.
+[[rules]]
+patterns = [
+  "third_party/**",
+  "kernel/include/boot/limine.h",
+  "klib/include/elf.h",
+]
+lint = false
+background_index = false
+skip_function_body = true
+compile_commands = ["build"]
+
+# Build outputs and generated headers.
+[[rules]]
+patterns = ["build/**", "build-*/**"]
+lint = false
+background_index = false
+skip_function_body = true
+
+# Core OS subsystems (kernel, klib, userspace) and tests.
+# Strip LTO, frame-pointer elimination, and CMake PCH flags (-Xclang -include-pch *.pch)
+# while preserving the underlying -include <cmake_pch.hxx> forced include.
+[[rules]]
+patterns = ["kernel/**", "klib/**", "user/**", "tests/**"]
+lint = true
+background_index = true
+skip_function_body = false
+remove = [
+  "-flto=thin",
+  "-flto*",
+  "-fomit-frame-pointer",
+  "-Winvalid-pch",
+  "-Xclang",
+  "-include-pch",
+  "*.pch",
+]
+
+# Fallback rule for any remaining files in the workspace.
+[[rules]]
+background_index = true
+remove = [
+  "-flto=thin",
+  "-flto*",
+  "-fomit-frame-pointer",
+  "-Winvalid-pch",
+  "-Xclang",
+  "-include-pch",
+  "*.pch",
+]

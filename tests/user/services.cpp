@@ -10,7 +10,7 @@
 #include <string_view>
 
 #include "ktest.hpp"
-#include "registry.hpp"
+#include "root/registry.hpp"
 #include "rt/elf.hpp"
 #include "rt/heap.hpp"
 #include "rt/process_builder.hpp"
@@ -30,6 +30,7 @@ void write_octal(std::span<std::byte> field, std::uint64_t value) noexcept {
     field[field.size() - 2 - i] = static_cast<std::byte>('0' + (value & 7u));
     value >>= 3;
   }
+
   field.back() = std::byte{0};
 }
 
@@ -315,5 +316,153 @@ KTEST(Rpc, reader_word_bounds_and_registry_ownership) {
   *reg_ep = sys::NULL_CAP;
   KEXPECT_OK(reg_thread->join());
   (void)sys::cap::remove(sys::NULL_CAP, *svc_ep);
+}
+
+KTEST(ServiceRegistry, dynamic_protocol_badging_listing_and_trackers) {
+  constexpr rt::registry::ProtocolId TEST_PROTO =
+      rt::registry::protocol_id("erebus.test.dynamic.v1");
+
+  auto reg_ep = sys::cap::create_endpoint();
+  const auto svc_ep_a = sys::cap::create_endpoint();
+  const auto svc_ep_b = sys::cap::create_endpoint();
+  KREQUIRE_OK(reg_ep);
+  KREQUIRE_OK(svc_ep_a);
+  KREQUIRE_OK(svc_ep_b);
+
+  const auto owner_a = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
+                                      sys::CapRights::ClientCall | sys::CapRights::Grant, 101);
+  const auto owner_b = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
+                                      sys::CapRights::ClientCall | sys::CapRights::Grant, 202);
+  const auto client_c = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
+                                       sys::CapRights::ClientCall | sys::CapRights::Grant, 303);
+  const auto already_badged_svc =
+      sys::cap::mint(sys::NULL_CAP, *svc_ep_a, sys::NULL_CAP,
+                     sys::CapRights::ClientCall | sys::CapRights::Mint, 77);
+  KREQUIRE_OK(owner_a);
+  KREQUIRE_OK(owner_b);
+  KREQUIRE_OK(client_c);
+  KREQUIRE_OK(already_badged_svc);
+
+  struct CleanupGuard {
+    sys::CapId& reg;
+    sys::CapId c1;
+    sys::CapId c2;
+    sys::CapId c3;
+    sys::CapId c4;
+    sys::CapId s1;
+    sys::CapId s2;
+    ~CleanupGuard() noexcept {
+      if (!reg.is_null()) {
+        (void)sys::cap::revoke(sys::NULL_CAP, reg);
+        (void)sys::cap::remove(sys::NULL_CAP, reg);
+        reg = sys::NULL_CAP;
+      }
+      for (const sys::CapId cap : {c1, c2, c3, c4, s1, s2}) {
+        if (!cap.is_null()) {
+          (void)sys::cap::remove(sys::NULL_CAP, cap);
+        }
+      }
+    }
+  } guard{*reg_ep, *owner_a, *owner_b, *client_c, *already_badged_svc, *svc_ep_a, *svc_ep_b};
+
+  root::ServiceRegistry reg{*reg_ep};
+  auto reg_thread = rt::Thread::spawn(
+      "dyn-reg-test", [](void* raw) noexcept { static_cast<root::ServiceRegistry*>(raw)->run(); },
+      &reg);
+  KREQUIRE_OK(reg_thread);
+
+  // Reject disallowed rights, TrackOwner without ReleaseOwner opcode, and pre-badged endpoints.
+  KEXPECT_ERROR(
+      rt::registry::publish_service("bad.rights", TEST_PROTO, *svc_ep_a, sys::CapRights::All,
+                                    rt::registry::ServiceFlags::PerClientBadge, 0, 1, *owner_a),
+      sys::Error::InvalidArgument);
+  KEXPECT_ERROR(
+      rt::registry::publish_service(
+          "bad.track", TEST_PROTO, *svc_ep_a, sys::CapRights::ClientCall,
+          rt::registry::ServiceFlags::PerClientBadge | rt::registry::ServiceFlags::TrackOwner, 0, 1,
+          *owner_a),
+      sys::Error::InvalidArgument);
+  KEXPECT_ERROR(rt::registry::publish_service(
+                    "bad.badge", TEST_PROTO, *already_badged_svc, sys::CapRights::ClientCall,
+                    rt::registry::ServiceFlags::PerClientBadge, 0, 1, *owner_a),
+                sys::Error::SecurityViolation);
+
+  struct WaitCtx {
+    sys::CapId reg{};
+    rt::registry::ProtocolId proto{0};
+    sys::Result<rt::registry::ResolvedService> res{std::unexpected(sys::Error::InvalidState)};
+  } wait_ctx{.reg = *client_c, .proto = TEST_PROTO};
+
+  auto waiter = rt::Thread::spawn(
+      "proto-wait",
+      [](void* raw) noexcept {
+        auto& ctx = *static_cast<WaitCtx*>(raw);
+        ctx.res = rt::registry::wait_for_protocol(ctx.proto, 2, 0, ctx.reg);
+      },
+      &wait_ctx);
+  KREQUIRE_OK(waiter);
+
+  // Version 1 satisfies v1 lookups, not the v2 waiter.
+  KEXPECT_OK(
+      rt::registry::publish_service("svc.v1", TEST_PROTO, *svc_ep_a, sys::CapRights::ClientCall,
+                                    rt::registry::ServiceFlags::PerClientBadge, 0, 1, *owner_a));
+  const auto v1_res = rt::registry::lookup_protocol(TEST_PROTO, 1, 0, *client_c);
+  KREQUIRE_OK(v1_res);
+  KEXPECT_EQ(v1_res->desc.name.view(), "svc.v1");
+  (void)sys::cap::remove(sys::NULL_CAP, v1_res->endpoint);
+
+  // Version 2 wakes the deferred protocol waiter and enrolls a tracker.
+  KEXPECT_OK(rt::registry::publish_service(
+      "svc.v2", TEST_PROTO, *svc_ep_a, sys::CapRights::ClientCall | sys::CapRights::Grant,
+      rt::registry::ServiceFlags::PerClientBadge | rt::registry::ServiceFlags::TrackOwner, 99, 2,
+      *owner_a));
+  KEXPECT_OK(waiter->join());
+  KREQUIRE_OK(wait_ctx.res);
+  KEXPECT_EQ(wait_ctx.res->desc.name.view(), "svc.v2");
+  KEXPECT_EQ(wait_ctx.res->desc.version, 2u);
+  KEXPECT(!wait_ctx.res->endpoint.is_null());
+  (void)sys::cap::remove(sys::NULL_CAP, wait_ctx.res->endpoint);
+
+  // Second provider under another owner; verify instance selection & filtered listing.
+  KEXPECT_OK(
+      rt::registry::publish_service("svc.v3", TEST_PROTO, *svc_ep_b, sys::CapRights::ClientCall,
+                                    rt::registry::ServiceFlags::PerClientBadge, 0, 3, *owner_b));
+  const auto inst1 = rt::registry::lookup_protocol(TEST_PROTO, 2, 1, *client_c);
+  KREQUIRE_OK(inst1);
+  KEXPECT_EQ(inst1->desc.name.view(), "svc.v3");
+  (void)sys::cap::remove(sys::NULL_CAP, inst1->endpoint);
+
+  const auto listed = rt::registry::list_services(0, TEST_PROTO, *client_c);
+  KREQUIRE_OK(listed);
+  KEXPECT_EQ(listed->total, 3u);
+  KEXPECT_EQ(listed->count, 3u);
+
+  // Non-supervisor cannot query trackers; supervisor retrieves active TrackOwner handles.
+  KEXPECT_ERROR(rt::registry::query_trackers(0, *client_c), sys::Error::AccessDenied);
+  auto trackers = rt::registry::query_trackers(0, *reg_ep);
+  KREQUIRE_OK(trackers);
+  KREQUIRE_EQ(trackers->count, 1u);
+  KEXPECT_EQ(trackers->entries[0].owner_badge, 101u);
+  KEXPECT_EQ(trackers->entries[0].release_owner_op, 99u);
+  KEXPECT(!trackers->endpoints[0].is_null());
+  trackers->close_all();
+
+  // Unpublishing owner_a removes its services and trackers while preserving owner_b's service.
+  KEXPECT_OK(rt::registry::unpublish_owner(101, *reg_ep));
+  KEXPECT_ERROR(rt::registry::lookup("svc.v1", *client_c), sys::Error::NotFound);
+  KEXPECT_ERROR(rt::registry::lookup("svc.v2", *client_c), sys::Error::NotFound);
+  const auto rem_trackers = rt::registry::query_trackers(0, *reg_ep);
+  KREQUIRE_OK(rem_trackers);
+  KEXPECT_EQ(rem_trackers->total, 0u);
+
+  const auto surviving = rt::registry::lookup_protocol(TEST_PROTO, 3, 0, *client_c);
+  KREQUIRE_OK(surviving);
+  KEXPECT_EQ(surviving->desc.name.view(), "svc.v3");
+  (void)sys::cap::remove(sys::NULL_CAP, surviving->endpoint);
+
+  (void)sys::cap::revoke(sys::NULL_CAP, *reg_ep);
+  (void)sys::cap::remove(sys::NULL_CAP, *reg_ep);
+  *reg_ep = sys::NULL_CAP;
+  KEXPECT_OK(reg_thread->join());
 }
 }  // namespace user::testing

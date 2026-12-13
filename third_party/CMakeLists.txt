@@ -17,30 +17,33 @@
 option(EREBUS_FETCH_SUBMODULES "Check out missing git submodules at configure time" ON)
 
 set(missing "")
-foreach (module freestanding-cxx-hdrs-gnu uacpi zydis freestanding-lgrt)
-    if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${module}/.git")
-        list(APPEND missing "${module}")
-    endif ()
-endforeach ()
+foreach(module freestanding-cxx-hdrs-gnu uacpi zydis freestanding-lgrt)
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${module}/.git")
+    list(APPEND missing "${module}")
+  endif()
+endforeach()
 
-if (missing)
-    find_package(Git QUIET)
-    if (NOT EREBUS_FETCH_SUBMODULES OR NOT GIT_FOUND OR NOT EXISTS "${PROJECT_SOURCE_DIR}/.git")
-        message(FATAL_ERROR "Third-party: missing submodules (${missing}). "
-                "Run: git submodule update --init --recursive")
-    endif ()
-
-    message(STATUS "Third-party: checking out ${missing}")
-    execute_process(
-            COMMAND "${GIT_EXECUTABLE}" submodule update --init --recursive --depth 1
-            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-            RESULT_VARIABLE result
-            ERROR_VARIABLE error
+if(missing)
+  find_package(Git QUIET)
+  if(NOT EREBUS_FETCH_SUBMODULES OR NOT GIT_FOUND OR NOT EXISTS "${PROJECT_SOURCE_DIR}/.git")
+    message(
+      FATAL_ERROR
+      "Third-party: missing submodules (${missing}). "
+      "Run: git submodule update --init --recursive"
     )
-    if (NOT result EQUAL 0)
-        message(FATAL_ERROR "Third-party: git submodule update failed:\n${error}")
-    endif ()
-endif ()
+  endif()
+
+  message(STATUS "Third-party: checking out ${missing}")
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" submodule update --init --recursive --depth 1
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    RESULT_VARIABLE result
+    ERROR_VARIABLE error
+  )
+  if(NOT result EQUAL 0)
+    message(FATAL_ERROR "Third-party: git submodule update failed:\n${error}")
+  endif()
+endif()
 
 # ------------------------------------------------------------------------------
 # Prebuilt downloads
@@ -61,7 +64,11 @@ add_subdirectory(uacpi-wrapper)
 add_library(lgrt STATIC "${CMAKE_CURRENT_SOURCE_DIR}/freestanding-lgrt/src/freestanding-lgrt.c")
 target_link_libraries(lgrt PRIVATE erebus::kernel_abi erebus::third_party)
 
-add_library(user_lgrt STATIC "${CMAKE_CURRENT_SOURCE_DIR}/freestanding-lgrt/src/freestanding-lgrt.c")
+add_library(
+  user_lgrt
+  STATIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/freestanding-lgrt/src/freestanding-lgrt.c"
+)
 target_link_libraries(user_lgrt PRIVATE erebus::user_abi erebus::third_party)
 
 # Zydis: an x86 decoder and encoder. Only what a kernel can use. Its option() calls predate
@@ -80,7 +87,9 @@ add_subdirectory(zydis EXCLUDE_FROM_ALL SYSTEM)
 
 # Zydis exports its targets for installation; BUILD_LOCAL_INTERFACE keeps our flag targets out
 # of that export.
-foreach (target Zydis Zycore)
-    target_link_libraries(${target} PRIVATE
-            "$<BUILD_LOCAL_INTERFACE:erebus::kernel_abi;erebus::third_party>")
-endforeach ()
+foreach(target Zydis Zycore)
+  target_link_libraries(
+    ${target}
+    PRIVATE "$<BUILD_LOCAL_INTERFACE:erebus::kernel_abi;erebus::third_party>"
+  )
+endforeach()

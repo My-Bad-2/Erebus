@@ -138,7 +138,7 @@ in the kernel, `ulib::` in user space):
   `NativeSimd` (16/32/64-byte SSE2/AVX2/AVX-512 primitives including `broadcast_u32` and
   `expand_bits_u32`, falling back to `x86-64-v2`-safe paths when newer ISA extensions are absent).
 - `elf.h`: ELF64 structures and constants shared by `kernel/src/proc/elf.cpp` and
-  `user/libs/src/rt/elf.cpp`.
+  `user/libs/libproc/src/elf.cpp`.
 
 ## Where to find it
 

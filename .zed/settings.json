@@ -1,0 +1,22 @@
+{
+  "languages": {
+    "C": {
+      "language_servers": ["clice", "!clangd", "..."],
+      "formatter": {
+        "language_server": {
+          "name": "clice"
+        }
+      },
+      "format_on_save": "on"
+    },
+    "C++": {
+      "language_servers": ["clice", "!clangd", "..."],
+      "formatter": {
+        "language_server": {
+          "name": "clice"
+        }
+      },
+      "format_on_save": "on"
+    }
+  }
+}

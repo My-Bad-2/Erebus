@@ -1,10 +1,10 @@
-#include "supervisors.hpp"
+#include "root/supervisors.hpp"
 
 #include <cstdint>
 #include <utility>
 
-#include "cap_util.hpp"
-#include "fault_monitor.hpp"
+#include "root/cap_util.hpp"
+#include "root/fault_monitor.hpp"
 #include "sys/syscalls.hpp"
 
 namespace user::root {
@@ -13,6 +13,7 @@ sys::Result<void> Supervisors::start() noexcept {
   if (!reg) [[unlikely]] {
     return std::unexpected(reg.error());
   }
+
   registry_ep = *reg;
 
   const auto flt = sys::cap::create_endpoint();
@@ -20,6 +21,7 @@ sys::Result<void> Supervisors::start() noexcept {
     stop();
     return std::unexpected(flt.error());
   }
+
   fault_ep = *flt;
 
   registry.emplace(registry_ep);
@@ -31,6 +33,7 @@ sys::Result<void> Supervisors::start() noexcept {
     stop();
     return std::unexpected(reg_th.error());
   }
+
   registry_thread = std::move(*reg_th);
 
   auto flt_th = rt::Thread::spawn(
@@ -45,6 +48,7 @@ sys::Result<void> Supervisors::start() noexcept {
     stop();
     return std::unexpected(flt_th.error());
   }
+
   fault_thread = std::move(*flt_th);
 
   return {};

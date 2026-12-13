@@ -3,11 +3,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <maths.hpp>
 #include <optional>
 
 #include "hal/smp/smp.hpp"
 #include "utils/locks/locks.hpp"
-#include <maths.hpp>
 
 namespace kernel::core::ipc {
 using Guard = utils::IrqSaveGuard<utils::QSpinlock>;

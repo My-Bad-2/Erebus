@@ -4,11 +4,11 @@
 #include <cstdint>
 #include <expected>
 #include <span>
+#include <vector.hpp>
 
 #include "hal/iommu/iommu.hpp"
 #include "memory/vmm/io_pagetable.hpp"
 #include "utils/lock.hpp"
-#include <vector.hpp>
 
 namespace kernel::hw::iommu {
 struct Attachment {
@@ -71,7 +71,7 @@ template <typename Done>
   [[nodiscard]] bool coherent() noexcept;                                                      \
   [[nodiscard]] std::uint32_t max_domains() noexcept;                                          \
   [[nodiscard]] std::expected<void, Error> attach(Domain& domain, Source source,               \
-                                                  const AttachOptions& options) noexcept;             \
+                                                  const AttachOptions& options) noexcept;      \
   [[nodiscard]] std::expected<void, Error> detach(Domain& domain, Source source,               \
                                                   std::uint32_t pasid) noexcept;               \
   void flush_domain(Domain& domain) noexcept;                                                  \

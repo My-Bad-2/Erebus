@@ -4,9 +4,9 @@
 #include <span>
 #include <utility>
 
-#include "fault_monitor.hpp"
 #include "ktest.hpp"
-#include "registry.hpp"
+#include "root/fault_monitor.hpp"
+#include "root/registry.hpp"
 #include "rt/acpi.hpp"
 #include "rt/process_builder.hpp"
 #include "rt/registry.hpp"

@@ -1,4 +1,4 @@
-#include "irq.hpp"
+#include "pci/irq.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -491,6 +491,23 @@ sys::Result<void> DeviceIrq::set_masked(const EcamSpace& ecam, Bdf bdf,
       } else {
         m_msi_mask &= ~bit;
       }
+    }
+
+    return res;
+  }
+
+  if (m_mode == IrqMode::Gsi) {
+    VectorEntry* const entry = find_vector(0);
+    if (vector_index != 0 || entry == nullptr) [[unlikely]] {
+      return std::unexpected(sys::Error::NotFound);
+    }
+
+    const auto res = ecam.modify<std::uint16_t>(bdf, reg::COMMAND, [masked](std::uint16_t raw) {
+      const CommandReg cmd{raw};
+      return masked ? cmd.with_interrupt_disable().raw() : cmd.without_interrupt_disable().raw();
+    });
+    if (res) {
+      entry->masked = masked;
     }
 
     return res;

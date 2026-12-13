@@ -18,71 +18,74 @@ option(EREBUS_CLANG_TIDY "Run clang-tidy on Erebus's own sources while building"
 find_program(CLANG_TIDY_PROGRAM NAMES clang-tidy HINTS "${LLVM_PREFIX}/bin")
 find_program(CLANG_FORMAT_PROGRAM NAMES clang-format HINTS "${LLVM_PREFIX}/bin")
 
-if (EREBUS_CLANG_TIDY AND NOT CLANG_TIDY_PROGRAM)
+if(EREBUS_CLANG_TIDY AND NOT CLANG_TIDY_PROGRAM)
   message(FATAL_ERROR "EREBUS_CLANG_TIDY is on, but clang-tidy was not found.")
-endif ()
+endif()
 
 # Vendored files that keep their upstream formatting.
 set(EREBUS_FORMAT_EXCLUDE_REGEX "/kernel/include/boot/limine\\.h$")
 
-if (CLANG_FORMAT_PROGRAM)
+if(CLANG_FORMAT_PROGRAM)
   add_custom_target(format COMMENT "clang-format: reformatting the sources")
   add_custom_target(format_check COMMENT "clang-format: checking the sources")
-else ()
+else()
   message(STATUS "Code Quality: clang-format not found; the format targets are not available.")
-endif ()
+endif()
 
 # ==============================================================================
 # Function: erebus_code_quality
 # Usage:    erebus_code_quality(<target>)
 # ==============================================================================
 function(erebus_code_quality target)
-  if (EREBUS_CLANG_TIDY)
-    set(tidy_command
-        "${CLANG_TIDY_PROGRAM}"
-        --quiet
-        "--config-file=${PROJECT_SOURCE_DIR}/.clang-tidy"
+  if(EREBUS_CLANG_TIDY)
+    set(
+      tidy_command
+      "${CLANG_TIDY_PROGRAM}"
+      --quiet
+      "--config-file=${PROJECT_SOURCE_DIR}/.clang-tidy"
     )
-    set_target_properties(${target} PROPERTIES
-        C_CLANG_TIDY "${tidy_command}"
-        CXX_CLANG_TIDY "${tidy_command}"
+    set_target_properties(
+      ${target}
+      PROPERTIES C_CLANG_TIDY "${tidy_command}" CXX_CLANG_TIDY "${tidy_command}"
     )
-  endif ()
+  endif()
 
-  if (NOT CLANG_FORMAT_PROGRAM)
+  if(NOT CLANG_FORMAT_PROGRAM)
     return()
-  endif ()
+  endif()
 
   get_target_property(source_dir ${target} SOURCE_DIR)
   get_target_property(sources ${target} SOURCES)
   get_target_property(headers ${target} HEADER_SET)
 
   set(files "")
-  foreach (file IN LISTS sources headers)
-    if (NOT file MATCHES "\\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$")
+  foreach(file IN LISTS sources headers)
+    if(NOT file MATCHES "\\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$")
       continue()
-    endif ()
+    endif()
 
     cmake_path(ABSOLUTE_PATH file BASE_DIRECTORY "${source_dir}" NORMALIZE)
-    if (NOT file MATCHES "${EREBUS_FORMAT_EXCLUDE_REGEX}")
+    if(NOT file MATCHES "${EREBUS_FORMAT_EXCLUDE_REGEX}")
       list(APPEND files "${file}")
-    endif ()
-  endforeach ()
+    endif()
+  endforeach()
 
   list(REMOVE_DUPLICATES files)
-  if (NOT files)
+  if(NOT files)
     return()
-  endif ()
+  endif()
 
-  add_custom_target(format_${target}
-      COMMAND "${CLANG_FORMAT_PROGRAM}" -i --style=file ${files}
-      COMMENT "clang-format: ${target}"
-      VERBATIM
+  add_custom_target(
+    format_${target}
+    COMMAND "${CLANG_FORMAT_PROGRAM}" -i --style=file ${files}
+    COMMENT "clang-format: ${target}"
+    VERBATIM
   )
-  add_custom_target(format_check_${target}
-      COMMAND "${CLANG_FORMAT_PROGRAM}" --dry-run --Werror --style=file ${files}
-      COMMENT "clang-format: checking ${target}"
-      VERBATIM
+  add_custom_target(
+    format_check_${target}
+    COMMAND "${CLANG_FORMAT_PROGRAM}" --dry-run --Werror --style=file ${files}
+    COMMENT "clang-format: checking ${target}"
+    VERBATIM
   )
 
   add_dependencies(format format_${target})

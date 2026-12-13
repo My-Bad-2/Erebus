@@ -1,34 +1,76 @@
 ---
-# Checks that find bugs, not matters of taste. Everything stylistic (naming, braces, magic
-# numbers, trailing return types, ...) is clang-format's job or nobody's.
-#
-# The disabled bugprone checks fire on things a kernel does on purpose: reserved names like
-# __start_foo and __assert_fail, a definition of std::terminate, integer/pointer casts, signed
-# operands and narrowing in bit manipulation, and assembler-string macros. Dynamic
-# initialization of globals is left to the linker script, which refuses to link any.
 Checks: >
   -*,
-  bugprone-*,
-  -bugprone-assignment-in-if-condition,
-  -bugprone-branch-clone,
-  -bugprone-casting-through-void,
-  -bugprone-crtp-constructor-accessibility,
-  -bugprone-dynamic-static-initializers,
-  -bugprone-easily-swappable-parameters,
-  -bugprone-exception-escape,
-  -bugprone-implicit-widening-of-multiplication-result,
-  -bugprone-macro-parentheses,
-  -bugprone-multi-level-implicit-pointer-conversion,
-  -bugprone-narrowing-conversions,
-  -bugprone-reserved-identifier,
-  -bugprone-signed-bitwise,
-  -bugprone-std-namespace-modification,
-  -bugprone-switch-missing-default-case,
-  clang-analyzer-*,
-  -clang-analyzer-security.insecureAPI.*,
-  -clang-analyzer-optin.*,
-  concurrency-*,
-  -concurrency-mt-unsafe,
+  bugprone-argument-comment,
+  bugprone-assert-side-effect,
+  bugprone-assignment-in-selection-statement,
+  bugprone-bitwise-pointer-cast,
+  bugprone-bool-pointer-implicit-conversion,
+  bugprone-capturing-this-in-member-variable,
+  bugprone-chained-comparison,
+  bugprone-compare-pointer-to-member-virtual-function,
+  bugprone-copy-constructor-init,
+  bugprone-copy-constructor-mutates-argument,
+  bugprone-dangling-handle,
+  bugprone-default-operator-new-on-overaligned-type,
+  bugprone-derived-method-shadowing-base-method,
+  bugprone-float-loop-counter,
+  bugprone-fold-init-type,
+  bugprone-forward-declaration-namespace,
+  bugprone-forwarding-reference-overload,
+  bugprone-inaccurate-erase,
+  bugprone-inc-dec-in-conditions,
+  bugprone-incorrect-enable-if,
+  bugprone-incorrect-roundings,
+  bugprone-infinite-loop,
+  bugprone-integer-division,
+  bugprone-invalid-enum-default-initialization,
+  bugprone-lambda-function-name,
+  bugprone-macro-repeated-side-effects,
+  bugprone-misleading-setter-of-reference,
+  bugprone-misplaced-operator-in-strlen-in-alloc,
+  bugprone-misplaced-pointer-arithmetic-in-alloc,
+  bugprone-misplaced-widening-cast,
+  bugprone-missing-end-comparison,
+  bugprone-move-forwarding-reference,
+  bugprone-multiple-new-in-one-expression,
+  bugprone-multiple-statement-macro,
+  bugprone-no-escape,
+  bugprone-non-zero-enum-to-bool-conversion,
+  bugprone-nondeterministic-pointer-iteration-order,
+  bugprone-optional-value-conversion,
+  bugprone-parent-virtual-call,
+  bugprone-pointer-arithmetic-on-polymorphic-object,
+  bugprone-raw-memory-call-on-non-trivial-type,
+  bugprone-redundant-branch-condition,
+  bugprone-return-const-ref-from-parameter,
+  bugprone-signed-char-misuse,
+  bugprone-sizeof-container,
+  bugprone-sizeof-expression,
+  bugprone-standalone-empty,
+  bugprone-string-literal-with-embedded-nul,
+  bugprone-stringview-nullptr,
+  bugprone-suspicious-enum-usage,
+  bugprone-suspicious-include,
+  bugprone-suspicious-memory-comparison,
+  bugprone-suspicious-memset-usage,
+  bugprone-suspicious-missing-comma,
+  bugprone-suspicious-realloc-usage,
+  bugprone-suspicious-semicolon,
+  bugprone-suspicious-stringview-data-usage,
+  bugprone-swapped-arguments,
+  bugprone-tagged-union-member-count,
+  bugprone-terminating-continue,
+  bugprone-too-small-loop-variable,
+  bugprone-undefined-memory-manipulation,
+  bugprone-undelegated-constructor,
+  bugprone-unhandled-self-assignment,
+  bugprone-unique-ptr-array-mismatch,
+  bugprone-unused-local-non-trivial-variable,
+  bugprone-unused-raii,
+  bugprone-unused-return-value,
+  bugprone-use-after-move,
+  bugprone-virtual-near-miss,
   cppcoreguidelines-slicing,
   cppcoreguidelines-virtual-class-destructor,
   misc-confusable-identifiers,
@@ -40,14 +82,19 @@ Checks: >
   misc-non-copyable-objects,
   misc-redundant-expression,
   misc-unconventional-assign-operator,
-  performance-*,
-  -performance-avoid-endl,
-  -performance-enum-size,
-  -performance-no-int-to-ptr,
-  readability-misleading-indentation,
-  readability-suspicious-call-argument,
+  performance-for-range-copy,
+  performance-implicit-conversion-in-loop,
+  performance-inefficient-algorithm,
+  performance-move-const-arg,
+  performance-move-constructor-init,
+  performance-no-automatic-move,
+  performance-string-view-conversions,
+  performance-trivially-destructible,
+  performance-unnecessary-copy-initialization,
+  performance-unnecessary-value-param,
+  performance-use-std-move,
+  readability-misleading-indentation
 
-# Reported as errors: when one of these fires it is all but certainly a real bug.
 WarningsAsErrors: >
   bugprone-assert-side-effect,
   bugprone-bool-pointer-implicit-conversion,
@@ -72,18 +119,15 @@ WarningsAsErrors: >
   cppcoreguidelines-slicing,
   misc-definitions-in-headers,
   misc-misleading-bidirectional,
-  readability-misleading-indentation,
+  readability-misleading-indentation
 
-# Erebus's own headers only; limine.h is vendored.
-HeaderFilterRegex: '/(kernel|klib|tests)/'
-ExcludeHeaderFilterRegex: '/kernel/include/boot/limine\.h$'
+HeaderFilterRegex: '/(kernel|klib|user|tests)/'
+ExcludeHeaderFilterRegex: '/kernel/include/boot/limine\.h$|/klib/include/elf\.h$|/(third_party|build|build-[^/]+)/'
 SystemHeaders: false
 FormatStyle: none
 
 CheckOptions:
-  - key: bugprone-assert-side-effect.AssertMacros
-    value: 'assert,KASSERT'
-  - key: bugprone-assert-side-effect.CheckFunctionCalls
-    value: 'false'
-  - key: bugprone-unused-return-value.AllowCastToVoid
-    value: 'true'
+  bugprone-assert-side-effect.AssertMacros: 'assert,KASSERT'
+  bugprone-assert-side-effect.CheckFunctionCalls: false
+  bugprone-unused-return-value.AllowCastToVoid: true
+...

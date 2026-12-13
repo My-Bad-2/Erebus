@@ -1,4 +1,4 @@
-#include "sriov.hpp"
+#include "pci/sriov.hpp"
 
 #include <cstdint>
 
@@ -92,12 +92,8 @@ sys::Result<void> configure_sriov(const EcamSpace& ecam, Bdf pf_bdf, const Devic
   const bool use_ari = caps.ari.present();
   res = ecam.modify<std::uint16_t>(pf_bdf, ctrl_reg, [use_ari, has_vf_bars](std::uint16_t v) {
     v |= SRIOV_CTRL_VFE;
-    if (has_vf_bars) {
-      v |= SRIOV_CTRL_VF_MSE;
-    }
-    if (use_ari) {
-      v |= SRIOV_CTRL_ARI;
-    }
+    if (has_vf_bars) v |= SRIOV_CTRL_VF_MSE;
+    if (use_ari) v |= SRIOV_CTRL_ARI;
     return v;
   });
 
@@ -110,9 +106,8 @@ sys::Result<void> configure_sriov(const EcamSpace& ecam, Bdf pf_bdf, const Devic
   (void)sys::time::sleep_for(100 * ONE_MS);
 
   // Re-read First VF Offset and VF Stride since hardware may adjust them after NumVFs / ARI.
-  const auto vf_off = ecam.read<std::uint16_t>(pf_bdf, caps.sriov.offset + SRIOV_FIRST_VF_OFFSET);
-  const auto vf_stride =
-      ecam.read<std::uint16_t>(pf_bdf, caps.sriov.offset + SRIOV_VF_STRIDE_OFFSET);
+  auto vf_off = ecam.read<std::uint16_t>(pf_bdf, caps.sriov.offset + SRIOV_FIRST_VF_OFFSET);
+  auto vf_stride = ecam.read<std::uint16_t>(pf_bdf, caps.sriov.offset + SRIOV_VF_STRIDE_OFFSET);
   if (!vf_off || !vf_stride || *vf_off == 0 || (num_vfs > 1 && *vf_stride == 0)) [[unlikely]] {
     cleanup_hw();
     return std::unexpected(sys::Error::InvalidState);
@@ -127,8 +122,8 @@ sys::Result<void> configure_sriov(const EcamSpace& ecam, Bdf pf_bdf, const Devic
       return std::unexpected(sys::Error::OutOfBounds);
     }
 
-    const Bdf vf_bdf = Bdf::from_ari(pf_bdf.segment, static_cast<std::uint8_t>(vf_rid >> 8),
-                                     static_cast<std::uint8_t>(vf_rid & 0xFF));
+    Bdf vf_bdf = Bdf::from_ari(pf_bdf.segment, static_cast<std::uint8_t>(vf_rid >> 8),
+                               static_cast<std::uint8_t>(vf_rid & 0xFF));
     if (!ecam.has_function(vf_bdf)) [[unlikely]] {
       out_vf_bdfs.clear();
       cleanup_hw();

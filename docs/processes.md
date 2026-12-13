@@ -126,7 +126,7 @@ addresses just above it never map anything.
 
 The loader also reports the thread-local storage template (`.tdata` and `.tbss`), which user code
 uses to set up TLS for each thread (see [user-runtime.md](user-runtime.md)). User space also runs
-its own W^X static `ET_EXEC` loader (`user::rt::elf`, `user/libs/include/rt/elf.hpp`) and
+its own W^X static `ET_EXEC` loader (`user::rt::elf`, `user/libs/libproc/include/rt/elf.hpp`) and
 `rt::ProcessBuilder` on top of `proc_create()`, `cap_create()`, `mem_map_object()`, and
 `thread_spawn()` to start drivers and services from `initrd.tar`.
 

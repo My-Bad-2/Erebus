@@ -8,9 +8,9 @@
 #include <span>
 #include <vector.hpp>
 
-#include "backend.hpp"
-#include "blitter.hpp"
-#include "dirty.hpp"
+#include "fb/backend.hpp"
+#include "fb/blitter.hpp"
+#include "fb/dirty.hpp"
 #include "ktest.hpp"
 
 namespace user::testing {

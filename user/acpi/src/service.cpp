@@ -1,4 +1,4 @@
-#include "service.hpp"
+#include "acpi/service.hpp"
 
 #include <string.h>
 #include <uacpi/acpi.h>
@@ -138,6 +138,13 @@ uacpi_iteration_decision link_crs_cb(void* user, uacpi_resource* res) noexcept {
   return UACPI_ITERATION_DECISION_CONTINUE;
 }
 
+struct PrsPick {
+  uacpi_u32 target_index{0};
+  alignas(uacpi_resource) std::byte buf[sizeof(uacpi_resource) * 2 + 16]{};
+  uacpi_size first_bytes{0};
+  bool picked{false};
+};
+
 [[nodiscard]] bool activate_link_from_prs(uacpi_namespace_node* link_node,
                                           uacpi_u32 target_index) noexcept {
   uacpi_resources* prs = nullptr;
@@ -145,12 +152,7 @@ uacpi_iteration_decision link_crs_cb(void* user, uacpi_resource* res) noexcept {
     return false;
   }
 
-  struct PrsPick {
-    uacpi_u32 target_index{0};
-    alignas(uacpi_resource) std::byte buf[sizeof(uacpi_resource) * 2 + 16]{};
-    uacpi_size first_bytes{0};
-    bool picked{false};
-  } pick{.target_index = target_index};
+  PrsPick pick{.target_index = target_index};
 
   (void)uacpi_for_each_resource(
       prs,
@@ -229,8 +231,7 @@ uacpi_iteration_decision link_crs_cb(void* user, uacpi_resource* res) noexcept {
   auto* first = reinterpret_cast<uacpi_resource*>(pick.buf);
   auto* end = reinterpret_cast<uacpi_resource*>(pick.buf + pick.first_bytes);
   end->type = UACPI_RESOURCE_TYPE_END_TAG;
-  end->length = static_cast<uacpi_u32>(
-      ulib::maths::align_up(offsetof(uacpi_resource, irq), alignof(uacpi_resource)));
+  end->length = ulib::maths::align_up(offsetof(uacpi_resource, irq), alignof(uacpi_resource));
 
   uacpi_resources srs{
       .length = pick.first_bytes + end->length,
@@ -245,7 +246,7 @@ struct ResourceCollector {
   rt::acpi::ResourceReply reply{};
 
   void emit(const rt::acpi::Resource& r) noexcept {
-    const std::uint32_t idx = reply.total++;
+    std::uint32_t idx = reply.total++;
     if (idx >= start_index && reply.count < rt::acpi::MAX_RESOURCES_PER_REPLY) {
       reply.items[reply.count++] = r;
     }
@@ -441,17 +442,9 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
     case UACPI_RESOURCE_TYPE_EXTENDED_IRQ: {
       for (uacpi_u8 i = 0; i < res->extended_irq.num_irqs; ++i) {
         std::uint8_t f = 0;
-        if (res->extended_irq.triggering == UACPI_TRIGGERING_LEVEL) {
-          f |= 1u << 0;
-        }
-
-        if (res->extended_irq.polarity == UACPI_POLARITY_ACTIVE_LOW) {
-          f |= 1u << 1;
-        }
-
-        if (res->extended_irq.sharing == UACPI_SHARED) {
-          f |= 1u << 2;
-        }
+        if (res->extended_irq.triggering == UACPI_TRIGGERING_LEVEL) f |= 1u << 0;
+        if (res->extended_irq.polarity == UACPI_POLARITY_ACTIVE_LOW) f |= 1u << 1;
+        if (res->extended_irq.sharing == UACPI_SHARED) f |= 1u << 2;
 
         const Resource resource{
             .kind = ResourceKind::Irq,
@@ -479,6 +472,7 @@ void AcpiService::destroy_subscriber(Subscriber& s) noexcept {
     (void)sys::cap::remove(sys::NULL_CAP, s.power_cap);
     s.power_cap = sys::NULL_CAP;
   }
+
   if (!s.sleep_cap.is_null()) {
     (void)sys::cap::remove(sys::NULL_CAP, s.sleep_cap);
     s.sleep_cap = sys::NULL_CAP;

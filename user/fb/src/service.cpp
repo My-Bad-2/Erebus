@@ -1,9 +1,9 @@
-#include "service.hpp"
+#include "fb/service.hpp"
 
 #include <cstddef>
 #include <maths.hpp>
 
-#include "dirty.hpp"
+#include "fb/dirty.hpp"
 #include "sys/syscalls.hpp"
 
 namespace user::fb {
@@ -40,6 +40,7 @@ FbService::SlotScan FbService::scan_slots_locked(std::uint64_t owner_badge) cons
       scan.free_idx = i;
     }
   }
+
   return scan;
 }
 
@@ -306,7 +307,7 @@ Reply FbService::handle_present(const Reader& req) noexcept {
                             : Rect{.x = raw_rects[0].x,
                                    .y = raw_rects[0].y,
                                    .w = raw_rects[0].w,
-                                   .h = raw_rects[0].h,}
+                                   .h = raw_rects[0].h}
                                   .clip(view.width, view.height);
 
     rt::LockGuard guard{m_present_lock};
@@ -352,6 +353,7 @@ Reply FbService::handle_present(const Reader& req) noexcept {
   if (check_resume) {
     maybe_resume_console();
   }
+
   return res ? Reply::ok() : Reply::error(res.error());
 }
 

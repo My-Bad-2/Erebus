@@ -1,0 +1,536 @@
+#pragma once
+
+#include <string.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <maths.hpp>
+#include <span>
+#include <string_view>
+#include <utility>
+
+#include "rt/io_ring.hpp"
+#include "rt/registry.hpp"
+#include "rt/rpc.hpp"
+#include "sys/abi.hpp"
+#include "sys/errors.hpp"
+#include "sys/syscalls.hpp"
+
+namespace user::rt::blk {
+inline constexpr std::string_view MGR_SERVICE_NAME = "blk_mgr";
+inline constexpr registry::ProtocolId MGR_PROTOCOL_ID = registry::protocol_id("erebus.blk.mgr.v1");
+inline constexpr std::size_t PAGE_SIZE = 4096;
+inline constexpr std::size_t RING_CAPACITY = 64;
+inline constexpr std::size_t MAX_NAME_LEN = 32;
+inline constexpr std::size_t MAX_LIST_ENTRIES = 8;
+inline constexpr std::size_t MAX_DRIVER_DEVICES = 8;
+
+enum class DeviceFlags : std::uint32_t {
+  None = 0,
+  ReadOnly = 1u << 0,
+  Removable = 1u << 1,
+  Slice = 1u << 2,
+  SupportsFlush = 1u << 3,
+  SupportsDiscard = 1u << 4,
+};
+
+[[nodiscard]] constexpr DeviceFlags operator|(DeviceFlags a, DeviceFlags b) noexcept {
+  return static_cast<DeviceFlags>(std::to_underlying(a) | std::to_underlying(b));
+}
+
+[[nodiscard]] constexpr DeviceFlags operator&(DeviceFlags a, DeviceFlags b) noexcept {
+  return static_cast<DeviceFlags>(std::to_underlying(a) & std::to_underlying(b));
+}
+
+[[nodiscard]] constexpr bool has_flag(DeviceFlags flags, DeviceFlags bit) noexcept {
+  return (std::to_underlying(flags) & std::to_underlying(bit)) != 0;
+}
+
+enum class IoOp : std::uint8_t {
+  Read = 1,
+  Write = 2,
+  Flush = 3,
+  Discard = 4,
+};
+
+struct alignas(8) SqEntry {
+  std::uint64_t user_data{0};
+  std::uint64_t lba{0};
+  std::uint32_t count{0};
+  std::uint32_t buf_id{0};
+  std::uint32_t buf_offset{0};
+  IoOp op{IoOp::Read};
+  std::uint8_t flags{0};
+  std::uint16_t reserved{0};
+};
+static_assert(SharedRingMessage<SqEntry> && sizeof(SqEntry) == 32);
+
+struct alignas(8) CqEntry {
+  std::uint64_t user_data{0};
+  sys::Error status{sys::Error::Success};
+  std::uint32_t transferred_blocks{0};
+};
+static_assert(SharedRingMessage<CqEntry> && sizeof(CqEntry) == 16);
+
+using RingLayout = IoRingLayout<SqEntry, CqEntry, RING_CAPACITY>;
+
+struct DeviceInfo {
+  std::uint32_t device_id{0};
+  std::uint32_t block_size{512};
+  std::uint64_t block_count{0};
+  std::uint32_t parent_id{0};
+  DeviceFlags flags{DeviceFlags::None};
+  char name[MAX_NAME_LEN]{};
+
+  [[nodiscard]] std::string_view name_view() const noexcept {
+    std::size_t len = 0;
+    while (len < MAX_NAME_LEN && name[len] != '\0') {
+      ++len;
+    }
+    return {name, len};
+  }
+
+  void set_name(std::string_view sv) noexcept {
+    ulib::memset(name, 0, MAX_NAME_LEN);
+    const std::size_t n = std::min(sv.size(), MAX_NAME_LEN - 1);
+    if (n != 0) {
+      ulib::memcpy(name, sv.data(), n);
+    }
+  }
+};
+static_assert(rpc::Payload<DeviceInfo>);
+
+// Driver Control RPC (sent directly to each block driver process)
+enum class DriverOp : std::uint32_t {
+  GetInfo = 1,           // DeviceIdReq -> DeviceInfo
+  RegisterBuffer = 2,    // RegisterBufferReq + 1 SharedVmObject cap -> BufferReply
+  UnregisterBuffer = 3,  // BufferIdReq -> ok()
+  OpenQueue = 4,     // OpenQueueReq + 2 caps (RingVmo, ClientDoorbell) -> OpenQueueReply + 1 cap
+                     // (DriverDoorbell)
+  CloseQueue = 5,    // QueueIdReq -> ok()
+  CreateSlice = 6,   // CreateSliceReq -> SliceReply (supervisor badge == 0 only)
+  DestroySlice = 7,  // DeviceIdReq -> ok() (supervisor badge == 0 only)
+  ReleaseOwner = 8,  // OwnerReq -> ok() (supervisor badge == 0 only)
+};
+
+struct DeviceIdReq {
+  std::uint32_t device_id{0};
+};
+static_assert(rpc::Payload<DeviceIdReq>);
+
+struct RegisterBufferReq {
+  std::uint64_t size_bytes{0};
+  std::uint8_t writable{1};
+  std::uint8_t reserved[7]{};
+};
+static_assert(rpc::Payload<RegisterBufferReq>);
+
+struct BufferReply {
+  std::uint32_t buf_id{0};
+};
+static_assert(rpc::Payload<BufferReply>);
+
+struct BufferIdReq {
+  std::uint32_t buf_id{0};
+};
+static_assert(rpc::Payload<BufferIdReq>);
+
+struct OpenQueueReq {
+  std::uint32_t device_id{0};
+  std::uint32_t ring_bytes{0};
+};
+static_assert(rpc::Payload<OpenQueueReq>);
+
+struct OpenQueueReply {
+  std::uint32_t queue_id{0};
+};
+static_assert(rpc::Payload<OpenQueueReply>);
+
+struct QueueIdReq {
+  std::uint32_t queue_id{0};
+};
+static_assert(rpc::Payload<QueueIdReq>);
+
+struct CreateSliceReq {
+  std::uint32_t parent_id{0};
+  std::uint32_t flags{0};
+  std::uint64_t start_lba{0};
+  std::uint64_t block_count{0};
+  char name[MAX_NAME_LEN]{};
+};
+static_assert(rpc::Payload<CreateSliceReq>);
+
+struct SliceReply {
+  std::uint32_t slice_id{0};
+};
+static_assert(rpc::Payload<SliceReply>);
+
+struct OwnerReq {
+  std::uint64_t owner_badge{0};
+};
+static_assert(rpc::Payload<OwnerReq>);
+
+//  Block Manager Control RPC
+enum class MgrOp : std::uint32_t {
+  RegisterDriver = 1,  // RegisterDriverReq + 1 Driver Endpoint (ClientCall|Grant|Mint)
+                       //           -> DriverHandleReply
+  ListDevices = 2,     // ListReq -> ListReply
+  GetDeviceInfo = 3,   // GlobalIdReq -> DeviceInfo
+  OpenDevice = 4,      // GlobalIdReq -> OpenDeviceReply + 1 badged Driver Endpoint
+  ReleaseOwner = 5,    // OwnerReq -> ok() (supervisor badge == 0 only)
+};
+
+struct RegisterDriverReq {
+  std::uint32_t count{0};
+  std::array<std::uint32_t, MAX_DRIVER_DEVICES> local_device_ids{};
+};
+static_assert(rpc::Payload<RegisterDriverReq>);
+
+struct DriverHandleReply {
+  std::uint32_t driver_id{0};
+};
+static_assert(rpc::Payload<DriverHandleReply>);
+
+struct ListReq {
+  std::uint32_t start_index{0};
+};
+static_assert(rpc::Payload<ListReq>);
+
+struct ListReply {
+  std::uint32_t total{0};
+  std::uint32_t count{0};
+  std::array<DeviceInfo, MAX_LIST_ENTRIES> entries{};
+};
+static_assert(rpc::Payload<ListReply>);
+
+struct GlobalIdReq {
+  std::uint32_t global_id{0};
+};
+static_assert(rpc::Payload<GlobalIdReq>);
+
+struct OpenDeviceReply {
+  std::uint32_t local_device_id{0};
+  DeviceInfo info{};
+};
+static_assert(rpc::Payload<OpenDeviceReply>);
+
+// Direct Driver Client
+class DriverClient {
+  sys::CapId m_ep{sys::NULL_CAP};
+
+ public:
+  constexpr explicit DriverClient(sys::CapId ep) noexcept : m_ep(ep) {}
+  [[nodiscard]] constexpr sys::CapId endpoint() const noexcept { return m_ep; }
+
+  [[nodiscard]] sys::Result<DeviceInfo> get_info(std::uint32_t device_id) const noexcept {
+    return rpc::call<DeviceInfo>(m_ep, std::to_underlying(DriverOp::GetInfo),
+                                 DeviceIdReq{.device_id = device_id});
+  }
+
+  [[nodiscard]] sys::Result<std::uint32_t> register_buffer(sys::CapId vmo, std::uint64_t size_bytes,
+                                                           bool writable = true) const noexcept {
+    const auto rights = writable ? sys::CapRights::ReadWrite : sys::CapRights::Read;
+    const sys::CapTransfer cap{.src_cap = vmo, .rights_mask = rights};
+    return rpc::call<BufferReply>(m_ep, std::to_underlying(DriverOp::RegisterBuffer),
+                                  RegisterBufferReq{
+                                      .size_bytes = size_bytes,
+                                      .writable = static_cast<std::uint8_t>(writable ? 1 : 0),
+                                  },
+                                  std::span{&cap, 1})
+        .transform([](const BufferReply& r) { return r.buf_id; });
+  }
+
+  [[nodiscard]] sys::Result<void> unregister_buffer(std::uint32_t buf_id) const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(DriverOp::UnregisterBuffer),
+                          BufferIdReq{.buf_id = buf_id});
+  }
+
+  [[nodiscard]] sys::Result<void> close_queue(std::uint32_t queue_id) const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(DriverOp::CloseQueue),
+                          QueueIdReq{.queue_id = queue_id});
+  }
+
+  [[nodiscard]] sys::Result<std::uint32_t> create_slice(const CreateSliceReq& req) const noexcept {
+    return rpc::call<SliceReply>(m_ep, std::to_underlying(DriverOp::CreateSlice), req)
+        .transform([](const SliceReply& r) { return r.slice_id; });
+  }
+
+  [[nodiscard]] sys::Result<void> destroy_slice(std::uint32_t slice_id) const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(DriverOp::DestroySlice),
+                          DeviceIdReq{.device_id = slice_id});
+  }
+
+  [[nodiscard]] sys::Result<void> release_owner(std::uint64_t owner_badge) const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(DriverOp::ReleaseOwner),
+                          OwnerReq{.owner_badge = owner_badge});
+  }
+};
+
+class QueueSession {
+  sys::CapId m_driver_ep{sys::NULL_CAP};
+  std::uint32_t m_queue_id{0};
+  sys::CapId m_ring_vmo{sys::NULL_CAP};
+  RingLayout* m_layout{nullptr};
+  sys::CapId m_client_bell{sys::NULL_CAP};
+  sys::CapId m_driver_bell{sys::NULL_CAP};
+  IoRingClient<SqEntry, CqEntry, RING_CAPACITY> m_ring{nullptr, sys::NULL_CAP, sys::NULL_CAP};
+
+  QueueSession(sys::CapId driver_ep, std::uint32_t queue_id, sys::CapId ring_vmo,
+               RingLayout* layout, sys::CapId client_bell, sys::CapId driver_bell) noexcept
+      : m_driver_ep(driver_ep),
+        m_queue_id(queue_id),
+        m_ring_vmo(ring_vmo),
+        m_layout(layout),
+        m_client_bell(client_bell),
+        m_driver_bell(driver_bell),
+        m_ring(layout, driver_bell, client_bell) {}
+
+ public:
+  QueueSession() noexcept = default;
+  QueueSession(const QueueSession&) = delete;
+  QueueSession& operator=(const QueueSession&) = delete;
+
+  QueueSession(QueueSession&& other) noexcept
+      : m_driver_ep(std::exchange(other.m_driver_ep, sys::NULL_CAP)),
+        m_queue_id(std::exchange(other.m_queue_id, 0)),
+        m_ring_vmo(std::exchange(other.m_ring_vmo, sys::NULL_CAP)),
+        m_layout(std::exchange(other.m_layout, nullptr)),
+        m_client_bell(std::exchange(other.m_client_bell, sys::NULL_CAP)),
+        m_driver_bell(std::exchange(other.m_driver_bell, sys::NULL_CAP)),
+        m_ring(m_layout, m_driver_bell, m_client_bell) {}
+
+  QueueSession& operator=(QueueSession&& other) noexcept {
+    if (this != &other) {
+      close();
+      m_driver_ep = std::exchange(other.m_driver_ep, sys::NULL_CAP);
+      m_queue_id = std::exchange(other.m_queue_id, 0);
+      m_ring_vmo = std::exchange(other.m_ring_vmo, sys::NULL_CAP);
+      m_layout = std::exchange(other.m_layout, nullptr);
+      m_client_bell = std::exchange(other.m_client_bell, sys::NULL_CAP);
+      m_driver_bell = std::exchange(other.m_driver_bell, sys::NULL_CAP);
+      m_ring = IoRingClient{m_layout, m_driver_bell, m_client_bell};
+    }
+
+    return *this;
+  }
+
+  ~QueueSession() noexcept { close(); }
+
+  [[nodiscard]] bool is_open() const noexcept { return m_layout != nullptr && m_queue_id != 0; }
+
+  void close() noexcept {
+    m_ring = IoRingClient<SqEntry, CqEntry, RING_CAPACITY>{nullptr, sys::NULL_CAP, sys::NULL_CAP};
+
+    if (!m_driver_ep.is_null() && m_queue_id != 0) {
+      (void)DriverClient{m_driver_ep}.close_queue(m_queue_id);
+      m_queue_id = 0;
+    }
+
+    if (m_layout != nullptr) {
+      (void)sys::mem::unmap(m_layout);
+      m_layout = nullptr;
+    }
+
+    if (!m_driver_bell.is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, m_driver_bell);
+      m_driver_bell = sys::NULL_CAP;
+    }
+
+    if (!m_client_bell.is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, m_client_bell);
+      m_client_bell = sys::NULL_CAP;
+    }
+
+    if (!m_ring_vmo.is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, m_ring_vmo);
+      m_ring_vmo = sys::NULL_CAP;
+    }
+
+    m_driver_ep = sys::NULL_CAP;
+  }
+
+  [[nodiscard]] static sys::Result<QueueSession> open(sys::CapId driver_ep,
+                                                      std::uint32_t device_id) noexcept {
+    constexpr std::size_t ring_bytes = ulib::maths::align_up(sizeof(RingLayout), PAGE_SIZE);
+    constexpr std::size_t ring_pages = ring_bytes / PAGE_SIZE;
+    const auto vmo = sys::cap::create_vmo(ring_bytes);
+    if (!vmo) [[unlikely]] {
+      return std::unexpected(vmo.error());
+    }
+
+    const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, ring_pages);
+    if (!mapped) [[unlikely]] {
+      (void)sys::cap::remove(sys::NULL_CAP, *vmo);
+      return std::unexpected(mapped.error());
+    }
+
+    auto* const layout = new (*mapped) RingLayout{};
+
+    const auto client_bell = sys::cap::create_notification();
+    if (!client_bell) [[unlikely]] {
+      (void)sys::mem::unmap(layout);
+      (void)sys::cap::remove(sys::NULL_CAP, *vmo);
+      return std::unexpected(client_bell.error());
+    }
+
+    const std::array<sys::CapTransfer, 2> caps = {{
+        {.src_cap = *vmo, .rights_mask = sys::CapRights::ReadWrite},
+        {.src_cap = *client_bell, .rights_mask = sys::CapRights::Write},
+    }};
+
+    const auto reply = rpc::call_raw(
+        driver_ep, std::to_underlying(DriverOp::OpenQueue),
+        OpenQueueReq{.device_id = device_id, .ring_bytes = static_cast<std::uint32_t>(ring_bytes)},
+        caps);
+
+    if (!reply) [[unlikely]] {
+      (void)sys::cap::remove(sys::NULL_CAP, *client_bell);
+      (void)sys::mem::unmap(layout);
+      (void)sys::cap::remove(sys::NULL_CAP, *vmo);
+      return std::unexpected(reply.error());
+    }
+
+    const auto parsed = reply->read<OpenQueueReply>();
+    const sys::CapId driver_bell = reply->cap(0);
+    reply->release_caps(driver_bell.is_null() ? 0 : 1);
+
+    if (!parsed || driver_bell.is_null() || parsed->queue_id == 0) [[unlikely]] {
+      if (parsed && parsed->queue_id != 0) {
+        (void)DriverClient{driver_ep}.close_queue(parsed->queue_id);
+      }
+
+      if (!driver_bell.is_null()) {
+        (void)sys::cap::remove(sys::NULL_CAP, driver_bell);
+      }
+
+      (void)sys::cap::remove(sys::NULL_CAP, *client_bell);
+      (void)sys::mem::unmap(layout);
+      (void)sys::cap::remove(sys::NULL_CAP, *vmo);
+      return std::unexpected(parsed ? sys::Error::InvalidState : parsed.error());
+    }
+
+    return QueueSession{driver_ep, parsed->queue_id, *vmo, layout, *client_bell, driver_bell};
+  }
+
+  [[nodiscard]] sys::Result<bool> submit(const SqEntry& sqe, bool ring = true) noexcept {
+    return m_ring.submit(sqe, ring);
+  }
+
+  void flush() noexcept { m_ring.flush(); }
+
+  [[nodiscard]] sys::Result<bool> try_complete(CqEntry& out) noexcept {
+    return m_ring.try_next_response(out);
+  }
+
+  [[nodiscard]] sys::Result<CqEntry> wait_complete() noexcept {
+    CqEntry cqe{};
+    const auto res = m_ring.next_response(cqe);
+    if (!res) [[unlikely]] {
+      return std::unexpected(res.error());
+    }
+
+    return cqe;
+  }
+
+  [[nodiscard]] sys::Result<CqEntry> submit_sync(const SqEntry& sqe) noexcept {
+    const auto pushed = submit(sqe, true);
+    if (!pushed) [[unlikely]] {
+      return std::unexpected(pushed.error());
+    }
+
+    if (!*pushed) [[unlikely]] {
+      return std::unexpected(sys::Error::WouldBlock);
+    }
+
+    return wait_complete();
+  }
+};
+
+// Block Manager Client
+struct OpenedDevice {
+  sys::CapId driver_ep{sys::NULL_CAP};
+  std::uint32_t local_device_id{0};
+  DeviceInfo info{};
+};
+
+class ManagerClient {
+  sys::CapId m_ep{sys::NULL_CAP};
+
+ public:
+  constexpr explicit ManagerClient(sys::CapId ep) noexcept : m_ep(ep) {}
+
+  [[nodiscard]] static sys::Result<ManagerClient> connect(
+      sys::CapId registry_ep = registry::default_endpoint()) noexcept {
+    if (const auto* si = startup_info(); si != nullptr) {
+      if (const sys::CapId cap = si->find_cap(MGR_SERVICE_NAME); !cap.is_null()) {
+        return ManagerClient{cap};
+      }
+    }
+
+    return registry::wait_for(MGR_SERVICE_NAME, registry_ep).transform([](sys::CapId ep) {
+      return ManagerClient{ep};
+    });
+  }
+
+  [[nodiscard]] sys::Result<std::uint32_t> register_driver(
+      sys::CapId driver_ep, std::span<const std::uint32_t> local_device_ids) const noexcept {
+    if (local_device_ids.empty() || local_device_ids.size() > MAX_DRIVER_DEVICES) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    RegisterDriverReq req{.count = static_cast<std::uint32_t>(local_device_ids.size())};
+    std::ranges::copy(local_device_ids, req.local_device_ids.begin());
+
+    // Grant Mint so blk_mgr can mint per-client badged endpoints on OpenDevice.
+    const sys::CapTransfer cap{
+        .src_cap = driver_ep,
+        .rights_mask = sys::CapRights::ClientCall | sys::CapRights::Grant | sys::CapRights::Mint,
+    };
+
+    return rpc::call<DriverHandleReply>(m_ep, std::to_underlying(MgrOp::RegisterDriver), req,
+                                        std::span{&cap, 1})
+        .transform([](const DriverHandleReply& r) { return r.driver_id; });
+  }
+
+  [[nodiscard]] sys::Result<ListReply> list_devices(std::uint32_t start_index = 0) const noexcept {
+    return rpc::call<ListReply>(m_ep, std::to_underlying(MgrOp::ListDevices),
+                                ListReq{.start_index = start_index});
+  }
+
+  [[nodiscard]] sys::Result<DeviceInfo> get_device_info(std::uint32_t global_id) const noexcept {
+    return rpc::call<DeviceInfo>(m_ep, std::to_underlying(MgrOp::GetDeviceInfo),
+                                 GlobalIdReq{.global_id = global_id});
+  }
+
+  [[nodiscard]] sys::Result<OpenedDevice> open_device(std::uint32_t global_id) const noexcept {
+    return rpc::call_raw(m_ep, std::to_underlying(MgrOp::OpenDevice),
+                         GlobalIdReq{.global_id = global_id})
+        .and_then([](const rpc::Reader& r) -> sys::Result<OpenedDevice> {
+          const auto body = r.read<OpenDeviceReply>();
+          const sys::CapId driver_ep = r.cap(0);
+          r.release_caps(driver_ep.is_null() ? 0 : 1);
+          if (!body || driver_ep.is_null()) [[unlikely]] {
+            if (!driver_ep.is_null()) {
+              (void)sys::cap::remove(sys::NULL_CAP, driver_ep);
+            }
+
+            return std::unexpected(body ? sys::Error::InvalidState : body.error());
+          }
+
+          return OpenedDevice{
+              .driver_ep = driver_ep,
+              .local_device_id = body->local_device_id,
+              .info = body->info,
+          };
+        });
+  }
+
+  [[nodiscard]] sys::Result<void> release_owner(std::uint64_t owner_badge) const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(MgrOp::ReleaseOwner),
+                          OwnerReq{.owner_badge = owner_badge});
+  }
+};
+}  // namespace user::rt::blk

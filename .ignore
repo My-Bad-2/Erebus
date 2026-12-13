@@ -1,0 +1,4 @@
+third_party/freestanding-cxx-hdrs-gnu/
+third_party/freestanding-lgrt/
+third_party/uacpi/
+third_party/zydis/

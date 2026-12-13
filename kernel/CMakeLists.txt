@@ -11,20 +11,23 @@
 # ------------------------------------------------------------------------------
 find_package(Git QUIET)
 set(BUILD_INFO_GIT_COMMIT "unknown")
-if (GIT_FOUND AND EXISTS "${PROJECT_SOURCE_DIR}/.git")
+if(GIT_FOUND AND EXISTS "${PROJECT_SOURCE_DIR}/.git")
   execute_process(
-      COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
-      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-      OUTPUT_VARIABLE BUILD_INFO_GIT_COMMIT
-      OUTPUT_STRIP_TRAILING_WHITESPACE
-      ERROR_QUIET
+    COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    OUTPUT_VARIABLE BUILD_INFO_GIT_COMMIT
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
   )
-endif ()
+endif()
 
 string(TOLOWER "${PROJECT_NAME}" BUILD_INFO_NAMESPACE)
 set(generated_dir "${CMAKE_CURRENT_BINARY_DIR}/include/generated")
-configure_file("${PROJECT_SOURCE_DIR}/cmake/templates/build_info.hpp.in"
-    "${generated_dir}/build_info.hpp" @ONLY)
+configure_file(
+  "${PROJECT_SOURCE_DIR}/cmake/templates/build_info.hpp.in"
+  "${generated_dir}/build_info.hpp"
+  @ONLY
+)
 
 # ------------------------------------------------------------------------------
 # kernel_objects
@@ -36,16 +39,22 @@ file(GLOB_RECURSE kernel_headers CONFIGURE_DEPENDS "include/*.h" "include/*.hpp"
 list(REMOVE_ITEM kernel_sources "${KERNEL_MAIN}")
 
 add_library(kernel_objects OBJECT)
-target_sources(kernel_objects
-    PRIVATE ${kernel_sources}
-    PUBLIC FILE_SET HEADERS BASE_DIRS include FILES ${kernel_headers}
-    PUBLIC FILE_SET generated TYPE HEADERS BASE_DIRS "${generated_dir}"
-    FILES "${generated_dir}/build_info.hpp"
+target_sources(
+  kernel_objects
+  PRIVATE ${kernel_sources}
+  PUBLIC FILE_SET HEADERS BASE_DIRS include FILES ${kernel_headers}
+  PUBLIC
+    FILE_SET generated
+      TYPE HEADERS
+      BASE_DIRS "${generated_dir}"
+      FILES "${generated_dir}/build_info.hpp"
 )
 
 # The C++ headers come before klib's: libstdc++'s <cstdlib> and friends reach klib's C headers
 # through #include_next, which only searches the directories after their own.
-target_link_libraries(kernel_objects PUBLIC
+target_link_libraries(
+  kernel_objects
+  PUBLIC
     erebus::kernel_abi
     erebus::warnings
     erebus::cxx_headers

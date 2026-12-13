@@ -1,20 +1,19 @@
 #include <span>
 #include <utility>
 
-#include "console.hpp"
-#include "font/font.hpp"
-#include "limine_backend.hpp"
+#include "fb/console.hpp"
+#include "fb/font/font.hpp"
+#include "fb/limine_backend.hpp"
+#include "fb/service.hpp"
 #include "rt/fb.hpp"
+#include "rt/log.hpp"
 #include "rt/registry.hpp"
 #include "rt/rpc.hpp"
 #include "rt/startup.hpp"
 #include "rt/sync.hpp"
-#include "service.hpp"
 
 namespace user {
 namespace {
-constexpr std::uint64_t PUBLIC_FB_BADGE = 1;
-
 constexpr std::uint8_t kFontBytes[] = {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions"
@@ -25,20 +24,23 @@ constexpr std::uint8_t kFontBytes[] = {
 }  // namespace
 
 int main() noexcept {
+  rt::log::set_debug_only(true);
+  rt::log::set_tag("fb");
+
   const auto* si = rt::startup_info();
   if (si == nullptr) {
-    sys::debug::print("fb: missing StartupInfo\n");
+    rt::log::error("missing StartupInfo");
     return 1;
   }
 
   if (!si->has_framebuffer()) {
-    sys::debug::print("fb: no boot framebuffer present, exiting\n");
+    rt::log::info("no boot framebuffer present, exiting");
     return 0;
   }
 
   auto backend = fb::LimineFbBackend::create(si->framebuffer);
   if (!backend) {
-    sys::debug::print("fb: failed to map framebuffer: {}\n", sys::to_string(backend.error()));
+    rt::log::error("failed to map framebuffer: {}", sys::to_string(backend.error()));
     return 1;
   }
 
@@ -47,7 +49,7 @@ int main() noexcept {
   if (ep.is_null()) {
     auto created = sys::cap::create_endpoint();
     if (!created) {
-      sys::debug::print("fb: failed to create endpoint: {}\n", sys::to_string(created.error()));
+      rt::log::error("failed to create endpoint: {}", sys::to_string(created.error()));
       return 1;
     }
 
@@ -55,23 +57,15 @@ int main() noexcept {
     owns_ep = true;
   }
 
-  // Publish with badge=1 and Grant (needed for AttachSurface VMO transfer); keep badge=0 private.
+  // Publish with PerClientBadge | TrackOwner and Grant (needed for AttachSurface VMO transfer);
+  // keep badge=0 private.
   constexpr auto PUBLIC_RIGHTS = sys::CapRights::ClientCall | sys::CapRights::Grant;
-  auto public_ep = sys::cap::mint(sys::NULL_CAP, ep, sys::NULL_CAP, PUBLIC_RIGHTS, PUBLIC_FB_BADGE);
-  if (!public_ep) {
-    sys::debug::print("fb: failed to mint public endpoint: {}\n",
-                      sys::to_string(public_ep.error()));
-    if (owns_ep) {
-      (void)sys::cap::remove(sys::NULL_CAP, ep);
-    }
-
-    return 1;
-  }
-
-  const auto pub = rt::registry::publish(rt::fb::SERVICE_NAME, *public_ep, PUBLIC_RIGHTS);
-  (void)sys::cap::remove(sys::NULL_CAP, *public_ep);
+  const auto pub = rt::registry::publish_service(
+      rt::fb::SERVICE_NAME, rt::fb::PROTOCOL_ID, ep, PUBLIC_RIGHTS,
+      rt::registry::ServiceFlags::PerClientBadge | rt::registry::ServiceFlags::TrackOwner,
+      std::to_underlying(rt::fb::Op::ReleaseOwner));
   if (!pub) {
-    sys::debug::print("fb: failed to publish service: {}\n", sys::to_string(pub.error()));
+    rt::log::error("failed to publish service: {}", sys::to_string(pub.error()));
     if (owns_ep) {
       (void)sys::cap::remove(sys::NULL_CAP, ep);
     }
@@ -80,8 +74,8 @@ int main() noexcept {
   }
 
   const fb::DisplayInfo& info = backend->info();
-  sys::debug::print("fb: online ({}x{} {}bpp pitch={})\n", info.width, info.height, info.format.bpp,
-                    info.pitch);
+  rt::log::info("online ({}x{} {}bpp pitch={})", info.width, info.height, info.format.bpp,
+                info.pitch);
 
   rt::Mutex present_lock{};
   fb::BitmapFont font{};
@@ -94,7 +88,7 @@ int main() noexcept {
       console.start();
 
   if (!console_ok) {
-    sys::debug::print("fb: console init failed, continuing headless service only\n");
+    rt::log::warn("console init failed, continuing headless service only");
   }
 
   fb::ConsoleHooks hooks{};

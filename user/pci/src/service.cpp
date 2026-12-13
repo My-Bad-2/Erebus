@@ -1,13 +1,14 @@
-#include "service.hpp"
+#include "pci/service.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <new>
 #include <span>
 
-#include "power.hpp"
-#include "regs.hpp"
-#include "sriov.hpp"
+#include "pci/power.hpp"
+#include "pci/regs.hpp"
+#include "pci/sriov.hpp"
+#include "rt/log.hpp"
 #include "sys/syscalls.hpp"
 
 namespace user::pci {
@@ -72,9 +73,8 @@ sys::Result<void> PciService::init() noexcept {
 
     if (is_active_boot_display(m_ecam, devs[i])) {
       slot->boot_display = true;
-      sys::debug::print("pci: protecting active boot display {:04x}:{:02x}:{:02x}.{}\n",
-                        devs[i].bdf.segment, devs[i].bdf.bus, devs[i].bdf.device,
-                        devs[i].bdf.function);
+      rt::log::info("protecting active boot display {:04x}:{:02x}:{:02x}.{}", devs[i].bdf.segment,
+                    devs[i].bdf.bus, devs[i].bdf.device, devs[i].bdf.function);
     }
   }
 

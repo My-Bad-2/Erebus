@@ -5,7 +5,7 @@ message, map memory, start a thread. This page is the reference for every call, 
 explains how a call travels into the kernel and back.
 
 The kernel's side of the interface is `kernel/include/core/syscall/abi.hpp`, the user side is
-`user/libs/include/sys/abi.hpp`, and the handlers are in `kernel/src/core/syscall/`.
+`user/libs/libsys/include/sys/abi.hpp`, and the handlers are in `kernel/src/core/syscall/`.
 
 Almost every call names a capability, so what a program may do is whatever its CSpace holds (see
 [capabilities-and-ipc.md](capabilities-and-ipc.md)). A few kinds of object can be made from nothing
@@ -644,4 +644,4 @@ entry just returns `-NotImplemented` without touching the stack or GS.
 | `kernel/src/core/syscall/dispatch.cpp`    | the handler table                                |
 | `kernel/src/core/syscall/common.hpp`      | argument checks, user copies, the caller's quota |
 | `kernel/src/hal/syscall.cpp`              | the `SYSCALL` entry and `SYSRET`                 |
-| `user/libs/include/sys/syscalls.hpp`      | the user-side wrappers                           |
+| `user/libs/libsys/include/sys/syscalls.hpp` | the user-side wrappers                          |
