@@ -240,7 +240,7 @@ class Walker {
                                                                PhysicalAddress frame) noexcept {
     std::size_t found = 0;
     const auto walked =
-        for_each(owner, index, [frame, &found](const VMArea& vma, const VirtualAddress at) {
+        for_each(owner, index, [frame, &found](const VMArea& vma, VirtualAddress at) {
           if (const auto mapped = vma.space->pagemap().translate(at);
               mapped && mapped->phys_address == frame) {
             ++found;

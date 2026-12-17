@@ -37,7 +37,16 @@ struct ReservedRegion {
 };
 
 namespace detail {
+inline constexpr std::size_t MAX_UNITS = 8;
+inline constexpr std::size_t MAX_IOAPICS = 8;
+inline constexpr std::size_t MAX_RESERVED = 16;
+inline constexpr std::size_t WORDS_PER_LINE = 64 / sizeof(std::uint64_t);
 inline constexpr std::size_t FLUSH_RANGE_MAX_PAGES = 32;
+
+struct SourceRange {
+  std::uint16_t first;
+  std::uint16_t last;
+};
 
 void record_fault(const Fault& fault) noexcept;
 

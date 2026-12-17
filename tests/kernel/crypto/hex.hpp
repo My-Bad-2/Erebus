@@ -10,7 +10,7 @@ namespace kernel::testing::crypto {
 struct Hex {
   char text[2 * 256 + 1]{};
 
-  explicit Hex(const std::span<const std::byte> bytes) noexcept {
+  explicit Hex(std::span<const std::byte> bytes) noexcept {
     constexpr char digits[] = "0123456789abcdef";
     std::size_t at = 0;
     for (const std::byte b : bytes.first(bytes.size() < 256 ? bytes.size() : 256)) {
@@ -22,12 +22,12 @@ struct Hex {
   [[nodiscard]] operator std::string_view() const noexcept { return text; }
 };
 
-[[nodiscard]] inline std::span<const std::byte> bytes_of(const std::string_view text) noexcept {
+[[nodiscard]] inline std::span<const std::byte> bytes_of(std::string_view text) noexcept {
   return std::as_bytes(std::span{text.data(), text.size()});
 }
 
 // Bytes 0, 1, 2, ... up to `count`, at most 512 of them.
-[[nodiscard]] inline std::span<const std::byte> counting(const std::size_t count) noexcept {
+[[nodiscard]] inline std::span<const std::byte> counting(std::size_t count) noexcept {
   static constexpr auto table = [] {
     struct Table {
       std::byte bytes[512];

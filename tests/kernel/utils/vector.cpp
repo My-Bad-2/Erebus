@@ -9,7 +9,7 @@ struct Tracked {
   static inline std::int64_t live = 0;
   std::uint64_t value;
 
-  explicit Tracked(const std::uint64_t v) noexcept : value(v) { ++live; }
+  explicit Tracked(std::uint64_t v) noexcept : value(v) { ++live; }
   Tracked(Tracked&& other) noexcept : value(other.value) { ++live; }
   Tracked& operator=(Tracked&& other) noexcept {
     value = other.value;

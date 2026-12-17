@@ -203,7 +203,7 @@ KTEST(Capabilities, a_pinned_one_stays_until_it_is_revoked) {
 }
 
 KTEST(Capabilities, ioport_handles_16bit_ports_without_aliasing_reserved_pic) {
-  const auto* const bi = rt::boot_info();
+  const auto* bi = rt::boot_info();
   if (bi == nullptr || bi->io_port.is_null()) {
     KTEST_SKIP("no io_port root capability available");
   }

@@ -31,14 +31,14 @@ std::size_t g_exit_handler_count = 0;
 std::atomic g_exit_owner_tid{NO_EXIT_OWNER};
 std::uint64_t g_start_argument = 0;
 
-void run_hooks(const Hook* const first, const Hook* const last) noexcept {
+void run_hooks(const Hook* first, const Hook* last) noexcept {
   for (const Hook* hook = first; hook != last; ++hook) {
     (*hook)();
   }
 }
 }  // namespace
 
-void exit(const int status) noexcept {
+void exit(int status) noexcept {
   const sys::ThreadId self = sys::thread::id();
   sys::ThreadId expected = NO_EXIT_OWNER;
   if (!g_exit_owner_tid.compare_exchange_strong(expected, self, std::memory_order_acq_rel,
@@ -140,7 +140,7 @@ int atexit(void (*const handler)()) noexcept {
   return 0;
 }
 
-[[noreturn, gnu::section(".text._start")]] void _start(const std::uint64_t argument) noexcept {
+[[noreturn, gnu::section(".text._start")]] void _start(std::uint64_t argument) noexcept {
   using namespace user;
   rt::g_start_argument = argument;
 

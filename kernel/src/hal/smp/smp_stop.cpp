@@ -51,7 +51,7 @@ void stop_other_cpus() noexcept {
   }
 
   std::uint32_t others = 0;
-  for_each_online([&others, me](const std::uint32_t cpu) { others += cpu != me; });
+  for_each_online([&others, me](std::uint32_t cpu) { others += cpu != me; });
   if (others == 0) {
     return;
   }
@@ -60,7 +60,7 @@ void stop_other_cpus() noexcept {
   if (all_online()) {
     lapic.send_ipi(apic::DestinationShorthand::AllExcludingSelf, 0, apic::DeliveryMode::NMI);
   } else {
-    for_each_online([&lapic, me](const std::uint32_t cpu) {
+    for_each_online([&lapic, me](std::uint32_t cpu) {
       if (cpu != me) {
         lapic.send_ipi(g_cpus[cpu].apic_id, 0, apic::DeliveryMode::NMI);
       }

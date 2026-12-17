@@ -13,14 +13,14 @@ constexpr std::uint32_t LIGHT_SLEEP = 1;
 
 // Sleeps until *addr changes from curr or BASE_WAIT_TSC passes. Arming the monitor before the
 // check means a store in between still ends the wait.
-void wait_umonitor(std::atomic<std::uint32_t>* addr, const std::uint32_t curr) noexcept {
+void wait_umonitor(std::atomic<std::uint32_t>* addr, std::uint32_t curr) noexcept {
   hw::umonitor(addr);
   if (addr->load(std::memory_order_relaxed) == curr) {
     hw::umwait(LIGHT_SLEEP, hw::read_tsc() + BASE_WAIT_TSC);
   }
 }
 
-void wait_monitorx(std::atomic<std::uint32_t>* addr, const std::uint32_t curr) noexcept {
+void wait_monitorx(std::atomic<std::uint32_t>* addr, std::uint32_t curr) noexcept {
   // ECX bit 1 turns on the MWAITX timer, with the limit in EBX.
   constexpr std::uint32_t MWAITX_TIMER_ENABLE = 1u << 1;
 
@@ -33,13 +33,13 @@ void wait_monitorx(std::atomic<std::uint32_t>* addr, const std::uint32_t curr) n
 void wait_pause(std::atomic<std::uint32_t>*, std::uint32_t) noexcept { hw::pause(); }
 
 // Backoff proportional to how many tickets are ahead of us (hw::tpause takes a relative delay).
-void wait_time_tpause(const std::uint32_t distance) noexcept {
+void wait_time_tpause(std::uint32_t distance) noexcept {
   const std::uint64_t delta =
       static_cast<std::uint64_t>(std::min(distance, MAX_BACKOFF_DISTANCE)) * BASE_WAIT_TSC;
   hw::tpause(LIGHT_SLEEP, delta);
 }
 
-void wait_time_pause(const std::uint32_t distance) noexcept {
+void wait_time_pause(std::uint32_t distance) noexcept {
   const std::uint32_t clamped = std::min(distance, MAX_BACKOFF_DISTANCE);
   for (std::uint32_t delay = clamped * BASE_PAUSE_LOOPS; delay > 0; --delay) {
     hw::pause();

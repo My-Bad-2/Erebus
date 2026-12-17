@@ -152,7 +152,7 @@ std::size_t strlen(const char* str) noexcept {
   }
 }
 
-std::size_t strnlen(const char* str, const std::size_t maxlen) noexcept {
+std::size_t strnlen(const char* str, std::size_t maxlen) noexcept {
   if (maxlen == 0) [[unlikely]] {
     return 0;
   }

@@ -204,7 +204,7 @@ std::int64_t mem_info(const Frame& frame) noexcept {
       .quota_available = 0,
   };
 
-  if (const memory::Quota* const quota = caller_quota()) {
+  if (const memory::Quota* quota = caller_quota()) {
     info.quota_used = quota->used();
     info.quota_limit = quota->limit();
     info.quota_available = ~std::uint64_t{0};

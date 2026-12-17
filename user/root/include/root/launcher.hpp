@@ -32,29 +32,13 @@ class ProcessManager {
   };
   static_assert(std::is_standard_layout_v<ChildNode>);
 
-  template <ulib::AvlNode ChildNode::* Member>
-  struct ChildMember {
-    [[nodiscard]] static const ulib::AvlNode& node(const ChildNode& item) noexcept {
-      return item.*Member;
-    }
-
-    [[nodiscard]] static const ChildNode* item(const ulib::AvlNode* node) noexcept {
-      if (node == nullptr) {
-        return nullptr;
-      }
-
-      auto offset = reinterpret_cast<std::uintptr_t>(&(static_cast<ChildNode*>(nullptr)->*Member));
-      return reinterpret_cast<const ChildNode*>(reinterpret_cast<const std::byte*>(node) - offset);
-    }
-  };
-
-  struct ChildPidTraits : ChildMember<&ChildNode::pid_node> {
+  struct ChildPidTraits : ulib::AvlMember<ChildNode, &ChildNode::pid_node> {
     [[nodiscard]] static bool less(const ChildNode& a, const ChildNode& b) noexcept {
       return a.pid < b.pid;
     }
   };
 
-  struct ChildBadgeTraits : ChildMember<&ChildNode::badge_node> {
+  struct ChildBadgeTraits : ulib::AvlMember<ChildNode, &ChildNode::badge_node> {
     [[nodiscard]] static bool less(const ChildNode& a, const ChildNode& b) noexcept {
       return a.badge < b.badge;
     }

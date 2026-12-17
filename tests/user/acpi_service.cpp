@@ -163,7 +163,7 @@ class AcpiHarness {
 }  // namespace
 
 KTEST(AcpiService, queries_tables_devices_routes_and_enforces_privilege_boundaries) {
-  const auto* const bi = rt::boot_info();
+  const auto* bi = rt::boot_info();
   if (bi == nullptr || bi->rsdp_phys == 0 || bi->initrd.is_null()) {
     KTEST_SKIP("no RSDP or initrd on this machine");
   }

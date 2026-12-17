@@ -23,7 +23,7 @@ alignas(64) char g_str_a[520];
 alignas(64) char g_str_b[520];
 alignas(64) char g_fmt_buf[256];
 
-void init_strings(const std::size_t len) noexcept {
+void init_strings(std::size_t len) noexcept {
   for (std::size_t i = 0; i < len; ++i) {
     const char c = static_cast<char>('a' + (i % 23));
     g_str_a[i] = c;
@@ -218,7 +218,7 @@ KTEST(BenchKlib, stdlib_kformat_and_containers) {
   bench::report("klib.avl_lower_bound_64", 32, 1024, [&] {
     BenchAvlItem* found = tree.lower_bound(
         std::uint32_t{77},
-        [](const BenchAvlItem& item, const std::uint32_t k) noexcept { return item.key < k; });
+        [](const BenchAvlItem& item, std::uint32_t k) noexcept { return item.key < k; });
     bench::do_not_optimize(found);
   });
   bench::report("klib.avl_erase_insert_64", 32, 1024, [&] {

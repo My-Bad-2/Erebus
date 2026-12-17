@@ -12,7 +12,7 @@ struct Item : KLIB_NAMESPACE::SListNode<Item> {
 using List = KLIB_NAMESPACE::SList<Item, void>;
 
 // Whether the list holds exactly `expected`, in that order.
-[[nodiscard]] bool holds(const List& list, const std::initializer_list<int> expected) noexcept {
+[[nodiscard]] bool holds(const List& list, std::initializer_list<int> expected) noexcept {
   const int* next = expected.begin();
   for (const Item& item : list) {
     if (next == expected.end() || item.value != *next) {

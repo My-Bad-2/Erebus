@@ -80,7 +80,7 @@ struct CpuRecord {
                                  std::uint32_t& attempts) noexcept {
   Thread* stolen = nullptr;
 
-  domain.for_each_overloaded_near(slot, [&](const std::uint32_t cpu) {
+  domain.for_each_overloaded_near(slot, [&](std::uint32_t cpu) {
     if (cpu == self || !smp::is_online(cpu)) {
       return false;
     }
@@ -97,7 +97,7 @@ struct CpuRecord {
                                       std::uint32_t& attempts) noexcept {
   Thread* stolen = nullptr;
 
-  domain.for_each_overloaded(0, [&](const std::uint32_t cpu) {
+  domain.for_each_overloaded(0, [&](std::uint32_t cpu) {
     if (cpu == self || !smp::is_online(cpu)) {
       return false;
     }
@@ -110,8 +110,8 @@ struct CpuRecord {
 }
 }  // namespace
 
-SharingShifts sharing_shifts(const std::span<const hw::TopologyInfo> levels,
-                             const std::span<const hw::CacheInfo> caches) noexcept {
+SharingShifts sharing_shifts(std::span<const hw::TopologyInfo> levels,
+                             std::span<const hw::CacheInfo> caches) noexcept {
   SharingShifts shifts{};
 
   std::uint32_t module_shift = 0;
@@ -215,7 +215,7 @@ void build_domains() noexcept {
     }
 
     const std::span nearby{neighbors, neighbor_count};
-    std::ranges::sort(nearby, {}, [node](const std::uint32_t other) {
+    std::ranges::sort(nearby, {}, [node](std::uint32_t other) {
       return memory::pmm::g_topology.get_latency(node, other);
     });
 

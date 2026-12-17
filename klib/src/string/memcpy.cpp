@@ -143,7 +143,7 @@ template <std::size_t W>
 }
 }  // namespace
 
-void* memcpy(void* __restrict dest, const void* __restrict src, const std::size_t count) noexcept {
+void* memcpy(void* __restrict dest, const void* __restrict src, std::size_t count) noexcept {
   using simd::copy_chunk;
 
   const auto d = reinterpret_cast<std::uintptr_t>(dest);

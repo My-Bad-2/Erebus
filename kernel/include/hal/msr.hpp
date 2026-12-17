@@ -175,4 +175,8 @@ struct MsrSyscallFlagMask {
 inline constexpr std::uint32_t MSR_IA32_SYSENTER_CS = 0x174;
 inline constexpr std::uint32_t MSR_IA32_SYSENTER_ESP = 0x175;
 inline constexpr std::uint32_t MSR_IA32_SYSENTER_EIP = 0x176;
+
+inline constexpr std::uint32_t MSR_IA32_FS_BASE = 0xC0000100;
+inline constexpr std::uint32_t MSR_IA32_GS_BASE = 0xC0000101;
+inline constexpr std::uint32_t MSR_IA32_KERNEL_GS_BASE = 0xC0000102;
 }  // namespace kernel::hw

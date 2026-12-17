@@ -88,7 +88,7 @@ class BPlusTree {
       };
     };
 
-    constexpr explicit Node(const bool leaf) noexcept : is_leaf(leaf), count(0) {
+    constexpr explicit Node(bool leaf) noexcept : is_leaf(leaf), count(0) {
       if (leaf) {
         next_leaf = nullptr;
         prev_leaf = nullptr;
@@ -129,7 +129,7 @@ class BPlusTree {
     SparePool(const SparePool&) = delete;
     SparePool& operator=(const SparePool&) = delete;
 
-    [[nodiscard]] bool reserve(const std::size_t needed) noexcept {
+    [[nodiscard]] bool reserve(std::size_t needed) noexcept {
       while (count < needed) {
         const auto mem = cache->alloc();
         if (!mem) [[unlikely]] {
@@ -140,7 +140,7 @@ class BPlusTree {
       return true;
     }
 
-    [[nodiscard]] Node* take(const bool is_leaf) noexcept {
+    [[nodiscard]] Node* take(bool is_leaf) noexcept {
       KASSERT(count > 0);
       return std::construct_at(static_cast<Node*>(nodes[--count]), is_leaf);
     }
@@ -217,7 +217,7 @@ class BPlusTree {
     node_cache()->free(node);
   }
 
-  [[nodiscard]] static std::size_t search_lower_bound(const K* arr, const std::size_t len,
+  [[nodiscard]] static std::size_t search_lower_bound(const K* arr, std::size_t len,
                                                       const K& key) noexcept {
     if constexpr (MAX_PHYSICAL_KEYS <= 16) {
       [[assume(len <= MAX_PHYSICAL_KEYS)]];
@@ -247,7 +247,7 @@ class BPlusTree {
     }
   }
 
-  [[nodiscard]] static std::size_t search_upper_bound(const K* arr, const std::size_t len,
+  [[nodiscard]] static std::size_t search_upper_bound(const K* arr, std::size_t len,
                                                       const K& key) noexcept {
     if constexpr (MAX_PHYSICAL_KEYS <= 16) {
       [[assume(len <= MAX_PHYSICAL_KEYS)]];
@@ -383,7 +383,7 @@ class BPlusTree {
   }
 
   // children[idx] is one key short: take the last key of its left sibling.
-  static void borrow_from_left(Node* parent, const std::size_t idx) noexcept {
+  static void borrow_from_left(Node* parent, std::size_t idx) noexcept {
     Node* child = parent->children[idx];
     Node* left = parent->children[idx - 1];
 
@@ -412,7 +412,7 @@ class BPlusTree {
   }
 
   // children[idx] is one key short: take the first key of its right sibling.
-  static void borrow_from_right(Node* parent, const std::size_t idx) noexcept {
+  static void borrow_from_right(Node* parent, std::size_t idx) noexcept {
     Node* child = parent->children[idx];
     Node* right = parent->children[idx + 1];
 
@@ -435,7 +435,7 @@ class BPlusTree {
   }
 
   // Folds children[idx + 1] into children[idx] and drops the separator between them.
-  static void merge_children(Node* parent, const std::size_t idx) noexcept {
+  static void merge_children(Node* parent, std::size_t idx) noexcept {
     Node* left = parent->children[idx];
     Node* right = parent->children[idx + 1];
 
@@ -470,7 +470,7 @@ class BPlusTree {
 
   // Brings children[idx] of parent, which just dropped below MIN_KEYS, back up. Borrowing is
   // preferred: it touches two nodes and never changes the parent's size.
-  static void rebalance(Node* parent, const std::size_t idx) noexcept {
+  static void rebalance(Node* parent, std::size_t idx) noexcept {
     Node* left = idx > 0 ? parent->children[idx - 1] : nullptr;
     Node* right = idx < parent->count ? parent->children[idx + 1] : nullptr;
 

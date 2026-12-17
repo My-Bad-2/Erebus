@@ -30,7 +30,7 @@ template <typename Visit>
 void for_each_head(std::uint64_t first, std::uint8_t order, Visit&& visit) noexcept {
   const std::uint64_t end = first + (std::uint64_t{1} << order);
   for (std::uint64_t pfn = first; pfn < end;) {
-    Page* const page = pfn_to_page(pfn);
+    Page* page = pfn_to_page(pfn);
     const Flags flags{page->flags.load(std::memory_order_acquire)};
 
     std::uint64_t frames = std::uint64_t{1} << flags.get_order();
@@ -197,7 +197,7 @@ class Evacuation {
     }
 
     // A piece merges with a buddy given back before it, but never with one still Isolated.
-    for_each_head(m_first, m_order, [&](Page& page, const Flags flags, std::uint64_t) {
+    for_each_head(m_first, m_order, [&](Page& page, Flags flags, std::uint64_t) {
       if (flags.get_state() == PageState::Isolated) {
         zone.release_isolated(&page, flags.get_order());
       }
@@ -211,7 +211,7 @@ class Evacuation {
     // allocator would offer a moving page.
     Error failed = Error::Success;
     bool whole = false;
-    for_each_head(m_first, m_order, [&](Page& page, const Flags flags, const std::uint64_t frames) {
+    for_each_head(m_first, m_order, [&](Page& page, Flags flags, std::uint64_t frames) {
       if (failed != Error::Success || whole || flags.get_state() != PageState::Free) {
         return;
       }

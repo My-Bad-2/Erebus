@@ -13,7 +13,7 @@ class [[nodiscard]] FpuGuard {
   PreemptGuard<LockType> m_preempt_guard;
   sched::KernelFpuSection m_section{sched::KernelFpuSection::Nested};
 
-  [[nodiscard]] bool prepare_context(const bool amx) const noexcept {
+  [[nodiscard]] bool prepare_context(bool amx) const noexcept {
     // Before the CPU has a thread there is nobody whose registers these could be.
     if (m_thread == nullptr) {
       return !amx;
@@ -27,7 +27,7 @@ class [[nodiscard]] FpuGuard {
   }
 
  public:
-  explicit FpuGuard(LockType& lock, const bool require_amx = false) noexcept
+  explicit FpuGuard(LockType& lock, bool require_amx = false) noexcept
       : m_context_ready(prepare_context(require_amx)), m_preempt_guard{lock} {
     if (m_thread != nullptr && m_context_ready) {
       m_section = m_thread->begin_kernel_fpu();

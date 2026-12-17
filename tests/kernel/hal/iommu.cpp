@@ -102,8 +102,8 @@ struct Edu {
 
 // Copies @p bytes with the edu's DMA engine and waits for it: from memory at @p iova into the
 // device's buffer, or back. The engine runs on a 100 ms timer of QEMU's.
-[[nodiscard]] bool dma(const Edu& device, const std::uint64_t iova, const std::size_t bytes,
-                       const bool to_memory) noexcept {
+[[nodiscard]] bool dma(const Edu& device, std::uint64_t iova, std::size_t bytes,
+                       bool to_memory) noexcept {
   device.registers.write<std::uint64_t>(EDU_DMA_SOURCE, to_memory ? EDU_BUFFER : iova);
   device.registers.write<std::uint64_t>(EDU_DMA_DESTINATION, to_memory ? iova : EDU_BUFFER);
   device.registers.write<std::uint64_t>(EDU_DMA_COUNT, bytes);
@@ -166,13 +166,13 @@ class Frame {
     return DirectMap::phys_to_virt(m_phys).as<std::uint8_t>();
   }
 
-  void fill(const std::uint8_t seed) const noexcept {
+  void fill(std::uint8_t seed) const noexcept {
     for (std::size_t i = 0; i < PAGE_SIZE; ++i) {
       bytes()[i] = static_cast<std::uint8_t>(seed + i * 7);
     }
   }
 
-  [[nodiscard]] bool holds(const std::uint8_t seed) const noexcept {
+  [[nodiscard]] bool holds(std::uint8_t seed) const noexcept {
     for (std::size_t i = 0; i < PAGE_SIZE; ++i) {
       if (bytes()[i] != static_cast<std::uint8_t>(seed + i * 7)) {
         return false;
@@ -199,7 +199,7 @@ class TestDomain {
 };
 
 // Puts @p seed's pattern into the edu's own buffer, through a domain of its own for the moment.
-[[nodiscard]] bool load_device_buffer(const Edu& device, const std::uint8_t seed) noexcept {
+[[nodiscard]] bool load_device_buffer(const Edu& device, std::uint8_t seed) noexcept {
   const Frame source;
   const TestDomain domain;
   if (!source.valid() || !domain.valid()) {
@@ -442,13 +442,13 @@ KTEST(Iommu, a_pool_buffer_in_a_domain_is_reached_at_its_iovas) {
                         segments, &**domain, ALL);
   KREQUIRE(buffer.has_value());
 
-  const std::uint64_t first = segments[0].phys_addr.value();
+  const std::uint64_t first = segments[0].phys_addr;
   KEXPECT_EQ(buffer->first_phys_addr.value(), first);
-  KEXPECT_EQ(segments[1].phys_addr.value(), first + PAGE_SIZE);
+  KEXPECT_EQ(segments[1].phys_addr, first + PAGE_SIZE);
   KEXPECT(first >= (std::uint64_t{1} << 20) && first + 2 * PAGE_SIZE <= EDU_REACH);
   KEXPECT(iommu::translate((*domain)->domain(), first).has_value());
 
-  auto* const bytes = buffer->virt_addr.as<std::uint8_t>();
+  auto* bytes = buffer->virt_addr.as<std::uint8_t>();
   for (std::size_t i = 0; i < PAGE_SIZE; ++i) {
     bytes[i] = static_cast<std::uint8_t>(0x29 + i * 7);
     bytes[PAGE_SIZE + i] = 0;

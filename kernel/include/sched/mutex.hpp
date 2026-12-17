@@ -13,7 +13,7 @@
 
 namespace kernel::sched {
 struct MutexWaiter : klib::AvlNode {
-  MutexWaiter(Thread* owner, Mutex* wanted, const bool can_give_up) noexcept
+  MutexWaiter(Thread* owner, Mutex* wanted, bool can_give_up) noexcept
       : thread(owner), mutex(wanted), has_time_limit(can_give_up) {}
 
   Thread* thread;
@@ -46,7 +46,7 @@ class Mutex : public klib::SListNode<Mutex, HeldMutexTag> {
   Line m_line{};
   Priority m_donation{};  // What it lends its owner, while it is on the owner's list.
 
-  [[nodiscard]] static Thread* owner_of(const std::uintptr_t state) noexcept {
+  [[nodiscard]] static Thread* owner_of(std::uintptr_t state) noexcept {
     return reinterpret_cast<Thread*>(state & ~FLAGS);
   }
 

@@ -96,7 +96,7 @@ class alignas(std::hardware_destructive_interference_size) RunQueue {
   [[nodiscard]] Thread* switch_in(Thread& next, const Thread& prev) noexcept;
 
  public:
-  [[nodiscard]] static constexpr std::uint32_t rt_level(const PriorityClass prio) noexcept {
+  [[nodiscard]] static constexpr std::uint32_t rt_level(PriorityClass prio) noexcept {
     switch (prio) {
       case PriorityClass::TestRunner:
         return 0;
@@ -188,7 +188,7 @@ class alignas(std::hardware_destructive_interference_size) RunQueue {
   }
 
   [[nodiscard]] std::uint32_t capacity() const noexcept { return m_capacity; }
-  void set_capacity(const std::uint32_t capacity) noexcept { m_capacity = capacity; }
+  void set_capacity(std::uint32_t capacity) noexcept { m_capacity = capacity; }
   void publish_idle() const noexcept;
 
   [[nodiscard]] std::uint64_t next_random() noexcept;

@@ -17,7 +17,7 @@ constexpr std::size_t PAGES = 8;
 
 // The word at `v` in `as`, through the direct map: these page maps are never loaded into CR3,
 // so the faults are driven by hand.
-volatile std::uint64_t* word(AddressSpace* as, const VirtualAddress v) noexcept {
+volatile std::uint64_t* word(AddressSpace* as, VirtualAddress v) noexcept {
   const auto t = as->pagemap().translate(v);
   KEXPECT(t.has_value());
   static std::uint64_t nowhere = 0;

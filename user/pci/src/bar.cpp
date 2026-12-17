@@ -2,12 +2,10 @@
 
 #include <cstdint>
 #include <maths.hpp>
+#include <pci_regs.hpp>
 
 namespace user::pci {
 namespace {
-constexpr std::uint8_t CLASS_BRIDGE = 0x06;
-constexpr std::uint8_t SUBCLASS_HOST_BRIDGE = 0x00;
-
 [[nodiscard]] constexpr std::uint16_t bar_offset(std::size_t index) noexcept {
   return static_cast<std::uint16_t>(reg::BAR0 + index * sizeof(std::uint32_t));
 }
@@ -18,7 +16,7 @@ sys::Result<BarSet> BarSet::probe(const EcamSpace& ecam, Bdf bdf, HeaderKind kin
   BarSet result{};
 
   // Never probe Host Bridges (probing can hang on some chipsets) or non-Type0/1 headers.
-  if ((class_code == CLASS_BRIDGE && subclass == SUBCLASS_HOST_BRIDGE) ||
+  if ((class_code == erebus::pci::CLASS_BRIDGE && subclass == erebus::pci::SUBCLASS_HOST_BRIDGE) ||
       (kind != HeaderKind::Endpoint && kind != HeaderKind::PciBridge)) {
     return result;
   }
@@ -31,8 +29,7 @@ sys::Result<BarSet> BarSet::probe(const EcamSpace& ecam, Bdf bdf, HeaderKind kin
 
   const CommandReg saved_cmd{*saved_cmd_raw};
   // Avoid disabling decode on already-active Type 1 bridges or primary display controllers.
-  constexpr std::uint8_t CLASS_DISPLAY = 0x03;
-  if ((kind == HeaderKind::PciBridge || class_code == CLASS_DISPLAY) &&
+  if ((kind == HeaderKind::PciBridge || class_code == erebus::pci::CLASS_DISPLAY) &&
       (saved_cmd.get_io_space() || saved_cmd.get_memory_space())) {
     return result;
   }

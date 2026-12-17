@@ -1,3 +1,4 @@
+#include "internal.hpp"
 #include "memory/memory.hpp"
 #include "memory/pmm.hpp"
 #include "memory/vmm/pagemap/pagemap.hpp"
@@ -6,25 +7,9 @@
 namespace kernel::memory::vmm {
 namespace {
 using VoidResult = std::expected<void, Error>;
-
-[[nodiscard]] bool user_in_kernel_half(VirtualAddress virt, AccessFlags flags) noexcept {
-  return virt.is_upper_half() && has_flag(flags, AccessFlags::User);
-}
 }  // namespace
 
 namespace detail {
-struct PageMap1G {
-  static VoidResult map_emulated(PageMap& map, VirtualAddress virt, PhysicalAddress phys,
-                                 AccessFlags flags, CacheMode cache, std::uint8_t pkey) noexcept {
-    return map.map_1gb_as_2mb(virt, phys, flags, cache, pkey);
-  }
-
-  static VoidResult map_hw(PageMap& map, VirtualAddress virt, PhysicalAddress phys,
-                           AccessFlags flags, CacheMode cache, std::uint8_t pkey) noexcept {
-    return map.map_1gb_native(virt, phys, flags, cache, pkey);
-  }
-};
-
 DECLARE_STATIC_CALL(VoidResult, map_1gb_sc, PageMap&, VirtualAddress, PhysicalAddress, AccessFlags,
                     CacheMode, std::uint8_t);
 DEFINE_STATIC_CALL(map_1gb_sc, PageMap1G::map_emulated);
@@ -67,7 +52,7 @@ std::expected<void, Error> PageMap::map_1gb_as_2mb(VirtualAddress virt, Physical
   }
 
   const AccessFlags lflags = leaf_flags(virt, flags);
-  const auto entry_for = [&](const std::uint32_t i) {
+  const auto entry_for = [&](std::uint32_t i) {
     const PhysicalAddress offset_phys =
         phys + static_cast<PhysicalAddress::OffsetType>(i * PAGE_SIZE_2MB);
     return PageTableEntry::build_schema(offset_phys, lflags, cache, PageSize::Size2M, pkey);
@@ -143,7 +128,7 @@ std::expected<void, Error> PageMap::map(VirtualAddress virt, PhysicalAddress phy
     return std::unexpected(Error::InvalidArgument);
   }
 
-  if (user_in_kernel_half(virt, flags)) [[unlikely]] {
+  if (detail::user_in_kernel_half(virt, flags)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
 
@@ -182,7 +167,7 @@ std::expected<void, Error> PageMap::map_range(VirtualAddress start_virt, Physica
     return std::unexpected(Error::InvalidArgument);
   }
 
-  if (user_in_kernel_half(start_virt, flags)) [[unlikely]] {
+  if (detail::user_in_kernel_half(start_virt, flags)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
 

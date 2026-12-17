@@ -29,8 +29,8 @@
 
 namespace user::testing {
 template <typename T>
-bool expect_ok(const sys::Result<T>& result, const char* const expr,
-               const std::source_location where) noexcept {
+bool expect_ok(const sys::Result<T>& result, const char* expr,
+               std::source_location where) noexcept {
   if (!result) [[unlikely]] {
     ktest::detail::fail_with(where, "expected {} to succeed, but it failed with {}", expr,
                              sys::to_string(result.error()));
@@ -41,8 +41,8 @@ bool expect_ok(const sys::Result<T>& result, const char* const expr,
 }
 
 template <typename T>
-bool expect_error(const sys::Result<T>& result, const sys::Error error, const char* const expr,
-                  const std::source_location where) noexcept {
+bool expect_error(const sys::Result<T>& result, sys::Error error, const char* expr,
+                  std::source_location where) noexcept {
   if (result) [[unlikely]] {
     ktest::detail::fail_with(where, "expected {} to fail with {}, but it succeeded", expr,
                              sys::to_string(error));
@@ -66,7 +66,7 @@ bool expect_error(const sys::Result<T>& result, const sys::Error error, const ch
 /// handlers, as _exit() would after a fork().
 /// @return The child's exit status.
 template <typename Body>
-[[nodiscard]] sys::Result<int> in_child(const std::string_view name, Body&& body) noexcept {
+[[nodiscard]] sys::Result<int> in_child(std::string_view name, Body&& body) noexcept {
   const auto forked = sys::proc::fork_here(name);
   if (!forked) {
     return std::unexpected(forked.error());

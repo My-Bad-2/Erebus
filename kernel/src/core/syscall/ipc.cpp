@@ -34,7 +34,7 @@ using ipc::MsgTag;
     return {};
   }
 
-  IpcBuffer* const buffer = ctx.buffer();
+  IpcBuffer* buffer = ctx.buffer();
   if (buffer == nullptr) [[unlikely]] {
     return std::unexpected(Error::InvalidState);
   }
@@ -67,7 +67,7 @@ void publish(const ipc::ThreadIpcContext& ctx, ipc::Message& message) noexcept {
     return;
   }
 
-  const IpcBuffer* const buffer = ctx.buffer();
+  const IpcBuffer* buffer = ctx.buffer();
   const memory::VirtualAddress user = ctx.user_buffer();
   if (buffer == nullptr || user.is_null()) [[unlikely]] {
     return;

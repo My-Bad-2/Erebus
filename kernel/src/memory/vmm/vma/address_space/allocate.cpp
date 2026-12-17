@@ -473,7 +473,7 @@ auto AddressSpace::create_alias(VirtualAddress src_addr, std::size_t size_bytes,
   const bool wants_write = has_flag(alias_flags, AccessFlags::Write);
   std::size_t mapped_bytes = 0;
 
-  const auto fail = [&](const Error err) -> std::expected<VirtualAddress, Error> {
+  const auto fail = [&](Error err) -> std::expected<VirtualAddress, Error> {
     [[maybe_unused]] auto _ = m_pagemap.unmap_range(alias_addr, mapped_bytes);
     release_vma(vma);
     return std::unexpected(err);
@@ -481,7 +481,7 @@ auto AddressSpace::create_alias(VirtualAddress src_addr, std::size_t size_bytes,
 
   // The translation of at, faulted in if need be, its frame kept in place from then on: the alias
   // reaches it behind the object's back. One that went stale meanwhile is looked up again.
-  const auto reach = [&](const VirtualAddress at) -> std::expected<TranslationResult, Error> {
+  const auto reach = [&](VirtualAddress at) -> std::expected<TranslationResult, Error> {
     while (true) {
       auto trans = m_pagemap.translate(at);
       VMArea* src_vma = find_vma(at);

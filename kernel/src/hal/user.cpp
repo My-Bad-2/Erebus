@@ -3,6 +3,7 @@
 #include <cstddef>
 
 #include "hal/hal.hpp"
+#include "hal/msr.hpp"
 #include "hal/smp/cpu_info.hpp"
 #include "patch/static_call.hpp"
 
@@ -145,10 +146,8 @@ std::uint32_t rdpkru() noexcept {
 }  // namespace details
 
 namespace {
-constexpr std::uint32_t IA32_KERNEL_GS_BASE = 0xC0000102;
-
-std::uint64_t msr_read_gs_base() noexcept { return read::msr(IA32_KERNEL_GS_BASE); }
-void msr_write_gs_base(const std::uint64_t base) noexcept { write::msr(IA32_KERNEL_GS_BASE, base); }
+std::uint64_t msr_read_gs_base() noexcept { return read::msr(MSR_IA32_KERNEL_GS_BASE); }
+void msr_write_gs_base(std::uint64_t base) noexcept { write::msr(MSR_IA32_KERNEL_GS_BASE, base); }
 
 std::uint64_t rdgsbase_kernel() noexcept {
   const auto flags = irq::save();
@@ -158,7 +157,7 @@ std::uint64_t rdgsbase_kernel() noexcept {
   return base;
 }
 
-void wrgsbase_kernel(const std::uint64_t base) noexcept {
+void wrgsbase_kernel(std::uint64_t base) noexcept {
   const auto flags = irq::save();
   asm volatile("swapgs; wrgsbase %0; swapgs" : : "r"(base) : "memory");
   irq::restore(flags);

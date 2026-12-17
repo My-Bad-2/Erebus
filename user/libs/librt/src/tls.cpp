@@ -18,7 +18,7 @@ extern "C" {
 
 namespace user::rt::tls {
 namespace {
-constexpr std::size_t PAGE_SIZE = 4096;
+using sys::PAGE_SIZE;
 
 struct Layout {
   std::size_t file_bytes;   // What the template starts with, copied as it is.
@@ -35,7 +35,7 @@ struct Layout {
   return alignment;
 }
 
-[[nodiscard]] Layout layout(const std::size_t alignment) noexcept {
+[[nodiscard]] Layout layout(std::size_t alignment) noexcept {
   const auto start = reinterpret_cast<std::uintptr_t>(__tdata_start);
 
   const std::size_t tls_bytes =
@@ -62,10 +62,10 @@ sys::Result<Tcb*> create() noexcept {
     return std::unexpected(block.error());
   }
 
-  auto* const base = static_cast<std::byte*>(*block);
+  auto* base = static_cast<std::byte*>(*block);
   ulib::memcpy(base + (layout.tp_offset - layout.tls_bytes), __tdata_start, layout.file_bytes);
 
-  auto* const tcb = new (base + layout.tp_offset) Tcb{
+  auto* tcb = new (base + layout.tp_offset) Tcb{
       .self = nullptr,
       .block = base,
       .block_bytes = layout.block_bytes,
@@ -80,7 +80,7 @@ sys::Result<Tcb*> create() noexcept {
   return tcb;
 }
 
-void destroy(Tcb* const tcb) noexcept {
+void destroy(Tcb* tcb) noexcept {
   if (!tcb->park.is_null()) {
     (void)sys::cap::remove(sys::NULL_CAP, tcb->park);
   }
@@ -88,7 +88,7 @@ void destroy(Tcb* const tcb) noexcept {
   (void)sys::mem::unmap(tcb->block);
 }
 
-sys::Result<void> install(Tcb* const tcb) noexcept { return sys::arch::set_fs_base(tcb); }
+sys::Result<void> install(Tcb* tcb) noexcept { return sys::arch::set_fs_base(tcb); }
 
 sys::CapId park_notification() noexcept {
   Tcb* tcb = nullptr;

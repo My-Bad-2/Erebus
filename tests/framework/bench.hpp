@@ -29,7 +29,7 @@ template <typename T>
 [[gnu::always_inline]] inline void clobber_memory() noexcept { asm volatile("" : : : "memory"); }
 
 template <typename Fn>
-[[nodiscard]] std::uint64_t measure_cycles10(const std::uint32_t warmup, const std::uint32_t iters,
+[[nodiscard]] std::uint64_t measure_cycles10(std::uint32_t warmup, std::uint32_t iters,
                                              Fn&& fn) noexcept {
   for (std::uint32_t i = 0; i < warmup; ++i) {
     fn();
@@ -52,7 +52,7 @@ template <typename Fn>
 }
 
 template <typename Fn>
-std::uint64_t report(const char* name, const std::uint32_t warmup, const std::uint32_t iters,
+std::uint64_t report(const char* name, std::uint32_t warmup, std::uint32_t iters,
                      Fn&& fn) noexcept {
   const std::uint64_t cyc10 = measure_cycles10(warmup, iters, static_cast<Fn&&>(fn));
   detail::print("bench {:<40} {}.{} cyc/op ({} iters)\n", name, cyc10 / 10, cyc10 % 10, iters);

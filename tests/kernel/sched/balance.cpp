@@ -36,7 +36,7 @@ constexpr std::uint32_t NO_CPU = NumaDomain::NO_CPU;
 // their slots plus 100, so that it is easy to tell by the number where a CPU is.
 constexpr std::uint32_t CPUS = 32;
 
-[[nodiscard]] constexpr std::uint32_t cpu_in_slot(const std::uint32_t slot) noexcept {
+[[nodiscard]] constexpr std::uint32_t cpu_in_slot(std::uint32_t slot) noexcept {
   return 100 + slot;
 }
 
@@ -82,10 +82,10 @@ struct Visits {
   std::uint32_t count{0};
 };
 
-[[nodiscard]] Visits visits_from(NumaDomain& domain, const std::uint32_t slot) noexcept {
+[[nodiscard]] Visits visits_from(NumaDomain& domain, std::uint32_t slot) noexcept {
   Visits visits;
 
-  domain.for_each_overloaded_near(slot, [&](const std::uint32_t cpu) {
+  domain.for_each_overloaded_near(slot, [&](std::uint32_t cpu) {
     if (visits.count < CPUS) {
       visits.cpus[visits.count] = cpu;
     }
@@ -324,7 +324,7 @@ KTEST(NumaDomainGroups, stealing_stops_when_told) {
   }
 
   std::uint32_t looked_at = 0;
-  machine->for_each_overloaded_near(0, [&](const std::uint32_t) { return ++looked_at == 3; });
+  machine->for_each_overloaded_near(0, [&](std::uint32_t) { return ++looked_at == 3; });
 
   KEXPECT_EQ(looked_at, 3u);
 }
@@ -634,7 +634,7 @@ KTEST(MachineTopology, work_spills_over_to_another_cache) {
   const SlotSpan cache = domain.group_of(entry.node_slot, Sharing::Cache);
 
   // Slots count within a node.
-  const auto in_cache = [&](const std::uint32_t other) {
+  const auto in_cache = [&](std::uint32_t other) {
     const smp::CpuEntry& at = smp::entry(other);
     return at.numa_node == entry.numa_node && cache.contains(at.node_slot);
   };

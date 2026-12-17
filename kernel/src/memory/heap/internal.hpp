@@ -40,7 +40,7 @@ extern std::atomic<KmemCache*> g_cache_list;
   return nullptr;
 }
 
-[[nodiscard]] constexpr std::uint8_t slab_order_for(const std::uint64_t size) noexcept {
+[[nodiscard]] constexpr std::uint8_t slab_order_for(std::uint64_t size) noexcept {
   std::uint8_t order = 0;
   while ((PAGE_SIZE << order) < size) {
     ++order;

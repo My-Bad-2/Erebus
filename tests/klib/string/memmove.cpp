@@ -12,8 +12,8 @@ alignas(64) std::uint8_t g_expected[MOVE_BYTES];
 alignas(64) std::uint8_t g_scratch[MOVE_BYTES];
 
 // What memmove() must do: copy through a buffer of its own, so the overlap cannot matter.
-void reference_move(std::uint8_t* base, const std::size_t dest, const std::size_t src,
-                    const std::size_t count) noexcept {
+void reference_move(std::uint8_t* base, std::size_t dest, std::size_t src,
+                    std::size_t count) noexcept {
   for (std::size_t i = 0; i < count; ++i) {
     g_scratch[i] = base[src + i];
   }

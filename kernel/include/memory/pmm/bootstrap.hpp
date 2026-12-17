@@ -41,7 +41,7 @@ class TopologyParser {
   TopologyParser() = default;
 
   [[nodiscard]] std::uint32_t active_nodes() const noexcept { return m_active_nodes; }
-  [[nodiscard]] std::uint32_t get_internal_node_id(const std::uint32_t acpi_domain) const noexcept {
+  [[nodiscard]] std::uint32_t get_internal_node_id(std::uint32_t acpi_domain) const noexcept {
     if (!m_acpi_to_internal_map) {
       return 0;
     }

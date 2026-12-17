@@ -26,16 +26,16 @@ void submit(Unit& unit, std::uint64_t low, std::uint64_t high) noexcept {
 }
 }  // namespace
 
-void qi_enqueue_16(Unit& unit, const std::uint64_t low, const std::uint64_t high) noexcept {
-  std::uint64_t* const slot = &unit.queue[std::size_t{unit.tail} * 2];
+void qi_enqueue_16(Unit& unit, std::uint64_t low, std::uint64_t high) noexcept {
+  std::uint64_t* slot = &unit.queue[std::size_t{unit.tail} * 2];
   slot[0] = low;
   slot[1] = high;
   flush(unit, slot, 16);
   unit.tail = (unit.tail + 1) & (QUEUE_ENTRIES_16 - 1);
 }
 
-void qi_enqueue_32(Unit& unit, const std::uint64_t low, const std::uint64_t high) noexcept {
-  std::uint64_t* const slot = &unit.queue[std::size_t{unit.tail} * 4];
+void qi_enqueue_32(Unit& unit, std::uint64_t low, std::uint64_t high) noexcept {
+  std::uint64_t* slot = &unit.queue[std::size_t{unit.tail} * 4];
   slot[0] = low;
   slot[1] = high;
   slot[2] = 0;
@@ -59,7 +59,7 @@ void flush_unit_mem_noncoherent(const Unit&, const void* at, std::size_t bytes) 
   cache_flush_range(at, bytes);
 }
 
-void flush_unit_mem_per_unit(const Unit& unit, const void* at, const std::size_t bytes) noexcept {
+void flush_unit_mem_per_unit(const Unit& unit, const void* at, std::size_t bytes) noexcept {
   if (!unit.coherent_walks) {
     cache_flush_range(at, bytes);
   }

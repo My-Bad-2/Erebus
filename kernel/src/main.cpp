@@ -149,7 +149,7 @@ std::expected<void, Error> populate_framebuffer(
   }
 
   out = core::syscall::BootInfo::Framebuffer{
-      .mmio = cap_id->raw(),
+      .mmio = *cap_id,
       .page_offset = static_cast<std::uint32_t>(page_offset),
       .mapped_bytes = static_cast<std::uint32_t>(*mapped_bytes),
       .width = static_cast<std::uint32_t>(fb.width),
@@ -227,13 +227,12 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
   }
 
   using core::syscall::BootInfo;
-  core::ipc::CSpace* const cspace = thread.ipc_context()->cspace();
+  core::ipc::CSpace* cspace = thread.ipc_context()->cspace();
   const auto give =
       [&](const auto& made,
           core::ipc::CapRights rights =
-              core::ipc::CapRights::DriverFull) -> std::expected<std::uint32_t, Error> {
-    return made.and_then([&](const auto& object) { return cspace->insert(*object, rights); })
-        .transform([](const core::ipc::CapId id) { return id.raw(); });
+              core::ipc::CapRights::DriverFull) -> std::expected<core::ipc::CapId, Error> {
+    return made.and_then([&](const auto& object) { return cspace->insert(*object, rights); });
   };
 
   BootInfo info{};
@@ -279,7 +278,7 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
   const auto* modules = boot::module_request.response;
   const std::span mods = (modules && modules->modules)
                              ? std::span{modules->modules, modules->module_count}
-                             : std::span<limine_file* const>{};
+                             : std::span<limine_file*>{};
 
   const limine_file* initrd_file = (mods.size() >= 2) ? mods[1] : nullptr;
   if (initrd_file && initrd_file->address && initrd_file->size > 0) {
@@ -332,7 +331,7 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
 
   // Written, then made read-only: it is what the kernel said, not something to change.
   using memory::vmm::AccessFlags;
-  memory::vmm::AddressSpace* const space = thread.process()->address_space();
+  memory::vmm::AddressSpace* space = thread.process()->address_space();
   const auto mapped = klib::maths::align_up_checked(*bytes, memory::PAGE_SIZE);
   if (!mapped) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
@@ -419,7 +418,7 @@ proc::Process* start_root_task() noexcept {
   testing::run_all(&start_root_task);
 #else
   // Nobody waits for it, so it goes when it's done rather than staying a zombie.
-  if (proc::Process* const root = start_root_task()) {
+  if (proc::Process* root = start_root_task()) {
     root->detach();
   }
 #endif

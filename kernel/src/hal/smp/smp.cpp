@@ -103,7 +103,7 @@ void build_registry(const limine_mp_response* resp) noexcept {
       }
     }
 
-    for_each_ap(resp, [cpus](const std::uint32_t id, const limine_mp_info* info) {
+    for_each_ap(resp, [cpus](std::uint32_t id, const limine_mp_info* info) {
       cpus[id].apic_id = info->lapic_id;
       cpus[id].acpi_uid = info->processor_id;
     });
@@ -262,7 +262,7 @@ std::uint32_t start_aps(const limine_mp_response* resp) noexcept {
   g_kernel_cr3 = CR3::build_legacy(memory::vmm::kernel_space()->pagemap().root_phys()).raw();
 
   std::uint32_t started = 0;
-  for_each_ap(resp, [&started](const std::uint32_t id, limine_mp_info* info) {
+  for_each_ap(resp, [&started](std::uint32_t id, limine_mp_info* info) {
     using memory::vmm::AccessFlags;
     const auto area = memory::vmm::kernel_space()->alloc(
         sizeof(PerCpu), AccessFlags::Read | AccessFlags::Write | AccessFlags::Populate);
@@ -289,7 +289,7 @@ std::uint32_t start_aps(const limine_mp_response* resp) noexcept {
   return started;
 }
 
-void wait_for_aps(const std::uint32_t started) noexcept {
+void wait_for_aps(std::uint32_t started) noexcept {
   const bool all_up = detail::spin_until(
       [started] { return g_online_count.load(std::memory_order_acquire) == started + 1; },
       AP_BOOT_TIMEOUT);
@@ -312,7 +312,7 @@ bool all_online() noexcept { return g_online_count.load(std::memory_order_acquir
 bool uses_cluster_destinations() noexcept { return g_cluster_dest; }
 void set_ap_main(void (*const main)() noexcept) noexcept { g_ap_main = main; }
 
-void initialize(const memory::VirtualAddress bsp_stack_top) noexcept {
+void initialize(memory::VirtualAddress bsp_stack_top) noexcept {
   const limine_mp_response* resp = boot::mp_request.response;
   g_reported = resp && resp->cpu_count != 0 ? static_cast<std::uint32_t>(resp->cpu_count) : 1;
   g_possible = possible_cpus();

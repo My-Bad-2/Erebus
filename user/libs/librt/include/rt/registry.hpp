@@ -3,10 +3,12 @@
 #include <string.h>
 
 #include <array>
+#include <bitmask.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <span>
+#include <string_util.hpp>
 #include <string_view>
 #include <utility>
 
@@ -21,11 +23,13 @@ inline constexpr std::size_t MAX_SERVICE_NAME = 32;
 inline constexpr std::size_t MAX_LIST_ENTRIES = 8;
 inline constexpr std::size_t MAX_TRACKER_BATCH = sys::MsgTag::MAX_EXTRA_CAPS;
 inline constexpr std::uint64_t ANON_CLIENT_BADGE = 1;
+inline constexpr sys::CapRights PUBLIC_SERVICE_RIGHTS =
+    sys::CapRights::ClientCall | sys::CapRights::Grant;
 
 using ProtocolId = std::uint64_t;
 inline constexpr ProtocolId PROTOCOL_NONE = 0;
 
-[[nodiscard]] consteval ProtocolId protocol_id(const std::string_view name) noexcept {
+[[nodiscard]] consteval ProtocolId protocol_id(std::string_view name) noexcept {
   // FNV-1a 64-bit hash; remap 0 -> 1 so valid protocol IDs never collide with PROTOCOL_NONE.
   std::uint64_t hash = 14695981039346656037ull;
   for (const char c : name) {
@@ -40,29 +44,20 @@ enum class ServiceFlags : std::uint32_t {
   PerClientBadge = 1u << 0,
   TrackOwner = 1u << 1,
 };
+}  // namespace user::rt::registry
 
-[[nodiscard]] constexpr ServiceFlags operator|(ServiceFlags a, ServiceFlags b) noexcept {
-  return static_cast<ServiceFlags>(std::to_underlying(a) | std::to_underlying(b));
-}
+template <>
+struct erebus::enable_bitmask_ops<user::rt::registry::ServiceFlags> : std::true_type {};
 
-[[nodiscard]] constexpr ServiceFlags operator&(ServiceFlags a, ServiceFlags b) noexcept {
-  return static_cast<ServiceFlags>(std::to_underlying(a) & std::to_underlying(b));
-}
-
-[[nodiscard]] constexpr ServiceFlags operator~(ServiceFlags a) noexcept {
-  return static_cast<ServiceFlags>(~std::to_underlying(a));
-}
-
-[[nodiscard]] constexpr bool has_flag(ServiceFlags flags, ServiceFlags bit) noexcept {
-  return (std::to_underlying(flags) & std::to_underlying(bit)) != 0;
-}
+namespace user::rt::registry {
+using ulib::has_flag;
 
 enum class Op : std::uint32_t {
   Register = 1,              // req: NamePayload + 1 Endpoint cap -> ok()
   Lookup = 2,                // req: NamePayload -> ok_cap(endpoint) or NotFound
   WaitLookup = 3,            // req: NamePayload -> ok_cap(endpoint) (defers until registered)
   Unregister = 4,            // req: NamePayload -> ok() or NotFound
-  UnregisterOwner = 5,       // req: OwnerPayload -> ok() (unbadged supervisor only)
+  UnregisterOwner = 5,       // req: rpc::OwnerReq -> ok() (unbadged supervisor only)
   RegisterService = 6,       // req: RegisterServiceReq + 1 Endpoint cap -> ok()
   LookupByProtocol = 7,      // req: ProtocolReq -> ServiceDesc + 1 Endpoint cap
   WaitLookupByProtocol = 8,  // req: ProtocolReq -> ServiceDesc + 1 Endpoint cap (deferred)
@@ -70,15 +65,10 @@ enum class Op : std::uint32_t {
   QueryTrackers = 10,        // req: ListReq -> TrackerListReply + N caps (supervisor only)
 };
 
-struct OwnerPayload {
-  std::uint64_t owner_badge{0};
-};
-static_assert(rpc::Payload<OwnerPayload>);
-
 struct NamePayload {
   char name[MAX_SERVICE_NAME]{};
 
-  [[nodiscard]] static sys::Result<NamePayload> make(const std::string_view sv) noexcept {
+  [[nodiscard]] static sys::Result<NamePayload> make(std::string_view sv) noexcept {
     if (sv.empty() || sv.size() >= MAX_SERVICE_NAME || sv.find('\0') != std::string_view::npos)
         [[unlikely]] {
       return std::unexpected(sys::Error::InvalidArgument);
@@ -90,14 +80,7 @@ struct NamePayload {
     return out;
   }
 
-  [[nodiscard]] std::string_view view() const noexcept {
-    std::size_t len = 0;
-    while (len < MAX_SERVICE_NAME && name[len] != '\0') {
-      ++len;
-    }
-
-    return {name, len};
-  }
+  [[nodiscard]] std::string_view view() const noexcept { return ulib::bounded_cstr(name); }
 };
 static_assert(rpc::Payload<NamePayload>);
 
@@ -430,6 +413,6 @@ struct TrackerBatch {
   }
 
   return rpc::call_void(registry_ep, std::to_underlying(Op::UnregisterOwner),
-                        OwnerPayload{.owner_badge = owner_badge});
+                        rpc::OwnerReq{.owner_badge = owner_badge});
 }
 }  // namespace user::rt::registry

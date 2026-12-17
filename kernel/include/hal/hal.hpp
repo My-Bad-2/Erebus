@@ -79,7 +79,7 @@ namespace irq {
   return RFlags{rflags};
 }
 
-[[gnu::always_inline]] inline void write_flags(const RFlags flags) noexcept {
+[[gnu::always_inline]] inline void write_flags(RFlags flags) noexcept {
   asm volatile(
       "pushq %0\n\t"
       "popfq"
@@ -98,7 +98,7 @@ namespace irq {
   return flags;
 }
 
-[[gnu::always_inline]] inline void restore(const RFlags flags) noexcept {
+[[gnu::always_inline]] inline void restore(RFlags flags) noexcept {
   if (flags.get_interrupt_flag()) {
     enable();
   }
@@ -378,12 +378,12 @@ namespace write {
   asm volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi) : "memory");
 }
 
-[[gnu::always_inline]] inline void efer(const EFER val) noexcept {
+[[gnu::always_inline]] inline void efer(EFER val) noexcept {
   constexpr std::uint32_t IA32_EFER = 0xC0000080;
   msr(IA32_EFER, val.raw());
 }
 
-[[gnu::always_inline]] inline void xcr0(const XCR0 val) noexcept {
+[[gnu::always_inline]] inline void xcr0(XCR0 val) noexcept {
   const auto eax = static_cast<std::uint32_t>(val.raw());
   const auto edx = static_cast<std::uint32_t>(val.raw() >> 32);
   asm volatile("xsetbv" : : "a"(eax), "d"(edx), "c"(0) : "memory");
@@ -405,20 +405,20 @@ struct alignas(16) InvpcidDescriptor {
   BF_RW(std::uint16_t, pcid, 0, 12);
   memory::VirtualAddress address{};
 
-  constexpr void set_address(const memory::VirtualAddress addr) noexcept { address = addr; }
+  constexpr void set_address(memory::VirtualAddress addr) noexcept { address = addr; }
 };
 static_assert(sizeof(InvpcidDescriptor) == 16, "INVPCID descriptor must be 128 bits");
 
-[[gnu::always_inline]] inline void invpcid(const InvpcidType type,
+[[gnu::always_inline]] inline void invpcid(InvpcidType type,
                                            const InvpcidDescriptor& desc) noexcept {
   asm volatile("invpcid %1, %0" : : "r"(std::to_underlying(type)), "m"(desc) : "memory");
 }
 
-[[gnu::always_inline]] inline void invlpg(const std::uintptr_t addr) noexcept {
+[[gnu::always_inline]] inline void invlpg(std::uintptr_t addr) noexcept {
   asm volatile("invlpg (%0)" : : "r"(addr) : "memory");
 }
 
-[[gnu::always_inline]] inline void invlpg(const memory::VirtualAddress addr) noexcept {
+[[gnu::always_inline]] inline void invlpg(memory::VirtualAddress addr) noexcept {
   invlpg(addr.value());
 }
 

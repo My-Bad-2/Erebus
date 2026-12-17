@@ -32,7 +32,7 @@ class PcidManager {
   PageMap* m_active{nullptr};  // What load() put in CR3 last.
 
   void rollover_epoch() noexcept;
-  [[nodiscard]] static constexpr std::size_t hash(const std::uint64_t key) noexcept {
+  [[nodiscard]] static constexpr std::size_t hash(std::uint64_t key) noexcept {
     constexpr std::uint64_t GOLDEN_RATIO = 11400714819323198485ul;
     return (key * GOLDEN_RATIO) >> (64 - std::countr_zero(TABLE_SIZE));
   }

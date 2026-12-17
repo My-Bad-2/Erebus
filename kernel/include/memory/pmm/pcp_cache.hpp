@@ -24,7 +24,7 @@ class PcpList {
   Page* m_pages[MAX_CAPACITY]{};
 
  public:
-  void tune(const std::uint64_t zone_free_pages, const std::uint8_t order) noexcept {
+  void tune(std::uint64_t zone_free_pages, std::uint8_t order) noexcept {
     const std::uint16_t base_high = MAX_CAPACITY >> order;
     const std::uint16_t base_batch = 32 >> order;
 

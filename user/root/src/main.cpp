@@ -53,7 +53,7 @@ int main() noexcept {
 #ifdef EREBUS_USER_TESTS
   return ktest::run_all();
 #else
-  if (const sys::BootInfo* const bi = rt::boot_info()) {
+  if (const sys::BootInfo* bi = rt::boot_info()) {
     rt::log::info("BootInfo v{} ({} CPUs, {} PCI windows, initrd {} bytes)", bi->version,
                   bi->cpu_count, bi->pci_config_count, bi->initrd_size);
     boot_services(*bi);

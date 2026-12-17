@@ -32,7 +32,7 @@ class StackCache {
   static constexpr std::uint32_t CAPACITY = Thread::STACK_CACHE_SIZE;
   static constexpr std::size_t STACK_PAGES = DEFAULT_KSTACK_SIZE / memory::PAGE_SIZE;
 
-  [[nodiscard]] bool put(const memory::VirtualAddress base) noexcept {
+  [[nodiscard]] bool put(memory::VirtualAddress base) noexcept {
     const std::uint32_t node = node_of(base);
 
     utils::IrqSaveGuard guard{m_lock};
@@ -65,7 +65,7 @@ class StackCache {
     return base;
   }
 
-  std::size_t release(const std::uint32_t node) noexcept {
+  std::size_t release(std::uint32_t node) noexcept {
     std::array<memory::VirtualAddress, CAPACITY> going{};
     std::uint32_t count = 0;
     {
@@ -103,7 +103,7 @@ class StackCache {
   };
 
   // Where the memory of a stack came from, for a shrink of that node to find it.
-  [[nodiscard]] static std::uint32_t node_of(const memory::VirtualAddress base) noexcept {
+  [[nodiscard]] static std::uint32_t node_of(memory::VirtualAddress base) noexcept {
     const auto found = memory::vmm::kernel_space()->pagemap().translate(base);
     return found ? memory::pmm::phys_to_page(found->phys_address)->get_numa_node() : 0;
   }
@@ -116,14 +116,14 @@ class StackCache {
 
 constinit StackCache g_stacks{};
 
-std::size_t shrink_stacks(const std::uint32_t node_id, void*) noexcept {
+std::size_t shrink_stacks(std::uint32_t node_id, void*) noexcept {
   return g_stacks.release(node_id);
 }
 
 constinit memory::Shrinker g_stack_shrinker{&shrink_stacks, nullptr};
 
-[[nodiscard]] memory::heap::KmemCache* create_cache(const std::size_t size,
-                                                    const std::size_t alignment) noexcept {
+[[nodiscard]] memory::heap::KmemCache* create_cache(std::size_t size,
+                                                    std::size_t alignment) noexcept {
   const auto cache = memory::heap::KmemCache::create(static_cast<std::uint32_t>(size),
                                                      static_cast<std::uint32_t>(alignment));
   if (!cache) {
@@ -160,7 +160,7 @@ constinit std::atomic<std::uint64_t> g_next_fpu_seq{1};
   return g_next_fpu_seq.fetch_add(1, std::memory_order_relaxed);
 }
 
-[[nodiscard]] bool has_unsaved_fpu_state(const ThreadFlags flags) noexcept {
+[[nodiscard]] bool has_unsaved_fpu_state(ThreadFlags flags) noexcept {
   return flags.get_uses_fpu() && flags.get_state() != ThreadState::Dead &&
          (!flags.get_is_kthread() || flags.get_fpu_dirty());
 }
@@ -179,24 +179,24 @@ constinit std::atomic<std::uint64_t> g_next_fpu_seq{1};
 
 namespace details {
 // Interrupts from ring 3 find the stack in the TSS, and SYSCALL finds it in the CPU's area.
-void update_ring0_stack_legacy(const memory::VirtualAddress stack_top) noexcept {
+void update_ring0_stack_legacy(memory::VirtualAddress stack_top) noexcept {
   hw::PerCpu* cpu = hw::percpu::self();
   cpu->gdt_table.set_kernel_stack(stack_top);
   cpu->syscall_stack = stack_top.value();
 }
 
 // FRED delivers SYSCALL like every other event, on the stack in its RSP0.
-void update_ring0_stack_fred(const memory::VirtualAddress stack_top) noexcept {
+void update_ring0_stack_fred(memory::VirtualAddress stack_top) noexcept {
   hw::percpu::self()->gdt_table.set_kernel_stack(stack_top);
   constexpr std::uint32_t MSR_FRED_RSP0 = 0x1CC;
   hw::write::msr(MSR_FRED_RSP0, stack_top.value());
 }
 
-void switch_xfd_msr(const hw::fpu::Ia32Xfd xfd) noexcept {
+void switch_xfd_msr(hw::fpu::Ia32Xfd xfd) noexcept {
   hw::write::msr(hw::fpu::MSR_IA32_XFD, xfd.raw());
 }
 
-void switch_pkru(const std::uint32_t pkru) noexcept {
+void switch_pkru(std::uint32_t pkru) noexcept {
   asm volatile(
       "xorl %%ecx, %%ecx\n\t"
       "xorl %%edx, %%edx\n\t"
@@ -209,7 +209,7 @@ void switch_pkru(const std::uint32_t pkru) noexcept {
 void save_user_bases_fsgs(ArchitecturalState& arch) noexcept {
   arch.fs_base = hw::read::fs_base();
   arch.user_gs_base = hw::user::read_gs_base();
-  hw::PerCpu* const cpu = hw::percpu::self();
+  hw::PerCpu* cpu = hw::percpu::self();
   cpu->fs_base = arch.fs_base;
   cpu->user_gs_base = arch.user_gs_base;
 }
@@ -264,7 +264,7 @@ void save_user_state(ArchitecturalState& arch) noexcept {
 
 // Only user threads need this. Kernel threads borrow whatever address space was loaded, so going
 // user, kernel, same user again changes nothing here.
-void load_user_context(const Thread& next, hw::PerCpu* const cpu) noexcept {
+void load_user_context(const Thread& next, hw::PerCpu* cpu) noexcept {
   if (cpu->gdt_table.kernel_stack() != next.stack_top()) {
     update_ring0_stack(next.stack_top());
   }
@@ -453,10 +453,9 @@ auto Thread::create_kernel(std::string_view name, RawEntryFn entry, void* arg,
   return thread;
 }
 
-auto Thread::create_user_half(const std::string_view name, proc::Process* process,
+auto Thread::create_user_half(std::string_view name, proc::Process* process,
                               const UserThreadCreateOptions& opts,
-                              const std::size_t extra_charge) noexcept
-    -> std::expected<Thread*, Error> {
+                              std::size_t extra_charge) noexcept -> std::expected<Thread*, Error> {
   // What the kernel holds for the thread counts against its process's tree, and is refused before
   // anything is allocated. Its user stack is memory of the address space, which counts that.
   const auto kernel_stack =
@@ -496,8 +495,8 @@ auto Thread::create_user_half(const std::string_view name, proc::Process* proces
   return thread;
 }
 
-auto Thread::create_user(const std::string_view name, proc::Process* process,
-                         const memory::VirtualAddress entry, const std::uint64_t arg,
+auto Thread::create_user(std::string_view name, proc::Process* process,
+                         memory::VirtualAddress entry, std::uint64_t arg,
                          const UserThreadCreateOptions& opts) noexcept
     -> std::expected<Thread*, Error> {
   if (process == nullptr || process->address_space() == nullptr ||
@@ -535,7 +534,7 @@ auto Thread::create_user(const std::string_view name, proc::Process* process,
   return thread;
 }
 
-auto Thread::create_user_copy(const std::string_view name, proc::Process* process,
+auto Thread::create_user_copy(std::string_view name, proc::Process* process,
                               const hw::user::ResumeFrame& at) noexcept
     -> std::expected<Thread*, Error> {
   if (process == nullptr || process->address_space() == nullptr ||
@@ -544,7 +543,7 @@ auto Thread::create_user_copy(const std::string_view name, proc::Process* proces
     return std::unexpected(Error::InvalidArgument);
   }
 
-  Thread* const original = current();
+  Thread* original = current();
   if (original->is_kthread() || original->m_arch.fpu_storage == nullptr) [[unlikely]] {
     return std::unexpected(Error::InvalidState);
   }
@@ -604,7 +603,7 @@ void Thread::user_thread_start(void* self) noexcept {
 
   // A copy of another thread carries on where that one was. The frame goes off the heap first,
   // with interrupts still on, and onto this stack, which is about to be given up for ring 3.
-  hw::user::ResumeFrame* const resume = std::exchange(thread->m_resume, nullptr);
+  hw::user::ResumeFrame* resume = std::exchange(thread->m_resume, nullptr);
   const bool has_resume = resume != nullptr;
   hw::user::ResumeFrame frame{};
   if (has_resume) {
@@ -625,8 +624,8 @@ void Thread::user_thread_start(void* self) noexcept {
                   thread->m_user_arg);
 }
 
-auto Thread::adopt_boot_thread(const std::uint32_t cpu_id, const memory::VirtualAddress stack_base,
-                               const std::size_t stack_size, const std::string_view name) noexcept
+auto Thread::adopt_boot_thread(std::uint32_t cpu_id, memory::VirtualAddress stack_base,
+                               std::size_t stack_size, std::string_view name) noexcept
     -> std::expected<Thread*, Error> {
   KASSERT(cpu_id == hw::percpu::id());
 
@@ -833,7 +832,7 @@ KernelFpuSection Thread::begin_kernel_fpu() noexcept {
   return save ? KernelFpuSection::Saved : KernelFpuSection::Direct;
 }
 
-void Thread::end_kernel_fpu(const KernelFpuSection section) noexcept {
+void Thread::end_kernel_fpu(KernelFpuSection section) noexcept {
   if (section == KernelFpuSection::Nested) {
     return;
   }
@@ -895,8 +894,7 @@ void Thread::set_name(std::string_view name) noexcept {
 
 Thread* current() noexcept { return hw::percpu::current_thread(); }
 
-void switch_to_locked(Thread* prev, Thread* next, const SwitchReason reason,
-                      const std::uint64_t now) noexcept {
+void switch_to_locked(Thread* prev, Thread* next, SwitchReason reason, std::uint64_t now) noexcept {
   KASSERT(prev && next);
   KASSERT(!hw::irq::is_enabled());
   utils::rcu::note_quiescent_state();
@@ -936,7 +934,7 @@ void switch_to_locked(Thread* prev, Thread* next, const SwitchReason reason,
     prev_stats.involuntary_switches += 1;
   }
 
-  hw::PerCpu* const cpu = hw::percpu::self();
+  hw::PerCpu* cpu = hw::percpu::self();
   ArchitecturalState& prev_arch = prev->arch_state();
   const ArchitecturalState& next_arch = next->arch_state();
   const ThreadFlags prev_flags = prev->flags();

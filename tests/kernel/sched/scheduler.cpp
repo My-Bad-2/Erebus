@@ -38,7 +38,7 @@ constexpr Duration PATIENCE = Duration::seconds(30);
 // Gives the CPU to whatever wants it until @p done says so. A test that never gets there fails,
 // rather than taking the whole run down with it.
 template <typename Pred>
-[[nodiscard]] bool wait_for(Pred&& done, const Duration timeout = PATIENCE) noexcept {
+[[nodiscard]] bool wait_for(Pred&& done, Duration timeout = PATIENCE) noexcept {
   const klib::TimePoint deadline = drivers::SystemClock::now() + timeout;
 
   while (!done()) {
@@ -56,11 +56,11 @@ template <typename Pred>
 // The last CPU: an AP if there is one, as the BSP is busy running the test.
 [[nodiscard]] std::uint32_t last_cpu() noexcept { return smp::online_cpus() - 1; }
 
-[[nodiscard]] ThreadCreateOptions pinned_to(const std::uint32_t cpu) noexcept {
+[[nodiscard]] ThreadCreateOptions pinned_to(std::uint32_t cpu) noexcept {
   return {.preferred_cpu = cpu, .pinned = true};
 }
 
-void spin_for(const Duration time) noexcept {
+void spin_for(Duration time) noexcept {
   const klib::TimePoint end = drivers::SystemClock::now() + time;
   while (drivers::SystemClock::now() < end) {
     hw::pause();

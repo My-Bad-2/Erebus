@@ -30,7 +30,7 @@ constexpr std::size_t OFF_CLB = 0x000;   // 1024-byte aligned, 1024 B (32 * 32 B
 constexpr std::size_t OFF_FB = 0x400;    // 256-byte aligned, 256 B
 constexpr std::size_t OFF_CTBA = 0x500;  // 128-byte aligned, 128 B CFIS/ACMD + 64 * 16 B PRDT
 constexpr std::size_t OFF_PRDT = OFF_CTBA + 0x80;
-static_assert(OFF_PRDT + 64 * sizeof(PrdtEntry) <= dma::PAGE_SIZE);
+static_assert(OFF_PRDT + 64 * sizeof(PrdtEntry) <= sys::PAGE_SIZE);
 
 template <typename Pred>
 [[nodiscard]] bool poll_until(std::uint64_t timeout_ns, Pred&& pred) noexcept {
@@ -332,7 +332,7 @@ sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D&
     return std::unexpected(prdt_count.error());
   }
 
-  auto* const hdr = reinterpret_cast<CmdHeader*>(base + OFF_CLB);
+  auto* hdr = reinterpret_cast<CmdHeader*>(base + OFF_CLB);
   hdr[0].flags = static_cast<std::uint16_t>((sizeof(FisRegH2D) / 4u) |
                                             (is_write ? CMD_HDR_WRITE : std::uint16_t{0}));
   hdr[0].prdtl = *prdt_count;
@@ -483,7 +483,7 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
     return stopped;
   }
 
-  auto meta = m_dma.alloc(dma::PAGE_SIZE);
+  auto meta = m_dma.alloc(sys::PAGE_SIZE);
   if (!meta) [[unlikely]] {
     return std::unexpected(meta.error());
   }
@@ -774,7 +774,7 @@ sys::Result<AhciController> AhciController::create(rt::pci::DeviceHandle dev,
 
 sys::Result<std::uint32_t> AhciController::execute_io(std::uint32_t port_index,
                                                       const blk_server::IoRequest& req) noexcept {
-  ActivePort* const port = find_port(port_index);
+  ActivePort* port = find_port(port_index);
   if (port == nullptr) [[unlikely]] {
     return std::unexpected(sys::Error::NotFound);
   }

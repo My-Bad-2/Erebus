@@ -102,7 +102,7 @@ class TextGrid {
     }
   }
 
-  void mark_cell_dirty(const std::uint32_t row, const std::uint32_t col) noexcept {
+  void mark_cell_dirty(std::uint32_t row, std::uint32_t col) noexcept {
     if (row < m_rows && col < m_cols) {
       m_dirty[row].mark(static_cast<std::uint16_t>(col));
       m_any_dirty = true;
@@ -111,9 +111,9 @@ class TextGrid {
 
   void mark_cursor_dirty() noexcept { mark_cell_dirty(m_cur_row, m_cur_col); }
 
-  void clear_ring_row(const std::uint32_t ring_idx) noexcept {
+  void clear_ring_row(std::uint32_t ring_idx) noexcept {
     const Cell blank = make_blank();
-    Cell* const row_ptr = m_cells.data() + static_cast<std::size_t>(ring_idx) * m_cols;
+    Cell* row_ptr = m_cells.data() + static_cast<std::size_t>(ring_idx) * m_cols;
     for (std::uint32_t c = 0; c < m_cols; ++c) {
       row_ptr[c] = blank;
     }
@@ -144,7 +144,7 @@ class TextGrid {
     return m_cols > 0 && m_rows > 0 && m_ring_rows > 0;
   }
 
-  void erase_line(const std::uint16_t mode) noexcept {
+  void erase_line(std::uint16_t mode) noexcept {
     if (mode > 2) {
       return;
     }
@@ -170,7 +170,7 @@ class TextGrid {
     }
   }
 
-  void erase_display(const std::uint16_t mode) noexcept {
+  void erase_display(std::uint16_t mode) noexcept {
     if (mode == 3) {
       clear_all();
       return;
@@ -210,7 +210,7 @@ class TextGrid {
     m_flags = CELL_NONE;
   }
 
-  void apply_sgr(const std::span<const std::uint16_t> params) noexcept {
+  void apply_sgr(std::span<const std::uint16_t> params) noexcept {
     if (params.empty()) {
       reset_style();
       return;
@@ -348,7 +348,7 @@ class TextGrid {
   }
 
   // Viewport scrollback navigation (for PgUp/PgDn once keyboard input is wired).
-  void scroll_up(const std::uint32_t lines) noexcept {
+  void scroll_up(std::uint32_t lines) noexcept {
     if (!initialized()) [[unlikely]] {
       return;
     }
@@ -361,7 +361,7 @@ class TextGrid {
     }
   }
 
-  void scroll_down(const std::uint32_t lines) noexcept {
+  void scroll_down(std::uint32_t lines) noexcept {
     if (!initialized()) [[unlikely]] {
       return;
     }
@@ -458,7 +458,7 @@ class TextGrid {
 
       const std::uint32_t avail = m_cols - m_cur_col;
       const std::size_t chunk = std::min<std::size_t>(run.size() - pos, avail);
-      Cell* const row_ptr = m_cells.data() + static_cast<std::size_t>(ring_row(m_cur_row)) * m_cols;
+      Cell* row_ptr = m_cells.data() + static_cast<std::size_t>(ring_row(m_cur_row)) * m_cols;
 
       const std::uint32_t start_col = m_cur_col;
       for (std::size_t i = 0; i < chunk; ++i) {

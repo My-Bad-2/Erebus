@@ -99,7 +99,7 @@ interrupts::InterruptStatus on_fault_interrupt(const interrupts::Event&, void*) 
 
 interrupts::InterruptRegistration g_fault_registration{&on_fault_interrupt, nullptr};
 
-void patch_backend_calls(const Kind kind) noexcept {
+void patch_backend_calls(Kind kind) noexcept {
   if (kind == Kind::IntelVtd) {
     const std::array ops{
         patch::make_patch_op(&poll_backend_sc, &vtd::poll_faults),
@@ -138,7 +138,7 @@ void patch_backend_calls(const Kind kind) noexcept {
 
 // One domain, mapped one to one, for every device the firmware keeps using memory with. They can
 // reach each other's ranges, which are all the firmware's anyway.
-[[nodiscard]] bool attach_reserved(const std::span<const ReservedRegion> regions) noexcept {
+[[nodiscard]] bool attach_reserved(std::span<const ReservedRegion> regions) noexcept {
   if (regions.empty()) {
     return true;
   }
@@ -213,7 +213,7 @@ void record_fault(const Fault& fault) noexcept {
   }
 }
 
-std::uint16_t take_domain_id(const std::uint32_t limit) noexcept {
+std::uint16_t take_domain_id(std::uint32_t limit) noexcept {
   const utils::IrqSaveGuard guard{g_domain_id_lock};
   const std::size_t ids = std::min<std::size_t>(limit, MAX_DOMAIN_IDS);
   for (std::size_t word = 0; word * 64 < ids; ++word) {
@@ -231,7 +231,7 @@ std::uint16_t take_domain_id(const std::uint32_t limit) noexcept {
   return 0;
 }
 
-void give_domain_id(const std::uint16_t id) noexcept {
+void give_domain_id(std::uint16_t id) noexcept {
   KASSERT(id != 0 && id < MAX_DOMAIN_IDS);
   const utils::IrqSaveGuard guard{g_domain_id_lock};
   g_domain_ids[id / 64] &= ~(std::uint64_t{1} << (id % 64));
@@ -287,7 +287,7 @@ void initialize() noexcept {
 
 Status status() noexcept { return g_status; }
 
-std::expected<IoApicRoute, Error> remap_ioapic(const std::uint8_t ioapic_id,
+std::expected<IoApicRoute, Error> remap_ioapic(std::uint8_t ioapic_id,
                                                const Interrupt& interrupt) noexcept {
   if (!g_status.interrupt_remapping) {
     return std::unexpected(Error::NotImplemented);
@@ -296,8 +296,8 @@ std::expected<IoApicRoute, Error> remap_ioapic(const std::uint8_t ioapic_id,
   return remap_ioapic_sc(ioapic_id, interrupt);
 }
 
-std::expected<MsiRoute, Error> remap_msi(const Source source, const Interrupt& interrupt,
-                                         const std::uint32_t count) noexcept {
+std::expected<MsiRoute, Error> remap_msi(Source source, const Interrupt& interrupt,
+                                         std::uint32_t count) noexcept {
   if (!g_status.interrupt_remapping) {
     return std::unexpected(Error::NotImplemented);
   }
@@ -309,7 +309,7 @@ std::expected<MsiRoute, Error> remap_msi(const Source source, const Interrupt& i
   return remap_msi_sc(source, interrupt, count);
 }
 
-std::expected<void, Error> retarget(const Remapped handle, const Interrupt& interrupt) noexcept {
+std::expected<void, Error> retarget(Remapped handle, const Interrupt& interrupt) noexcept {
   if (!g_status.interrupt_remapping) {
     return std::unexpected(Error::NotImplemented);
   }
@@ -317,9 +317,9 @@ std::expected<void, Error> retarget(const Remapped handle, const Interrupt& inte
   return retarget_sc(handle, interrupt);
 }
 
-void release(const Remapped handle) noexcept { release_sc(handle); }
+void release(Remapped handle) noexcept { release_sc(handle); }
 
-std::expected<Domain*, Error> create_domain(const bool first_stage) noexcept {
+std::expected<Domain*, Error> create_domain(bool first_stage) noexcept {
   if (!g_status.dma_remapping || (first_stage && !g_status.first_stage)) {
     return std::unexpected(Error::NotImplemented);
   }
@@ -395,7 +395,7 @@ void detach_all(Domain& domain) noexcept {
   }
 }
 
-void destroy_domain(Domain* const domain) noexcept {
+void destroy_domain(Domain* domain) noexcept {
   if (domain == nullptr) {
     return;
   }
@@ -408,8 +408,8 @@ void destroy_domain(Domain* const domain) noexcept {
   delete domain;
 }
 
-std::expected<void, Error> attach(Domain& domain, const Source source,
-                                  const AttachOptions options) noexcept {
+std::expected<void, Error> attach(Domain& domain, Source source,
+                                  const AttachOptions& options) noexcept {
   if (options.device_iotlb && !g_status.device_iotlb) [[unlikely]] {
     return std::unexpected(Error::NotImplemented);
   }
@@ -436,8 +436,7 @@ std::expected<void, Error> attach(Domain& domain, const Source source,
   return attach_sc(domain, source, options);
 }
 
-std::expected<void, Error> detach(Domain& domain, const Source source,
-                                  const std::uint32_t pasid) noexcept {
+std::expected<void, Error> detach(Domain& domain, Source source, std::uint32_t pasid) noexcept {
   return detach_sc(domain, source, pasid);
 }
 
@@ -469,7 +468,7 @@ std::expected<void, Error> map(Domain& domain, std::uint64_t iova, PhysicalAddre
   return mapped;
 }
 
-void unmap(Domain& domain, const std::uint64_t iova, const std::size_t bytes) noexcept {
+void unmap(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept {
   if (domain.passthrough || bytes == 0) {
     return;
   }
@@ -479,7 +478,7 @@ void unmap(Domain& domain, const std::uint64_t iova, const std::size_t bytes) no
   }
 }
 
-std::optional<PhysicalAddress> translate(const Domain& domain, const std::uint64_t iova) noexcept {
+std::optional<PhysicalAddress> translate(const Domain& domain, std::uint64_t iova) noexcept {
   if (domain.passthrough) {
     return PhysicalAddress{iova};
   }

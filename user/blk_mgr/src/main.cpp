@@ -18,7 +18,7 @@ struct ProbeCtx {
 };
 
 void probe_worker(void* raw) noexcept {
-  auto* const ctx = static_cast<ProbeCtx*>(raw);
+  auto* ctx = static_cast<ProbeCtx*>(raw);
   while (ctx->running.load(std::memory_order_acquire)) {
     const auto waited = sys::ipc::wait(ctx->notif);
     if (!waited || !ctx->running.load(std::memory_order_acquire)) {
@@ -33,7 +33,7 @@ void probe_worker(void* raw) noexcept {
 int main() noexcept {
   rt::log::set_tag("blk_mgr");
 
-  const auto* const si = rt::startup_info();
+  const auto* si = rt::startup_info();
   if (si == nullptr) {
     rt::log::error("missing StartupInfo");
     return 1;
@@ -68,9 +68,8 @@ int main() noexcept {
     return 1;
   }
 
-  constexpr auto PUBLIC_RIGHTS = sys::CapRights::ClientCall | sys::CapRights::Grant;
   const auto pub = rt::registry::publish_service(
-      rt::blk::MGR_SERVICE_NAME, rt::blk::MGR_PROTOCOL_ID, ep, PUBLIC_RIGHTS,
+      rt::blk::MGR_SERVICE_NAME, rt::blk::MGR_PROTOCOL_ID, ep, rt::registry::PUBLIC_SERVICE_RIGHTS,
       rt::registry::ServiceFlags::PerClientBadge | rt::registry::ServiceFlags::TrackOwner,
       std::to_underlying(rt::blk::MgrOp::ReleaseOwner));
   if (!pub) {

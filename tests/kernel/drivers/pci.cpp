@@ -17,8 +17,8 @@ using memory::PhysicalAddress;
 constexpr std::size_t BUS_BYTES = std::size_t{1} << 20;
 constexpr std::size_t FUNCTION_BYTES = 4096;
 
-[[nodiscard]] constexpr std::size_t offset_of(const unsigned bus, const unsigned device,
-                                              const unsigned function) noexcept {
+[[nodiscard]] constexpr std::size_t offset_of(unsigned bus, unsigned device,
+                                              unsigned function) noexcept {
   return (std::size_t{bus} << 20) | (std::size_t{device} << 15) | (std::size_t{function} << 12);
 }
 }  // namespace

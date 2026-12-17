@@ -63,15 +63,15 @@ constexpr auto ALLOWED_CLIENT_RIGHTS = sys::CapRights::ClientCall | sys::CapRigh
 }  // namespace
 
 ServiceRegistry::~ServiceRegistry() noexcept {
-  while (Waiter* const w = m_name_waiters.first()) {
+  while (Waiter* w = m_name_waiters.first()) {
     erase_waiter(w, true);
   }
 
-  while (Waiter* const w = m_proto_waiters.first()) {
+  while (Waiter* w = m_proto_waiters.first()) {
     erase_waiter(w, true);
   }
 
-  while (Entry* const e = m_by_name.first()) {
+  while (Entry* e = m_by_name.first()) {
     erase_entry(e);
   }
 }
@@ -171,7 +171,7 @@ void ServiceRegistry::wake_waiters_for(const Entry& entry) noexcept {
       [](const Waiter& item, std::string_view key) noexcept { return item.name.view() < key; });
 
   while (nw != nullptr && nw->name.view() == name) {
-    Waiter* const next = NameWaiterTree::next(*nw);
+    Waiter* next = NameWaiterTree::next(*nw);
     const sys::CapId reply_cap = nw->reply_cap;
     const std::uint64_t caller_badge = nw->owner_badge;
     m_name_waiters.erase(*nw);
@@ -270,7 +270,7 @@ rt::rpc::Reply ServiceRegistry::register_entry(
     return rt::rpc::Reply::error(sys::Error::OutOfMemory);
   }
 
-  auto* const entry = new (std::nothrow_t{}) Entry{};
+  auto* entry = new (std::nothrow_t{}) Entry{};
   if (entry == nullptr) [[unlikely]] {
     (void)sys::cap::remove(sys::NULL_CAP, ep);
     return rt::rpc::Reply::error(sys::Error::OutOfMemory);
@@ -357,7 +357,7 @@ rt::rpc::Reply ServiceRegistry::handle_lookup_protocol(const rt::rpc::Request& r
     return rt::rpc::Reply::error(sys::Error::OutOfMemory);
   }
 
-  auto* const waiter = new (std::nothrow_t{}) Waiter{};
+  auto* waiter = new (std::nothrow_t{}) Waiter{};
   if (waiter == nullptr) [[unlikely]] {
     return rt::rpc::Reply::error(sys::Error::OutOfMemory);
   }
@@ -449,7 +449,7 @@ rt::rpc::Reply ServiceRegistry::handle_unregister_owner(const rt::rpc::Request& 
     return rt::rpc::Reply::error(sys::Error::AccessDenied);
   }
 
-  const auto owner = req.read<rt::registry::OwnerPayload>();
+  const auto owner = req.read<rt::rpc::OwnerReq>();
   if (!owner || owner->owner_badge == 0) [[unlikely]] {
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
@@ -468,7 +468,7 @@ rt::rpc::Reply ServiceRegistry::handle_unregister_owner(const rt::rpc::Request& 
       owner->owner_badge,
       [](const Waiter& item, std::uint64_t key) noexcept { return item.owner_badge < key; });
   while (w != nullptr && w->owner_badge == owner->owner_badge) {
-    Waiter* const next = WaiterOwnerTree::next(*w);
+    Waiter* next = WaiterOwnerTree::next(*w);
     erase_waiter(w, false);
     w = next;
   }
@@ -541,7 +541,7 @@ rt::rpc::Reply ServiceRegistry::handle(const rt::rpc::Request& req) noexcept {
       }
 
       // Allocate node before consuming the implicit reply capability so OOM cannot orphan caller.
-      auto* const waiter = new (std::nothrow_t{}) Waiter{};
+      auto* waiter = new (std::nothrow_t{}) Waiter{};
       if (waiter == nullptr) [[unlikely]] {
         return rt::rpc::Reply::error(sys::Error::OutOfMemory);
       }
@@ -564,7 +564,7 @@ rt::rpc::Reply ServiceRegistry::handle(const rt::rpc::Request& req) noexcept {
     }
 
     case Op::Unregister: {
-      Entry* const entry = find_by_name(name);
+      Entry* entry = find_by_name(name);
       if (entry == nullptr) {
         return rt::rpc::Reply::error(sys::Error::NotFound);
       }

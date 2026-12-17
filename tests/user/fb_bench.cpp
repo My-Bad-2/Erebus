@@ -263,7 +263,7 @@ KTEST(BenchFb, rendering_and_blitting) {
 }
 
 KTEST(BenchFb, live_service_ipc_and_mmio) {
-  const auto* const bi = rt::boot_info();
+  const auto* bi = rt::boot_info();
   if (bi == nullptr || !bi->has_framebuffer() || bi->initrd.is_null()) {
     KTEST_SKIP("no boot framebuffer or initrd on this machine");
   }

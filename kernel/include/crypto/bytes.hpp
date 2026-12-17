@@ -4,10 +4,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <endian.hpp>
 #include <span>
 #include <type_traits>
 
 namespace kernel::crypto {
+using klib::endian::load_le32;
+using klib::endian::load_le64;
+using klib::endian::store_le32;
+using klib::endian::store_le64;
+
 namespace detail {
 template <typename T>
 struct is_span : std::false_type {};
@@ -18,32 +24,6 @@ struct is_span<std::span<T, Extent>> : std::true_type {};
 template <typename T>
 inline constexpr bool is_span_v = is_span<std::remove_cv_t<T>>::value;
 }  // namespace detail
-
-[[nodiscard, gnu::always_inline]] constexpr std::uint32_t load_le32(
-    std::span<const std::byte, 4> p) noexcept {
-  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
-         (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
-}
-
-[[nodiscard, gnu::always_inline]] constexpr std::uint64_t load_le64(
-    std::span<const std::byte, 8> p) noexcept {
-  const std::uint64_t low = load_le32(p.first<4>());
-  const std::uint64_t high = load_le32(p.last<4>());
-  return low | (high << 32);
-}
-
-[[gnu::always_inline]] constexpr void store_le32(std::span<std::byte, 4> p,
-                                                 std::uint32_t v) noexcept {
-  for (int i = 0; i < 4; ++i) {
-    p[i] = static_cast<std::byte>(v >> (8 * i) & 0xFF);
-  }
-}
-
-[[gnu::always_inline]] constexpr void store_le64(std::span<std::byte, 8> p,
-                                                 std::uint64_t v) noexcept {
-  store_le32(p.first<4>(), static_cast<std::uint32_t>(v));
-  store_le32(p.last<4>(), static_cast<std::uint32_t>(v >> 32));
-}
 
 [[gnu::always_inline]] inline void secure_zero(std::span<std::byte> bytes) noexcept {
   if (bytes.empty()) {

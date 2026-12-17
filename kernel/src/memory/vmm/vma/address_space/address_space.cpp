@@ -423,7 +423,7 @@ std::expected<void, Error> AddressSpace::clone_into(AddressSpace& child) noexcep
 
   std::fill_n(parent_shadows, vma_count, nullptr);
 
-  const auto abort = [&](const Error error = Error::OutOfMemory) -> std::expected<void, Error> {
+  const auto abort = [&](Error error = Error::OutOfMemory) -> std::expected<void, Error> {
     for (VMArea* c = child.m_vma_list_head; c;) {
       VMArea* next = c->next_vma;
       [[maybe_unused]] auto _ = child.m_pagemap.unmap_range(c->start, c->size_bytes());

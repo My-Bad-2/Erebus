@@ -11,8 +11,7 @@ struct Avoid {
   PhysicalAddress start{};
   std::size_t bytes{0};
 
-  [[nodiscard]] constexpr bool overlaps(const PhysicalAddress at,
-                                        const std::size_t length) const noexcept {
+  [[nodiscard]] constexpr bool overlaps(PhysicalAddress at, std::size_t length) const noexcept {
     return bytes != 0 && at.value() < start.value() + bytes && start.value() < at.value() + length;
   }
 };

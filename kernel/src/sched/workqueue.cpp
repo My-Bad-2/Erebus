@@ -20,7 +20,7 @@ struct WorkerPool::Worker {
   Worker* next_busy{nullptr};
 };
 
-void WorkerPool::start(const std::uint32_t node_id, const std::uint32_t max_workers) noexcept {
+void WorkerPool::start(std::uint32_t node_id, std::uint32_t max_workers) noexcept {
   m_node = node_id;
   m_max_workers = std::max(max_workers, MIN_WORKERS);
 
@@ -316,23 +316,22 @@ void initialize() noexcept {
 
   for (std::uint32_t node = 0; node < nodes; ++node) {
     std::uint32_t node_cpus = 0;
-    hw::smp::for_each_online([&](const std::uint32_t cpu) {
-      node_cpus += hw::smp::entry(cpu).numa_node == node ? 1 : 0;
-    });
+    hw::smp::for_each_online(
+        [&](std::uint32_t cpu) { node_cpus += hw::smp::entry(cpu).numa_node == node ? 1 : 0; });
 
     // Enough for every CPU of the node to have one blocked and one running, within reason.
     pools[node].start(node, std::clamp(2 * node_cpus, 4u, 64u));
   }
 }
 
-WorkerPool& pool(const std::uint32_t node_id) noexcept {
+WorkerPool& pool(std::uint32_t node_id) noexcept {
   KASSERT(node_id < g_pool_count);
   return g_pools[node_id];
 }
 
 bool queue(WorkItem& item) noexcept { return queue_on(hw::percpu::numa_node_id(), item); }
 
-bool queue_on(const std::uint32_t node_id, WorkItem& item) noexcept {
+bool queue_on(std::uint32_t node_id, WorkItem& item) noexcept {
   if (g_pools == nullptr || node_id >= g_pool_count) [[unlikely]] {
     return false;
   }

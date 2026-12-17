@@ -63,25 +63,23 @@ class Frame {
   [[nodiscard]] ipc::Message message() const noexcept {
     ipc::Message message;
     message.tag = ipc::MsgTag{m_regs.rsi};
-    message.regs = {m_regs.rdx, m_regs.r10, m_regs.r8, m_regs.r9, m_regs.r12, m_regs.r13};
+    message.words = {m_regs.rdx, m_regs.r10, m_regs.r8, m_regs.r9, m_regs.r12, m_regs.r13};
     return message;
   }
 
   void set_message(const ipc::Message& message) const noexcept {
     m_regs.rdi = message.badge;
     m_regs.rsi = message.tag.raw();
-    m_regs.rdx = message.regs[0];
-    m_regs.r10 = message.regs[1];
-    m_regs.r8 = message.regs[2];
-    m_regs.r9 = message.regs[3];
-    m_regs.r12 = message.regs[4];
-    m_regs.r13 = message.regs[5];
+    m_regs.rdx = message.words[0];
+    m_regs.r10 = message.words[1];
+    m_regs.r8 = message.words[2];
+    m_regs.r9 = message.words[3];
+    m_regs.r12 = message.words[4];
+    m_regs.r13 = message.words[5];
   }
 
-  void set_second_result(const std::uint64_t value) const noexcept { m_regs.rdi = value; }
-  void set_result(const std::int64_t rax) const noexcept {
-    m_regs.rax = static_cast<std::uint64_t>(rax);
-  }
+  void set_second_result(std::uint64_t value) const noexcept { m_regs.rdi = value; }
+  void set_result(std::int64_t rax) const noexcept { m_regs.rax = static_cast<std::uint64_t>(rax); }
 
  private:
   Registers& m_regs;

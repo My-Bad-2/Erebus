@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <erebus/abi.hpp>
 #include <expected>
 #include <optional>
 
@@ -44,25 +45,10 @@ struct Status {
 };
 
 // The requests a function makes without a PASID.
-inline constexpr std::uint32_t NO_PASID = ~std::uint32_t{0};
+using ::erebus::abi::NO_PASID;
 
 // How a function is attached to a domain.
-struct AttachOptions {
-  // The function caches translations itself (PCI ATS, which its driver turns on), and is told to
-  // forget them whenever unmap() or detach() takes some away.
-  bool device_iotlb{false};
-  std::uint8_t ats_queue_depth{0};  // From its ATS capability: 0 means 32.
-
-  // Only the requests tagged with this PASID, from 1 to status().pasid_limit - 1. On AMD-Vi the
-  // domain has to be a first-stage one.
-  std::uint32_t pasid{NO_PASID};
-
-  // Nested translation: first_stage_root lives in the domain's IOVA space.
-  bool nested{false};
-  std::uint64_t first_stage_root{0};
-  std::uint8_t gcr3_levels{0};
-  bool untagged_first_stage{false};
-};
+using ::erebus::abi::AttachOptions;
 
 // Requires: the VMM, the heap and PCI enumeration (drivers/pci.hpp) work; no device has been given
 // DMA or an interrupt yet. Called once, by the BSP.
@@ -120,7 +106,7 @@ void destroy_domain(Domain* domain) noexcept;
 void detach_all(Domain& domain) noexcept;
 
 [[nodiscard]] std::expected<void, Error> attach(Domain& domain, Source source,
-                                                AttachOptions options = {}) noexcept;
+                                                const AttachOptions& options = {}) noexcept;
 [[nodiscard]] std::expected<void, Error> detach(Domain& domain, Source source,
                                                 std::uint32_t pasid = NO_PASID) noexcept;
 

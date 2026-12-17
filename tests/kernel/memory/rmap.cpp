@@ -43,33 +43,33 @@ constexpr std::size_t PAGES = 8;
 constexpr std::uint8_t HUGE_ORDER = 9;
 constexpr std::size_t HUGE_BYTES = PAGE_SIZE << HUGE_ORDER;
 
-[[nodiscard]] VirtualAddress page_of(const VirtualAddress base, const std::size_t i) noexcept {
+[[nodiscard]] VirtualAddress page_of(VirtualAddress base, std::size_t i) noexcept {
   return base + static_cast<VirtualAddress::OffsetType>(i * PAGE_SIZE);
 }
 
-[[nodiscard]] std::uint64_t read_word(AddressSpace& space, const VirtualAddress at) noexcept {
+[[nodiscard]] std::uint64_t read_word(AddressSpace& space, VirtualAddress at) noexcept {
   std::uint64_t word = 0;
   KEXPECT(space.read_bytes(at, std::as_writable_bytes(std::span{&word, 1})).has_value());
   return word;
 }
 
-void write_word(AddressSpace& space, const VirtualAddress at, const std::uint64_t word) noexcept {
+void write_word(AddressSpace& space, VirtualAddress at, std::uint64_t word) noexcept {
   KEXPECT(space.write_bytes(at, std::as_bytes(std::span{&word, 1})).has_value());
 }
 
 // The frame that maps @p at right now, or the null address.
-[[nodiscard]] PhysicalAddress frame_at(AddressSpace& space, const VirtualAddress at) noexcept {
+[[nodiscard]] PhysicalAddress frame_at(AddressSpace& space, VirtualAddress at) noexcept {
   const auto found = space.pagemap().translate(at);
   return found ? found->phys_address : PhysicalAddress{};
 }
 
-[[nodiscard]] std::size_t mappings_of(const PhysicalAddress frame) noexcept {
+[[nodiscard]] std::size_t mappings_of(PhysicalAddress frame) noexcept {
   return rmap::count_mappings(frame).value_or(~std::size_t{0});
 }
 
 // Whether the 2^@p order frames at @p block are free in the zones, in one block or a larger one.
 // A look without locks: fine while nothing else allocates.
-[[nodiscard]] bool is_free_block(const PhysicalAddress block, const std::uint8_t order) noexcept {
+[[nodiscard]] bool is_free_block(PhysicalAddress block, std::uint8_t order) noexcept {
   for (std::uint8_t o = order; o <= memory::pmm::MAX_ORDER; ++o) {
     const PhysicalAddress head = block.align_down(PAGE_SIZE << o);
     if (!memory::pmm::pfn_valid(head.value() / PAGE_SIZE)) {
@@ -86,8 +86,7 @@ void write_word(AddressSpace& space, const VirtualAddress at, const std::uint64_
 }
 
 // Whether any head in the 2^@p order frames at @p block is still taken by an evacuation.
-[[nodiscard]] bool has_isolated_head(const PhysicalAddress block,
-                                     const std::uint8_t order) noexcept {
+[[nodiscard]] bool has_isolated_head(PhysicalAddress block, std::uint8_t order) noexcept {
   const std::uint64_t first = block.value() / PAGE_SIZE;
   for (std::uint64_t pfn = first; pfn < first + (std::uint64_t{1} << order); ++pfn) {
     const memory::pmm::Flags flags{memory::pmm::pfn_to_page(pfn)->flags.load()};
@@ -99,8 +98,8 @@ void write_word(AddressSpace& space, const VirtualAddress at, const std::uint64_
   return false;
 }
 
-[[nodiscard]] bool inside(const PhysicalAddress frame, const PhysicalAddress block,
-                          const std::size_t bytes) noexcept {
+[[nodiscard]] bool inside(PhysicalAddress frame, PhysicalAddress block,
+                          std::size_t bytes) noexcept {
   return frame >= block && frame.value() < block.value() + bytes;
 }
 
@@ -385,7 +384,7 @@ KTEST_ALL_CPUS(Rmap, moves_lose_no_writes, cpu) {
 
   // The frame comes from the object, not from a translation: the next move of a page need not
   // wait for its writer to fault it back in, and often meets that fault halfway.
-  const auto move = [](const std::size_t page) {
+  const auto move = [](std::size_t page) {
     if (const auto frame = object->get_page(page); frame && rmap::migrate(*frame)) {
       moves.fetch_add(1, std::memory_order_relaxed);
     }

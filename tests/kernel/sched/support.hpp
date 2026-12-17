@@ -27,7 +27,7 @@ inline constexpr klib::Duration A_MOMENT = klib::Duration::milliseconds(5);
 
 /// Gives the CPU to whatever wants it until @p done says so.
 template <typename Pred>
-[[nodiscard]] bool wait_for(Pred&& done, const klib::Duration timeout = PATIENCE) noexcept {
+[[nodiscard]] bool wait_for(Pred&& done, klib::Duration timeout = PATIENCE) noexcept {
   const klib::TimePoint deadline = drivers::SystemClock::now() + timeout;
 
   while (!done()) {
@@ -50,7 +50,7 @@ inline void sleep_until_set(const std::atomic<bool>& flag) noexcept {
   }
 }
 
-inline void spin_for(const klib::Duration time) noexcept {
+inline void spin_for(klib::Duration time) noexcept {
   const klib::TimePoint end = drivers::SystemClock::now() + time;
   while (drivers::SystemClock::now() < end) {
     hw::pause();
@@ -60,21 +60,20 @@ inline void spin_for(const klib::Duration time) noexcept {
 /// The last CPU: an AP if there is one, as the BSP is busy running the test.
 [[nodiscard]] inline std::uint32_t last_cpu() noexcept { return hw::smp::online_cpus() - 1; }
 
-[[nodiscard]] inline sched::ThreadCreateOptions pinned_to(const std::uint32_t cpu) noexcept {
+[[nodiscard]] inline sched::ThreadCreateOptions pinned_to(std::uint32_t cpu) noexcept {
   return {.preferred_cpu = cpu, .pinned = true};
 }
 
 /// Options for a thread of @p priority. @p pin_to picks a CPU to pin it to, if any.
 [[nodiscard]] inline sched::ThreadCreateOptions of_class(
-    const sched::PriorityClass priority,
-    const std::uint32_t pin_to = sched::NO_PREFERENCE) noexcept {
+    sched::PriorityClass priority, std::uint32_t pin_to = sched::NO_PREFERENCE) noexcept {
   return {.priority = priority, .preferred_cpu = pin_to, .pinned = pin_to != sched::NO_PREFERENCE};
 }
 
 /// Starts a thread. @return It, or null, and it must not be touched once it may have ended.
 template <typename Payload>
-sched::Thread* start(const std::string_view name, void (*entry)(Payload*) noexcept,
-                     Payload* payload, const sched::ThreadCreateOptions& opts = {}) noexcept {
+sched::Thread* start(std::string_view name, void (*entry)(Payload*) noexcept, Payload* payload,
+                     const sched::ThreadCreateOptions& opts = {}) noexcept {
   const auto created = sched::Thread::spawn_kernel(name, entry, payload, opts);
   if (!created || !sched::Scheduler::enqueue(*created)) {
     return nullptr;
@@ -88,7 +87,7 @@ class Rng {
   std::uint64_t m_state;
 
  public:
-  explicit constexpr Rng(const std::uint64_t seed) noexcept : m_state(seed * 2 + 1) {}
+  explicit constexpr Rng(std::uint64_t seed) noexcept : m_state(seed * 2 + 1) {}
 
   [[nodiscard]] constexpr std::uint64_t next() noexcept {
     m_state ^= m_state << 13;
@@ -97,7 +96,7 @@ class Rng {
     return m_state;
   }
 
-  [[nodiscard]] constexpr std::uint64_t below(const std::uint64_t limit) noexcept {
+  [[nodiscard]] constexpr std::uint64_t below(std::uint64_t limit) noexcept {
     return next() % limit;
   }
 };

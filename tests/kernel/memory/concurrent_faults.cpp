@@ -31,7 +31,7 @@ constexpr auto RW = AccessFlags::Read | AccessFlags::Write;
 constexpr VirtualAddress USER_BASE{0x0000100000000000ul};
 constexpr Duration RUN = Duration::milliseconds(300);
 
-[[nodiscard]] VirtualAddress page_of(const VirtualAddress base, const std::size_t i) noexcept {
+[[nodiscard]] VirtualAddress page_of(VirtualAddress base, std::size_t i) noexcept {
   return base + static_cast<VirtualAddress::OffsetType>(i * PAGE_SIZE);
 }
 
@@ -51,13 +51,13 @@ struct Rounds {
     stop.store(false);
   }
 
-  void start(const std::uint64_t number, const VirtualAddress range) noexcept {
+  void start(std::uint64_t number, VirtualAddress range) noexcept {
     base.store(range.value(), std::memory_order_relaxed);
     done.store(0, std::memory_order_relaxed);
     round.store(number, std::memory_order_release);
   }
 
-  void wait_for(const std::uint32_t readers) const noexcept {
+  void wait_for(std::uint32_t readers) const noexcept {
     while (done.load(std::memory_order_acquire) != readers) {
       hw::pause();
     }
@@ -86,8 +86,8 @@ struct Faulted {
   std::uint64_t failed{0};
 };
 
-void read_fault_all(AddressSpace& space, const VirtualAddress base, const std::size_t pages,
-                    Rng& rng, Faulted& out) noexcept {
+void read_fault_all(AddressSpace& space, VirtualAddress base, std::size_t pages, Rng& rng,
+                    Faulted& out) noexcept {
   // Any odd stride visits every page of a power of two once.
   const std::size_t first = rng.next() % pages;
   const std::size_t stride = (rng.next() % (pages / 2)) * 2 + 1;
@@ -312,16 +312,14 @@ KTEST_ALL_CPUS(ConcurrentFaults, faults_and_writers_in_one_space_keep_every_page
 
   sync_cpus();
 
-  const auto one_pass = [&](const std::uint64_t pass) noexcept {
+  const auto one_pass = [&](std::uint64_t pass) noexcept {
     const auto range = space->alloc(PAGES * PAGE_SIZE, RW);
     if (!range.has_value()) {
       failed.fetch_add(1, std::memory_order_relaxed);
       return;
     }
 
-    const auto tag = [&](const std::size_t i) {
-      return (std::uint64_t{cpu} << 48) | (pass << 16) | i;
-    };
+    const auto tag = [&](std::size_t i) { return (std::uint64_t{cpu} << 48) | (pass << 16) | i; };
 
     for (std::size_t i = 0; i < PAGES; ++i) {
       const VirtualAddress page = page_of(*range, i);

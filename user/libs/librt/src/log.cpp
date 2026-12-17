@@ -55,10 +55,10 @@ void write_debug(std::string_view text) noexcept {
 void format_origin(ulib::StringBuffer& buf, std::string_view tag, std::string_view file,
                    std::uint_least32_t line) noexcept {
   if (!tag.empty()) {
-    ulib::format_to(buf, "{} | ", ulib::dyn(tag, detail::ORIGIN_WIDTH));
+    ulib::format_to(buf, "{} | ", ulib::dyn(tag, ulib::log::ORIGIN_WIDTH));
   } else {
-    ulib::format_to(buf, "{}:{} | ", ulib::dyn(file, detail::FILE_WIDTH),
-                    ulib::dyn(line, detail::LINE_WIDTH));
+    ulib::format_to(buf, "{}:{} | ", ulib::dyn(file, ulib::log::FILE_WIDTH),
+                    ulib::dyn(line, ulib::log::LINE_WIDTH));
   }
 }
 
@@ -66,8 +66,8 @@ void format_origin(ulib::StringBuffer& buf, std::string_view tag, std::string_vi
                                                   std::string_view tag, std::string_view file,
                                                   std::uint_least32_t line,
                                                   std::string_view msg) noexcept {
-  const detail::LogStyle style = detail::get_level_style(level);
-  const std::string_view name = detail::level_name(level);
+  const ulib::log::LogStyle style = ulib::log::get_level_style(level);
+  const std::string_view name = ulib::log::level_name(level);
   ulib::format_to(buf, "[{}] ", ulib::styled(name, style.f, style.b, style.s));
   format_origin(buf, tag, file, line);
   ulib::format_to(buf, "{}", msg);
@@ -79,7 +79,7 @@ void format_origin(ulib::StringBuffer& buf, std::string_view tag, std::string_vi
                                                  std::string_view tag, std::string_view file,
                                                  std::uint_least32_t line,
                                                  std::string_view msg) noexcept {
-  ulib::format_to(buf, "[{}] ", detail::level_name(level));
+  ulib::format_to(buf, "[{}] ", ulib::log::level_name(level));
   format_origin(buf, tag, file, line);
   ulib::format_to(buf, "{}", msg);
   return buf.view();

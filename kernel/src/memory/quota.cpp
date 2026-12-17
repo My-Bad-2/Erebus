@@ -138,7 +138,7 @@ std::expected<void, Error> QuotaCharge::grow(std::size_t bytes) noexcept {
   return {};
 }
 
-void QuotaCharge::shrink(const std::size_t bytes) noexcept {
+void QuotaCharge::shrink(std::size_t bytes) noexcept {
   if (bytes == 0) {
     return;
   }

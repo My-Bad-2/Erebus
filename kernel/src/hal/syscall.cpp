@@ -75,7 +75,7 @@ constexpr RFlags CLEARED_ON_ENTRY = RFlags{}
 
 // The C++ half of entry(), with interrupts off on the way in and out.
 // Returns whether the way back can be SYSRET.
-[[gnu::used]] bool from_user(Frame* const frame) noexcept {
+[[gnu::used]] bool from_user(Frame* frame) noexcept {
   core::syscall::handle(frame->regs, {
                                          .rip = frame->rip,
                                          .rsp = frame->rsp,
@@ -149,7 +149,7 @@ constexpr RFlags CLEARED_ON_ENTRY = RFlags{}
 
 // SYSCALL from 32-bit compatibility mode (AMD). Switches GS and kernel stack safely, then
 // delivers #UD cleanly rather than executing sysretl with a 64-bit STAR layout.
-[[noreturn, gnu::used]] void refuse_compat(Frame* const frame) noexcept {
+[[noreturn, gnu::used]] void refuse_compat(Frame* frame) noexcept {
   const interrupts::Event event{
       .category = interrupts::EventClass::Exception,
       .vector = std::to_underlying(interrupts::InterruptVector::InvalidOpcode),

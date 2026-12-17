@@ -8,7 +8,7 @@
 
 namespace user::pci {
 namespace {
-constexpr std::uint64_t PAGE_SIZE = 4096;
+using sys::PAGE_SIZE;
 
 constexpr std::uint16_t MSI_CTRL_OFFSET = 0x02;
 constexpr std::uint16_t MSI_CTRL_ENABLE = 1u << 0;
@@ -192,7 +192,7 @@ sys::Result<void> DeviceIrq::init_msix_table(const EcamSpace& ecam, Bdf bdf,
   }
 
   // Ensure MemorySpace decode is on (for MSI-X table MMIO) and legacy INTx is disabled.
-  const auto res = ecam.modify<std::uint16_t>(bdf, reg::COMMAND, [](const std::uint16_t raw) {
+  const auto res = ecam.modify<std::uint16_t>(bdf, reg::COMMAND, [](std::uint16_t raw) {
     return CommandReg{raw}.with_memory_space().with_interrupt_disable().raw();
   });
   if (!res) [[unlikely]] {
@@ -464,7 +464,7 @@ sys::Result<void> DeviceIrq::set_masked(const EcamSpace& ecam, Bdf bdf,
                                         const DeviceCapabilities& caps, std::uint16_t vector_index,
                                         bool masked) noexcept {
   if (m_mode == IrqMode::Msix) {
-    VectorEntry* const entry = find_vector(vector_index);
+    VectorEntry* entry = find_vector(vector_index);
     if (entry == nullptr) [[unlikely]] {
       return std::unexpected(sys::Error::NotFound);
     }
@@ -497,7 +497,7 @@ sys::Result<void> DeviceIrq::set_masked(const EcamSpace& ecam, Bdf bdf,
   }
 
   if (m_mode == IrqMode::Gsi) {
-    VectorEntry* const entry = find_vector(0);
+    VectorEntry* entry = find_vector(0);
     if (vector_index != 0 || entry == nullptr) [[unlikely]] {
       return std::unexpected(sys::Error::NotFound);
     }

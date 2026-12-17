@@ -261,7 +261,7 @@ void poll_faults() noexcept {
   }
 }
 
-bool enable_fault_interrupts(const std::uint32_t destination, const std::uint8_t vector) noexcept {
+bool enable_fault_interrupts(std::uint32_t destination, std::uint8_t vector) noexcept {
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     if (destination > 0xFF && !detail::g_units[i].caps.extended_ids()) {
       return false;

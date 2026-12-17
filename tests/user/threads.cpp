@@ -92,7 +92,7 @@ KTEST(Threads, exit_through_a_capability_ends_threads_spinning_in_ring_3) {
     thread_id = *thread;
   }
 
-  const auto spin_for = [](const std::uint64_t ns) {
+  const auto spin_for = [](std::uint64_t ns) {
     const std::uint64_t until = sys::time::now() + ns;
     while (sys::time::now() < until) {
       asm volatile("pause");

@@ -61,18 +61,16 @@ extern std::uint32_t g_node_count;
 }
 
 // Requires: `cpu < possible_cpus()` and initialize() has run.
-[[nodiscard]] inline CpuEntry& entry(const std::uint32_t cpu) noexcept {
-  return detail::g_cpus[cpu];
-}
+[[nodiscard]] inline CpuEntry& entry(std::uint32_t cpu) noexcept { return detail::g_cpus[cpu]; }
 
 [[nodiscard]] inline std::uint32_t node_count() noexcept { return detail::g_node_count; }
 
 // Requires: `node < node_count()`.
-[[nodiscard]] inline PerNumaNode* node_area(const std::uint32_t node) noexcept {
+[[nodiscard]] inline PerNumaNode* node_area(std::uint32_t node) noexcept {
   return detail::g_nodes[node];
 }
 
-[[nodiscard]] inline bool is_online(const std::uint32_t cpu) noexcept {
+[[nodiscard]] inline bool is_online(std::uint32_t cpu) noexcept {
   if (cpu / 64 >= detail::g_mask_words) {
     return false;
   }

@@ -76,7 +76,7 @@ std::int64_t proc_fork(const Frame& frame) noexcept {
     return encode_error(name.error());
   }
 
-  proc::Process* const self = proc::current_process();
+  proc::Process* self = proc::current_process();
   if (self == nullptr) [[unlikely]] {
     return encode_error(Error::InvalidState);
   }
@@ -103,7 +103,7 @@ std::int64_t proc_fork_here(const Frame& frame) noexcept {
     return encode_error(name.error());
   }
 
-  proc::Process* const self = proc::current_process();
+  proc::Process* self = proc::current_process();
   if (self == nullptr || self == proc::kernel_process()) [[unlikely]] {
     return encode_error(Error::InvalidState);
   }
@@ -143,7 +143,7 @@ std::int64_t proc_exit(const Frame& frame) noexcept {
 
   const auto status = static_cast<int>(frame.arg<1>());
   if (proc_id->is_null()) [[likely]] {
-    proc::Process* const self = proc::current_process();
+    proc::Process* self = proc::current_process();
     if (self == nullptr || self == proc::kernel_process()) [[unlikely]] {
       return encode_error(Error::InvalidState);
     }
@@ -176,7 +176,7 @@ std::int64_t proc_wait(const Frame& frame) noexcept {
   std::expected<proc::ProcessId, Error> collected;
 
   if (proc_id->is_null()) [[likely]] {
-    proc::Process* const self = proc::current_process();
+    proc::Process* self = proc::current_process();
     if (self == nullptr) [[unlikely]] {
       return encode_error(Error::InvalidState);
     }
@@ -217,7 +217,7 @@ std::int64_t proc_id(const Frame& frame) noexcept {
   }
 
   if (proc_cap->is_null()) [[likely]] {
-    const proc::Process* const self = proc::current_process();
+    const proc::Process* self = proc::current_process();
     if (self == nullptr) [[unlikely]] {
       return encode_error(Error::InvalidState);
     }

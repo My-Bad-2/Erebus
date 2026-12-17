@@ -113,7 +113,7 @@ void CpuInfo::parse_tlb() noexcept {
   }
 
   if (m_vendor == Vendor::Amd) {
-    auto push = [this](const std::uint32_t reg, const PageSize size, const bool is_l2) {
+    auto push = [this](std::uint32_t reg, PageSize size, bool is_l2) {
       if (m_num_tlbs < m_tlbs.size()) {
         const std::uint32_t d_entries = is_l2 ? ((reg >> 16) & 0xFFF) : ((reg >> 16) & 0xFF);
         if (d_entries > 0) {
@@ -164,7 +164,7 @@ void CpuInfo::parse_tlb() noexcept {
 }
 
 void CpuInfo::parse_topology() noexcept {
-  const auto try_x2apic_topo = [this](const std::uint32_t leaf) noexcept {
+  const auto try_x2apic_topo = [this](std::uint32_t leaf) noexcept {
     for (std::uint32_t i = 0; i < m_topology.size() && m_num_topology < m_topology.size(); ++i) {
       const auto r = query(leaf, i);
       const std::uint32_t type = (r.ecx >> 8) & 0xFF;
@@ -232,7 +232,7 @@ void CpuInfo::parse_hypervisor() noexcept {
   }
 }
 
-void CpuInfo::parse_fms(const std::uint32_t eax) noexcept {
+void CpuInfo::parse_fms(std::uint32_t eax) noexcept {
   m_stepping = eax & 0xF;
   const std::uint32_t base_model = (eax >> 4) & 0xF;
   const std::uint32_t base_family = (eax >> 8) & 0xF;

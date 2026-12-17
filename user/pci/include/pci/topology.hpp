@@ -8,6 +8,7 @@
 #include "pci/caps.hpp"
 #include "pci/ecam.hpp"
 #include "pci/regs.hpp"
+#include "rt/pci.hpp"
 #include "sys/errors.hpp"
 
 namespace user::pci {
@@ -43,21 +44,18 @@ struct DeviceDescriptor {
 };
 
 struct DeviceFilter {
-  static constexpr std::uint16_t ANY_U16 = 0xFFFF;
-  static constexpr std::uint8_t ANY_U8 = 0xFF;
-
-  std::uint16_t vendor_id{ANY_U16};
-  std::uint16_t device_id{ANY_U16};
-  std::uint8_t class_code{ANY_U8};
-  std::uint8_t subclass{ANY_U8};
-  std::uint8_t prog_if{ANY_U8};
+  std::uint16_t vendor_id{rt::pci::ANY_U16};
+  std::uint16_t device_id{rt::pci::ANY_U16};
+  std::uint8_t class_code{rt::pci::ANY_U8};
+  std::uint8_t subclass{rt::pci::ANY_U8};
+  std::uint8_t prog_if{rt::pci::ANY_U8};
 
   [[nodiscard]] constexpr bool matches(const DeviceDescriptor& d) const noexcept {
-    return (vendor_id == ANY_U16 || d.vendor_id == vendor_id) &&
-           (device_id == ANY_U16 || d.device_id == device_id) &&
-           (class_code == ANY_U8 || d.class_code == class_code) &&
-           (subclass == ANY_U8 || d.subclass == subclass) &&
-           (prog_if == ANY_U8 || d.prog_if == prog_if);
+    return (vendor_id == rt::pci::ANY_U16 || d.vendor_id == vendor_id) &&
+           (device_id == rt::pci::ANY_U16 || d.device_id == device_id) &&
+           (class_code == rt::pci::ANY_U8 || d.class_code == class_code) &&
+           (subclass == rt::pci::ANY_U8 || d.subclass == subclass) &&
+           (prog_if == rt::pci::ANY_U8 || d.prog_if == prog_if);
   }
 };
 
@@ -79,7 +77,7 @@ class Topology {
   [[nodiscard]] SwizzledIntx swizzle_intx(const DeviceDescriptor& dev) const noexcept;
   [[nodiscard]] bool bar_page_overlaps_other(Bdf owner, std::uint64_t phys_page_start,
                                              std::uint64_t phys_page_end) const noexcept;
-  [[nodiscard]] sys::Result<void> upsert_device(DeviceDescriptor desc) noexcept;
+  [[nodiscard]] sys::Result<void> upsert_device(DeviceDescriptor&& desc) noexcept;
   void remove_device(Bdf bdf) noexcept;
 
   // Iterates all devices matching `filter`; stops early if `fn` returns false.

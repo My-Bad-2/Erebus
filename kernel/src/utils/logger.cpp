@@ -13,7 +13,7 @@ class [[nodiscard]] ConsoleGuard {
   bool m_locked{false};
 
  public:
-  explicit ConsoleGuard(const bool urgent = false) noexcept : m_flags(hw::irq::save()) {
+  explicit ConsoleGuard(bool urgent = false) noexcept : m_flags(hw::irq::save()) {
     if (!urgent) {
       console_lock.lock();
       m_locked = true;
@@ -70,7 +70,7 @@ void initialize(const drivers::uart::SerialPort& port) noexcept {
   console->append("[CONSOLE] Switched to the ACPI SPCR console.\n");
 }
 
-void write_console(const std::string_view msg, const bool urgent) noexcept {
+void write_console(std::string_view msg, bool urgent) noexcept {
   ConsoleGuard guard{urgent};
   ensure_console_init();
 
@@ -81,7 +81,7 @@ void write_console(const std::string_view msg, const bool urgent) noexcept {
 }  // namespace kernel::utils::logger
 
 namespace kernel::utils {
-void assertion_failed(const char* condition, const std::source_location where) noexcept {
+void assertion_failed(const char* condition, std::source_location where) noexcept {
   logger::fatal("Assertion failed: {} ({}:{} in {})\n", condition, where.file_name(), where.line(),
                 where.function_name());
 }

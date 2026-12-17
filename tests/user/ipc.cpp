@@ -30,7 +30,7 @@ struct Server {
   int rounds{1};
 };
 
-void receive_one(void* const context) noexcept {
+void receive_one(void* context) noexcept {
   auto& server = *static_cast<Server*>(context);
   const auto message = sys::ipc::recv(server.endpoint);
   if (!message) {
@@ -40,7 +40,7 @@ void receive_one(void* const context) noexcept {
 
   server.received = *message;
   const std::size_t length = message->tag.get_length();
-  const sys::IpcBuffer* const buffer = sys::ipc::default_buffer();
+  const sys::IpcBuffer* buffer = sys::ipc::default_buffer();
   for (std::size_t i = 0; i < length; ++i) {
     server.words[i] = i < sys::MsgTag::MAX_INLINE_WORDS
                           ? message->words[i]
@@ -52,7 +52,7 @@ void receive_one(void* const context) noexcept {
 }
 
 // Answers @p rounds calls, each with every word plus one, and the badge it came with in word 5.
-void answer_calls(void* const context) noexcept {
+void answer_calls(void* context) noexcept {
   auto& server = *static_cast<Server*>(context);
   auto request = sys::ipc::recv(server.endpoint);
   for (int round = 0; request && round < server.rounds; ++round) {
@@ -111,7 +111,7 @@ KTEST(Notification, wait_sleeps_until_a_signal_comes) {
 
   auto thread = rt::Thread::spawn(
       "waiter",
-      [](void* const context) noexcept {
+      [](void* context) noexcept {
         auto& self = *static_cast<Waiter*>(context);
         self.bits.store(sys::ipc::wait(self.notification).value_or(0));
         self.done.store(true);
@@ -272,7 +272,7 @@ KTEST(Endpoint, a_saved_reply_answers_later) {
 
   auto thread = rt::Thread::spawn(
       "saver",
-      [](void* const context) noexcept {
+      [](void* context) noexcept {
         auto& self = *static_cast<Saver*>(context);
         if (sys::ipc::recv(self.endpoint)) {
           self.saved = sys::ipc::save_reply().value_or(NULL_CAP);
@@ -289,7 +289,7 @@ KTEST(Endpoint, a_saved_reply_answers_later) {
   } caller{.endpoint = *endpoint};
   auto calling = rt::Thread::spawn(
       "caller",
-      [](void* const context) noexcept {
+      [](void* context) noexcept {
         auto& self = *static_cast<Caller*>(context);
         self.answer = sys::ipc::call(self.endpoint, Message{LABEL})
                           .transform([](const Message& m) { return m.words[0]; })
@@ -345,7 +345,7 @@ KTEST(Ipc, io_ring_round_trip_and_rejects_corrupted_peer_indices) {
 
   const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite);
   KREQUIRE_OK(mapped);
-  auto* const layout = new (*mapped) Layout{};
+  auto* layout = new (*mapped) Layout{};
 
   struct Ctx {
     Layout* layout;

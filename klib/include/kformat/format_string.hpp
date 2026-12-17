@@ -46,7 +46,7 @@ class FormatValidator {
     ++m_auto_idx;
   }
 
-  constexpr void use_explicit(const std::size_t idx) {
+  constexpr void use_explicit(std::size_t idx) {
     if (m_implicit_mode) compile_error_mixed_format_args();
     m_explicit_mode = true;
     if (idx >= m_num_args) compile_error_explicit_arg_out_of_bounds();

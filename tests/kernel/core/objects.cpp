@@ -358,8 +358,8 @@ KTEST(IrqHandler, a_move_waits_for_what_is_pending_at_the_old_cpu) {
 KTEST(DeviceMemory, keeps_ram_and_the_kernels_registers_out) {
   auto device = made(ipc::DeviceMemory::create());
   KREQUIRE(device);
-  const auto create = [&](const PhysicalAddress base, const std::size_t size,
-                          const CapRights rights = CapRights::Manage) {
+  const auto create = [&](PhysicalAddress base, std::size_t size,
+                          CapRights rights = CapRights::Manage) {
     return device->create_region(rights, base, size, memory::vmm::CacheMode::Uncacheable, nullptr);
   };
 
@@ -470,14 +470,14 @@ KTEST(DmaPool, buffers_come_from_a_quota_and_stay_put) {
                                      memory::vmm::CacheMode::WriteBack, segments);
   KREQUIRE(buffer.has_value());
   KEXPECT_EQ(pool->allocated(), 3 * PAGE_SIZE);
-  KEXPECT(buffer->first_phys_addr == segments[0].phys_addr);
+  KEXPECT(buffer->first_phys_addr.value() == segments[0].phys_addr);
 
   for (std::size_t i = 0; i < segments.size(); ++i) {
     const VirtualAddress page =
         buffer->virt_addr + static_cast<VirtualAddress::OffsetType>(i * PAGE_SIZE);
     page.as<volatile std::uint64_t>()[0] = 0xD0 + i;
     const auto found = kernel.pagemap().translate(page);
-    KEXPECT(found && found->phys_address == segments[i].phys_addr);
+    KEXPECT(found && found->phys_address.value() == segments[i].phys_addr);
   }
 
   KEXPECT(pool->allocate(kernel, ALL, 2 * PAGE_SIZE).error() == Error::OutOfMemory);
@@ -518,7 +518,7 @@ KTEST(ThreadCap, follows_its_thread_and_fails_what_it_left_unanswered) {
 
         Message request{};
         KEXPECT(s->endpoint->recv(*ctx, request, CapRights::Read).has_value());
-        KEXPECT(Endpoint::reply(*ctx, Message{0xE1, request.regs[0] * 2}).has_value());
+        KEXPECT(Endpoint::reply(*ctx, Message{0xE1, request.words[0] * 2}).has_value());
         s->answered.fetch_add(1, std::memory_order_release);
         KEXPECT(s->endpoint->recv(*ctx, request, CapRights::Read).has_value());
       },
@@ -531,7 +531,7 @@ KTEST(ThreadCap, follows_its_thread_and_fails_what_it_left_unanswered) {
   ipc::ThreadIpcContext ctx;
   Message answer{};
   KEXPECT(endpoint->call(ctx, Message{0xE0, 21}, answer, 0, CapRights::Write).has_value());
-  KEXPECT_EQ(answer.regs[0], 42u);
+  KEXPECT_EQ(answer.words[0], 42u);
 
   // This one the thread takes and leaves with: the answer never comes, and the call says so once
   // the thread is destroyed.
@@ -611,8 +611,8 @@ KTEST(ThreadCap, faults_go_to_the_fault_endpoint) {
   KEXPECT(handler_ep->recv(ctx, fault, CapRights::Read).has_value());
   KEXPECT_EQ(fault.tag.get_label(), std::to_underlying(ipc::FaultMsgLabel::PageFault));
   KEXPECT_EQ(fault.badge, 0x77u);
-  KEXPECT_EQ(fault.regs[0], 0x1000u);
-  KEXPECT_EQ(fault.regs[3], thread->tid());
+  KEXPECT_EQ(fault.words[0], 0x1000u);
+  KEXPECT_EQ(fault.words[3], thread->tid());
   KEXPECT(Endpoint::reply(ctx, Message{0}).has_value());
 
   KEXPECT(handler_ep->recv(ctx, fault, CapRights::Read).has_value());

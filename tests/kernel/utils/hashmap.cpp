@@ -9,9 +9,7 @@ std::uint64_t g_objects[KEYS];
 bool g_present[KEYS];
 
 // Page-aligned keys: the low twelve bits never change, which a weak hash would choke on.
-[[nodiscard]] constexpr std::uint64_t key_of(const std::uint64_t i) noexcept {
-  return (i + 1) << 12;
-}
+[[nodiscard]] constexpr std::uint64_t key_of(std::uint64_t i) noexcept { return (i + 1) << 12; }
 }  // namespace
 
 KTEST(FastHashMap, agrees_with_a_model_on_random_operations) {
@@ -48,7 +46,7 @@ KTEST(FastHashMap, agrees_with_a_model_on_random_operations) {
 
   std::size_t visited = 0;
   bool matches = true;
-  map.for_each([&](const std::uint64_t key, std::uint64_t* object) {
+  map.for_each([&](std::uint64_t key, std::uint64_t* object) {
     const std::uint64_t i = (key >> 12) - 1;
     matches = matches && i < KEYS && g_present[i] && object == &g_objects[i];
     ++visited;

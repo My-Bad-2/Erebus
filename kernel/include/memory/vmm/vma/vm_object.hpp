@@ -54,7 +54,7 @@ class VMObject {
     return PhysicalAddress{reinterpret_cast<std::uintptr_t>(token) & ~std::uintptr_t{1}};
   }
 
-  [[nodiscard]] static PhysToken* pack(const PhysicalAddress addr) noexcept {
+  [[nodiscard]] static PhysToken* pack(PhysicalAddress addr) noexcept {
     return reinterpret_cast<PhysToken*>(addr.value() | 1);
   }
 
@@ -97,8 +97,8 @@ class VMObject {
 
   void expand_max_pages(std::size_t new_max_pages) noexcept;
   void adopt_commit(QuotaCharge&& charge) noexcept { m_commit = std::move(charge); }
-  void commit_less(const std::size_t bytes) noexcept { m_commit.shrink(bytes); }
-  [[nodiscard]] std::expected<void, Error> commit_more(const std::size_t bytes) noexcept {
+  void commit_less(std::size_t bytes) noexcept { m_commit.shrink(bytes); }
+  [[nodiscard]] std::expected<void, Error> commit_more(std::size_t bytes) noexcept {
     return m_commit.grow(bytes);
   }
 

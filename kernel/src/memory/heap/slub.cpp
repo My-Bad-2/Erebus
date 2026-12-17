@@ -14,13 +14,13 @@ namespace kernel::memory::heap {
 namespace {
 using namespace detail;
 
-[[nodiscard]] bool is_on_node(const std::uint32_t cpu, const void* node_id) noexcept {
+[[nodiscard]] bool is_on_node(std::uint32_t cpu, const void* node_id) noexcept {
   return hw::smp::entry(cpu).numa_node == *static_cast<const std::uint32_t*>(node_id);
 }
 
 // Runs fn(arg) on every CPU of the node, this one included if it is one of them, the way an IPI
 // would: with interrupts off.
-void run_on_node_cpus(std::uint32_t node_id, const hw::ipi::Function fn, void* arg) noexcept {
+void run_on_node_cpus(std::uint32_t node_id, hw::ipi::Function fn, void* arg) noexcept {
   hw::percpu::preempt_disable();
   (void)hw::ipi::call_many(&is_on_node, &node_id, fn, arg, hw::ipi::Wait::Yes);
 
@@ -148,7 +148,7 @@ void KmemCache::destroy() noexcept {
   // Slabs that still hold live objects are leaked rather than freed: handing them back to the
   // PMM would turn the caller's bug into silent memory corruption.
   std::uint64_t live_objects = 0;
-  const auto release_if_unused = [&](pmm::Page* slab, const std::uint32_t live) {
+  const auto release_if_unused = [&](pmm::Page* slab, std::uint32_t live) {
     if (live == 0) {
       release_slab(slab);
     } else {
@@ -211,7 +211,7 @@ std::uint16_t KmemCache::index_of(const pmm::Page* slab, const void* obj) const 
   return static_cast<std::uint16_t>((static_cast<std::uint64_t>(delta) * m_size_recip) >> 32);
 }
 
-void* KmemCache::object_at(const pmm::Page* slab, const std::uint16_t idx) const noexcept {
+void* KmemCache::object_at(const pmm::Page* slab, std::uint16_t idx) const noexcept {
   return page_to_virt(slab) + (static_cast<std::size_t>(idx) * m_size);
 }
 
@@ -340,7 +340,7 @@ pmm::Page* KmemCache::slab_of(const void* obj) const noexcept {
   return pmm::pfn_to_page(pfn & ~((1ul << m_order) - 1));
 }
 
-void KmemCache::free_slow(void* obj, const std::uint32_t cpu_id) noexcept {
+void KmemCache::free_slow(void* obj, std::uint32_t cpu_id) noexcept {
   pmm::Page* slab = slab_of(obj);
   CpuCache& cpu = m_cpu_caches[cpu_id];
 
@@ -482,7 +482,7 @@ void KmemCache::release_slab(pmm::Page* slab) const noexcept {
   pmm::free_pages(pmm::page_to_phys(slab), m_order);
 }
 
-void KmemCache::link_partial_locked(NodeCache& node, pmm::Page* slab, const bool front) noexcept {
+void KmemCache::link_partial_locked(NodeCache& node, pmm::Page* slab, bool front) noexcept {
   if (front) {
     slab->slub.prev_partial = nullptr;
     slab->slub.next_partial = node.partial_head;
@@ -593,7 +593,7 @@ void KmemCache::flush_every_cpu_partial(void*) noexcept {
   for_each_cache([](KmemCache& cache) { cache.flush_cpu_partials_local(); });
 }
 
-std::size_t KmemCache::trim_node(const std::uint32_t node_id) noexcept {
+std::size_t KmemCache::trim_node(std::uint32_t node_id) noexcept {
   NodeCache& node = m_node_caches[node_id];
   pmm::Page* empty = nullptr;
   std::size_t count = 0;
@@ -627,7 +627,7 @@ std::size_t KmemCache::trim_node(const std::uint32_t node_id) noexcept {
   return count << m_order;
 }
 
-std::size_t KmemCache::shrink_node(const std::uint32_t node_id) noexcept {
+std::size_t KmemCache::shrink_node(std::uint32_t node_id) noexcept {
   if (node_id >= m_node_caches.size()) [[unlikely]] {
     return 0;
   }
@@ -636,7 +636,7 @@ std::size_t KmemCache::shrink_node(const std::uint32_t node_id) noexcept {
   return trim_node(node_id);
 }
 
-std::size_t shrink_node(const std::uint32_t node_id) noexcept {
+std::size_t shrink_node(std::uint32_t node_id) noexcept {
   if (node_id >= pmm::g_topology.active_nodes()) [[unlikely]] {
     return 0;
   }
@@ -652,7 +652,7 @@ std::size_t shrink_node(const std::uint32_t node_id) noexcept {
   return pages;
 }
 
-pmm::Page* KmemCache::pop_from_node_partial(const std::uint32_t node_id) noexcept {
+pmm::Page* KmemCache::pop_from_node_partial(std::uint32_t node_id) noexcept {
   NodeCache& node = m_node_caches[node_id];
   utils::NakedGuard guard(node.lock);
 

@@ -33,19 +33,18 @@ constexpr std::size_t TRAMPOLINE_ALIGN = 16;
   return word == RETURN_TRAMPOLINE || ((word & 0xFF) == JMP_REL32 && (word >> 40) == 0xCC'CCCC);
 }
 
-[[nodiscard]] constexpr std::uint64_t jump_trampoline(const std::int32_t rel) noexcept {
+[[nodiscard]] constexpr std::uint64_t jump_trampoline(std::int32_t rel) noexcept {
   return JMP_REL32 | (std::uint64_t{static_cast<std::uint32_t>(rel)} << 8) | INT3_PADDING;
 }
 
-[[nodiscard]] bool in_range(const std::uintptr_t addr, const std::uint8_t* start,
+[[nodiscard]] bool in_range(std::uintptr_t addr, const std::uint8_t* start,
                             const std::uint8_t* end) noexcept {
   return addr >= reinterpret_cast<std::uintptr_t>(start) &&
          addr < reinterpret_cast<std::uintptr_t>(end);
 }
 
 // The trampoline word the entry asks for, or why it cannot have it.
-std::expected<std::uint64_t, Error> encode(const std::uintptr_t site,
-                                           const std::uintptr_t target) noexcept {
+std::expected<std::uint64_t, Error> encode(std::uintptr_t site, std::uintptr_t target) noexcept {
   if (!in_range(site, __static_call_tramps_start, __static_call_tramps_end) ||
       !klib::maths::is_aligned(site, TRAMPOLINE_ALIGN)) [[unlikely]] {
     return std::unexpected(Error::SiteOutOfTextBounds);
@@ -72,8 +71,8 @@ std::expected<std::uint64_t, Error> encode(const std::uintptr_t site,
 }
 
 // The entry that should decide the trampoline at `site`, if any applies to this CPU.
-const StaticCallEntry* best_entry(const std::span<const StaticCallEntry> entries,
-                                  const std::uintptr_t site, const hw::CpuInfo& cpu) noexcept {
+const StaticCallEntry* best_entry(std::span<const StaticCallEntry> entries, std::uintptr_t site,
+                                  const hw::CpuInfo& cpu) noexcept {
   const StaticCallEntry* best = nullptr;
   for (const StaticCallEntry& entry : entries) {
     if (entry.site == site && entry.requirements.is_met_by(cpu) &&
@@ -129,14 +128,14 @@ std::expected<void, Error> apply_ops(std::span<const PatchOp> ops,
       break;
     }
 
-    auto* const current = reinterpret_cast<const std::uint64_t*>(op.site);
+    auto* current = reinterpret_cast<const std::uint64_t*>(op.site);
     if (!is_trampoline(*current)) [[unlikely]] {
       status = std::unexpected(Error::UnexpectedSiteMnemonic);
       break;
     }
 
     // One aligned store: whoever runs the trampoline meanwhile sees the old jump or the new one.
-    auto* const writable = (*alias + (VirtualAddress{op.site} - tramps_start)).as<std::uint64_t>();
+    auto* writable = (*alias + (VirtualAddress{op.site} - tramps_start)).as<std::uint64_t>();
     std::atomic_ref{*writable}.store(*word, std::memory_order_release);
   }
 
@@ -151,7 +150,7 @@ std::expected<void, Error> apply_ops(std::span<const PatchOp> ops,
 }
 }  // namespace
 
-std::expected<void, Error> StaticCallPatcher::patch(const std::span<const PatchOp> ops) noexcept {
+std::expected<void, Error> StaticCallPatcher::patch(std::span<const PatchOp> ops) noexcept {
   return apply_ops(ops, hw::percpu::self()->info);
 }
 
@@ -210,14 +209,14 @@ std::expected<void, Error> StaticCallPatcher::apply_patches() noexcept {
       break;
     }
 
-    auto* const current = reinterpret_cast<const std::uint64_t*>(site);
+    auto* current = reinterpret_cast<const std::uint64_t*>(site);
     if (!is_trampoline(*current)) [[unlikely]] {
       status = std::unexpected(Error::UnexpectedSiteMnemonic);
       break;
     }
 
     // One aligned store: whoever runs the trampoline meanwhile sees the old jump or the new one.
-    auto* const writable = (*alias + (VirtualAddress{site} - tramps_start)).as<std::uint64_t>();
+    auto* writable = (*alias + (VirtualAddress{site} - tramps_start)).as<std::uint64_t>();
     std::atomic_ref{*writable}.store(*word, std::memory_order_release);
     ++patched;
   }

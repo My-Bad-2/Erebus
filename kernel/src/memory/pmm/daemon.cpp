@@ -52,7 +52,7 @@ std::atomic<DaemonControlBlock*> g_dcbs{nullptr};
 std::uint32_t g_dcb_count = 0;
 
 [[nodiscard]] bool below_high_watermark(NumaNode& node) noexcept {
-  return std::ranges::any_of(RECLAIMABLE_ZONES, [&](const PageMobility mobility) {
+  return std::ranges::any_of(RECLAIMABLE_ZONES, [&](PageMobility mobility) {
     const MobilityZone& zone = node.get_zone(mobility);
     return zone.get_free_pages() < zone.get_watermarks().high;
   });

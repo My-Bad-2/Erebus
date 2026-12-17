@@ -49,13 +49,13 @@ class Timer {
 
  public:
   constexpr Timer() noexcept = default;
-  constexpr explicit Timer(const Callback callback, void* context = nullptr,
-                           const TimerPrecision precision = TimerPrecision::Normal) noexcept
+  constexpr explicit Timer(Callback callback, void* context = nullptr,
+                           TimerPrecision precision = TimerPrecision::Normal) noexcept
       : m_callback(callback), m_context(context), m_precision(precision) {}
 
   // Requires: the timer has not been started.
-  constexpr void set_callback(const Callback callback, void* context = nullptr,
-                              const TimerPrecision precision = TimerPrecision::Normal) noexcept {
+  constexpr void set_callback(Callback callback, void* context = nullptr,
+                              TimerPrecision precision = TimerPrecision::Normal) noexcept {
     m_callback = callback;
     m_context = context;
     m_precision = precision;

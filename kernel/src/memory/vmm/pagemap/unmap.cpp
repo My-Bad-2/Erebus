@@ -1,3 +1,4 @@
+#include "internal.hpp"
 #include "memory/pmm.hpp"
 #include "memory/vmm/pagemap/pagemap.hpp"
 #include "memory/vmm/pagemap/tlb.hpp"
@@ -10,24 +11,6 @@ using UnmapResult = std::expected<PhysicalAddress, Error>;
 }  // namespace
 
 namespace detail {
-struct PageMap1G {
-  static UnmapResult unmap_emulated(PageMap& map, VirtualAddress virt) noexcept {
-    return map.unmap_1gb_as_2mb(virt);
-  }
-
-  static UnmapResult unmap_hw(PageMap& map, VirtualAddress virt) noexcept {
-    return map.unmap_1gb_native(virt);
-  }
-
-  static bool clear_if_emulated(PageMap& map, VirtualAddress virt, PhysicalAddress phys) noexcept {
-    return map.clear_if_1gb_emulated(virt, phys);
-  }
-
-  static bool clear_if_hw(PageMap& map, VirtualAddress virt, PhysicalAddress phys) noexcept {
-    return map.clear_if_leaf(virt, phys, PageSize::Size1G);
-  }
-};
-
 DECLARE_STATIC_CALL(UnmapResult, unmap_1gb_sc, PageMap&, VirtualAddress);
 DEFINE_STATIC_CALL(unmap_1gb_sc, PageMap1G::unmap_emulated);
 REGISTER_STATIC_CALL_ALT(unmap_1gb_sc, PageMap1G::unmap_hw, hw::Feature::GIB);
@@ -215,7 +198,7 @@ bool PageMap::clear_if(VirtualAddress virt, PhysicalAddress phys, PageSize size)
 
 void PageMap::free_table_later(PhysicalAddress table) noexcept {
   utils::rcu::call_after_grace_period(
-      [](void* const arg) noexcept {
+      [](void* arg) noexcept {
         pmm::free_pages(PhysicalAddress{reinterpret_cast<std::uintptr_t>(arg)}, 0);
       },
       reinterpret_cast<void*>(table.value()));

@@ -141,6 +141,8 @@ add_doxygen_docs(
     "${PROJECT_SOURCE_DIR}/user/libs/libproc/include"
     "${PROJECT_SOURCE_DIR}/user/libs/libdma/include"
     "${PROJECT_SOURCE_DIR}/user/libs/libblk-server/include"
+    "${PROJECT_SOURCE_DIR}/user/libs/libvfs-server/include"
+    "${PROJECT_SOURCE_DIR}/user/vfs/include"
     "${PROJECT_SOURCE_DIR}/user/root/include"
     "${PROJECT_SOURCE_DIR}/user/root/src"
 )

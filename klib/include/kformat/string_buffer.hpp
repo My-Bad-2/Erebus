@@ -14,7 +14,7 @@ class WriteTracker {
   std::size_t m_total_written{0};
 
  public:
-  constexpr explicit WriteTracker(const std::size_t max_capacity) noexcept
+  constexpr explicit WriteTracker(std::size_t max_capacity) noexcept
       : m_writable_capacity(max_capacity > 0 ? max_capacity - 1 : 0) {}
 
   [[nodiscard]] constexpr std::size_t writable_capacity() const noexcept {
@@ -29,7 +29,7 @@ class WriteTracker {
     return m_total_written < m_writable_capacity ? m_writable_capacity - m_total_written : 0;
   }
 
-  constexpr void record_write(const std::size_t n) noexcept { m_total_written += n; }
+  constexpr void record_write(std::size_t n) noexcept { m_total_written += n; }
 
   [[nodiscard]] constexpr std::size_t total_written() const noexcept { return m_total_written; }
 };
@@ -39,13 +39,13 @@ class StringBuffer {
   WriteTracker m_tracker;
 
  public:
-  constexpr explicit StringBuffer(const std::span<char> buffer) noexcept
+  constexpr explicit StringBuffer(std::span<char> buffer) noexcept
       : m_buffer(buffer), m_tracker(buffer.size()) {}
 
-  constexpr StringBuffer(char* buf, const std::size_t max_size) noexcept
+  constexpr StringBuffer(char* buf, std::size_t max_size) noexcept
       : m_buffer(buf, max_size), m_tracker(max_size) {}
 
-  [[gnu::always_inline]] constexpr void push(const char c) noexcept {
+  [[gnu::always_inline]] constexpr void push(char c) noexcept {
     const std::size_t pos = m_tracker.total_written();
     if (pos < m_tracker.writable_capacity()) [[likely]] {
       m_buffer[pos] = c;
@@ -54,11 +54,11 @@ class StringBuffer {
     m_tracker.record_write(1);
   }
 
-  constexpr void append(const std::string_view sv) noexcept {
+  constexpr void append(std::string_view sv) noexcept {
     const std::size_t avail = m_tracker.available_space();
     const std::size_t copy_len = sv.length() < avail ? sv.length() : avail;
     if (copy_len > 0) [[likely]] {
-      char* const dst = m_buffer.data() + m_tracker.current_offset();
+      char* dst = m_buffer.data() + m_tracker.current_offset();
       if !consteval {
         KLIB_NAMESPACE::memcpy(dst, sv.data(), copy_len);
       } else {
@@ -69,11 +69,11 @@ class StringBuffer {
     m_tracker.record_write(sv.length());
   }
 
-  constexpr void append_fill(const std::size_t count, const char c) noexcept {
+  constexpr void append_fill(std::size_t count, char c) noexcept {
     const std::size_t avail = m_tracker.available_space();
     const std::size_t fill_len = count < avail ? count : avail;
     if (fill_len > 0) [[likely]] {
-      char* const dst = m_buffer.data() + m_tracker.current_offset();
+      char* dst = m_buffer.data() + m_tracker.current_offset();
       if !consteval {
         KLIB_NAMESPACE::memset(dst, static_cast<unsigned char>(c), fill_len);
       } else {
@@ -92,7 +92,7 @@ class StringBuffer {
     return m_tracker.total_written();
   }
 
-  constexpr std::span<char> advance(const std::size_t n) noexcept {
+  constexpr std::span<char> advance(std::size_t n) noexcept {
     if (n > m_tracker.available_space()) {
       return {};
     }

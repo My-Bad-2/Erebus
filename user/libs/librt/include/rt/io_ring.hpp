@@ -54,7 +54,7 @@ class RingProducer {
 
   // Returns true if enqueued, false if full, or InvalidState if the peer corrupted head.
   // Pass ring = false when batching and call flush() once at the end.
-  [[nodiscard]] sys::Result<bool> try_push(const T& item, const bool ring = true) noexcept {
+  [[nodiscard]] sys::Result<bool> try_push(const T& item, bool ring = true) noexcept {
     if (m_queue == nullptr) [[unlikely]] {
       return std::unexpected(sys::Error::InvalidState);
     }
@@ -194,7 +194,7 @@ class IoRingClient {
       : m_sq(layout != nullptr ? &layout->sq : nullptr, driver_doorbell),
         m_cq(layout != nullptr ? &layout->cq : nullptr, client_doorbell) {}
 
-  [[nodiscard]] sys::Result<bool> submit(const Req& req, const bool ring = true) noexcept {
+  [[nodiscard]] sys::Result<bool> submit(const Req& req, bool ring = true) noexcept {
     return m_sq.try_push(req, ring);
   }
 
@@ -232,7 +232,7 @@ class IoRingDriver {
 
   void disarm_wakeup() noexcept { m_sq.disarm_wakeup(); }
 
-  [[nodiscard]] sys::Result<bool> complete(const Resp& resp, const bool ring = true) noexcept {
+  [[nodiscard]] sys::Result<bool> complete(const Resp& resp, bool ring = true) noexcept {
     return m_cq.try_push(resp, ring);
   }
 

@@ -32,7 +32,7 @@ class CpuTopology {
   std::uint64_t m_data;
 
  public:
-  constexpr explicit CpuTopology(const std::uint64_t val = 0) : m_data(val) {}
+  constexpr explicit CpuTopology(std::uint64_t val = 0) : m_data(val) {}
   [[nodiscard]] std::uint64_t raw() const noexcept { return m_data; }
 
   BF_RW(std::uint32_t, cpu_id, 0, 32)
@@ -43,7 +43,7 @@ class CpuContext {
   std::uint64_t m_data;
 
  public:
-  constexpr explicit CpuContext(const std::uint64_t val = 0) : m_data(val) {}
+  constexpr explicit CpuContext(std::uint64_t val = 0) : m_data(val) {}
   [[nodiscard]] std::uint64_t raw() const noexcept { return m_data; }
 
   BF_RW(std::uint8_t, ast_flags, 0, 8)       // Work for the way out of an interrupt
@@ -117,7 +117,7 @@ extern constinit PerCpu bsp;
 inline void set_current_thread(sched::Thread* thread) noexcept { WRITE_PCP(curr_thread, thread); }
 
 // Requires: the CPU is registered with the SMP code, or is the BSP.
-[[nodiscard, gnu::always_inline]] inline PerCpu* cpu_area(const std::uint32_t cpu_id) noexcept {
+[[nodiscard, gnu::always_inline]] inline PerCpu* cpu_area(std::uint32_t cpu_id) noexcept {
   if (smp::detail::g_cpus) [[likely]] {
     return smp::entry(cpu_id).area;
   }
@@ -147,11 +147,11 @@ inline constexpr std::uint8_t AST_DPC_PENDING = 1u << 1;
   return gs::read<AST_BYTE, std::uint8_t>();
 }
 
-[[gnu::always_inline]] inline void or_ast(const std::uint8_t mask) noexcept {
+[[gnu::always_inline]] inline void or_ast(std::uint8_t mask) noexcept {
   gs::set_bits<AST_BYTE>(mask);
 }
 
-[[gnu::always_inline]] inline std::uint8_t fetch_clear_ast(const std::uint8_t mask) noexcept {
+[[gnu::always_inline]] inline std::uint8_t fetch_clear_ast(std::uint8_t mask) noexcept {
   return gs::fetch_clear_bits<AST_BYTE>(mask);
 }
 

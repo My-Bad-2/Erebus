@@ -35,7 +35,7 @@ void Semaphore::acquire() noexcept {
   pass_on();
 }
 
-bool Semaphore::try_acquire_for(const klib::Duration timeout) noexcept {
+bool Semaphore::try_acquire_for(klib::Duration timeout) noexcept {
   if (try_acquire()) {
     return true;
   }
@@ -45,7 +45,7 @@ bool Semaphore::try_acquire_for(const klib::Duration timeout) noexcept {
   return acquired;
 }
 
-void Semaphore::release(const std::ptrdiff_t count) noexcept {
+void Semaphore::release(std::ptrdiff_t count) noexcept {
   KASSERT(count > 0);
 
   m_count.fetch_add(count, std::memory_order_release);

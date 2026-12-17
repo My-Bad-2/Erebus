@@ -19,8 +19,8 @@ inline constexpr std::uint32_t UNKNOWN_MHZ = 1000;
   return mhz * (type == hw::CoreType::Atom ? SMALL_CORE_PERCENT : 100);
 }
 
-[[nodiscard]] constexpr std::uint32_t scale_capacity(const std::uint32_t performance,
-                                                     const std::uint32_t fastest) noexcept {
+[[nodiscard]] constexpr std::uint32_t scale_capacity(std::uint32_t performance,
+                                                     std::uint32_t fastest) noexcept {
   if (fastest == 0 || performance >= fastest) {
     return FULL_CAPACITY;
   }

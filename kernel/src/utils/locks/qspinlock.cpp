@@ -12,7 +12,7 @@ struct QSpinlockWord {
   std::uint32_t m_data{0};
 
   constexpr QSpinlockWord() noexcept = default;
-  explicit constexpr QSpinlockWord(const std::uint32_t raw) noexcept : m_data(raw) {}
+  explicit constexpr QSpinlockWord(std::uint32_t raw) noexcept : m_data(raw) {}
 
   BF_RW(std::uint8_t, locked, 0, 8)
   BF_BIT_RW(pending, 8)
@@ -57,7 +57,7 @@ template <typename Pred>
     { p(v) } -> std::convertible_to<bool>;
   }
 [[nodiscard]] std::uint32_t wait_until(std::atomic<std::uint32_t>& word, Pred&& done,
-                                       const std::memory_order order) noexcept {
+                                       std::memory_order order) noexcept {
   std::uint32_t val = word.load(order);
   while (!done(val)) {
     detail::wait_monitor(&word, val);
@@ -86,7 +86,7 @@ void QSpinlock::slow_path_lock(std::uint32_t val) noexcept {
     if (!prev.has_waiters()) {
       if (prev.is_locked()) {
         (void)wait_until(
-            m_val, [](const std::uint32_t v) { return !QSpinlockWord{v}.is_locked(); },
+            m_val, [](std::uint32_t v) { return !QSpinlockWord{v}.is_locked(); },
             std::memory_order_acquire);
       }
 

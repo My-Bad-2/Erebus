@@ -23,7 +23,7 @@ class LCR {
   std::uint8_t m_data{0};
 
  public:
-  constexpr explicit LCR(const std::uint8_t val = 0) noexcept : m_data(val) {}
+  constexpr explicit LCR(std::uint8_t val = 0) noexcept : m_data(val) {}
   [[nodiscard]] constexpr std::uint8_t raw() const noexcept { return m_data; }
 
   BF_RW(std::uint8_t, word_length, 0, 2)
@@ -37,7 +37,7 @@ class FCR {
   std::uint8_t m_data{0};
 
  public:
-  constexpr explicit FCR(const std::uint8_t val = 0) noexcept : m_data(val) {}
+  constexpr explicit FCR(std::uint8_t val = 0) noexcept : m_data(val) {}
   [[nodiscard]] constexpr std::uint8_t raw() const noexcept { return m_data; }
 
   BF_BIT_WO(fifo_enable, 0)
@@ -52,7 +52,7 @@ class IIR {
   std::uint8_t m_data{0};
 
  public:
-  constexpr explicit IIR(const std::uint8_t val = 0) noexcept : m_data(val) {}
+  constexpr explicit IIR(std::uint8_t val = 0) noexcept : m_data(val) {}
   [[nodiscard]] constexpr std::uint8_t raw() const noexcept { return m_data; }
 
   BF_BIT_RO(interrupt_pending, 0)
@@ -65,7 +65,7 @@ class LSR {
   std::uint8_t m_data{0};
 
  public:
-  constexpr explicit LSR(const std::uint8_t val = 0) noexcept : m_data(val) {}
+  constexpr explicit LSR(std::uint8_t val = 0) noexcept : m_data(val) {}
   [[nodiscard]] constexpr std::uint8_t raw() const noexcept { return m_data; }
 
   BF_BIT_RO(data_ready, 0)
@@ -82,7 +82,7 @@ class IER {
   std::uint8_t m_data{0};
 
  public:
-  constexpr explicit IER(const std::uint8_t val = 0) noexcept : m_data(val) {}
+  constexpr explicit IER(std::uint8_t val = 0) noexcept : m_data(val) {}
   [[nodiscard]] constexpr std::uint8_t raw() const noexcept { return m_data; }
 
   BF_BIT_RW(rx_available, 0)
@@ -95,7 +95,7 @@ class MCR {
   std::uint8_t m_data{0};
 
  public:
-  constexpr explicit MCR(const std::uint8_t val = 0) noexcept : m_data(val) {}
+  constexpr explicit MCR(std::uint8_t val = 0) noexcept : m_data(val) {}
   [[nodiscard]] constexpr std::uint8_t raw() const noexcept { return m_data; }
 
   BF_BIT_RW(dtr, 0)
@@ -127,7 +127,7 @@ class SerialPort {
 
   template <typename Reg>
     requires klib::bitfield::WritableReg<Reg>
-  [[gnu::always_inline]] void write(const typename Reg::Type val) const noexcept {
+  [[gnu::always_inline]] void write(typename Reg::Type val) const noexcept {
     static_assert(Reg::access != klib::bitfield::Access::RO,
                   "Attempting to write a Read-Only register!");
 
@@ -161,7 +161,7 @@ class SerialPort {
  public:
   static constexpr std::uint32_t DEFAULT_CLOCK_HZ = 1'843'200;
 
-  constexpr explicit SerialPort(const hw::IoResource io) noexcept : m_io(io) {}
+  constexpr explicit SerialPort(hw::IoResource io) noexcept : m_io(io) {}
   [[nodiscard]] std::expected<void, std::string_view> initialize(
       std::uint32_t baud_rate = 115200, std::uint32_t base_clock_hz = DEFAULT_CLOCK_HZ) noexcept;
 

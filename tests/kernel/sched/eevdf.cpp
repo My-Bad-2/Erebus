@@ -20,7 +20,7 @@ using sched::NICE_0_WEIGHT;
 constexpr std::uint64_t SLICE = DEFAULT_SLICE_NS;
 
 // One step of a CPU: whatever the queue wants to run gets @p ns of time.
-Entity* run_for(EevdfQueue& queue, const std::uint64_t ns) noexcept {
+Entity* run_for(EevdfQueue& queue, std::uint64_t ns) noexcept {
   Entity* next = queue.pick();
   if (next != queue.current()) {
     if (queue.current() != nullptr) {
@@ -48,7 +48,7 @@ void empty(EevdfQueue& queue, std::array<Entity, N>& entities) noexcept {
   }
 }
 
-[[nodiscard]] constexpr std::int64_t distance(const std::uint64_t a, const std::uint64_t b) {
+[[nodiscard]] constexpr std::int64_t distance(std::uint64_t a, std::uint64_t b) {
   return a > b ? static_cast<std::int64_t>(a - b) : static_cast<std::int64_t>(b - a);
 }
 }  // namespace

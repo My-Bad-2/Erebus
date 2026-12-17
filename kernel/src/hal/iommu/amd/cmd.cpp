@@ -9,9 +9,9 @@ namespace kernel::hw::iommu::amd::detail {
 namespace {
 static_assert((regs::RING_ENTRIES & (regs::RING_ENTRIES - 1)) == 0);
 
-void enqueue(Unit& unit, const std::uint32_t d0, const std::uint32_t d1, const std::uint32_t d2,
-             const std::uint32_t d3) noexcept {
-  std::uint64_t* const slot = &unit.commands[unit.command_tail * 2];
+void enqueue(Unit& unit, std::uint32_t d0, std::uint32_t d1, std::uint32_t d2,
+             std::uint32_t d3) noexcept {
+  std::uint64_t* slot = &unit.commands[unit.command_tail * 2];
   slot[0] = d0 | (std::uint64_t{d1} << 32);
   slot[1] = d2 | (std::uint64_t{d3} << 32);
   unit.command_tail = (unit.command_tail + 1) & (regs::RING_ENTRIES - 1);
@@ -22,8 +22,8 @@ void commit(const Unit& unit) noexcept {
 }
 }  // namespace
 
-void submit(Unit& unit, const std::uint32_t d0, const std::uint32_t d1, const std::uint32_t d2,
-            const std::uint32_t d3) noexcept {
+void submit(Unit& unit, std::uint32_t d0, std::uint32_t d1, std::uint32_t d2,
+            std::uint32_t d3) noexcept {
   if (unit.unwaited + 2 >= regs::RING_ENTRIES) [[unlikely]] {
     (void)wait(unit);
   }
@@ -50,12 +50,11 @@ bool wait(Unit& unit) noexcept {
   return true;
 }
 
-void invalidate_device(Unit& unit, const std::uint16_t device) noexcept {
+void invalidate_device(Unit& unit, std::uint16_t device) noexcept {
   submit(unit, device, 0x2u << 28, 0, 0);
 }
 
-void invalidate_device_iotlb(Unit& unit, const Source source,
-                             const AttachOptions& options) noexcept {
+void invalidate_device_iotlb(Unit& unit, Source source, const AttachOptions& options) noexcept {
   constexpr std::uint32_t INVALIDATE_IOTLB_PAGES = 0x4u << 28;
   constexpr std::uint32_t SIZE = 1u << 0;
   const std::uint16_t device = source.requester_id;
@@ -72,17 +71,17 @@ void invalidate_device_iotlb(Unit& unit, const Source source,
   }
 }
 
-void invalidate_interrupts(Unit& unit, const std::uint16_t device) noexcept {
+void invalidate_interrupts(Unit& unit, std::uint16_t device) noexcept {
   submit(unit, device, 0x5u << 28, 0, 0);
 }
 
-void invalidate_domain(Unit& unit, const std::uint16_t domain) noexcept {
+void invalidate_domain(Unit& unit, std::uint16_t domain) noexcept {
   constexpr std::uint32_t SIZE = 1u << 0;
   constexpr std::uint32_t PDE = 1u << 1;
   submit(unit, 0, domain | (0x3u << 28), 0xFFFFF000u | SIZE | PDE, 0x7FFFFFFFu);
 }
 
-void invalidate_pasid(Unit& unit, const std::uint16_t domain, const std::uint32_t pasid) noexcept {
+void invalidate_pasid(Unit& unit, std::uint16_t domain, std::uint32_t pasid) noexcept {
   constexpr std::uint32_t SIZE = 1u << 0;
   constexpr std::uint32_t PDE = 1u << 1;
   constexpr std::uint32_t GUEST = 1u << 2;
@@ -125,7 +124,7 @@ void invalidate_range(Unit& unit, std::uint16_t domain, std::uint64_t base, std:
 
 void invalidate_all_fast(Unit& unit, const Domain*) noexcept { submit(unit, 0, 0x8u << 28, 0, 0); }
 
-void invalidate_all_or_domain_fallback(Unit& unit, const Domain* const domain) noexcept {
+void invalidate_all_or_domain_fallback(Unit& unit, const Domain* domain) noexcept {
   if ((unit.features & regs::EFR_INVALIDATE_ALL) != 0) {
     submit(unit, 0, 0x8u << 28, 0, 0);
     return;
@@ -144,8 +143,7 @@ void invalidate_all_or_domain_fallback(Unit& unit, const Domain* const domain) n
   }
 }
 
-void invalidate_everywhere(const std::uint16_t segment, const std::uint16_t device,
-                           const bool interrupts) noexcept {
+void invalidate_everywhere(std::uint16_t segment, std::uint16_t device, bool interrupts) noexcept {
   for (std::size_t i = 0; i < g_unit_count; ++i) {
     Unit& unit = g_units[i];
     if (unit.segment != segment || !unit.enabled) {

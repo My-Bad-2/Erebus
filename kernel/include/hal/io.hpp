@@ -23,7 +23,7 @@ concept MmioWidth = klib::maths::UnsignedInt<T> &&
 
 namespace pmio {
 template <PmioWidth T>
-[[nodiscard, gnu::always_inline]] T read(const std::uint16_t port) noexcept {
+[[nodiscard, gnu::always_inline]] T read(std::uint16_t port) noexcept {
   T ret;
   if constexpr (sizeof(T) == 1) {
     asm volatile("inb %w1, %0" : "=a"(ret) : "Nd"(port) : "memory");
@@ -37,7 +37,7 @@ template <PmioWidth T>
 }
 
 template <PmioWidth T>
-[[gnu::always_inline]] void write(const std::uint16_t port, const T val) noexcept {
+[[gnu::always_inline]] void write(std::uint16_t port, T val) noexcept {
   if constexpr (sizeof(T) == 1) {
     asm volatile("outb %0, %w1" : : "a"(val), "Nd"(port) : "memory");
   } else if constexpr (sizeof(T) == 2) {
@@ -54,7 +54,7 @@ template <PmioWidth T>
 
 namespace mmio {
 template <MmioWidth T>
-[[nodiscard, gnu::always_inline]] T read(const std::uintptr_t addr) noexcept {
+[[nodiscard, gnu::always_inline]] T read(std::uintptr_t addr) noexcept {
   T val;
   asm volatile("mov %1, %0"
                : "=r"(val)
@@ -64,7 +64,7 @@ template <MmioWidth T>
 }
 
 template <MmioWidth T>
-[[gnu::always_inline]] void write(const std::uintptr_t addr, const T val) noexcept {
+[[gnu::always_inline]] void write(std::uintptr_t addr, T val) noexcept {
   asm volatile("mov %1, %0" : "=m"(*reinterpret_cast<volatile T*>(addr)) : "r"(val) : "memory");
 }
 
@@ -79,25 +79,25 @@ class PmioResource {
 
  public:
   constexpr PmioResource() noexcept = default;
-  constexpr explicit PmioResource(const std::uint16_t base, const std::uint8_t stride = 1) noexcept
+  constexpr explicit PmioResource(std::uint16_t base, std::uint8_t stride = 1) noexcept
       : m_base{base}, m_stride{stride} {}
 
-  constexpr void set_base(const std::uint16_t base) noexcept { m_base = base; }
+  constexpr void set_base(std::uint16_t base) noexcept { m_base = base; }
   [[nodiscard]] constexpr std::uint16_t base() const noexcept { return m_base; }
   [[nodiscard]] constexpr std::uint8_t stride() const noexcept { return m_stride; }
   [[nodiscard]] constexpr explicit operator bool() const noexcept { return m_base != 0; }
 
-  [[nodiscard]] constexpr PmioResource subresource(const std::size_t offset) const noexcept {
+  [[nodiscard]] constexpr PmioResource subresource(std::size_t offset) const noexcept {
     return PmioResource{static_cast<std::uint16_t>(m_base + offset * m_stride), m_stride};
   }
 
   template <PmioWidth T>
-  [[gnu::always_inline]] void write(const std::size_t offset, const T val) const noexcept {
+  [[gnu::always_inline]] void write(std::size_t offset, T val) const noexcept {
     pmio::write<T>(static_cast<std::uint16_t>(m_base + offset * m_stride), val);
   }
 
   template <PmioWidth T>
-  [[nodiscard, gnu::always_inline]] T read(const std::size_t offset) const noexcept {
+  [[nodiscard, gnu::always_inline]] T read(std::size_t offset) const noexcept {
     return pmio::read<T>(static_cast<std::uint16_t>(m_base + offset * m_stride));
   }
 };
@@ -108,26 +108,25 @@ class MmioResource {
 
  public:
   constexpr MmioResource() noexcept = default;
-  constexpr explicit MmioResource(const memory::VirtualAddress base,
-                                  const std::uint8_t stride = 1) noexcept
+  constexpr explicit MmioResource(memory::VirtualAddress base, std::uint8_t stride = 1) noexcept
       : m_base{base}, m_stride{stride} {}
 
-  constexpr void set_base(const memory::VirtualAddress addr) noexcept { m_base = addr; }
+  constexpr void set_base(memory::VirtualAddress addr) noexcept { m_base = addr; }
   [[nodiscard]] constexpr memory::VirtualAddress base() const noexcept { return m_base; }
   [[nodiscard]] constexpr std::uint8_t stride() const noexcept { return m_stride; }
   [[nodiscard]] constexpr explicit operator bool() const noexcept { return !m_base.is_null(); }
 
-  [[nodiscard]] constexpr MmioResource subresource(const std::size_t offset) const noexcept {
+  [[nodiscard]] constexpr MmioResource subresource(std::size_t offset) const noexcept {
     return MmioResource{memory::VirtualAddress{m_base.value() + offset * m_stride}, m_stride};
   }
 
   template <MmioWidth T>
-  [[gnu::always_inline]] void write(const std::size_t offset, const T val) const noexcept {
+  [[gnu::always_inline]] void write(std::size_t offset, T val) const noexcept {
     mmio::write<T>(m_base.value() + offset * m_stride, val);
   }
 
   template <MmioWidth T>
-  [[nodiscard, gnu::always_inline]] T read(const std::size_t offset) const noexcept {
+  [[nodiscard, gnu::always_inline]] T read(std::size_t offset) const noexcept {
     return mmio::read<T>(m_base.value() + offset * m_stride);
   }
 };
@@ -140,14 +139,13 @@ class IoResource {
  public:
   constexpr IoResource() noexcept = default;
 
-  constexpr explicit IoResource(const IoType type, const std::uintptr_t base,
-                                const std::uint8_t stride = 1) noexcept
+  constexpr explicit IoResource(IoType type, std::uintptr_t base, std::uint8_t stride = 1) noexcept
       : m_base{base}, m_type{type}, m_stride{stride} {}
 
-  constexpr explicit IoResource(const PmioResource pmio_res) noexcept
+  constexpr explicit IoResource(PmioResource pmio_res) noexcept
       : m_base{pmio_res.base()}, m_type{IoType::PMIO}, m_stride{pmio_res.stride()} {}
 
-  constexpr explicit IoResource(const MmioResource mmio_res) noexcept
+  constexpr explicit IoResource(MmioResource mmio_res) noexcept
       : m_base{mmio_res.base().value()}, m_type{IoType::MMIO}, m_stride{mmio_res.stride()} {}
 
   [[nodiscard]] constexpr IoType type() const noexcept { return m_type; }
@@ -166,7 +164,7 @@ class IoResource {
   }
 
   template <MmioWidth T>
-  [[gnu::always_inline]] void write(const std::size_t offset, const T val) const noexcept {
+  [[gnu::always_inline]] void write(std::size_t offset, T val) const noexcept {
     if constexpr (PmioWidth<T>) {
       if (m_type == IoType::PMIO) {
         as_pmio().write<T>(offset, val);
@@ -180,7 +178,7 @@ class IoResource {
   }
 
   template <MmioWidth T>
-  [[nodiscard, gnu::always_inline]] T read(const std::size_t offset) const noexcept {
+  [[nodiscard, gnu::always_inline]] T read(std::size_t offset) const noexcept {
     if constexpr (PmioWidth<T>) {
       if (m_type == IoType::PMIO) {
         return as_pmio().read<T>(offset);

@@ -16,17 +16,17 @@ struct FixedPoint {
                 "FixedPoint holds integers of up to 64 bits");
   T value;
 
-  constexpr explicit FixedPoint(const T v) noexcept : value(v) {}
+  constexpr explicit FixedPoint(T v) noexcept : value(v) {}
 };
 
 template <std::uint64_t Scale, std::integral T>
-[[nodiscard]] constexpr FixedPoint<Scale, T> fixed(const T val) noexcept {
+[[nodiscard]] constexpr FixedPoint<Scale, T> fixed(T val) noexcept {
   return FixedPoint<Scale, T>{val};
 }
 
 namespace detail {
 // Decimals needed to show every step of 1 / scale: as many as scale - 1 has digits.
-consteval int default_precision(const std::uint64_t scale) {
+consteval int default_precision(std::uint64_t scale) {
   int p = 0;
   for (std::uint64_t s = scale - 1; s > 0; s /= 10) {
     ++p;

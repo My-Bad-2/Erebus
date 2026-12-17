@@ -39,7 +39,7 @@ constexpr Duration SETTLED = Duration::milliseconds(100);
   return __atomic_load_n(&percpu::self()->rcu_reader, __ATOMIC_RELAXED);
 }
 
-[[nodiscard]] std::uint64_t sections_done(const std::uint64_t word) noexcept {
+[[nodiscard]] std::uint64_t sections_done(std::uint64_t word) noexcept {
   return word / percpu::RCU_SECTION_DONE;
 }
 
@@ -114,7 +114,7 @@ struct Tracked {
 
 // support::wait_for() for inside a read section, where giving the CPU away is not allowed.
 template <typename Pred>
-[[nodiscard]] bool spin_until(Pred&& done, const Duration timeout) noexcept {
+[[nodiscard]] bool spin_until(Pred&& done, Duration timeout) noexcept {
   const klib::TimePoint deadline = drivers::SystemClock::now() + timeout;
   while (!done()) {
     if (drivers::SystemClock::now() > deadline) {
@@ -143,25 +143,23 @@ struct Lockstep {
 
   // Writer: waits until the reader is done with the previous round, so whatever it looked at can
   // be reused from here on.
-  void wait_for_reader(const std::uint64_t round) const noexcept {
+  void wait_for_reader(std::uint64_t round) const noexcept {
     while (ready.load(std::memory_order_acquire) != round) {
       hw::pause();
     }
   }
 
-  void start(const std::uint64_t round, Rng& rng) noexcept {
+  void start(std::uint64_t round, Rng& rng) noexcept {
     started.store(round, std::memory_order_release);
     jitter(rng);
   }
 
-  void finish(const std::uint64_t round) noexcept {
-    finished.store(round, std::memory_order_release);
-  }
+  void finish(std::uint64_t round) noexcept { finished.store(round, std::memory_order_release); }
 
   void end() noexcept { stop.store(true, std::memory_order_release); }
 
   // Reader: false once the writer has stopped.
-  [[nodiscard]] bool join(const std::uint64_t round, Rng& rng) noexcept {
+  [[nodiscard]] bool join(std::uint64_t round, Rng& rng) noexcept {
     ready.store(round, std::memory_order_release);
     while (started.load(std::memory_order_acquire) != round) {
       if (stop.load(std::memory_order_acquire)) {
@@ -175,7 +173,7 @@ struct Lockstep {
     return true;
   }
 
-  void wait_until_finished(const std::uint64_t round) const noexcept {
+  void wait_until_finished(std::uint64_t round) const noexcept {
     while (finished.load(std::memory_order_acquire) != round) {
       hw::pause();
     }
@@ -191,8 +189,8 @@ constexpr Duration LOCKSTEP_LONGEST = Duration::seconds(10);
 constexpr std::uint64_t LOCKSTEP_ROUNDS = 1000;
 
 // For the writer, before each round.
-[[nodiscard]] bool keep_going(const klib::TimePoint start, const std::uint64_t rounds,
-                              const std::uint64_t less_likely) noexcept {
+[[nodiscard]] bool keep_going(klib::TimePoint start, std::uint64_t rounds,
+                              std::uint64_t less_likely) noexcept {
   const klib::TimePoint now = drivers::SystemClock::now();
   const bool enough = rounds > LOCKSTEP_ROUNDS && less_likely > 0;
   return now < start + LOCKSTEP_RUN || (!enough && now < start + LOCKSTEP_LONGEST);
@@ -251,7 +249,7 @@ KTEST(Rcu, deep_nesting_unwinds_exactly) {
   constexpr std::uint32_t DEPTH = 200;
 
   struct Recurse {
-    static void into(const std::uint32_t left) noexcept {
+    static void into(std::uint32_t left) noexcept {
       rcu::ReadGuard rcu;
       if (left > 1) {
         into(left - 1);

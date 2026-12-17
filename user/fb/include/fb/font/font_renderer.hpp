@@ -99,7 +99,7 @@ class FontRenderer {
 
       // Store the row vectors across `Scale` vertical scanlines
       for (std::size_t scale_y = 0; scale_y < Scale; ++scale_y) {
-        std::uint8_t* const scanline = dest_row + scale_y * pitch;
+        std::uint8_t* scanline = dest_row + scale_y * pitch;
         for (std::size_t vec_idx = 0; vec_idx < kVecsPerRow; ++vec_idx) {
           SimdBackend::store(scanline + vec_idx * kVecWidthBytes, row_vecs[vec_idx]);
         }
@@ -155,7 +155,7 @@ class FontRenderer {
       const std::size_t copy_bytes = static_cast<std::size_t>(draw_width) * sizeof(std::uint32_t);
       for (std::uint32_t scale_y = 1; scale_y < scale && (base_y + scale_y) < dest.height;
            ++scale_y) {
-        std::uint8_t* const dup_scanline =
+        std::uint8_t* dup_scanline =
             dest.data + static_cast<std::size_t>(base_y + scale_y) * pitch + x_off_bytes;
         ulib::memcpy(dup_scanline, first_scanline, copy_bytes);
       }
@@ -190,7 +190,7 @@ class FontRenderer {
 
   void draw_glyph(const MutableSurfaceView& dest, std::uint32_t dst_x, std::uint32_t dst_y,
                   std::uint8_t ch, const TextStyle& style) const noexcept {
-    const std::uint8_t* const glyph = m_font.glyph(ch);
+    const std::uint8_t* glyph = m_font.glyph(ch);
     const std::size_t min_pitch = static_cast<std::size_t>(dest.width) * sizeof(std::uint32_t);
 
     if (glyph == nullptr || dest.data == nullptr || style.scale == 0) [[unlikely]] {

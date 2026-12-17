@@ -254,7 +254,7 @@ void detach_guest(Source source, const AttachOptions& options) noexcept {
 }  // namespace
 }  // namespace detail
 
-bool is_covered(const Source source) noexcept { return detail::unit_for(source) != nullptr; }
+bool is_covered(Source source) noexcept { return detail::unit_for(source) != nullptr; }
 
 std::expected<void, Error> attach(Domain& domain, Source source,
                                   const AttachOptions& options) noexcept {

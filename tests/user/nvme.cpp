@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <endian.hpp>
 #include <span>
 
 #include "ktest.hpp"
@@ -16,18 +17,15 @@
 namespace user::testing {
 namespace {
 void write_u16_le(std::span<std::byte, 4096> buf, std::size_t off, std::uint16_t v) noexcept {
-  buf[off] = static_cast<std::byte>(v & 0xFFu);
-  buf[off + 1] = static_cast<std::byte>((v >> 8) & 0xFFu);
+  ulib::endian::store_le16(buf, off, v);
 }
 
 void write_u32_le(std::span<std::byte, 4096> buf, std::size_t off, std::uint32_t v) noexcept {
-  write_u16_le(buf, off, static_cast<std::uint16_t>(v & 0xFFFFu));
-  write_u16_le(buf, off + 2, static_cast<std::uint16_t>(v >> 16));
+  ulib::endian::store_le32(buf, off, v);
 }
 
 void write_u64_le(std::span<std::byte, 4096> buf, std::size_t off, std::uint64_t v) noexcept {
-  write_u32_le(buf, off, static_cast<std::uint32_t>(v & 0xFFFF'FFFFu));
-  write_u32_le(buf, off + 4, static_cast<std::uint32_t>(v >> 32));
+  ulib::endian::store_le64(buf, off, v);
 }
 }  // namespace
 

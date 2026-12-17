@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <pci_regs.hpp>
 #include <span>
 #include <string_view>
 
@@ -16,9 +17,9 @@
 #include "sys/errors.hpp"
 
 namespace user::ahci {
-inline constexpr std::uint8_t PCI_CLASS_STORAGE = 0x01;
-inline constexpr std::uint8_t PCI_SUBCLASS_SATA = 0x06;
-inline constexpr std::uint8_t PCI_PROGIF_AHCI = 0x01;
+inline constexpr std::uint8_t PCI_CLASS_STORAGE = erebus::pci::CLASS_STORAGE;
+inline constexpr std::uint8_t PCI_SUBCLASS_SATA = erebus::pci::SUBCLASS_SATA;
+inline constexpr std::uint8_t PCI_PROGIF_AHCI = erebus::pci::PROGIF_AHCI;
 
 // Generic Host Control registers (BAR5 ABAR, AHCI 1.3.1 §3.1).
 namespace hba_reg {

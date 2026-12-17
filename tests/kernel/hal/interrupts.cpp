@@ -31,7 +31,7 @@ namespace percpu = hw::percpu;
 constexpr std::uint8_t SLOW_VECTOR = 0xC9;
 constexpr std::uint8_t BUSY_VECTOR = 0xCA;
 
-void raise(const std::uint8_t vector) noexcept { percpu::lapic().send_self_ipi(vector); }
+void raise(std::uint8_t vector) noexcept { percpu::lapic().send_self_ipi(vector); }
 
 struct Looked {
   std::atomic<std::uint32_t> calls{0};
@@ -297,7 +297,7 @@ KTEST(InterruptManager, hands_out_aligned_blocks_of_a_cpus_own_vectors) {
 }
 
 namespace {
-InterruptStatus count_call(const Event&, void* const context) noexcept {
+InterruptStatus count_call(const Event&, void* context) noexcept {
   static_cast<std::atomic<std::uint32_t>*>(context)->fetch_add(1, std::memory_order_release);
   return InterruptStatus::Handled;
 }

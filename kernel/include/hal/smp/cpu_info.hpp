@@ -102,15 +102,15 @@ struct TopologyInfo {
   std::uint32_t id_shift;
 };
 
-consteval std::uint32_t make_feat(const std::uint32_t leaf, const std::uint32_t subleaf,
-                                  const Reg reg, const std::uint32_t bit) {
+consteval std::uint32_t make_feat(std::uint32_t leaf, std::uint32_t subleaf, Reg reg,
+                                  std::uint32_t bit) {
   const std::uint32_t is_ext = (leaf & 0x80000000) ? 1 : 0;
   const std::uint32_t base_id = leaf & 0xff;
   return bit | (static_cast<std::uint32_t>(reg) << 5) | (subleaf << 7) | (base_id << 15) |
          (is_ext << 23);
 }
 
-constexpr std::uint32_t map_leaf_to_index(const std::uint32_t leaf, const std::uint32_t subleaf) {
+constexpr std::uint32_t map_leaf_to_index(std::uint32_t leaf, std::uint32_t subleaf) {
   if (leaf == 1 && subleaf == 0) return 0;
   if (leaf == 7 && subleaf == 0) return 1;
   if (leaf == 7 && subleaf == 1) return 2;
@@ -293,7 +293,7 @@ class alignas(std::hardware_destructive_interference_size) CpuInfo {
     std::uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
   };
 
-  static Registers query(const std::uint32_t leaf, const std::uint32_t subleaf = 0) noexcept {
+  static Registers query(std::uint32_t leaf, std::uint32_t subleaf = 0) noexcept {
     Registers r;
     __cpuid_count(leaf, subleaf, r.eax, r.ebx, r.ecx, r.edx);
     return r;

@@ -47,7 +47,7 @@ class Flags {
   std::uint32_t m_data;
 
  public:
-  constexpr explicit Flags(const std::uint32_t val = 0) : m_data(val) {}
+  constexpr explicit Flags(std::uint32_t val = 0) : m_data(val) {}
   [[nodiscard]] std::uint32_t raw() const noexcept { return m_data; }
 
   BF_RW(PageState, state, 0, 3)
@@ -60,7 +60,7 @@ class Topology {
   std::uint64_t m_data;
 
  public:
-  constexpr explicit Topology(const std::uint64_t val = 0) : m_data(val) {}
+  constexpr explicit Topology(std::uint64_t val = 0) : m_data(val) {}
   [[nodiscard]] std::uint64_t raw() const noexcept { return m_data; }
 
   BF_RW(std::uint32_t, numa_node, 0, 32)
@@ -106,7 +106,7 @@ struct alignas(64) Page {
     return false;
   }
 
-  void set_object(vmm::VMObject* const owner, const std::uint64_t index) noexcept {
+  void set_object(vmm::VMObject* owner, std::uint64_t index) noexcept {
     object.owner = owner;
     object.index = index;
     update<Flags>(flags, [](Flags& f) { f.set_object(); });
@@ -132,7 +132,7 @@ struct alignas(64) Page {
     return Flags{flags.load(std::memory_order_relaxed)}.get_order();
   }
 
-  void set_order(const std::uint8_t order) noexcept {
+  void set_order(std::uint8_t order) noexcept {
     update<Flags>(flags, [order](Flags& f) { f.set_order(order); });
   }
 
@@ -140,7 +140,7 @@ struct alignas(64) Page {
     return Flags{flags.load(std::memory_order_relaxed)}.get_state();
   }
 
-  void set_state(const PageState new_state) noexcept {
+  void set_state(PageState new_state) noexcept {
     update<Flags>(flags, [new_state](Flags& f) { f.set_state(new_state); });
   }
 
@@ -148,7 +148,7 @@ struct alignas(64) Page {
     return Flags{flags.load(std::memory_order_relaxed)}.get_mobility();
   }
 
-  void set_mobility(const PageMobility mobility) noexcept {
+  void set_mobility(PageMobility mobility) noexcept {
     update<Flags>(flags, [mobility](Flags& f) { f.set_mobility(mobility); });
   }
 
@@ -156,16 +156,16 @@ struct alignas(64) Page {
     return Topology{topology.load(std::memory_order_relaxed)}.get_numa_node();
   }
 
-  void set_numa_node(const std::uint32_t numa_id) noexcept {
+  void set_numa_node(std::uint32_t numa_id) noexcept {
     update<Topology>(topology, [numa_id](Topology& t) { t.set_numa_node(numa_id); });
   }
 
-  void set_cpu_owner(const std::uint32_t cpu_id) noexcept {
+  void set_cpu_owner(std::uint32_t cpu_id) noexcept {
     update<Topology>(topology, [cpu_id](Topology& t) { t.set_cpu_id(cpu_id); });
   }
 
-  void setup_buddy_metadata(const PageState state, const PageMobility mobility,
-                            const std::uint8_t order, const std::uint32_t node) noexcept {
+  void setup_buddy_metadata(PageState state, PageMobility mobility, std::uint8_t order,
+                            std::uint32_t node) noexcept {
     Flags f{};
     f.set_state(state);
     f.set_mobility(mobility);
@@ -178,7 +178,7 @@ struct alignas(64) Page {
   }
 
   [[nodiscard]] bool try_update_slub_state(heap::SlabState& expected,
-                                           const heap::SlabState desired) noexcept {
+                                           heap::SlabState desired) noexcept {
     auto old_val = std::bit_cast<std::uint64_t>(expected);
     const auto new_val = std::bit_cast<std::uint64_t>(desired);
     if (slub.state.compare_exchange_weak(old_val, new_val, std::memory_order_acq_rel,

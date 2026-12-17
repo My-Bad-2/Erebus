@@ -14,7 +14,7 @@
 namespace kernel::sched {
 namespace {
 template <typename T, std::size_t Align = alignof(T)>
-[[nodiscard]] std::size_t reserve(std::size_t& offset, const std::size_t count) noexcept {
+[[nodiscard]] std::size_t reserve(std::size_t& offset, std::size_t count) noexcept {
   const std::size_t align = std::max(Align, alignof(T));
   const std::size_t start = klib::maths::align_up(offset, align);
   offset = start + sizeof(T) * count;
@@ -24,7 +24,7 @@ template <typename T, std::size_t Align = alignof(T)>
 // Two CPUs are in the same group of a level if everything from there on up is the same. Comparing
 // the rest as well means that IDs only have to be unique within what is above them.
 [[nodiscard]] bool share_group(const CpuPlacement& a, const CpuPlacement& b,
-                               const std::uint32_t level) noexcept {
+                               std::uint32_t level) noexcept {
   const std::array first{a.core, a.cluster, a.cache, a.package};
   const std::array second{b.core, b.cluster, b.cache, b.package};
 
@@ -38,8 +38,8 @@ template <typename T, std::size_t Align = alignof(T)>
 }
 }  // namespace
 
-auto NumaDomain::initialize(const std::uint32_t node_id, const std::span<const CpuPlacement> cpus,
-                            const std::span<const std::uint32_t> neighbors) noexcept
+auto NumaDomain::initialize(std::uint32_t node_id, std::span<const CpuPlacement> cpus,
+                            std::span<const std::uint32_t> neighbors) noexcept
     -> std::expected<void, Error> {
   const auto cpu_count = static_cast<std::uint32_t>(cpus.size());
   const std::uint32_t words = klib::maths::div_round_up(cpu_count, BITS_PER_WORD);
@@ -148,7 +148,7 @@ void NumaDomain::release() noexcept {
   m_neighbor_count = 0;
 }
 
-void NumaDomain::mark_idle(const std::uint32_t slot) const noexcept {
+void NumaDomain::mark_idle(std::uint32_t slot) const noexcept {
   klib::BmiWord& word = m_idle_cpus[word_of(slot)];
   const std::uint64_t bit = std::uint64_t{1} << bit_of(slot);
 
@@ -168,14 +168,14 @@ void NumaDomain::mark_idle(const std::uint32_t slot) const noexcept {
 
 // Done exactly once, by whoever clears the CPU's idle bit, so the count stays right. The core bit
 // may lag when siblings change at once, which claim_idle_core() copes with.
-void NumaDomain::note_busy(const std::uint32_t slot) const noexcept {
+void NumaDomain::note_busy(std::uint32_t slot) const noexcept {
   const std::uint32_t core_index = m_slots[slot].core;
   if (m_cores[core_index].busy.fetch_add(1, std::memory_order_acq_rel) == 0) {
     (void)m_idle_cores[word_of(core_index)].acquire_specific(bit_of(core_index));
   }
 }
 
-bool NumaDomain::claim_cpu(const std::uint32_t slot) noexcept {
+bool NumaDomain::claim_cpu(std::uint32_t slot) noexcept {
   if (!m_idle_cpus[word_of(slot)].acquire_specific(bit_of(slot))) {
     return false;
   }
@@ -184,12 +184,12 @@ bool NumaDomain::claim_cpu(const std::uint32_t slot) noexcept {
   return true;
 }
 
-std::uint32_t NumaDomain::claim_idle_core_in(const SlotSpan span, const bool fast_only) noexcept {
+std::uint32_t NumaDomain::claim_idle_core_in(SlotSpan span, bool fast_only) noexcept {
   const std::uint32_t first_core = m_slots[span.first].core;
   const std::uint32_t end_core = m_slots[span.first + span.count - 1].core + 1;
   std::uint32_t claimed = NO_CPU;
 
-  (void)for_each_bit(m_idle_cores, first_core, end_core, [&](const std::uint32_t core_index) {
+  (void)for_each_bit(m_idle_cores, first_core, end_core, [&](std::uint32_t core_index) {
     const Core& core = m_cores[core_index];
     if (fast_only && !is_fast(core.first_slot)) {
       return false;
@@ -213,18 +213,17 @@ std::uint32_t NumaDomain::claim_idle_core_in(const SlotSpan span, const bool fas
   return claimed;
 }
 
-std::uint32_t NumaDomain::claim_idle_cpu_in(const SlotSpan span, const bool fast_only) noexcept {
+std::uint32_t NumaDomain::claim_idle_cpu_in(SlotSpan span, bool fast_only) noexcept {
   std::uint32_t claimed = NO_CPU;
 
-  (void)for_each_bit(m_idle_cpus, span.first, span.first + span.count,
-                     [&](const std::uint32_t slot) {
-                       if ((fast_only && !is_fast(slot)) || !claim_cpu(slot)) {
-                         return false;
-                       }
+  (void)for_each_bit(m_idle_cpus, span.first, span.first + span.count, [&](std::uint32_t slot) {
+    if ((fast_only && !is_fast(slot)) || !claim_cpu(slot)) {
+      return false;
+    }
 
-                       claimed = cpu_at(slot);
-                       return true;
-                     });
+    claimed = cpu_at(slot);
+    return true;
+  });
 
   return claimed;
 }
@@ -257,7 +256,7 @@ std::uint32_t NumaDomain::claim_idle_cpu() noexcept {
   return claim_idle_cpu_in(whole_node(), false);
 }
 
-std::uint32_t NumaDomain::claim_near(const std::uint32_t slot) noexcept {
+std::uint32_t NumaDomain::claim_near(std::uint32_t slot) noexcept {
   if (m_cpu_count == 0 || !has_idle_cpus()) {
     return NO_CPU;
   }
@@ -279,7 +278,7 @@ std::uint32_t NumaDomain::claim_near(const std::uint32_t slot) noexcept {
   return cpu != NO_CPU ? cpu : claim_idle_cpu_in(span, false);
 }
 
-void NumaDomain::set_capacity(const std::uint32_t slot, const std::uint32_t capacity) noexcept {
+void NumaDomain::set_capacity(std::uint32_t slot, std::uint32_t capacity) noexcept {
   m_slots[slot].capacity = capacity;
 
   std::uint32_t top = 0;
@@ -304,7 +303,7 @@ std::uint32_t NumaDomain::idle_cpu_count() const noexcept {
   return count;
 }
 
-void NumaDomain::set_overloaded(const std::uint32_t slot, const bool overloaded) const noexcept {
+void NumaDomain::set_overloaded(std::uint32_t slot, bool overloaded) const noexcept {
   klib::BmiWord& word = m_overloaded[word_of(slot)];
   if (overloaded) {
     word.release_bit(bit_of(slot));

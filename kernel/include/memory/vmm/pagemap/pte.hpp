@@ -20,7 +20,7 @@ struct PageTableEntry {
 
  public:
   constexpr PageTableEntry() noexcept = default;
-  constexpr explicit PageTableEntry(const std::uint64_t raw) noexcept : m_raw{raw} {}
+  constexpr explicit PageTableEntry(std::uint64_t raw) noexcept : m_raw{raw} {}
 
   [[nodiscard]] PTEntry load(std::memory_order order = std::memory_order_acquire) const noexcept {
     return PTEntry{atomic().load(order)};
@@ -40,7 +40,7 @@ struct PageTableEntry {
     return result;
   }
 
-  void clear(const std::memory_order order = std::memory_order_release) noexcept {
+  void clear(std::memory_order order = std::memory_order_release) noexcept {
     atomic().store(0, order);
   }
 

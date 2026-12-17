@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono.hpp>
 #include <cstdint>
+#include <erebus/abi.hpp>
 #include <expected>
 #include <linked_list.hpp>
 #include <string_view>
@@ -29,11 +30,10 @@ struct Event;
 }
 
 namespace kernel::proc {
-using ProcessId = std::uint32_t;
+using ::erebus::abi::ANY_CHILD;
+using ::erebus::abi::ProcessId;
 
 inline constexpr ProcessId KERNEL_PID = 0;
-
-inline constexpr ProcessId ANY_CHILD = ~0u;
 
 inline constexpr int EXIT_FAULT = -1;
 

@@ -202,7 +202,7 @@ class RingBuffer {
     return try_dequeue_with([&out](T& slot_data) noexcept { out = std::move(slot_data); });
   }
 
-  [[nodiscard]] std::size_t enqueue_bulk(const std::span<const T> items) noexcept
+  [[nodiscard]] std::size_t enqueue_bulk(std::span<const T> items) noexcept
     requires std::is_nothrow_copy_constructible_v<T>
   {
     std::size_t written = 0;
@@ -217,7 +217,7 @@ class RingBuffer {
     return written;
   }
 
-  [[nodiscard]] std::size_t dequeue_bulk(const std::span<T> out_items) noexcept
+  [[nodiscard]] std::size_t dequeue_bulk(std::span<T> out_items) noexcept
     requires std::is_nothrow_move_assignable_v<T>
   {
     std::size_t read = 0;
@@ -262,11 +262,11 @@ class RingDeque {
   std::size_t m_tail{0};
   Slot m_slots[Capacity];
 
-  [[nodiscard]] constexpr T* ptr(const std::size_t index) noexcept {
+  [[nodiscard]] constexpr T* ptr(std::size_t index) noexcept {
     return &m_slots[index & Mask].value;
   }
 
-  [[nodiscard]] constexpr const T* ptr(const std::size_t index) const noexcept {
+  [[nodiscard]] constexpr const T* ptr(std::size_t index) const noexcept {
     return &m_slots[index & Mask].value;
   }
 
@@ -349,7 +349,7 @@ class RingDeque {
     return *self.ptr(self.m_tail - 1);
   }
 
-  [[nodiscard]] constexpr std::size_t push_back_bulk(const std::span<const T> items) noexcept
+  [[nodiscard]] constexpr std::size_t push_back_bulk(std::span<const T> items) noexcept
     requires std::is_nothrow_copy_constructible_v<T>
   {
     const std::size_t to_write = std::min(items.size(), Capacity - size());
@@ -383,7 +383,7 @@ class RingDeque {
     return to_write;
   }
 
-  [[nodiscard]] constexpr std::size_t pop_front_bulk(const std::span<T> out) noexcept
+  [[nodiscard]] constexpr std::size_t pop_front_bulk(std::span<T> out) noexcept
     requires std::is_nothrow_move_assignable_v<T>
   {
     const std::size_t to_read = std::min(out.size(), size());

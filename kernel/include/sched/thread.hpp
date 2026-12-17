@@ -6,6 +6,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <erebus/abi.hpp>
 #include <expected>
 #include <linked_list.hpp>
 #include <new>
@@ -34,8 +35,8 @@ struct ResumeFrame;
 }
 
 namespace kernel::sched {
-using ThreadId = std::uint64_t;
-inline constexpr ThreadId INVALID_THREAD_ID{0};
+using ::erebus::abi::INVALID_THREAD_ID;
+using ::erebus::abi::ThreadId;
 
 inline constexpr std::size_t DEFAULT_KSTACK_SIZE = 32 * 1024;  // 32 KiB
 inline constexpr std::size_t MIN_KSTACK_SIZE = 16 * 1024;      // 16 KiB
@@ -62,7 +63,7 @@ class ThreadFlags {
   std::uint32_t m_data{0};
 
  public:
-  constexpr explicit ThreadFlags(const std::uint32_t raw = 0) noexcept : m_data(raw) {}
+  constexpr explicit ThreadFlags(std::uint32_t raw = 0) noexcept : m_data(raw) {}
 
   [[nodiscard]] constexpr std::uint32_t raw() const noexcept { return m_data; }
   constexpr void clear() noexcept { m_data = 0; }
@@ -119,15 +120,7 @@ struct ArchitecturalState {
   void* fpu_storage{nullptr};                 // Save area, see hal/fpu.hpp
 };
 
-struct ThreadStats {
-  std::uint64_t switch_count{0};          // Total times scheduled onto a CPU
-  std::uint64_t voluntary_switches{0};    // Cooperative yields / blocks
-  std::uint64_t involuntary_switches{0};  // Preemptions
-  std::uint64_t total_runtime_ns{0};      // Cumulative CPU execution time
-  std::uint64_t last_switch_in_ns{0};     // Timestamp of last switch-in
-  std::uint64_t creation_time_ns{0};      // Timestamp when TCB was constructed
-};
-static_assert(sizeof(ThreadStats) == 48);
+using ::erebus::abi::ThreadStats;
 
 struct ThreadCreateOptions {
   std::size_t stack_size{DEFAULT_KSTACK_SIZE};  // A multiple of STACK_ALIGNMENT; rounded up to
@@ -397,12 +390,12 @@ class alignas(std::hardware_destructive_interference_size) Thread
   }
 
   // Requires: the thread is on no queue. It goes by the lock of the queue it last ran on.
-  void adopt_priority(const Priority priority) noexcept {
+  void adopt_priority(Priority priority) noexcept {
     adopt_priority_class(priority.priority_class);
     set_weight(priority.weight);
   }
 
-  void adopt_priority_class(const PriorityClass prio) noexcept {
+  void adopt_priority_class(PriorityClass prio) noexcept {
     update_flags([prio](ThreadFlags f) { return f.with_priority_class(prio); });
   }
 
@@ -433,7 +426,7 @@ class alignas(std::hardware_destructive_interference_size) Thread
     });
   }
 
-  [[nodiscard]] bool try_unblock(const ThreadState next) noexcept {
+  [[nodiscard]] bool try_unblock(ThreadState next) noexcept {
     std::uint32_t cur = m_flags.load(std::memory_order_relaxed);
 
     while (true) {
@@ -492,7 +485,7 @@ class alignas(std::hardware_destructive_interference_size) Thread
   }
 
   // Set before the thread checks for an exit request and blocks, cleared once it stops waiting.
-  void set_killable(const bool killable) noexcept {
+  void set_killable(bool killable) noexcept {
     const std::uint32_t mask = ThreadFlags{}.with_killable().raw();
     if (killable) {
       m_flags.fetch_or(mask, std::memory_order_acq_rel);
@@ -530,9 +523,7 @@ class alignas(std::hardware_destructive_interference_size) Thread
     return m_cpu_id.load(std::memory_order_acquire);
   }
 
-  void set_cpu_id(const std::uint32_t cpu) noexcept {
-    m_cpu_id.store(cpu, std::memory_order_release);
-  }
+  void set_cpu_id(std::uint32_t cpu) noexcept { m_cpu_id.store(cpu, std::memory_order_release); }
 
   [[nodiscard]] constexpr std::uint32_t preferred_numa_node() const noexcept {
     return m_preferred_numa_node;
@@ -547,7 +538,7 @@ class alignas(std::hardware_destructive_interference_size) Thread
 
   [[nodiscard]] bool is_user() const noexcept { return !is_kthread(); }
 
-  void set_user_argument(const std::uint64_t arg) noexcept { m_user_arg = arg; }
+  void set_user_argument(std::uint64_t arg) noexcept { m_user_arg = arg; }
 
   [[nodiscard]] constexpr memory::VirtualAddress user_entry() const noexcept {
     return m_user_entry;

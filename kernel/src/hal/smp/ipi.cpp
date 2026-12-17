@@ -130,7 +130,7 @@ class Kicker {
   Kicker(const Kicker&) = delete;
   Kicker& operator=(const Kicker&) = delete;
 
-  void add(const std::uint32_t cpu) noexcept {
+  void add(std::uint32_t cpu) noexcept {
     const smp::CpuEntry& e = smp::entry(cpu);
 
     // A zero logical ID would address nobody; some hypervisors leave the LDR empty.
@@ -211,7 +211,7 @@ std::uint32_t dispatch(Selector select, const void* ctx, Function fn, void* arg,
     const bool broadcast = select == nullptr && smp::all_online();
     Kicker kicker;
 
-    smp::for_each_online([&](const std::uint32_t cpu) {
+    smp::for_each_online([&](std::uint32_t cpu) {
       if (cpu == me || (select && !select(cpu, ctx))) {
         return;
       }

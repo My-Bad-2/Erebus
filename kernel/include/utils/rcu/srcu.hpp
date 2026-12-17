@@ -28,7 +28,7 @@ class alignas(std::hardware_destructive_interference_size) SleepableDomain {
     return generation;
   }
 
-  [[gnu::always_inline]] void read_unlock(const std::uint32_t token) noexcept {
+  [[gnu::always_inline]] void read_unlock(std::uint32_t token) noexcept {
     counters().unlocks[token & 1u].fetch_add(1, std::memory_order_seq_cst);
   }
 

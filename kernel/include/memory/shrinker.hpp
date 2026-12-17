@@ -10,7 +10,7 @@ class Shrinker {
  public:
   using Callback = std::size_t (*)(std::uint32_t node_id, void* context) noexcept;
 
-  constexpr Shrinker(const Callback callback, void* context) noexcept
+  constexpr Shrinker(Callback callback, void* context) noexcept
       : m_callback(callback), m_context(context) {}
 
   Shrinker(const Shrinker&) = delete;

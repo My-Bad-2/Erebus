@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <bitmask.hpp>
 #include <cstdint>
 #include <utility>
 
@@ -19,7 +20,7 @@ enum class Selector : uint16_t {
 };
 
 enum class PrivilegeLevel : uint8_t { Ring0 = 0, Ring3 = 3 };
-[[nodiscard]] constexpr Selector with_rpl(const Selector sel, const PrivilegeLevel rpl) noexcept {
+[[nodiscard]] constexpr Selector with_rpl(Selector sel, PrivilegeLevel rpl) noexcept {
   return static_cast<Selector>(std::to_underlying(sel) | std::to_underlying(rpl));
 }
 
@@ -35,16 +36,12 @@ enum class SegmentFlags : uint64_t {
   LongMode = 1ul << 53,    // 64-bit code segment flag (L)
   Granularity = 1ul << 55  // 4KB page granularity
 };
+}  // namespace kernel::hw::gdt
 
-[[nodiscard]] constexpr SegmentFlags operator|(const SegmentFlags lhs,
-                                               const SegmentFlags rhs) noexcept {
-  return static_cast<SegmentFlags>(std::to_underlying(lhs) | std::to_underlying(rhs));
-}
+template <>
+struct erebus::enable_bitmask_ops<kernel::hw::gdt::SegmentFlags> : std::true_type {};
 
-[[nodiscard]] constexpr SegmentFlags operator&(const SegmentFlags lhs,
-                                               const SegmentFlags rhs) noexcept {
-  return static_cast<SegmentFlags>(std::to_underlying(lhs) & std::to_underlying(rhs));
-}
+namespace kernel::hw::gdt {
 
 enum class IstIndex : uint8_t {
   None = 0,
@@ -86,14 +83,13 @@ struct [[gnu::packed]] GdtDescriptor {
 
 class GdtEntry {
   friend class GlobalDescriptorTable;
-  explicit constexpr GdtEntry(const uint64_t value) : m_value(value) {}
+  explicit constexpr GdtEntry(uint64_t value) : m_value(value) {}
   uint64_t m_value{0};
 
  public:
   consteval GdtEntry() = default;
 
-  [[nodiscard]] static consteval GdtEntry create_segment(const bool is_code,
-                                                         const PrivilegeLevel dpl) {
+  [[nodiscard]] static consteval GdtEntry create_segment(bool is_code, PrivilegeLevel dpl) {
     auto flags = SegmentFlags::UserType | SegmentFlags::Present | SegmentFlags::ReadWrite;
 
     if (is_code) {
@@ -131,13 +127,13 @@ class alignas(std::hardware_destructive_interference_size) GlobalDescriptorTable
 
   void load() noexcept;
 
-  GlobalDescriptorTable& set_kernel_stack(const memory::VirtualAddress stack_top) noexcept {
+  GlobalDescriptorTable& set_kernel_stack(memory::VirtualAddress stack_top) noexcept {
     m_tss.rsp0 = stack_top.value();
     return *this;
   }
 
-  GlobalDescriptorTable& set_interrupt_stack(const IstIndex idx,
-                                             const memory::VirtualAddress stack_top) noexcept {
+  GlobalDescriptorTable& set_interrupt_stack(IstIndex idx,
+                                             memory::VirtualAddress stack_top) noexcept {
     if (idx != IstIndex::None) {
       m_tss.ist[std::to_underlying(idx) - 1] = stack_top.value();
     }
@@ -145,7 +141,7 @@ class alignas(std::hardware_destructive_interference_size) GlobalDescriptorTable
     return *this;
   }
 
-  [[nodiscard]] memory::VirtualAddress interrupt_stack(const IstIndex idx) const noexcept {
+  [[nodiscard]] memory::VirtualAddress interrupt_stack(IstIndex idx) const noexcept {
     return idx == IstIndex::None ? memory::VirtualAddress{}
                                  : memory::VirtualAddress{m_tss.ist[std::to_underlying(idx) - 1]};
   }

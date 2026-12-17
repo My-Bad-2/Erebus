@@ -92,7 +92,7 @@ class FastHashMap {
   };
 
   template <typename Self>
-  [[nodiscard]] auto locate_impl(this Self& self, const K key) noexcept {
+  [[nodiscard]] auto locate_impl(this Self& self, K key) noexcept {
     const std::uint64_t hash = detail::swiss::hash(key);
     const auto shard = (hash >> (57 - SHARD_BITS)) & (NumShards - 1);
     using ShardPtr = std::conditional_t<std::is_const_v<Self>, const Shard*, Shard*>;
@@ -104,7 +104,7 @@ class FastHashMap {
     return Result{hash, static_cast<std::uint8_t>(hash >> 57), &self.m_shards[shard]};
   }
 
-  [[nodiscard]] Hashed locate(const K key) noexcept {
+  [[nodiscard]] Hashed locate(K key) noexcept {
     const auto r = locate_impl(key);
     return {r.hash, r.sig, r.shard};
   }
@@ -135,8 +135,7 @@ class FastHashMap {
   }
 
   // Finds the slot of key, or returns `capacity` if it is not in the table.
-  [[nodiscard]] static std::uint32_t find_slot(const Table* tbl, const K key,
-                                               const Hashed& h) noexcept {
+  [[nodiscard]] static std::uint32_t find_slot(const Table* tbl, K key, const Hashed& h) noexcept {
     using namespace detail::swiss;
 
     for (std::uint32_t idx = first_group(tbl, h.hash);; idx = next_group(tbl, idx)) {
@@ -158,7 +157,7 @@ class FastHashMap {
   }
 
   // Inserts a key known to be absent into a table known to have room.
-  static void insert_unique(Table* tbl, const K key, V* value, std::uint8_t sig,
+  static void insert_unique(Table* tbl, K key, V* value, std::uint8_t sig,
                             std::uint64_t hash) noexcept {
     using namespace detail::swiss;
 
@@ -216,7 +215,7 @@ class FastHashMap {
     }
   }
 
-  [[nodiscard]] V* lookup(const K key) const noexcept {
+  [[nodiscard]] V* lookup(K key) const noexcept {
     const auto h = locate_impl(key);
     SharedPreemptGuard guard(h.shard->lock);
 
@@ -230,7 +229,7 @@ class FastHashMap {
     return slot != tbl->capacity ? tbl->entries[slot].value : nullptr;
   }
 
-  bool insert(const K key, V* value) noexcept {
+  bool insert(K key, V* value) noexcept {
     using namespace detail::swiss;
 
     const Hashed h = locate(key);
@@ -288,7 +287,7 @@ class FastHashMap {
     return true;
   }
 
-  bool replace(const K key, V* const expected, V* const desired) noexcept {
+  bool replace(K key, V* expected, V* desired) noexcept {
     const Hashed h = locate(key);
     ExclusivePreemptGuard guard(h.shard->lock);
 
@@ -306,7 +305,7 @@ class FastHashMap {
     return true;
   }
 
-  [[nodiscard]] V* erase(const K key) noexcept {
+  [[nodiscard]] V* erase(K key) noexcept {
     using namespace detail::swiss;
 
     const Hashed h = locate(key);

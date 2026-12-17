@@ -13,7 +13,7 @@ std::uint32_t RunQueue::rt_level(const Thread& thread) noexcept {
   return rt_level(thread.priority_class());
 }
 
-void RunQueue::initialize(const std::uint32_t cpu_id, NumaDomain* domain, const std::uint32_t slot,
+void RunQueue::initialize(std::uint32_t cpu_id, NumaDomain* domain, std::uint32_t slot,
                           Thread* idle_thread) noexcept {
   m_cpu_id = cpu_id;
   m_domain = domain;
@@ -285,7 +285,7 @@ Thread* RunQueue::switch_in(Thread& next, const Thread& prev) noexcept {
 }
 
 Thread* RunQueue::pick_next_locked(Thread& prev, const PickMode mode) noexcept {
-  Thread* const hint = std::exchange(m_next_hint, nullptr);
+  Thread* hint = std::exchange(m_next_hint, nullptr);
   const bool preempted = mode == PickMode::Preempted;
   const bool runnable = !prev.is_idle() && (preempted || prev.state() == ThreadState::Running);
   const bool prev_fair = m_fair.current() == &prev;
@@ -448,7 +448,7 @@ Thread* RunQueue::find_stealable() noexcept {
   }
 
   // Not the hinted one: it's about to run here, where its waker's data is.
-  const Thread* const hint = m_next_hint;
+  const Thread* hint = m_next_hint;
   return static_cast<Thread*>(m_fair.find_latest(
       [hint](const Entity& entity) {
         return &entity != hint && !static_cast<const Thread&>(entity).is_pinned();

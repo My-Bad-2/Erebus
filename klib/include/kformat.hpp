@@ -13,7 +13,7 @@
 
 namespace KLIB_NAMESPACE {
 namespace detail {
-constexpr std::size_t parse_spec(const std::string_view view, std::size_t pos,
+constexpr std::size_t parse_spec(std::string_view view, std::size_t pos,
                                  FormatSpec& spec) noexcept {
   // No specifier: skip to the closing brace.
   if (pos >= view.size() || view[pos] != ':') {
@@ -198,7 +198,7 @@ constexpr void format_to(Sink& sink, format_string<Args...> fmt, Args&&... args)
 }
 
 template <typename... Args>
-constexpr std::size_t kprint(char* buffer, const std::size_t max_size, format_string<Args...> fmt,
+constexpr std::size_t kprint(char* buffer, std::size_t max_size, format_string<Args...> fmt,
                              Args&&... args) noexcept {
   StringBuffer buf(buffer, max_size);
   format_to(buf, fmt, std::forward<Args>(args)...);
@@ -206,7 +206,7 @@ constexpr std::size_t kprint(char* buffer, const std::size_t max_size, format_st
 }
 
 template <typename... Args>
-constexpr std::size_t kprint(const std::span<char> buffer, format_string<Args...> fmt,
+constexpr std::size_t kprint(std::span<char> buffer, format_string<Args...> fmt,
                              Args&&... args) noexcept {
   StringBuffer buf(buffer);
   format_to(buf, fmt, std::forward<Args>(args)...);

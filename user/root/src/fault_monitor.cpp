@@ -7,7 +7,7 @@
 #include "sys/syscalls.hpp"
 
 namespace user::root {
-void run_fault_monitor(const sys::CapId fault_endpoint) noexcept {
+void run_fault_monitor(sys::CapId fault_endpoint) noexcept {
   rt::rpc::Server server{fault_endpoint};
   (void)server.run([](const rt::rpc::Request& req) noexcept -> rt::rpc::Reply {
     req.release_caps(0);

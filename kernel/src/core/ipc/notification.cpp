@@ -33,7 +33,7 @@ void Notification::signal(std::uint64_t bits) noexcept {
   sched::Thread* target = nullptr;
   {
     Guard guard{m_lock};
-    ThreadIpcContext* const bound = m_bound.load(std::memory_order_relaxed);
+    ThreadIpcContext* bound = m_bound.load(std::memory_order_relaxed);
     if (bound != nullptr && bound->m_wait.load(std::memory_order_seq_cst) == IpcWait::Receiving) {
       target = bound->m_thread;
       target->retain();

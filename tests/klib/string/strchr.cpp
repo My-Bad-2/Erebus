@@ -8,7 +8,7 @@ namespace {
 alignas(64) char g_buffer[BUFFER_BYTES];
 
 // The obvious, byte at a time versions, to hold the real ones up against.
-const char* first_of(const char* str, const char ch) noexcept {
+const char* first_of(const char* str, char ch) noexcept {
   for (;; ++str) {
     if (*str == ch) {
       return str;
@@ -19,7 +19,7 @@ const char* first_of(const char* str, const char ch) noexcept {
   }
 }
 
-const char* last_of(const char* str, const char ch) noexcept {
+const char* last_of(const char* str, char ch) noexcept {
   const char* found = nullptr;
   for (;; ++str) {
     if (*str == ch) {

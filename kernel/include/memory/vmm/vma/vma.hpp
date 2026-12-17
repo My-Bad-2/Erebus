@@ -30,7 +30,7 @@ class VMAFlags {
   std::uint64_t m_data;
 
  public:
-  constexpr explicit VMAFlags(const std::uint64_t val = 0) : m_data(val) {}
+  constexpr explicit VMAFlags(std::uint64_t val = 0) : m_data(val) {}
   [[nodiscard]] std::uint64_t raw() const noexcept { return m_data; }
 
   void clear() noexcept { m_data = 0; }
@@ -69,7 +69,7 @@ struct alignas(std::hardware_destructive_interference_size) VMArea {
   std::uint32_t preferred_numa_node;
   std::uint32_t fault_count;
 
-  [[nodiscard]] bool contains(const VirtualAddress addr) const noexcept {
+  [[nodiscard]] bool contains(VirtualAddress addr) const noexcept {
     return addr.value() >= start.value() && addr.value() < end.value();
   }
 
@@ -78,7 +78,7 @@ struct alignas(std::hardware_destructive_interference_size) VMArea {
     return get_page_bytes(flags.get_page_size());
   }
 
-  [[nodiscard]] std::optional<VirtualAddress> address_of(const std::size_t index) const noexcept {
+  [[nodiscard]] std::optional<VirtualAddress> address_of(std::size_t index) const noexcept {
     const std::size_t pages = size_bytes() / page_bytes();
     if (index < object_offset || index - object_offset >= pages) {
       return std::nullopt;
@@ -221,7 +221,7 @@ class AddressSpace {
   [[nodiscard]] PageMap& pagemap() noexcept { return m_pagemap; }
 
   // Requires: nothing was allocated yet.
-  void set_quota(Quota* const quota) noexcept { m_quota = QuotaRef::share(quota); }
+  void set_quota(Quota* quota) noexcept { m_quota = QuotaRef::share(quota); }
   [[nodiscard]] Quota* quota() const noexcept { return m_quota.get(); }
 
   [[nodiscard]] auto alloc(std::size_t size_bytes, AccessFlags access,
@@ -263,7 +263,7 @@ class AddressSpace {
   [[nodiscard]] auto create_alias(VirtualAddress addr, std::size_t size_bytes,
                                   AccessFlags alias_flags) noexcept
       -> std::expected<VirtualAddress, Error>;
-  [[nodiscard]] auto destroy_alias(const VirtualAddress alias_addr) noexcept
+  [[nodiscard]] auto destroy_alias(VirtualAddress alias_addr) noexcept
       -> std::expected<void, Error> {
     return free(alias_addr);
   }

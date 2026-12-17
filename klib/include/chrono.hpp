@@ -123,19 +123,19 @@ class TimePoint {
 };
 
 namespace literals {
-[[nodiscard]] constexpr Duration operator""_ns(const unsigned long long n) noexcept {
+[[nodiscard]] constexpr Duration operator""_ns(unsigned long long n) noexcept {
   return Duration::nanoseconds(static_cast<std::int64_t>(n));
 }
 
-[[nodiscard]] constexpr Duration operator""_us(const unsigned long long us) noexcept {
+[[nodiscard]] constexpr Duration operator""_us(unsigned long long us) noexcept {
   return Duration::microseconds(static_cast<std::int64_t>(us));
 }
 
-[[nodiscard]] constexpr Duration operator""_ms(const unsigned long long ms) noexcept {
+[[nodiscard]] constexpr Duration operator""_ms(unsigned long long ms) noexcept {
   return Duration::milliseconds(static_cast<std::int64_t>(ms));
 }
 
-[[nodiscard]] constexpr Duration operator""_s(const unsigned long long s) noexcept {
+[[nodiscard]] constexpr Duration operator""_s(unsigned long long s) noexcept {
   return Duration::seconds(static_cast<std::int64_t>(s));
 }
 }  // namespace literals

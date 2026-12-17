@@ -1,3 +1,4 @@
+#include "internal.hpp"
 #include "memory/memory.hpp"
 #include "memory/pmm.hpp"
 #include "memory/vmm/pagemap/pagemap.hpp"
@@ -10,18 +11,6 @@ using VoidResult = std::expected<void, Error>;
 }  // namespace
 
 namespace detail {
-struct PageMap1G {
-  static VoidResult remap_emulated(PageMap& map, VirtualAddress virt, PhysicalAddress new_phys,
-                                   AccessFlags flags, CacheMode cache, std::uint8_t pkey) noexcept {
-    return map.remap_1gb_as_2mb(virt, new_phys, flags, cache, pkey);
-  }
-
-  static VoidResult remap_hw(PageMap& map, VirtualAddress virt, PhysicalAddress new_phys,
-                             AccessFlags flags, CacheMode cache, std::uint8_t pkey) noexcept {
-    return map.remap_1gb_native(virt, new_phys, flags, cache, pkey);
-  }
-};
-
 DECLARE_STATIC_CALL(VoidResult, remap_1gb_sc, PageMap&, VirtualAddress, PhysicalAddress,
                     AccessFlags, CacheMode, std::uint8_t);
 DEFINE_STATIC_CALL(remap_1gb_sc, PageMap1G::remap_emulated);
@@ -124,7 +113,7 @@ std::expected<void, Error> PageMap::remap(VirtualAddress virt, PhysicalAddress n
     return std::unexpected(Error::InvalidArgument);
   }
 
-  if (virt.is_upper_half() && has_flag(flags, AccessFlags::User)) [[unlikely]] {
+  if (detail::user_in_kernel_half(virt, flags)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
 
@@ -201,7 +190,7 @@ struct RollbackGuard {
   RollbackGuard& operator=(const RollbackGuard&) = delete;
 
   [[nodiscard]] UndoLogNode* begin(VirtualAddress base_virt, PageSize size,
-                                   const std::size_t max_entries) noexcept {
+                                   std::size_t max_entries) noexcept {
     UndoLogNode* node;
 
     if (!inline_used && max_entries <= INLINE_LOG_PTES) {
@@ -270,7 +259,7 @@ std::expected<void, Error> PageMap::remap_range(VirtualAddress start_virt,
     return std::unexpected(Error::InvalidArgument);
   }
 
-  if (start_virt.is_upper_half() && has_flag(flags, AccessFlags::User)) [[unlikely]] {
+  if (detail::user_in_kernel_half(start_virt, flags)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
 
@@ -374,12 +363,12 @@ std::expected<void, Error> PageMap::remap_range(VirtualAddress start_virt,
 
 std::expected<void, Error> PageMap::protect_virtual_range(VirtualAddress start_virt,
                                                           std::size_t size_bytes, AccessFlags flags,
-                                                          const bool flush) noexcept {
+                                                          bool flush) noexcept {
   if (!is_valid_range(start_virt, size_bytes)) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  if (start_virt.is_upper_half() && has_flag(flags, AccessFlags::User)) [[unlikely]] {
+  if (detail::user_in_kernel_half(start_virt, flags)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
 

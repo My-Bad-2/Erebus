@@ -59,7 +59,7 @@ sys::Result<RamDiskBackend> RamDiskBackend::create(std::string_view name, std::u
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const auto vmo_bytes = ulib::maths::align_up_checked<std::size_t>(*raw_bytes, rt::blk::PAGE_SIZE);
+  const auto vmo_bytes = ulib::maths::align_up_checked<std::size_t>(*raw_bytes, sys::PAGE_SIZE);
   if (!vmo_bytes) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }

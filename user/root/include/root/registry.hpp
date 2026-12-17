@@ -54,42 +54,25 @@ class ServiceRegistry {
   };
   static_assert(std::is_standard_layout_v<Entry>);
 
-  template <ulib::AvlNode Entry::* Member>
-  struct EntryMember {
-    [[nodiscard]] static const ulib::AvlNode& node(const Entry& item) noexcept {
-      return item.*Member;
-    }
-
-    [[nodiscard]] static const Entry* item(const ulib::AvlNode* node) noexcept {
-      if (node == nullptr) {
-        return nullptr;
-      }
-
-      const auto offset =
-          reinterpret_cast<std::uintptr_t>(&(static_cast<Entry*>(nullptr)->*Member));
-      return reinterpret_cast<const Entry*>(reinterpret_cast<const std::byte*>(node) - offset);
-    }
-  };
-
-  struct ByNameTraits : EntryMember<&Entry::name_node> {
+  struct ByNameTraits : ulib::AvlMember<Entry, &Entry::name_node> {
     [[nodiscard]] static bool less(const Entry& a, const Entry& b) noexcept {
       return a.name.view() < b.name.view();
     }
   };
 
-  struct ByProtocolTraits : EntryMember<&Entry::proto_node> {
+  struct ByProtocolTraits : ulib::AvlMember<Entry, &Entry::proto_node> {
     [[nodiscard]] static bool less(const Entry& a, const Entry& b) noexcept {
       return a.protocol_id != b.protocol_id ? a.protocol_id < b.protocol_id : a.seq < b.seq;
     }
   };
 
-  struct ByOwnerTraits : EntryMember<&Entry::owner_node> {
+  struct ByOwnerTraits : ulib::AvlMember<Entry, &Entry::owner_node> {
     [[nodiscard]] static bool less(const Entry& a, const Entry& b) noexcept {
       return a.owner_badge != b.owner_badge ? a.owner_badge < b.owner_badge : a.seq < b.seq;
     }
   };
 
-  struct TrackerTraits : EntryMember<&Entry::tracker_node> {
+  struct TrackerTraits : ulib::AvlMember<Entry, &Entry::tracker_node> {
     [[nodiscard]] static bool less(const Entry& a, const Entry& b) noexcept {
       return a.seq < b.seq;
     }
@@ -109,24 +92,7 @@ class ServiceRegistry {
   };
   static_assert(std::is_standard_layout_v<Waiter>);
 
-  template <ulib::AvlNode Waiter::* Member>
-  struct WaiterMember {
-    [[nodiscard]] static const ulib::AvlNode& node(const Waiter& item) noexcept {
-      return item.*Member;
-    }
-
-    [[nodiscard]] static const Waiter* item(const ulib::AvlNode* node) noexcept {
-      if (node == nullptr) {
-        return nullptr;
-      }
-
-      const auto offset =
-          reinterpret_cast<std::uintptr_t>(&(static_cast<Waiter*>(nullptr)->*Member));
-      return reinterpret_cast<const Waiter*>(reinterpret_cast<const std::byte*>(node) - offset);
-    }
-  };
-
-  struct NameWaiterTraits : WaiterMember<&Waiter::wait_node> {
+  struct NameWaiterTraits : ulib::AvlMember<Waiter, &Waiter::wait_node> {
     [[nodiscard]] static bool less(const Waiter& a, const Waiter& b) noexcept {
       const std::string_view an = a.name.view();
       const std::string_view bn = b.name.view();
@@ -134,13 +100,13 @@ class ServiceRegistry {
     }
   };
 
-  struct ProtoWaiterTraits : WaiterMember<&Waiter::wait_node> {
+  struct ProtoWaiterTraits : ulib::AvlMember<Waiter, &Waiter::wait_node> {
     [[nodiscard]] static bool less(const Waiter& a, const Waiter& b) noexcept {
       return a.protocol_id != b.protocol_id ? a.protocol_id < b.protocol_id : a.seq < b.seq;
     }
   };
 
-  struct WaiterOwnerTraits : WaiterMember<&Waiter::owner_node> {
+  struct WaiterOwnerTraits : ulib::AvlMember<Waiter, &Waiter::owner_node> {
     [[nodiscard]] static bool less(const Waiter& a, const Waiter& b) noexcept {
       return a.owner_badge != b.owner_badge ? a.owner_badge < b.owner_badge : a.seq < b.seq;
     }

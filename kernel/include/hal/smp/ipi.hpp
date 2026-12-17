@@ -22,8 +22,7 @@ void send_reschedule(std::uint32_t cpu) noexcept;
 void poll() noexcept;
 void initialize() noexcept;
 
-inline std::uint32_t call_others(const Function fn, void* arg,
-                                 const Wait wait = Wait::Yes) noexcept {
+inline std::uint32_t call_others(Function fn, void* arg, Wait wait = Wait::Yes) noexcept {
   return call_many(nullptr, nullptr, fn, arg, wait);
 }
 }  // namespace kernel::hw::ipi

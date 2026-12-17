@@ -33,7 +33,7 @@ struct SlotSpan {
   std::uint32_t first{0};
   std::uint32_t count{0};
 
-  [[nodiscard]] constexpr bool contains(const std::uint32_t slot) const noexcept {
+  [[nodiscard]] constexpr bool contains(std::uint32_t slot) const noexcept {
     return slot - first < count;
   }
 
@@ -74,11 +74,11 @@ class NumaDomain {
   std::size_t m_storage_order{0};
   void* m_storage{nullptr};
 
-  [[nodiscard]] static constexpr std::uint32_t word_of(const std::uint32_t index) noexcept {
+  [[nodiscard]] static constexpr std::uint32_t word_of(std::uint32_t index) noexcept {
     return index / BITS_PER_WORD;
   }
 
-  [[nodiscard]] static constexpr std::uint32_t bit_of(const std::uint32_t index) noexcept {
+  [[nodiscard]] static constexpr std::uint32_t bit_of(std::uint32_t index) noexcept {
     return index % BITS_PER_WORD;
   }
 
@@ -89,15 +89,15 @@ class NumaDomain {
 
   [[nodiscard]] SlotSpan whole_node() const noexcept { return {0, m_cpu_count}; }
 
-  [[nodiscard]] bool is_fast(const std::uint32_t slot) const noexcept {
+  [[nodiscard]] bool is_fast(std::uint32_t slot) const noexcept {
     return m_slots[slot].capacity == m_top_capacity.load(std::memory_order_relaxed);
   }
 
   // Calls `fn(index)` for the bits set in a range of bitmap until it returns true, which it then
   // returns as well.
   template <typename Fn>
-  static bool for_each_bit(const klib::BmiWord* bitmap, const std::uint32_t first,
-                           const std::uint32_t end, Fn&& fn) noexcept {
+  static bool for_each_bit(const klib::BmiWord* bitmap, std::uint32_t first, std::uint32_t end,
+                           Fn&& fn) noexcept {
     if (first >= end) {
       return false;
     }
@@ -152,15 +152,15 @@ class NumaDomain {
 
   [[nodiscard]] std::uint32_t cpu_count() const noexcept { return m_cpu_count; }
   [[nodiscard]] std::uint32_t core_count() const noexcept { return m_core_count; }
-  [[nodiscard]] std::uint32_t cpu_at(const std::uint32_t slot) const noexcept {
+  [[nodiscard]] std::uint32_t cpu_at(std::uint32_t slot) const noexcept {
     return m_slots[slot].cpu;
   }
 
-  [[nodiscard]] SlotSpan group_of(const std::uint32_t slot, const Sharing level) const noexcept {
+  [[nodiscard]] SlotSpan group_of(std::uint32_t slot, Sharing level) const noexcept {
     return m_slots[slot].groups[static_cast<std::uint32_t>(level)];
   }
 
-  [[nodiscard]] std::uint32_t capacity_of(const std::uint32_t slot) const noexcept {
+  [[nodiscard]] std::uint32_t capacity_of(std::uint32_t slot) const noexcept {
     return m_slots[slot].capacity;
   }
 
@@ -170,7 +170,7 @@ class NumaDomain {
   }
 
   void mark_idle(std::uint32_t slot) const noexcept;
-  void mark_busy(const std::uint32_t slot) noexcept { (void)claim_cpu(slot); }
+  void mark_busy(std::uint32_t slot) noexcept { (void)claim_cpu(slot); }
   [[nodiscard]] bool claim_cpu(std::uint32_t slot) noexcept;
   [[nodiscard]] std::uint32_t claim_idle_core() noexcept;
   [[nodiscard]] std::uint32_t claim_idle_cpu() noexcept;
@@ -179,7 +179,7 @@ class NumaDomain {
   void set_overloaded(std::uint32_t slot, bool overloaded) const noexcept;
 
   template <typename Fn>
-  void for_each_overloaded(const std::uint32_t start_slot, Fn&& fn) const noexcept {
+  void for_each_overloaded(std::uint32_t start_slot, Fn&& fn) const noexcept {
     for (std::uint32_t step = 0; step < m_words; ++step) {
       const std::uint32_t word = (word_of(start_slot) + step) % m_words;
 
@@ -193,14 +193,14 @@ class NumaDomain {
   }
 
   template <typename Fn>
-  void for_each_overloaded_near(const std::uint32_t slot, Fn&& fn) const noexcept {
+  void for_each_overloaded_near(std::uint32_t slot, Fn&& fn) const noexcept {
     SlotSpan seen{.first = slot, .count = 1};
 
-    const auto visit = [&](const std::uint32_t candidate) {
+    const auto visit = [&](std::uint32_t candidate) {
       return !seen.contains(candidate) && fn(cpu_at(candidate));
     };
 
-    const auto look_in = [&](const SlotSpan span) {
+    const auto look_in = [&](SlotSpan span) {
       const std::uint32_t end = span.first + span.count;
       return for_each_bit(m_overloaded, slot, end, visit) ||
              for_each_bit(m_overloaded, span.first, slot, visit);

@@ -195,7 +195,7 @@ void MobilityZone::release_isolated(Page* head, std::uint8_t order) noexcept {
   free_page_locked(head, order);
 }
 
-Page* MobilityZone::alloc_pages_locked(const std::uint8_t requested_order) noexcept {
+Page* MobilityZone::alloc_pages_locked(std::uint8_t requested_order) noexcept {
   flush_deferred_frees_internal();
 
   if (Page* page = extract_block_internal(requested_order)) [[likely]] {
@@ -303,8 +303,7 @@ Page* MobilityZone::alloc_pages(std::uint8_t requested_order) noexcept {
   return list.pop_hot();
 }
 
-std::size_t MobilityZone::alloc_bulk(const std::uint8_t requested_order,
-                                     const std::span<Page*> out) noexcept {
+std::size_t MobilityZone::alloc_bulk(std::uint8_t requested_order, std::span<Page*> out) noexcept {
   std::size_t filled = 0;
   if (requested_order <= PCP_MAX_ORDER && m_pcp_cache != nullptr) [[likely]] {
     utils::IrqDisableGuard irq_guard;
@@ -343,9 +342,8 @@ std::size_t MobilityZone::alloc_bulk(const std::uint8_t requested_order,
   return filled;
 }
 
-void MobilityZone::free_page_irq_disabled(Page* page, const std::uint8_t order,
-                                          const std::uint32_t cpu,
-                                          const std::uint32_t local_node) noexcept {
+void MobilityZone::free_page_irq_disabled(Page* page, std::uint8_t order, std::uint32_t cpu,
+                                          std::uint32_t local_node) noexcept {
   if (local_node != m_parent_node->get_id()) [[unlikely]] {
     // The deferred ring only carries the descriptor, so the order has to travel inside it.
     page->set_order(order);

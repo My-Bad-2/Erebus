@@ -181,7 +181,7 @@ KTEST(NumaDomain, overloaded_cpus_are_found_in_every_word) {
 
   std::array<std::uint32_t, 4> found{};
   std::size_t count = 0;
-  domain->for_each_overloaded(0, [&](const std::uint32_t cpu) {
+  domain->for_each_overloaded(0, [&](std::uint32_t cpu) {
     found[count++] = cpu;
     return false;
   });
@@ -194,7 +194,7 @@ KTEST(NumaDomain, overloaded_cpus_are_found_in_every_word) {
   domain->set_overloaded(64, false);
 
   count = 0;
-  domain->for_each_overloaded(0, [&](const std::uint32_t cpu) {
+  domain->for_each_overloaded(0, [&](std::uint32_t cpu) {
     found[count++] = cpu;
     return false;
   });
@@ -208,7 +208,7 @@ KTEST(NumaDomain, the_search_for_work_starts_where_it_is_told_and_stops_when_tol
 
   std::uint32_t first = NO_CPU;
   std::uint32_t visits = 0;
-  domain->for_each_overloaded(65, [&](const std::uint32_t cpu) {
+  domain->for_each_overloaded(65, [&](std::uint32_t cpu) {
     first = cpu;
     ++visits;
     return true;

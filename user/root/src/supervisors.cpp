@@ -3,8 +3,8 @@
 #include <cstdint>
 #include <utility>
 
-#include "root/cap_util.hpp"
 #include "root/fault_monitor.hpp"
+#include "rt/cap.hpp"
 #include "sys/syscalls.hpp"
 
 namespace user::root {
@@ -55,8 +55,8 @@ sys::Result<void> Supervisors::start() noexcept {
 }
 
 void Supervisors::stop() noexcept {
-  revoke_and_close(registry_ep);
-  revoke_and_close(fault_ep);
+  rt::revoke_and_close(registry_ep);
+  rt::revoke_and_close(fault_ep);
 
   if (registry_thread.joinable()) {
     (void)registry_thread.join();

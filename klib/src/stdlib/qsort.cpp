@@ -114,7 +114,7 @@ class Sorter {
 
   void sift_down(std::size_t root, std::size_t first, std::size_t end) const noexcept {
     const std::size_t sz = elem_size();
-    char* const base = m_base + first * sz;
+    char* base = m_base + first * sz;
     while (true) {
       std::size_t child = 2 * root + 1;
       if (child >= end) {
@@ -140,7 +140,7 @@ class Sorter {
     }
 
     const std::size_t sz = elem_size();
-    char* const base = m_base + first * sz;
+    char* base = m_base + first * sz;
     for (std::size_t end = count - 1; end > 0; --end) {
       swap_ptr(base, base + end * sz);
       sift_down(0, first, end);
@@ -149,9 +149,9 @@ class Sorter {
 
   [[nodiscard]] std::size_t partition(std::size_t first, std::size_t count) const noexcept {
     const std::size_t sz = elem_size();
-    char* const p_first = m_base + first * sz;
-    char* const p_mid = m_base + (first + count / 2) * sz;
-    char* const p_last = m_base + (first + count - 1) * sz;
+    char* p_first = m_base + first * sz;
+    char* p_mid = m_base + (first + count / 2) * sz;
+    char* p_last = m_base + (first + count - 1) * sz;
 
     if (less_ptr(p_mid, p_first)) swap_ptr(p_mid, p_first);
     if (less_ptr(p_last, p_first)) swap_ptr(p_last, p_first);
@@ -206,7 +206,7 @@ class Sorter {
     const std::size_t sz = elem_size();
     if constexpr (kIsFixedScalar) {
       for (std::size_t i = 1; i < count; ++i) {
-        char* const cur = m_base + i * FixedSize;
+        char* cur = m_base + i * FixedSize;
         if (!less_ptr(cur, cur - FixedSize)) {
           continue;
         }

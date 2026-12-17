@@ -108,20 +108,20 @@ class alignas(std::hardware_destructive_interference_size) MobilityZone {
   }
 
   // Requires: the block's head descriptor was set up with PageState::Free and this zone's mobility.
-  [[gnu::always_inline]] void inject_free_page_cold(Page* page, const std::uint8_t order) noexcept {
+  [[gnu::always_inline]] void inject_free_page_cold(Page* page, std::uint8_t order) noexcept {
     m_areas[order].push_cold(page);
     set_order_active(order);
     add_free_pages(1ul << order);
   }
 
-  void set_watermarks(const std::uint64_t total_present_pages) noexcept {
+  void set_watermarks(std::uint64_t total_present_pages) noexcept {
     m_watermarks.min = total_present_pages / 100;
     m_watermarks.low = (total_present_pages * 3) / 100;
     m_watermarks.high = (total_present_pages * 5) / 100;
   }
 
   void allocate_pcp(void* pcp_memory) noexcept { m_pcp_cache = static_cast<PcpCache*>(pcp_memory); }
-  void tune_pcp(const std::uint32_t total_cpus) const noexcept {
+  void tune_pcp(std::uint32_t total_cpus) const noexcept {
     if (!m_pcp_cache) {
       return;
     }

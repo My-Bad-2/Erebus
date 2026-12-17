@@ -13,7 +13,7 @@
 namespace user::rt {
 namespace {
 namespace maths = ulib::maths;
-constexpr std::size_t PAGE_SIZE = 4096;
+using sys::PAGE_SIZE;
 }  // namespace
 
 ProcessBuilder::ProcessBuilder(ProcessBuilder&& other) noexcept

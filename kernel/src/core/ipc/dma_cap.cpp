@@ -130,7 +130,7 @@ std::expected<DmaBufferAllocation, Error> DmaPool::allocate(
         domain != nullptr ? memory::PhysicalAddress{iova + i * memory::PAGE_SIZE} : frames[i];
 
     segments[i] = DmaSegment{
-        .phys_addr = addr,
+        .phys_addr = addr.value(),
         .size_bytes = memory::PAGE_SIZE,
     };
   }
@@ -242,7 +242,7 @@ std::expected<DmaDomain::Mapping, Error> DmaDomain::hold(
   return mapping;
 }
 
-std::expected<void, Error> DmaDomain::install(Mapping&& mapping, const bool writable) noexcept {
+std::expected<void, Error> DmaDomain::install(Mapping&& mapping, bool writable) noexcept {
   if (!m_mappings.reserve(m_mappings.size() + 1)) [[unlikely]] {
     release(mapping);
     return std::unexpected(Error::OutOfMemory);
@@ -412,8 +412,7 @@ std::expected<std::uint64_t, Error> DmaDomain::map_anywhere(
   return install(std::move(*mapping), true).transform([&] { return *iova; });
 }
 
-std::expected<void, Error> DmaDomain::unmap(const CapRights rights,
-                                            const std::uint64_t iova) noexcept {
+std::expected<void, Error> DmaDomain::unmap(CapRights rights, std::uint64_t iova) noexcept {
   if (!has_rights(rights, CapRights::Write)) [[unlikely]] {
     return std::unexpected(Error::AccessDenied);
   }
@@ -438,7 +437,7 @@ std::expected<void, Error> DmaDomain::unmap(const CapRights rights,
   return std::unexpected(Error::NotFound);
 }
 
-std::expected<void, Error> DmaDomain::flush(const CapRights rights) const noexcept {
+std::expected<void, Error> DmaDomain::flush(CapRights rights) const noexcept {
   if (!has_rights(rights, CapRights::Write)) [[unlikely]] {
     return std::unexpected(Error::AccessDenied);
   }

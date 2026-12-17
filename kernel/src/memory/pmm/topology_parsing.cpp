@@ -334,7 +334,7 @@ std::uint32_t TopologyParser::estimate_max_nodes() noexcept {
   return count == 0 ? 1u : std::min(count, hw::smp::MAX_NUMA_NODES);
 }
 
-void TopologyParser::parse(const EarlyAllocFn alloc) noexcept {
+void TopologyParser::parse(EarlyAllocFn alloc) noexcept {
   parse_srat(alloc);
 
   // No usable SRAT: treat the machine as a single node.

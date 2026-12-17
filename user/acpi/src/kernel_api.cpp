@@ -25,13 +25,13 @@ namespace {
 namespace maths = ulib::maths;
 
 using namespace ulib::literals;
-constexpr std::size_t PAGE_SIZE = 4096;
+using sys::PAGE_SIZE;
 constexpr std::uint64_t ONE_US = (1_us).to_ns();
 constexpr std::uint64_t ONE_MS = (1_ms).to_ns();
 constexpr std::uint16_t TIMEOUT_INFINITE = 0xFFFF;
 
 // Error mapping
-[[nodiscard]] constexpr uacpi_status map_error(const sys::Error err) noexcept {
+[[nodiscard]] constexpr uacpi_status map_error(sys::Error err) noexcept {
   switch (err) {
     case sys::Error::Success:
       return UACPI_STATUS_OK;
@@ -57,7 +57,7 @@ constexpr std::uint16_t TIMEOUT_INFINITE = 0xFFFF;
   }
 }
 
-[[nodiscard]] std::uint64_t deadline_from_ms(const std::uint16_t timeout_ms) noexcept {
+[[nodiscard]] std::uint64_t deadline_from_ms(std::uint16_t timeout_ms) noexcept {
   const std::uint64_t now = sys::time::now();
   const std::uint64_t delta = static_cast<std::uint64_t>(timeout_ms) * ONE_MS;
   return ((~0ul - now) < delta) ? ~0ul : (now + delta);
@@ -217,7 +217,7 @@ class WorkQueue {
       {
         rt::LockGuard guard{m_lock};
         if (m_head != nullptr) {
-          WorkItem* const item = m_head;
+          WorkItem* item = m_head;
           m_head = item->next;
           if (m_head == nullptr) {
             m_tail = nullptr;
@@ -728,7 +728,7 @@ uacpi_status uacpi_kernel_get_rsdp(uacpi_phys_addr* out_rsdp_address) {
   return UACPI_STATUS_OK;
 }
 
-void uacpi_kernel_log(const uacpi_log_level lvl, const uacpi_char* const str) {
+void uacpi_kernel_log(uacpi_log_level lvl, const uacpi_char* str) {
   if (str == nullptr) {
     return;
   }

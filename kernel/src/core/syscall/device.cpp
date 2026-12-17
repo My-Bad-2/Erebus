@@ -14,8 +14,7 @@ namespace {
 constexpr std::size_t MAX_DMA_SEGMENTS = 32;
 
 // A PCI function as user code names it: segment << 16 | requester ID.
-[[nodiscard]] std::expected<hw::iommu::Source, Error> function_arg(
-    const std::uint64_t raw) noexcept {
+[[nodiscard]] std::expected<hw::iommu::Source, Error> function_arg(std::uint64_t raw) noexcept {
   if (raw > 0xFFFFFFFF) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }

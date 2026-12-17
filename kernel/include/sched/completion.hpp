@@ -52,7 +52,7 @@ class Latch {
   Completion m_done{};
 
  public:
-  explicit Latch(const std::ptrdiff_t count) noexcept : m_left(count) {
+  explicit Latch(std::ptrdiff_t count) noexcept : m_left(count) {
     KASSERT(count >= 0);
     if (count == 0) {
       m_done.complete_all();
@@ -62,7 +62,7 @@ class Latch {
   Latch(const Latch&) = delete;
   Latch& operator=(const Latch&) = delete;
 
-  void count_down(const std::ptrdiff_t count = 1) noexcept {
+  void count_down(std::ptrdiff_t count = 1) noexcept {
     KASSERT(count > 0);
     const std::ptrdiff_t prev = m_left.fetch_sub(count, std::memory_order_acq_rel);
     KASSERT(count <= prev);
@@ -73,9 +73,7 @@ class Latch {
 
   // Requires: the calling thread can sleep: see hw::percpu::can_sleep().
   void wait() noexcept { m_done.wait(); }
-  [[nodiscard]] bool wait_for(const klib::Duration timeout) noexcept {
-    return m_done.wait_for(timeout);
-  }
+  [[nodiscard]] bool wait_for(klib::Duration timeout) noexcept { return m_done.wait_for(timeout); }
 
   [[nodiscard]] bool is_done() const noexcept { return m_done.is_done(); }
 };

@@ -1,44 +1,29 @@
-#include <array>
 #include <new>
+#include <span>
 #include <vector.hpp>
 
 #include "blk_server/server.hpp"
 #include "nvme/controller.hpp"
 #include "nvme/regs.hpp"
 #include "rt/blk.hpp"
+#include "rt/cap.hpp"
 #include "rt/log.hpp"
 #include "rt/pci.hpp"
-#include "rt/rpc.hpp"
-#include "sys/syscalls.hpp"
 
 namespace user {
 namespace {
 struct CleanupGuard {
-  ulib::Vector<nvme::NvmeNamespaceBackend*>& backends;
+  ulib::Vector<blk_server::BlockBackend*>& backends;
   ulib::Vector<nvme::NvmeController*>& controllers;
-  sys::CapId pci_ep{sys::NULL_CAP};
-  sys::CapId ep{sys::NULL_CAP};
-  sys::CapId doorbell{sys::NULL_CAP};
+  rt::UniqueCap pci_ep;
 
   ~CleanupGuard() noexcept {
-    for (nvme::NvmeNamespaceBackend* b : backends) {
+    for (blk_server::BlockBackend* b : backends) {
       delete b;
     }
 
     for (nvme::NvmeController* c : controllers) {
       delete c;
-    }
-
-    if (!doorbell.is_null()) {
-      (void)sys::cap::remove(sys::NULL_CAP, doorbell);
-    }
-
-    if (!ep.is_null()) {
-      (void)sys::cap::remove(sys::NULL_CAP, ep);
-    }
-
-    if (!pci_ep.is_null()) {
-      (void)sys::cap::remove(sys::NULL_CAP, pci_ep);
     }
   }
 };
@@ -54,9 +39,9 @@ int main() noexcept {
   }
 
   ulib::Vector<nvme::NvmeController*> controllers{};
-  ulib::Vector<nvme::NvmeNamespaceBackend*> backends{};
+  ulib::Vector<blk_server::BlockBackend*> backends{};
 
-  CleanupGuard guard{backends, controllers, pci->endpoint()};
+  CleanupGuard guard{backends, controllers, rt::UniqueCap{pci->endpoint()}};
 
   const auto count = pci->count();
   if (!count) {
@@ -108,62 +93,13 @@ int main() noexcept {
     }
   }
 
-  (void)sys::cap::remove(sys::NULL_CAP, guard.pci_ep);
-  guard.pci_ep = sys::NULL_CAP;
+  guard.pci_ep.reset();
 
   if (backends.empty()) {
     rt::log::info("no devices found, exiting");
     return 0;
   }
 
-  const auto ep = sys::cap::create_endpoint();
-  const auto doorbell = sys::cap::create_notification();
-  if (!ep || !doorbell) {
-    if (ep) {
-      (void)sys::cap::remove(sys::NULL_CAP, *ep);
-    }
-
-    if (doorbell) {
-      (void)sys::cap::remove(sys::NULL_CAP, *doorbell);
-    }
-
-    return 1;
-  }
-
-  guard.ep = *ep;
-  guard.doorbell = *doorbell;
-
-  blk_server::BlockDriverServer drv{guard.doorbell};
-  std::array<std::uint32_t, rt::blk::MAX_DRIVER_DEVICES> local_ids{};
-  std::uint32_t id_count = 0;
-
-  for (nvme::NvmeNamespaceBackend* b : backends) {
-    if (const auto id = drv.add_backend(*b)) {
-      local_ids[id_count++] = *id;
-    }
-  }
-
-  if (id_count == 0) {
-    rt::log::error("failed to register any backend slots");
-    return 1;
-  }
-
-  const auto mgr = rt::blk::ManagerClient::connect();
-  if (!mgr) {
-    rt::log::error("failed to connect to blk_mgr: {}", sys::to_string(mgr.error()));
-    return 1;
-  }
-
-  auto reg = mgr->register_driver(guard.ep, std::span{local_ids.data(), id_count});
-  if (!reg) {
-    rt::log::error("register_driver failed: {}", sys::to_string(reg.error()));
-    return 1;
-  }
-
-  rt::rpc::Server server{guard.ep, guard.doorbell};
-  (void)server.run([&](const rt::rpc::Request& req) noexcept { return drv.handle_rpc(req); },
-                   [&](std::uint64_t bits) noexcept { drv.handle_doorbell(bits); });
-
-  return 0;
+  return blk_server::serve_driver(backends.view());
 }
 }  // namespace user

@@ -10,7 +10,7 @@ class RefCount {
   std::atomic<std::uint64_t> m_count;
 
  public:
-  constexpr explicit RefCount(const std::uint64_t initial = 1) noexcept : m_count{initial} {}
+  constexpr explicit RefCount(std::uint64_t initial = 1) noexcept : m_count{initial} {}
   RefCount(const RefCount&) = delete;
   RefCount& operator=(const RefCount&) = delete;
 

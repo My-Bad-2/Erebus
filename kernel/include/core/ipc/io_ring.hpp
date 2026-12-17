@@ -25,13 +25,13 @@ struct alignas(std::hardware_destructive_interference_size) SharedIoRing {
 
   SharedIoRing() noexcept = default;
 
-  [[nodiscard]] bool submit(const Req& request, Notification* const doorbell = nullptr,
-                            const std::uint64_t badge = 1) noexcept {
+  [[nodiscard]] bool submit(const Req& request, Notification* doorbell = nullptr,
+                            std::uint64_t badge = 1) noexcept {
     return put(sq, request, driver_needs_wakeup, doorbell, badge);
   }
 
-  [[nodiscard]] bool complete(const Resp& response, Notification* const doorbell = nullptr,
-                              const std::uint64_t badge = 1) noexcept {
+  [[nodiscard]] bool complete(const Resp& response, Notification* doorbell = nullptr,
+                              std::uint64_t badge = 1) noexcept {
     return put(cq, response, client_needs_wakeup, doorbell, badge);
   }
 
@@ -68,7 +68,7 @@ struct alignas(std::hardware_destructive_interference_size) SharedIoRing {
  private:
   template <typename Queue, typename T>
   [[nodiscard]] static bool put(Queue& queue, const T& item, std::atomic<bool>& sleeper,
-                                Notification* const doorbell, const std::uint64_t badge) noexcept {
+                                Notification* doorbell, std::uint64_t badge) noexcept {
     if (!queue.try_enqueue(item)) [[unlikely]] {
       return false;
     }

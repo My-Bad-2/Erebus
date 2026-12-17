@@ -36,7 +36,7 @@ void WaitQueue::unlink_locked(const Waiter& waiter) noexcept {
   m_count.store(m_count.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
 }
 
-std::uint32_t WaitQueue::collect_locked(WakeList& wakes, const std::uint32_t max) noexcept {
+std::uint32_t WaitQueue::collect_locked(WakeList& wakes, std::uint32_t max) noexcept {
   std::uint32_t collected = 0;
 
   while (collected < max && m_head != nullptr) {
@@ -91,7 +91,7 @@ bool WaitQueue::finish(Waiter& waiter) noexcept {
   return false;
 }
 
-std::uint32_t WaitQueue::wake_ordered(const std::uint32_t count) noexcept {
+std::uint32_t WaitQueue::wake_ordered(std::uint32_t count) noexcept {
   if (m_count.load(std::memory_order_relaxed) == 0) {
     return 0;
   }

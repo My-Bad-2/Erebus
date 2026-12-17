@@ -46,7 +46,7 @@ template <typename T>
 
 // Objects give their charge back when they are destroyed, a grace period after their last
 // reference, and a destructor may let go of more. So this waits for the count, not for a barrier.
-[[nodiscard]] bool settles_to(const Quota& quota, const std::size_t used) noexcept {
+[[nodiscard]] bool settles_to(const Quota& quota, std::size_t used) noexcept {
   utils::rcu::barrier();
   return support::wait_for([&] {
     ipc::reclaim_now();
@@ -55,7 +55,7 @@ template <typename T>
 }
 
 // What a SharedVmObject of @p pages pages charges: itself, its VM object, and every page.
-constexpr std::size_t shared_object_bytes(const std::size_t pages) noexcept {
+constexpr std::size_t shared_object_bytes(std::size_t pages) noexcept {
   return sizeof(ipc::SharedVmObject) + sizeof(memory::vmm::VMObject) + pages * PAGE_SIZE;
 }
 }  // namespace
@@ -230,7 +230,7 @@ KTEST(Quota, a_tree_of_processes_shares_one) {
   auto first = made(ipc::ProcessCap::create("quota-first"));
   auto second = made(ipc::ProcessCap::create("quota-second"));
   KREQUIRE(first && second);
-  Quota* const tree = first->process().quota();
+  Quota* tree = first->process().quota();
   KREQUIRE(tree != nullptr);
   KEXPECT(second->process().quota() != nullptr && second->process().quota() != tree);
 
@@ -288,7 +288,7 @@ KTEST(Quota, a_charge_counts_against_every_quota_above_too) {
 }
 
 KTEST(Quota, every_tree_is_under_a_root_sized_by_memory) {
-  Quota* const root = Quota::root();
+  Quota* root = Quota::root();
   KREQUIRE(root != nullptr);
   const std::size_t total = memory::pmm::total_bytes();
   KEXPECT_EQ(root->limit(), Quota::root_limit_for(total));
@@ -365,7 +365,7 @@ KTEST(Quota, a_process_and_its_threads_count_against_their_tree) {
   const auto created = proc::Process::create("quota-threads");
   KREQUIRE(created.has_value());
   proc::Process& process = **created;
-  Quota* const tree = process.quota();
+  Quota* tree = process.quota();
   KREQUIRE(tree != nullptr);
   KEXPECT(process.address_space()->quota() == tree);
   const QuotaRef keep = QuotaRef::share(tree);

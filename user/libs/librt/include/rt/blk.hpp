@@ -4,17 +4,20 @@
 
 #include <algorithm>
 #include <array>
+#include <bitmask.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <maths.hpp>
 #include <span>
+#include <string_util.hpp>
 #include <string_view>
 #include <utility>
 
 #include "rt/io_ring.hpp"
 #include "rt/registry.hpp"
 #include "rt/rpc.hpp"
+#include "rt/shared_buffer.hpp"
 #include "sys/abi.hpp"
 #include "sys/errors.hpp"
 #include "sys/syscalls.hpp"
@@ -22,7 +25,6 @@
 namespace user::rt::blk {
 inline constexpr std::string_view MGR_SERVICE_NAME = "blk_mgr";
 inline constexpr registry::ProtocolId MGR_PROTOCOL_ID = registry::protocol_id("erebus.blk.mgr.v1");
-inline constexpr std::size_t PAGE_SIZE = 4096;
 inline constexpr std::size_t RING_CAPACITY = 64;
 inline constexpr std::size_t MAX_NAME_LEN = 32;
 inline constexpr std::size_t MAX_LIST_ENTRIES = 8;
@@ -36,18 +38,13 @@ enum class DeviceFlags : std::uint32_t {
   SupportsFlush = 1u << 3,
   SupportsDiscard = 1u << 4,
 };
+}  // namespace user::rt::blk
 
-[[nodiscard]] constexpr DeviceFlags operator|(DeviceFlags a, DeviceFlags b) noexcept {
-  return static_cast<DeviceFlags>(std::to_underlying(a) | std::to_underlying(b));
-}
+template <>
+struct erebus::enable_bitmask_ops<user::rt::blk::DeviceFlags> : std::true_type {};
 
-[[nodiscard]] constexpr DeviceFlags operator&(DeviceFlags a, DeviceFlags b) noexcept {
-  return static_cast<DeviceFlags>(std::to_underlying(a) & std::to_underlying(b));
-}
-
-[[nodiscard]] constexpr bool has_flag(DeviceFlags flags, DeviceFlags bit) noexcept {
-  return (std::to_underlying(flags) & std::to_underlying(bit)) != 0;
-}
+namespace user::rt::blk {
+using ulib::has_flag;
 
 enum class IoOp : std::uint8_t {
   Read = 1,
@@ -85,13 +82,7 @@ struct DeviceInfo {
   DeviceFlags flags{DeviceFlags::None};
   char name[MAX_NAME_LEN]{};
 
-  [[nodiscard]] std::string_view name_view() const noexcept {
-    std::size_t len = 0;
-    while (len < MAX_NAME_LEN && name[len] != '\0') {
-      ++len;
-    }
-    return {name, len};
-  }
+  [[nodiscard]] std::string_view name_view() const noexcept { return ulib::bounded_cstr(name); }
 
   void set_name(std::string_view sv) noexcept {
     ulib::memset(name, 0, MAX_NAME_LEN);
@@ -113,30 +104,13 @@ enum class DriverOp : std::uint32_t {
   CloseQueue = 5,    // QueueIdReq -> ok()
   CreateSlice = 6,   // CreateSliceReq -> SliceReply (supervisor badge == 0 only)
   DestroySlice = 7,  // DeviceIdReq -> ok() (supervisor badge == 0 only)
-  ReleaseOwner = 8,  // OwnerReq -> ok() (supervisor badge == 0 only)
+  ReleaseOwner = 8,  // rpc::OwnerReq -> ok() (supervisor badge == 0 only)
 };
 
 struct DeviceIdReq {
   std::uint32_t device_id{0};
 };
 static_assert(rpc::Payload<DeviceIdReq>);
-
-struct RegisterBufferReq {
-  std::uint64_t size_bytes{0};
-  std::uint8_t writable{1};
-  std::uint8_t reserved[7]{};
-};
-static_assert(rpc::Payload<RegisterBufferReq>);
-
-struct BufferReply {
-  std::uint32_t buf_id{0};
-};
-static_assert(rpc::Payload<BufferReply>);
-
-struct BufferIdReq {
-  std::uint32_t buf_id{0};
-};
-static_assert(rpc::Payload<BufferIdReq>);
 
 struct OpenQueueReq {
   std::uint32_t device_id{0};
@@ -168,11 +142,6 @@ struct SliceReply {
 };
 static_assert(rpc::Payload<SliceReply>);
 
-struct OwnerReq {
-  std::uint64_t owner_badge{0};
-};
-static_assert(rpc::Payload<OwnerReq>);
-
 //  Block Manager Control RPC
 enum class MgrOp : std::uint32_t {
   RegisterDriver = 1,  // RegisterDriverReq + 1 Driver Endpoint (ClientCall|Grant|Mint)
@@ -180,7 +149,7 @@ enum class MgrOp : std::uint32_t {
   ListDevices = 2,     // ListReq -> ListReply
   GetDeviceInfo = 3,   // GlobalIdReq -> DeviceInfo
   OpenDevice = 4,      // GlobalIdReq -> OpenDeviceReply + 1 badged Driver Endpoint
-  ReleaseOwner = 5,    // OwnerReq -> ok() (supervisor badge == 0 only)
+  ReleaseOwner = 5,    // rpc::OwnerReq -> ok() (supervisor badge == 0 only)
 };
 
 struct RegisterDriverReq {
@@ -265,7 +234,7 @@ class DriverClient {
 
   [[nodiscard]] sys::Result<void> release_owner(std::uint64_t owner_badge) const noexcept {
     return rpc::call_void(m_ep, std::to_underlying(DriverOp::ReleaseOwner),
-                          OwnerReq{.owner_badge = owner_badge});
+                          rpc::OwnerReq{.owner_badge = owner_badge});
   }
 };
 
@@ -354,8 +323,8 @@ class QueueSession {
 
   [[nodiscard]] static sys::Result<QueueSession> open(sys::CapId driver_ep,
                                                       std::uint32_t device_id) noexcept {
-    constexpr std::size_t ring_bytes = ulib::maths::align_up(sizeof(RingLayout), PAGE_SIZE);
-    constexpr std::size_t ring_pages = ring_bytes / PAGE_SIZE;
+    constexpr std::size_t ring_bytes = ulib::maths::align_up(sizeof(RingLayout), sys::PAGE_SIZE);
+    constexpr std::size_t ring_pages = ring_bytes / sys::PAGE_SIZE;
     const auto vmo = sys::cap::create_vmo(ring_bytes);
     if (!vmo) [[unlikely]] {
       return std::unexpected(vmo.error());
@@ -367,7 +336,7 @@ class QueueSession {
       return std::unexpected(mapped.error());
     }
 
-    auto* const layout = new (*mapped) RingLayout{};
+    auto* layout = new (*mapped) RingLayout{};
 
     const auto client_bell = sys::cap::create_notification();
     if (!client_bell) [[unlikely]] {
@@ -530,7 +499,7 @@ class ManagerClient {
 
   [[nodiscard]] sys::Result<void> release_owner(std::uint64_t owner_badge) const noexcept {
     return rpc::call_void(m_ep, std::to_underlying(MgrOp::ReleaseOwner),
-                          OwnerReq{.owner_badge = owner_badge});
+                          rpc::OwnerReq{.owner_badge = owner_badge});
   }
 };
 }  // namespace user::rt::blk

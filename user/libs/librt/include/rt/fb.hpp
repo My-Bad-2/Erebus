@@ -29,7 +29,7 @@ enum class Op : std::uint32_t {
   Present = 4,        // PresentReq -> ok()
   ConsoleWrite = 5,   // ConsoleWriteReq -> ok()
   ConsoleClear = 6,   // -> ok()
-  ReleaseOwner = 7,   // OwnerReq -> ok() (supervisor badge == 0 only)
+  ReleaseOwner = 7,   // rpc::OwnerReq -> ok() (supervisor badge == 0 only)
 };
 
 struct DirtyRect {
@@ -37,7 +37,51 @@ struct DirtyRect {
   std::uint32_t y{0};
   std::uint32_t w{0};
   std::uint32_t h{0};
+
+  [[nodiscard]] constexpr bool empty() const noexcept { return w == 0 || h == 0; }
+  [[nodiscard]] constexpr std::uint64_t right() const noexcept { return std::uint64_t{x} + w; }
+  [[nodiscard]] constexpr std::uint64_t bottom() const noexcept { return std::uint64_t{y} + h; }
+  [[nodiscard]] constexpr std::uint64_t area() const noexcept { return std::uint64_t{w} * h; }
+
+  [[nodiscard]] constexpr DirtyRect clip(std::uint32_t max_w, std::uint32_t max_h) const noexcept {
+    if (empty() || x >= max_w || y >= max_h) {
+      return {};
+    }
+
+    return {
+        .x = x,
+        .y = y,
+        .w = static_cast<std::uint32_t>(std::min<std::uint64_t>(right(), max_w) - x),
+        .h = static_cast<std::uint32_t>(std::min<std::uint64_t>(bottom(), max_h) - y),
+    };
+  }
+
+  [[nodiscard]] constexpr bool contains(const DirtyRect& o) const noexcept {
+    return !o.empty() && x <= o.x && y <= o.y && right() >= o.right() && bottom() >= o.bottom();
+  }
+
+  [[nodiscard]] constexpr DirtyRect unite(const DirtyRect& o) const noexcept {
+    if (empty()) {
+      return o;
+    }
+
+    if (o.empty()) {
+      return *this;
+    }
+
+    const std::uint32_t nx = std::min(x, o.x);
+    const std::uint32_t ny = std::min(y, o.y);
+    const std::uint64_t nw = std::max(right(), o.right()) - nx;
+    const std::uint64_t nh = std::max(bottom(), o.bottom()) - ny;
+    return {
+        .x = nx,
+        .y = ny,
+        .w = static_cast<std::uint32_t>(std::min<std::uint64_t>(nw, ~std::uint32_t{0})),
+        .h = static_cast<std::uint32_t>(std::min<std::uint64_t>(nh, ~std::uint32_t{0})),
+    };
+  }
 };
+static_assert(sizeof(DirtyRect) == 16 && rpc::Payload<DirtyRect>);
 
 struct InfoReply {
   std::uint32_t width{0};
@@ -87,11 +131,6 @@ struct ConsoleWriteReq {
   std::array<char, MAX_CONSOLE_CHUNK> data{};
 };
 static_assert(rpc::Payload<ConsoleWriteReq>);
-
-struct OwnerReq {
-  std::uint64_t owner_badge{0};
-};
-static_assert(rpc::Payload<OwnerReq>);
 
 class Client {
  public:
@@ -184,7 +223,7 @@ class Client {
 
   [[nodiscard]] sys::Result<void> release_owner(std::uint64_t owner_badge) const noexcept {
     return rpc::call_void(m_ep, std::to_underlying(Op::ReleaseOwner),
-                          OwnerReq{.owner_badge = owner_badge});
+                          rpc::OwnerReq{.owner_badge = owner_badge});
   }
 
  private:

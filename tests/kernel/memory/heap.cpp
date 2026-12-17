@@ -17,7 +17,7 @@ std::size_t g_sizes[OBJECTS];
 void* g_cache_objects[1000];
 
 // First and last byte of an object filled with its tag.
-[[nodiscard]] bool intact(const void* p, const std::size_t size, const std::size_t tag) noexcept {
+[[nodiscard]] bool intact(const void* p, std::size_t size, std::size_t tag) noexcept {
   const auto* b = static_cast<const std::uint8_t*>(p);
   return b[0] == static_cast<std::uint8_t>(tag) && b[size - 1] == static_cast<std::uint8_t>(tag);
 }

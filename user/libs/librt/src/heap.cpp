@@ -17,7 +17,7 @@
 
 namespace user::rt::heap {
 namespace {
-constexpr std::size_t PAGE_SIZE = 4096;
+using sys::PAGE_SIZE;
 
 constexpr std::size_t SEGMENT_SIZE = 2 * 1024 * 1024;  // 2 MiB huge-page segment
 constexpr std::size_t SEGMENT_PAGES = SEGMENT_SIZE / PAGE_SIZE;
@@ -845,11 +845,11 @@ void* calloc(std::size_t count, std::size_t size) noexcept {
   return user::rt::heap::calloc(count, size);
 }
 
-void* realloc(void* ptr, const std::size_t new_size) noexcept {
+void* realloc(void* ptr, std::size_t new_size) noexcept {
   return user::rt::heap::realloc(ptr, new_size);
 }
 
-void* aligned_alloc(const std::size_t alignment, const std::size_t size) noexcept {
+void* aligned_alloc(std::size_t alignment, std::size_t size) noexcept {
   return user::rt::heap::alloc_aligned(alignment, size);
 }
 

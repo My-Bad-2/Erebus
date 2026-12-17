@@ -43,7 +43,7 @@ class ThreadIpcContext {
   [[nodiscard]] CSpace* cspace() const noexcept { return m_cspace.get(); }
   [[nodiscard]] IpcBuffer* buffer() const noexcept { return m_buffer; }
   [[nodiscard]] Notification* bound_notification() const noexcept {
-    Notification* const bound = m_bound.load(std::memory_order_acquire);
+    Notification* bound = m_bound.load(std::memory_order_acquire);
     return bound == abandoned_sentinel() ? nullptr : bound;
   }
 
@@ -54,7 +54,7 @@ class ThreadIpcContext {
 
   // Requires: called by the thread itself, outside any IPC operation, as IPC reads buffer() from
   // other threads while this one is in one.
-  void set_user_buffer(const memory::VirtualAddress address) noexcept {
+  void set_user_buffer(memory::VirtualAddress address) noexcept {
     m_user_buffer = address;
     m_buffer = address.is_null() ? nullptr : m_kernel_buffer;
   }

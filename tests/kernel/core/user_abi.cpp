@@ -28,7 +28,7 @@ namespace kvmm = kernel::memory::vmm;
 namespace usys = user::sys;
 
 template <typename A, typename B>
-consteval bool same(const A a, const B b) noexcept {
+consteval bool same(A a, B b) noexcept {
   return std::to_underlying(a) == std::to_underlying(b);
 }
 
@@ -268,13 +268,13 @@ static_assert(sizeof(kipc::Message) == sizeof(usys::Message));
 static_assert(alignof(kipc::Message) == alignof(usys::Message));
 static_assert(offsetof(kipc::Message, tag) == offsetof(usys::Message, tag));
 static_assert(offsetof(kipc::Message, badge) == offsetof(usys::Message, badge));
-static_assert(offsetof(kipc::Message, regs) == offsetof(usys::Message, words));
+static_assert(offsetof(kipc::Message, words) == offsetof(usys::Message, words));
 
 static_assert(sizeof(kipc::CapTransferItem) == sizeof(usys::CapTransfer));
 static_assert(offsetof(kipc::CapTransferItem, src_cap) == offsetof(usys::CapTransfer, src_cap));
 static_assert(offsetof(kipc::CapTransferItem, rights_mask) ==
               offsetof(usys::CapTransfer, rights_mask));
-static_assert(offsetof(kipc::CapTransferItem, move_cap) == offsetof(usys::CapTransfer, move));
+static_assert(offsetof(kipc::CapTransferItem, move) == offsetof(usys::CapTransfer, move));
 static_assert(offsetof(kipc::CapTransferItem, new_badge) == offsetof(usys::CapTransfer, new_badge));
 
 static_assert(sizeof(kipc::IpcBuffer) == sizeof(usys::IpcBuffer));
@@ -384,13 +384,4 @@ static_assert(offsetof(kipc::DmaSegment, size_bytes) == offsetof(usys::DmaSegmen
 static_assert(sizeof(kernel::proc::ProcessId) == sizeof(usys::ProcessId));
 static_assert(kernel::proc::ANY_CHILD == usys::ANY_CHILD);
 static_assert(sizeof(kernel::sched::ThreadId) == sizeof(usys::ThreadId));
-
-#define SAME_CACHE(name) static_assert(same(kvmm::CacheMode::name, usys::CacheMode::name), #name);
-SAME_CACHE(WriteBack)
-SAME_CACHE(WriteThrough)
-SAME_CACHE(UncacheableMinus)
-SAME_CACHE(Uncacheable)
-SAME_CACHE(WriteCombining)
-SAME_CACHE(WriteProtected)
-#undef SAME_CACHE
 }  // namespace

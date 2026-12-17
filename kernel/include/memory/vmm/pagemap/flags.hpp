@@ -1,7 +1,9 @@
 #pragma once
 
 #include <bitfield.hpp>
+#include <bitmask.hpp>
 #include <cstdint>
+#include <erebus/abi.hpp>
 #include <utility>
 
 #include "memory/memory.hpp"
@@ -13,11 +15,11 @@ enum class PageSize : std::uint8_t {
   Size1G = 3,
 };
 
-[[nodiscard]] constexpr std::uint8_t get_page_order(const PageSize size) noexcept {
+[[nodiscard]] constexpr std::uint8_t get_page_order(PageSize size) noexcept {
   return static_cast<std::uint8_t>((std::to_underlying(size) - 1) * 9);
 }
 
-[[nodiscard]] constexpr std::size_t get_page_bytes(const PageSize size) noexcept {
+[[nodiscard]] constexpr std::size_t get_page_bytes(PageSize size) noexcept {
   return PAGE_SIZE << get_page_order(size);
 }
 
@@ -37,48 +39,26 @@ enum class AccessFlags : std::uint32_t {
   Stack = 1 << 11,
   Populate = 1 << 12,  // Fault the whole range in at allocation time
 };
+}  // namespace kernel::memory::vmm
 
-constexpr AccessFlags operator|(const AccessFlags a, const AccessFlags b) noexcept {
-  return static_cast<AccessFlags>(std::to_underlying(a) | std::to_underlying(b));
-}
+template <>
+struct erebus::enable_bitmask_ops<kernel::memory::vmm::AccessFlags> : std::true_type {};
 
-constexpr AccessFlags operator&(const AccessFlags a, const AccessFlags b) noexcept {
-  return static_cast<AccessFlags>(std::to_underlying(a) & std::to_underlying(b));
-}
-
-constexpr AccessFlags operator~(const AccessFlags a) noexcept {
-  return static_cast<AccessFlags>(~std::to_underlying(a));
-}
-
-constexpr AccessFlags& operator|=(AccessFlags& a, const AccessFlags b) noexcept {
-  return a = a | b;
-}
-
-constexpr AccessFlags& operator&=(AccessFlags& a, const AccessFlags b) noexcept {
-  return a = a & b;
-}
-
-constexpr bool has_flag(const AccessFlags flags, const AccessFlags flag) noexcept {
-  return (flags & flag) == flag;
+namespace kernel::memory::vmm {
+constexpr bool has_flag(AccessFlags flags, AccessFlags flag) noexcept {
+  return erebus::has_all_flags(flags, flag);
 }
 
 inline constexpr AccessFlags PROTECTION_FLAGS =
     AccessFlags::Read | AccessFlags::Write | AccessFlags::Execute;
 
-enum class CacheMode : std::uint8_t {
-  WriteBack,         // Normal RAM
-  WriteThrough,      // Writes update cache and RAM synchronously
-  UncacheableMinus,  // UC-, can be overridden by MTRRs to WriteCombining
-  Uncacheable,       // Strict MMIO
-  WriteCombining,    // Framebuffers
-  WriteProtected     // reads hit cache, writes go to RAM
-};
+using ::erebus::abi::CacheMode;
 
 class PTEntry {
   std::uint64_t m_data;
 
  public:
-  constexpr explicit PTEntry(const std::uint64_t val = 0) : m_data(val) {}
+  constexpr explicit PTEntry(std::uint64_t val = 0) : m_data(val) {}
   [[nodiscard]] std::uint64_t raw() const noexcept { return m_data; }
 
   operator std::uint64_t() const noexcept { return m_data; }

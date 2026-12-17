@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <endian.hpp>
 #include <span>
 #include <utility>
 
@@ -26,8 +27,12 @@ namespace {
 constexpr std::uint32_t SECTOR_SIZE = 512;
 constexpr std::uint64_t GPT_SIG = 0x5452415020494645ul;
 
-void write_u32_le(std::byte* p, std::uint32_t v) noexcept { ulib::memcpy(p, &v, sizeof(v)); }
-void write_u64_le(std::byte* p, std::uint64_t v) noexcept { ulib::memcpy(p, &v, sizeof(v)); }
+void write_u32_le(std::byte* p, std::uint32_t v) noexcept {
+  ulib::endian::store_le32(std::span<std::byte, 4>{p, 4}, v);
+}
+void write_u64_le(std::byte* p, std::uint64_t v) noexcept {
+  ulib::endian::store_le64(std::span<std::byte, 8>{p, 8}, v);
+}
 
 void build_gpt_image(std::span<std::byte> buf, std::uint64_t total_blocks, std::uint64_t p1_first,
                      std::uint64_t p1_last, std::uint64_t p2_first,
@@ -196,7 +201,7 @@ KTEST(BlkDriver, ioring_read_write_discard_and_bounds) {
   KEXPECT(session->is_open());
 
   // Write 4 sectors at LBA 8 from buffer offset 0, read back into buffer offset 2048.
-  auto* const bytes = static_cast<std::byte*>(*mapped);
+  auto* bytes = static_cast<std::byte*>(*mapped);
   for (std::size_t i = 0; i < 2048; ++i) {
     bytes[i] = static_cast<std::byte>((i * 13 + 7) & 0xFF);
   }

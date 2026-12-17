@@ -13,7 +13,7 @@ enum class PriorityClass : std::uint8_t {
   TestRunner = 5,  // Pinned in-kernel ktest runner threads
 };
 
-[[nodiscard]] constexpr std::uint32_t priority_to_weight(const PriorityClass prio) noexcept {
+[[nodiscard]] constexpr std::uint32_t priority_to_weight(PriorityClass prio) noexcept {
   switch (prio) {
     case PriorityClass::Idle:
       return 1;
@@ -36,7 +36,7 @@ struct Priority {
   PriorityClass priority_class{PriorityClass::Normal};
   std::uint32_t weight{priority_to_weight(PriorityClass::Normal)};
 
-  [[nodiscard]] static constexpr Priority of(const PriorityClass prio) noexcept {
+  [[nodiscard]] static constexpr Priority of(PriorityClass prio) noexcept {
     return {.priority_class = prio, .weight = priority_to_weight(prio)};
   }
 

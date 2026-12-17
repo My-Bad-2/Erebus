@@ -60,7 +60,7 @@ void build_test_font(Psf2Blob& out) noexcept {
   ulib::memcpy(out.bytes.data(), &hdr, sizeof(hdr));
 
   // Populate glyph 'A' (0x41) with an asymmetric pattern and '#' (0x23) with checkerboard.
-  auto* const glyphs = out.bytes.data() + sizeof(fb::Psf2Header);
+  auto* glyphs = out.bytes.data() + sizeof(fb::Psf2Header);
   for (std::size_t row = 0; row < 16; ++row) {
     glyphs['A' * 16 + row] = static_cast<std::uint8_t>((row & 1u) ? 0xC3u : 0x3Cu);
     glyphs['#' * 16 + row] = static_cast<std::uint8_t>((row & 1u) ? 0xAAu : 0x55u);
@@ -659,7 +659,7 @@ KTEST(FbService, mock_backend_surface_clipping_bounds_and_owner_isolation) {
 }
 
 KTEST(FbService, live_service_geometry_rendering_and_security) {
-  const auto* const bi = rt::boot_info();
+  const auto* bi = rt::boot_info();
   if (bi == nullptr || !bi->has_framebuffer() || bi->initrd.is_null()) {
     KTEST_SKIP("no boot framebuffer or initrd on this machine");
   }

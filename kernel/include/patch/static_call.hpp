@@ -95,8 +95,8 @@ struct FeatureReq {
   bool negated = false;
 
   consteval FeatureReq() noexcept = default;
-  consteval FeatureReq(const hw::Feature f) noexcept : feature{f} {}
-  consteval FeatureReq(const hw::Feature f, const bool neg) noexcept : feature{f}, negated{neg} {}
+  consteval FeatureReq(hw::Feature f) noexcept : feature{f} {}
+  consteval FeatureReq(hw::Feature f, bool neg) noexcept : feature{f}, negated{neg} {}
 };
 
 struct FeaturePack {
@@ -120,7 +120,7 @@ struct FeaturePack {
 
 template <std::convertible_to<FeatureReq>... Reqs>
   requires(sizeof...(Reqs) >= 1 && sizeof...(Reqs) <= MAX_FEATURE_REQUIREMENTS)
-[[nodiscard]] consteval FeaturePack make_feature_pack(const Reqs... reqs) noexcept {
+[[nodiscard]] consteval FeaturePack make_feature_pack(Reqs... reqs) noexcept {
   const std::array<FeatureReq, sizeof...(Reqs)> parsed{FeatureReq{reqs}...};
   FeaturePack pack{};
   pack.count = static_cast<std::uint8_t>(sizeof...(Reqs));
@@ -152,8 +152,7 @@ struct StaticCallEntry {
 
 template <typename FnPtr>
 [[nodiscard]] consteval TypedStaticCallEntry<FnPtr> make_static_call_entry(
-    const FnPtr site, const FnPtr target, const std::uint16_t priority,
-    const FeaturePack requirements) noexcept {
+    FnPtr site, FnPtr target, std::uint16_t priority, const FeaturePack& requirements) noexcept {
   static_assert(sizeof(FnPtr) == sizeof(std::uintptr_t));
   static_assert(sizeof(TypedStaticCallEntry<FnPtr>) == sizeof(StaticCallEntry) &&
                     alignof(TypedStaticCallEntry<FnPtr>) == alignof(StaticCallEntry),
@@ -167,7 +166,7 @@ struct PatchOp {
 };
 
 template <typename FnPtr>
-[[nodiscard]] constexpr PatchOp make_patch_op(const FnPtr site, const FnPtr target) noexcept {
+[[nodiscard]] constexpr PatchOp make_patch_op(FnPtr site, FnPtr target) noexcept {
   static_assert(std::is_pointer_v<FnPtr> && std::is_function_v<std::remove_pointer_t<FnPtr>>);
   return {.site = reinterpret_cast<std::uintptr_t>(site),
           .target = reinterpret_cast<std::uintptr_t>(target)};
@@ -175,7 +174,7 @@ template <typename FnPtr>
 
 template <typename VoidFnPtr>
   requires is_void_fn_ptr_v<VoidFnPtr>
-[[nodiscard]] constexpr PatchOp make_nop_op(const VoidFnPtr site) noexcept {
+[[nodiscard]] constexpr PatchOp make_nop_op(VoidFnPtr site) noexcept {
   return {.site = reinterpret_cast<std::uintptr_t>(site), .target = 0};
 }
 
@@ -185,14 +184,14 @@ class StaticCallPatcher {
   static std::expected<void, Error> patch(std::span<const PatchOp> ops) noexcept;
 
   template <typename FnPtr>
-  static std::expected<void, Error> update(const FnPtr site, const FnPtr target) noexcept {
+  static std::expected<void, Error> update(FnPtr site, FnPtr target) noexcept {
     const std::array ops{make_patch_op(site, target)};
     return patch(ops);
   }
 
   template <typename VoidFnPtr>
     requires is_void_fn_ptr_v<VoidFnPtr>
-  static std::expected<void, Error> disable(const VoidFnPtr site) noexcept {
+  static std::expected<void, Error> disable(VoidFnPtr site) noexcept {
     const std::array ops{make_nop_op(site)};
     return patch(ops);
   }
@@ -200,7 +199,7 @@ class StaticCallPatcher {
 }  // namespace kernel::patch
 
 namespace kernel::hw {
-[[nodiscard]] consteval patch::FeatureReq operator!(const Feature f) noexcept {
+[[nodiscard]] consteval patch::FeatureReq operator!(Feature f) noexcept {
   return patch::FeatureReq{f, true};
 }
 }  // namespace kernel::hw

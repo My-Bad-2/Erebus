@@ -15,8 +15,7 @@ namespace chacha20 = kernel::crypto::chacha20;
   return key;
 }
 
-[[nodiscard]] constexpr chacha20::Nonce nonce(const std::uint8_t b7,
-                                              const std::uint8_t b3) noexcept {
+[[nodiscard]] constexpr chacha20::Nonce nonce(std::uint8_t b7, std::uint8_t b3) noexcept {
   chacha20::Nonce n{};
   n[3] = static_cast<std::byte>(b3);
   n[7] = static_cast<std::byte>(b7);

@@ -21,9 +21,8 @@ constexpr std::array<std::size_t, 25> SMALL_SIZES = {
     160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 1024, 1984,
 };
 
-[[nodiscard]] bool all_bytes(const void* const ptr, const std::size_t n,
-                             const std::uint8_t value) noexcept {
-  const auto* const bytes = static_cast<const std::uint8_t*>(ptr);
+[[nodiscard]] bool all_bytes(const void* ptr, std::size_t n, std::uint8_t value) noexcept {
+  const auto* bytes = static_cast<const std::uint8_t*>(ptr);
   for (std::size_t i = 0; i < n; ++i) {
     if (bytes[i] != value) {
       return false;
@@ -32,16 +31,15 @@ constexpr std::array<std::size_t, 25> SMALL_SIZES = {
   return true;
 }
 
-void fill_pattern(void* const ptr, const std::size_t n, const std::uint8_t seed) noexcept {
-  auto* const bytes = static_cast<std::uint8_t*>(ptr);
+void fill_pattern(void* ptr, std::size_t n, std::uint8_t seed) noexcept {
+  auto* bytes = static_cast<std::uint8_t*>(ptr);
   for (std::size_t i = 0; i < n; ++i) {
     bytes[i] = static_cast<std::uint8_t>(seed + i * 7);
   }
 }
 
-[[nodiscard]] bool check_pattern(const void* const ptr, const std::size_t n,
-                                 const std::uint8_t seed) noexcept {
-  const auto* const bytes = static_cast<const std::uint8_t*>(ptr);
+[[nodiscard]] bool check_pattern(const void* ptr, std::size_t n, std::uint8_t seed) noexcept {
+  const auto* bytes = static_cast<const std::uint8_t*>(ptr);
   for (std::size_t i = 0; i < n; ++i) {
     if (bytes[i] != static_cast<std::uint8_t>(seed + i * 7)) {
       return false;
@@ -69,10 +67,10 @@ KTEST(Heap, small_size_classes_align_and_reuse_slots) {
   }
 
   // Freed slot should be immediately reused from local_free (LIFO).
-  void* const a = rt::heap::alloc(64);
+  void* a = rt::heap::alloc(64);
   KREQUIRE(a != nullptr);
   rt::heap::free(a);
-  void* const b = rt::heap::alloc(64);
+  void* b = rt::heap::alloc(64);
   KEXPECT_EQ(a, b);
   rt::heap::free(b);
 }
@@ -134,7 +132,7 @@ KTEST(Heap, aligned_alloc_honors_power_of_two_and_rejects_invalid) {
 
   for (const std::size_t al : ALIGNMENTS) {
     for (const std::size_t sz : {1uz, 37uz, 128uz, 3000uz}) {
-      void* const p = rt::heap::alloc_aligned(al, sz);
+      void* p = rt::heap::alloc_aligned(al, sz);
       KREQUIRE(p != nullptr);
       KEXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % al, 0u);
       KEXPECT_GE(rt::heap::usable_size(p), sz);
@@ -151,29 +149,29 @@ KTEST(Heap, aligned_alloc_honors_power_of_two_and_rejects_invalid) {
 
 KTEST(Heap, calloc_zeroes_reused_slab_cached_large_and_fresh_large) {
   // Dirty a slab slot, free it, then calloc it back.
-  void* const dirty_small = rt::heap::alloc(128);
+  void* dirty_small = rt::heap::alloc(128);
   KREQUIRE(dirty_small != nullptr);
   ulib::memset(dirty_small, 0xA5, 128);
   rt::heap::free(dirty_small);
 
-  void* const zero_small = rt::heap::calloc(16, 8);
+  void* zero_small = rt::heap::calloc(16, 8);
   KREQUIRE(zero_small != nullptr);
   KEXPECT(all_bytes(zero_small, 128, 0));
   rt::heap::free(zero_small);
 
   // Dirty a cacheable large VMA (4 KiB), free it into LargeCache, then calloc it back.
-  void* const dirty_med = rt::heap::alloc(4096);
+  void* dirty_med = rt::heap::alloc(4096);
   KREQUIRE(dirty_med != nullptr);
   ulib::memset(dirty_med, 0x5A, 4096);
   rt::heap::free(dirty_med);
 
-  void* const zero_med = rt::heap::calloc(512, 8);
+  void* zero_med = rt::heap::calloc(512, 8);
   KREQUIRE(zero_med != nullptr);
   KEXPECT(all_bytes(zero_med, 4096, 0));
   rt::heap::free(zero_med);
 
   // Fresh uncached large VMA (> 64 KiB).
-  void* const zero_big = rt::heap::calloc(1024, 128);
+  void* zero_big = rt::heap::calloc(1024, 128);
   KREQUIRE(zero_big != nullptr);
   KEXPECT(all_bytes(zero_big, 131072, 0));
   rt::heap::free(zero_big);
@@ -189,7 +187,7 @@ KTEST(Heap, realloc_preserves_data_across_in_place_grow_and_shrink) {
   fill_pattern(p, 40, 0x11);
 
   // In-place within the same 48-byte class.
-  void* const same = rt::heap::realloc(p, 48);
+  void* same = rt::heap::realloc(p, 48);
   KEXPECT_EQ(same, p);
   KEXPECT(check_pattern(same, 40, 0x11));
 
@@ -234,7 +232,7 @@ KTEST(Heap, c_api_and_cpp_operators_work) {
     std::uint64_t b;
   };
 
-  auto* const obj = new OverAligned{0x1234, 0x5678};
+  auto* obj = new OverAligned{0x1234, 0x5678};
   KREQUIRE(obj != nullptr);
   KEXPECT_EQ(reinterpret_cast<std::uintptr_t>(obj) % 256, 0u);
   KEXPECT_EQ(obj->a, 0x1234u);

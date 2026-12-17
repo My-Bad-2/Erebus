@@ -25,13 +25,18 @@ template <typename T>
 concept Payload = std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T> &&
                   sizeof(T) <= MAX_PAYLOAD_BYTES;
 
+struct OwnerReq {
+  std::uint64_t owner_badge{0};
+};
+static_assert(Payload<OwnerReq>);
+
 namespace detail {
-[[nodiscard]] constexpr std::uint8_t words_for_bytes(const std::size_t bytes) noexcept {
+[[nodiscard]] constexpr std::uint8_t words_for_bytes(std::size_t bytes) noexcept {
   return static_cast<std::uint8_t>(ulib::maths::div_round_up(bytes, sizeof(std::uint64_t)));
 }
 
 [[nodiscard]] inline sys::Result<sys::IpcBuffer*> ensure_buffer() noexcept {
-  if (sys::IpcBuffer* const buf = sys::ipc::default_buffer(); buf != nullptr) [[likely]] {
+  if (sys::IpcBuffer* buf = sys::ipc::default_buffer(); buf != nullptr) [[likely]] {
     return buf;
   }
 
@@ -101,8 +106,7 @@ class Reader {
 
  public:
   Reader() noexcept = default;
-  Reader(const sys::Message& msg, const sys::IpcBuffer* const buf) noexcept
-      : m_msg(msg), m_buf(buf) {}
+  Reader(const sys::Message& msg, const sys::IpcBuffer* buf) noexcept : m_msg(msg), m_buf(buf) {}
 
   [[nodiscard]] std::uint32_t label() const noexcept { return m_msg.tag.get_label(); }
   [[nodiscard]] std::uint64_t badge() const noexcept { return m_msg.badge; }
@@ -113,7 +117,7 @@ class Reader {
             std::to_underlying(sys::MsgFlags::ReplyRequired)) != 0;
   }
 
-  [[nodiscard]] std::uint64_t word(const std::size_t index) const noexcept {
+  [[nodiscard]] std::uint64_t word(std::size_t index) const noexcept {
     if (index >= word_count()) {
       return 0;
     }
@@ -141,7 +145,7 @@ class Reader {
         {tag_caps, m_buf->received_cap_count, sys::MsgTag::MAX_EXTRA_CAPS});
   }
 
-  [[nodiscard]] sys::CapId cap(const std::size_t index) const noexcept {
+  [[nodiscard]] sys::CapId cap(std::size_t index) const noexcept {
     return index < cap_count() ? m_buf->recv_caps[index] : sys::NULL_CAP;
   }
 
@@ -150,7 +154,7 @@ class Reader {
                             : std::span<const sys::CapId>{};
   }
 
-  void release_caps(const std::size_t from_index = 0) const noexcept {
+  void release_caps(std::size_t from_index = 0) const noexcept {
     const std::size_t count = cap_count();
     for (std::size_t i = from_index; i < count; ++i) {
       const sys::CapId c = cap(i);
@@ -286,7 +290,7 @@ class Reply {
 
   template <Payload T>
   [[nodiscard]] static Reply ok(const T& payload,
-                                const std::span<const sys::CapTransfer> caps = {}) noexcept {
+                                std::span<const sys::CapTransfer> caps = {}) noexcept {
     if (caps.size() > sys::MsgTag::MAX_EXTRA_CAPS) [[unlikely]] {
       return error(sys::Error::InvalidArgument);
     }
@@ -302,9 +306,8 @@ class Reply {
     return r;
   }
 
-  [[nodiscard]] static Reply ok_cap(const sys::CapId cap,
-                                    const sys::CapRights mask = sys::CapRights::All,
-                                    const std::uint64_t badge = 0) noexcept {
+  [[nodiscard]] static Reply ok_cap(sys::CapId cap, sys::CapRights mask = sys::CapRights::All,
+                                    std::uint64_t badge = 0) noexcept {
     Reply r{};
     r.m_kind = Kind::Send;
     r.m_caps[0] = sys::CapTransfer{.src_cap = cap, .rights_mask = mask, .new_badge = badge};
@@ -313,9 +316,8 @@ class Reply {
     return r;
   }
 
-  [[nodiscard]] static Reply ok_move_cap(const sys::CapId cap,
-                                         const sys::CapRights mask = sys::CapRights::All,
-                                         const std::uint64_t badge = 0) noexcept {
+  [[nodiscard]] static Reply ok_move_cap(sys::CapId cap, sys::CapRights mask = sys::CapRights::All,
+                                         std::uint64_t badge = 0) noexcept {
     Reply r{};
     r.m_kind = Kind::Send;
     r.m_caps[0] =
@@ -325,7 +327,7 @@ class Reply {
     return r;
   }
 
-  [[nodiscard]] static Reply error(const sys::Error err) noexcept {
+  [[nodiscard]] static Reply error(sys::Error err) noexcept {
     Reply r{};
     r.m_kind = Kind::Send;
     r.m_msg.tag = sys::MsgTag::make(0, 0, 0, sys::MsgFlags::None, err);

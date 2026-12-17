@@ -57,8 +57,7 @@ struct Resolved {
 }
 
 template <typename Visit>
-void for_each_scope(const std::uint8_t* first, const std::uint8_t* const end,
-                    Visit&& visit) noexcept {
+void for_each_scope(const std::uint8_t* first, const std::uint8_t* end, Visit&& visit) noexcept {
   while (end - first >= static_cast<std::ptrdiff_t>(offsetof(acpi_dmar_dss, path))) {
     const auto* scope = reinterpret_cast<const acpi_dmar_dss*>(first);
     if (scope->length < offsetof(acpi_dmar_dss, path) || scope->length > end - first) [[unlikely]] {
@@ -71,7 +70,7 @@ void for_each_scope(const std::uint8_t* first, const std::uint8_t* const end,
 }
 }  // namespace
 
-Unit* unit_for(const Source source) noexcept {
+Unit* unit_for(Source source) noexcept {
   for (std::size_t i = 0; i < g_unit_count; ++i) {
     if (covers_explicitly(g_units[i], source)) {
       return &g_units[i];

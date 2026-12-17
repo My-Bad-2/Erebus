@@ -34,7 +34,7 @@ inline constexpr std::string_view DIGIT_PAIRS =
     "8081828384858687888990919293949596979899";
 
 template <typename Sink>
-constexpr void write_pad(Sink& sink, const int count, const char c) noexcept {
+constexpr void write_pad(Sink& sink, int count, char c) noexcept {
   if (count <= 0) {
     return;
   }
@@ -53,8 +53,7 @@ struct Padding {
   int right = 0;
 };
 
-[[nodiscard]] constexpr Padding split_padding(const int len, const int width,
-                                              const char align) noexcept {
+[[nodiscard]] constexpr Padding split_padding(int len, int width, char align) noexcept {
   const int pad = width > len ? width - len : 0;
   switch (align) {
     case '<':
@@ -127,7 +126,7 @@ struct formatter<char*> : formatter<const char*> {};
 template <>
 struct formatter<char> {
   template <typename Sink>
-  static constexpr void format(Sink& buf, const char val, const FormatSpec& spec) noexcept {
+  static constexpr void format(Sink& buf, char val, const FormatSpec& spec) noexcept {
     formatter<std::string_view>::format(buf, std::string_view(&val, 1), spec);
   }
 };
@@ -135,7 +134,7 @@ struct formatter<char> {
 template <>
 struct formatter<bool> {
   template <typename Sink>
-  static constexpr void format(Sink& buf, const bool val, const FormatSpec& spec) noexcept {
+  static constexpr void format(Sink& buf, bool val, const FormatSpec& spec) noexcept {
     formatter<std::string_view>::format(buf, val ? "true" : "false", spec);
   }
 };
@@ -143,7 +142,7 @@ struct formatter<bool> {
 template <AnyIntegral T>
 struct formatter<T> {
   template <typename Sink>
-  static constexpr void format(Sink& buf, const T val, const FormatSpec& spec) noexcept {
+  static constexpr void format(Sink& buf, T val, const FormatSpec& spec) noexcept {
     constexpr bool is_signed_type = T(-1) < T(0);
 
     const bool is_neg = is_signed_type && val < T(0);
@@ -156,16 +155,16 @@ struct formatter<T> {
 
     // Binary is the longest form: one digit per bit.
     char digits[sizeof(T) * CHAR_BIT];
-    char* const digits_end = digits + sizeof(digits);
+    char* digits_end = digits + sizeof(digits);
     char* ptr = digits_end;
-    const char* const hex_digits = spec.uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
+    const char* hex_digits = spec.uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
 
     if constexpr (sizeof(T) <= sizeof(std::uint64_t)) {
       std::uint64_t uval = is_neg ? std::uint64_t{0} - static_cast<std::uint64_t>(val)
                                   : static_cast<std::uint64_t>(val);
 
       if (spec.base == 10) {
-        const auto write_pair = [](char*& p, const std::uint32_t pair) constexpr noexcept {
+        const auto write_pair = [](char*& p, std::uint32_t pair) constexpr noexcept {
           p -= 2;
           p[0] = detail::DIGIT_PAIRS[pair];
           p[1] = detail::DIGIT_PAIRS[pair + 1];
@@ -278,7 +277,7 @@ template <typename T>
   requires std::is_enum_v<T> && (!HasFormatAs<T>)
 struct formatter<T> {
   template <typename Sink>
-  static constexpr void format(Sink& buf, const T val, const FormatSpec& spec) noexcept {
+  static constexpr void format(Sink& buf, T val, const FormatSpec& spec) noexcept {
     formatter<std::underlying_type_t<T>>::format(buf, static_cast<std::underlying_type_t<T>>(val),
                                                  spec);
   }
@@ -287,20 +286,21 @@ struct formatter<T> {
 template <>
 struct formatter<const void*> {
   template <typename Sink>
-  static constexpr void format(Sink& buf, const void* ptr, FormatSpec spec) noexcept {
+  static constexpr void format(Sink& buf, const void* ptr, const FormatSpec& spec) noexcept {
+    FormatSpec adjusted = spec;
     if (ptr == nullptr) {
-      if (spec.zero_pad) {
-        spec.fill = ' ';
-        spec.zero_pad = false;
+      if (adjusted.zero_pad) {
+        adjusted.fill = ' ';
+        adjusted.zero_pad = false;
       }
 
-      formatter<std::string_view>::format(buf, "(nil)", spec);
+      formatter<std::string_view>::format(buf, "(nil)", adjusted);
       return;
     }
 
-    spec.base = 16;
-    spec.alt_form = true;
-    formatter<std::uintptr_t>::format(buf, reinterpret_cast<std::uintptr_t>(ptr), spec);
+    adjusted.base = 16;
+    adjusted.alt_form = true;
+    formatter<std::uintptr_t>::format(buf, reinterpret_cast<std::uintptr_t>(ptr), adjusted);
   }
 };
 
@@ -320,9 +320,9 @@ template <typename T>
   requires detail::is_byte_span<T> && (!HasFormatAs<T>)
 struct formatter<T> {
   template <typename Sink>
-  static constexpr void format(Sink& buf, const std::span<const std::byte> dump,
+  static constexpr void format(Sink& buf, std::span<const std::byte> dump,
                                const FormatSpec& spec) noexcept {
-    const char* const hex = spec.uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
+    const char* hex = spec.uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
     char scratch[64];
     std::size_t n = 0;
     scratch[n++] = '[';
@@ -353,8 +353,7 @@ struct dynamic_width_wrapper {
 };
 
 template <typename T>
-constexpr dynamic_width_wrapper<T> dyn(const T& val [[clang::lifetimebound]],
-                                       const int width) noexcept {
+constexpr dynamic_width_wrapper<T> dyn(const T& val [[clang::lifetimebound]], int width) noexcept {
   return {val, width};
 }
 
@@ -362,9 +361,10 @@ template <typename T>
 struct formatter<dynamic_width_wrapper<T>> {
   template <typename Sink>
   static constexpr void format(Sink& buf, const dynamic_width_wrapper<T>& wrap,
-                               FormatSpec spec) noexcept {
-    spec.width = wrap.width;
-    formatter<std::decay_t<T>>::format(buf, wrap.value, spec);
+                               const FormatSpec& spec) noexcept {
+    FormatSpec adjusted = spec;
+    adjusted.width = wrap.width;
+    formatter<std::decay_t<T>>::format(buf, wrap.value, adjusted);
   }
 };
 
@@ -414,9 +414,9 @@ struct ansi_wrapper {
 };
 
 template <typename T>
-constexpr ansi_wrapper<T> styled(const T& val [[clang::lifetimebound]], const color::fg f,
-                                 const color::bg b = color::bg::none,
-                                 const color::style s = color::style::none) noexcept {
+constexpr ansi_wrapper<T> styled(const T& val [[clang::lifetimebound]], color::fg f,
+                                 color::bg b = color::bg::none,
+                                 color::style s = color::style::none) noexcept {
   return {val, f, b, s};
 }
 
@@ -435,7 +435,7 @@ struct formatter<ansi_wrapper<T>> {
     prefix[n++] = '\x1b';
     prefix[n++] = '[';
     bool first = true;
-    const auto code = [&prefix, &n, &first](const std::uint8_t value) {
+    const auto code = [&prefix, &n, &first](std::uint8_t value) {
       if (value == 0) {
         return;
       }

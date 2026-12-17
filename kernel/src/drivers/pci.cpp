@@ -5,6 +5,7 @@
 #include <maths.hpp>
 #include <memory>
 #include <optional>
+#include <pci_regs.hpp>
 
 #include "drivers/acpi/table.hpp"
 #include "hal/io.hpp"
@@ -14,7 +15,7 @@
 
 namespace kernel::drivers::pci {
 namespace {
-constexpr std::size_t CONFIG_BYTES = 4096;
+constexpr std::size_t CONFIG_BYTES = erebus::pci::CONFIG_SPACE_BYTES;
 
 // The MCFG's windows, as many as it lists, and where each is mapped: arrays of g_window_count,
 // written once, by the BSP at boot, before anything reads them.
@@ -141,14 +142,14 @@ void initialize() noexcept {
 
 template <typename T>
 std::expected<T, Error> read(Address function, std::uint16_t offset) noexcept {
-  return locate(function, offset, sizeof(T)).transform([](const Register at) {
+  return locate(function, offset, sizeof(T)).transform([](Register at) {
     return at.registers->read<T>(at.offset);
   });
 }
 
 template <typename T>
 std::expected<void, Error> write(Address function, std::uint16_t offset, T value) noexcept {
-  return locate(function, offset, sizeof(T)).transform([&](const Register at) {
+  return locate(function, offset, sizeof(T)).transform([&](Register at) {
     at.registers->write<T>(at.offset, value);
   });
 }
@@ -201,11 +202,10 @@ std::expected<std::uint8_t, Error> find_capability(Address function, std::uint8_
 
 std::expected<std::uint16_t, Error> find_ext_capability(Address function,
                                                         std::uint16_t ext_cap_id) noexcept {
-  constexpr std::uint16_t EXT_CAP_START = 0x100;
   constexpr std::uint16_t MAX_EXT_CAPS = 960;
 
-  std::uint16_t pos = EXT_CAP_START;
-  for (std::uint16_t step = 0; step < MAX_EXT_CAPS && pos >= EXT_CAP_START; ++step) {
+  std::uint16_t pos = erebus::pci::EXT_CAP_START;
+  for (std::uint16_t step = 0; step < MAX_EXT_CAPS && pos >= erebus::pci::EXT_CAP_START; ++step) {
     const auto header = read<std::uint32_t>(function, pos);
     if (!header) {
       return std::unexpected(header.error());
@@ -252,7 +252,7 @@ std::expected<void, Error> reserve(Address function) noexcept {
 std::size_t cut_config(std::span<const EcamWindow> windows, std::span<const Address> kept,
                        std::span<ConfigPiece> out) noexcept {
   std::size_t count = 0;
-  const auto emit = [&](const EcamWindow& window, const std::size_t from, const std::size_t to) {
+  const auto emit = [&](const EcamWindow& window, std::size_t from, std::size_t to) {
     if (from == to) {
       return;
     }
@@ -300,7 +300,7 @@ std::size_t cut_config(std::span<const EcamWindow> windows, std::span<const Addr
   return count;
 }
 
-std::size_t user_config(const std::span<ConfigPiece> out) noexcept {
+std::size_t user_config(std::span<ConfigPiece> out) noexcept {
   return cut_config(std::span{g_windows, g_window_count},
                     std::span{g_reserved.data(), g_reserved_count}, out);
 }

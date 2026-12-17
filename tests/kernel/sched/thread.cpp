@@ -209,8 +209,7 @@ void tile_worker(void* arg) noexcept {
 
 // Runs two FpuWorkers against each other on this CPU, and returns how often one of them found
 // someone else's registers.
-[[nodiscard]] std::uint32_t play_fpu_workers(const std::uint64_t seed,
-                                             const std::uint32_t rounds) noexcept {
+[[nodiscard]] std::uint32_t play_fpu_workers(std::uint64_t seed, std::uint32_t rounds) noexcept {
   FpuWorker one{.seed = seed, .rounds = rounds};
   FpuWorker two{.seed = seed + 1, .rounds = rounds};
 

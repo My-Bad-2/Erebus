@@ -44,7 +44,7 @@ struct alignas(64) RegisterFile {
 };
 
 /// @brief Different values in every register the CPU has, different for every @p seed.
-[[nodiscard]] inline RegisterFile make_pattern(const std::uint64_t seed) noexcept {
+[[nodiscard]] inline RegisterFile make_pattern(std::uint64_t seed) noexcept {
   const VectorWidth width = vector_width();
   const std::size_t registers = width == VectorWidth::Zmm ? 32 : 16;
   const std::size_t words = width == VectorWidth::Zmm ? 8 : (width == VectorWidth::Ymm ? 4 : 2);

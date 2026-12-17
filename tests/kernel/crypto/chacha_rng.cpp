@@ -20,7 +20,7 @@ namespace chacha20 = kernel::crypto::chacha20;
   return rng;
 }
 
-[[nodiscard]] Hex take(ChaChaRng& rng, const std::size_t n) noexcept {
+[[nodiscard]] Hex take(ChaChaRng& rng, std::size_t n) noexcept {
   std::byte out[256]{};
   rng.fill(std::span{out}.first(n));
   return Hex{std::span{out}.first(n)};

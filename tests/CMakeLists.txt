@@ -91,7 +91,9 @@ target_link_libraries(
     ramdisk_objects
     ahci_objects
     nvme_objects
+    vfs_objects
     erebus::blk_server
+    erebus::vfs_server
     erebus::dma
 )
 target_compile_definitions(user_test PRIVATE EREBUS_USER_TESTS)

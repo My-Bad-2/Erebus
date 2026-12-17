@@ -52,7 +52,7 @@ void call_back_to_bsp(void*) noexcept {
   }
 }
 
-bool odd_cpus(const std::uint32_t cpu, const void*) noexcept { return (cpu & 1) != 0; }
+bool odd_cpus(std::uint32_t cpu, const void*) noexcept { return (cpu & 1) != 0; }
 
 void reset_counters() noexcept {
   for (auto& hits : g_hits) {
@@ -74,7 +74,7 @@ void reset_counters() noexcept {
 }
 
 // Why the multi-CPU tests below cannot run here, or null if they can.
-[[nodiscard]] const char* unsuitable(const std::uint32_t cpus) noexcept {
+[[nodiscard]] const char* unsuitable(std::uint32_t cpus) noexcept {
   if (cpus < 2) {
     return "needs a second CPU";
   }

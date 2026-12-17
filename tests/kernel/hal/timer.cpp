@@ -27,7 +27,7 @@ using hw::timer::TimerQueue;
 using klib::Duration;
 using klib::TimePoint;
 
-[[nodiscard]] constexpr TimePoint at(const std::uint64_t ns) noexcept { return TimePoint{ns}; }
+[[nodiscard]] constexpr TimePoint at(std::uint64_t ns) noexcept { return TimePoint{ns}; }
 
 // For the queues without hardware, which go by whatever time they are told.
 struct Log {
@@ -42,7 +42,7 @@ struct Logged {
 
   Logged() noexcept = default;
 
-  void bind(Log& target, const std::uint32_t tag) noexcept {
+  void bind(Log& target, std::uint32_t tag) noexcept {
     log = &target;
     id = tag;
     timer.set_callback(
@@ -71,7 +71,7 @@ TimerAction probe_fired(Timer&, void* context) noexcept {
 }
 
 template <typename Pred>
-[[nodiscard]] bool wait_for(Pred&& done, const Duration timeout = 10_s) noexcept {
+[[nodiscard]] bool wait_for(Pred&& done, Duration timeout = 10_s) noexcept {
   const TimePoint deadline = SystemClock::now() + timeout;
   while (!done()) {
     if (SystemClock::now() > deadline) {
@@ -865,7 +865,7 @@ KTEST(Timer, exact_timers_start_on_their_deadline) {
   static std::array<std::uint64_t, ROUNDS> normal;
   static std::array<std::uint64_t, ROUNDS> exact;
 
-  const auto measure = [](const TimerPrecision precision, std::array<std::uint64_t, ROUNDS>& out) {
+  const auto measure = [](TimerPrecision precision, std::array<std::uint64_t, ROUNDS>& out) {
     Rng rng{0x7E57};
 
     for (std::size_t round = 0; round < ROUNDS; ++round) {
@@ -928,7 +928,7 @@ TimerAction count_fired(Timer&, void* counters) noexcept {
   return TimerAction::Done;
 }
 
-void wait_out(const Duration time) noexcept {
+void wait_out(Duration time) noexcept {
   const TimePoint end = SystemClock::now() + time;
   while (SystemClock::now() < end) {
     hw::pause();

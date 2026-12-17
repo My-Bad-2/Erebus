@@ -11,8 +11,6 @@
 #include "sys/errors.hpp"
 
 namespace user::dma {
-inline constexpr std::size_t PAGE_SIZE = 4096;
-
 class DmaContext;
 
 namespace detail {

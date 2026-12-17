@@ -30,7 +30,7 @@ struct Probe final : ipc::TypedCapObject<Probe, ipc::CapType::DmaPool> {
   Counters* counters;
   std::uint64_t serial;  ///< Never the same for two probes of a test, so a recycled one shows.
 
-  explicit Probe(Counters& c, const std::uint64_t s = 0) noexcept : counters(&c), serial(s) {}
+  explicit Probe(Counters& c, std::uint64_t s = 0) noexcept : counters(&c), serial(s) {}
 
   ~Probe() noexcept {
     magic.store(0, std::memory_order_relaxed);
@@ -45,7 +45,7 @@ struct Probe final : ipc::TypedCapObject<Probe, ipc::CapType::DmaPool> {
 };
 
 // Everything released so far is destroyed by the time this returns, or the wait times out.
-[[nodiscard]] inline bool settle(const Counters& counters, const std::uint32_t destroyed) noexcept {
+[[nodiscard]] inline bool settle(const Counters& counters, std::uint32_t destroyed) noexcept {
   utils::rcu::barrier();
   ipc::reclaim_now();
   return support::wait_for([&] {

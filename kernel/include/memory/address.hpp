@@ -171,7 +171,7 @@ class VirtualAddress {
     return canonicalize(va_bits).m_address == m_address;
   }
 
-  [[nodiscard]] constexpr ValueType page_offset(const std::size_t align = 0x1000) const noexcept {
+  [[nodiscard]] constexpr ValueType page_offset(std::size_t align = 0x1000) const noexcept {
     return m_address & (align - 1);
   }
 
@@ -204,17 +204,17 @@ class VirtualAddress {
                                                   VirtualAddress) noexcept = default;
 
   [[nodiscard]] friend constexpr VirtualAddress operator+(VirtualAddress addr,
-                                                          const OffsetType offset) noexcept {
+                                                          OffsetType offset) noexcept {
     return VirtualAddress{addr.m_address + static_cast<ValueType>(offset)};
   }
 
-  [[nodiscard]] friend constexpr VirtualAddress operator+(const OffsetType offset,
+  [[nodiscard]] friend constexpr VirtualAddress operator+(OffsetType offset,
                                                           VirtualAddress addr) noexcept {
     return VirtualAddress{addr.m_address + static_cast<ValueType>(offset)};
   }
 
   [[nodiscard]] friend constexpr VirtualAddress operator-(VirtualAddress addr,
-                                                          const OffsetType offset) noexcept {
+                                                          OffsetType offset) noexcept {
     return VirtualAddress{addr.m_address - static_cast<ValueType>(offset)};
   }
 
@@ -252,12 +252,12 @@ class VirtualAddress {
     return klib::maths::is_aligned(m_address, alignment);
   }
 
-  constexpr VirtualAddress& operator+=(const OffsetType size) noexcept {
+  constexpr VirtualAddress& operator+=(OffsetType size) noexcept {
     m_address += static_cast<ValueType>(size);
     return *this;
   }
 
-  constexpr VirtualAddress& operator-=(const OffsetType size) noexcept {
+  constexpr VirtualAddress& operator-=(OffsetType size) noexcept {
     m_address -= static_cast<ValueType>(size);
     return *this;
   }
@@ -268,7 +268,7 @@ class DirectMap {
   inline static std::size_t s_hhdm_size{0};
 
  public:
-  static void initialize(const std::uintptr_t base, const std::size_t size = 0) noexcept {
+  static void initialize(std::uintptr_t base, std::size_t size = 0) noexcept {
     s_hhdm_base = base;
     s_hhdm_size = size;
   }
@@ -277,7 +277,7 @@ class DirectMap {
   [[nodiscard]] static std::uintptr_t base() noexcept { return s_hhdm_base; }
   [[nodiscard]] static std::size_t size() noexcept { return s_hhdm_size; }
 
-  [[nodiscard]] static bool contains(const VirtualAddress addr) noexcept {
+  [[nodiscard]] static bool contains(VirtualAddress addr) noexcept {
     if (s_hhdm_base == 0 || addr.value() < s_hhdm_base) {
       return false;
     }
@@ -285,17 +285,16 @@ class DirectMap {
     return s_hhdm_size == 0 || (addr.value() - s_hhdm_base) < s_hhdm_size;
   }
 
-  [[nodiscard]] static VirtualAddress phys_to_virt(const PhysicalAddress addr) noexcept {
+  [[nodiscard]] static VirtualAddress phys_to_virt(PhysicalAddress addr) noexcept {
     return VirtualAddress{addr.value() + s_hhdm_base};
   }
 
   template <typename T>
-  [[nodiscard]] static T* as(const PhysicalAddress addr) noexcept {
+  [[nodiscard]] static T* as(PhysicalAddress addr) noexcept {
     return phys_to_virt(addr).as<T>();
   }
 
-  [[nodiscard]] static std::optional<PhysicalAddress> virt_to_phys(
-      const VirtualAddress addr) noexcept {
+  [[nodiscard]] static std::optional<PhysicalAddress> virt_to_phys(VirtualAddress addr) noexcept {
     if (!contains(addr)) [[unlikely]] {
       return std::nullopt;
     }

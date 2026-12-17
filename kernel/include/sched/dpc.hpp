@@ -22,7 +22,7 @@ class Dpc : public klib::SListNode<Dpc> {
   std::atomic<std::uint8_t> m_state{0};
 
  public:
-  constexpr explicit Dpc(const Callback callback = nullptr, void* context = nullptr) noexcept
+  constexpr explicit Dpc(Callback callback = nullptr, void* context = nullptr) noexcept
       : m_callback(callback), m_context(context) {}
 
   Dpc(const Dpc&) = delete;

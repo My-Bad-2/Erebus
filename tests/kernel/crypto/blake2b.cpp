@@ -8,8 +8,8 @@ namespace kernel::testing::crypto {
 namespace {
 using kernel::crypto::Blake2b;
 
-[[nodiscard]] Hex digest(const std::span<const std::byte> in, const std::size_t n = 64,
-                         const std::span<const std::byte> key = {}) noexcept {
+[[nodiscard]] Hex digest(std::span<const std::byte> in, std::size_t n = 64,
+                         std::span<const std::byte> key = {}) noexcept {
   std::byte out[64]{};
   Blake2b::hash(std::span{out}.first(n), in, key);
   return Hex{std::span{out}.first(n)};

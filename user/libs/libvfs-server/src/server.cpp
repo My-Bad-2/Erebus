@@ -1,0 +1,413 @@
+#include "vfs_server/server.hpp"
+
+#include <new>
+#include <utility>
+
+#include "sys/syscalls.hpp"
+
+namespace user::vfs_server {
+using rt::rpc::Reply;
+using rt::vfs::FsOp;
+using rt::vfs::MountFlags;
+using rt::vfs::NodeKind;
+using rt::vfs::Rights;
+using rt::vfs::ShareMode;
+
+namespace {
+constexpr std::uint64_t SELF_BELL_BADGE = std::uint64_t{1} << 63;
+}  // namespace
+
+FsServer::FsServer(FsBackend& backend, sys::CapId doorbell_notif, MountFlags mount_flags) noexcept
+    : m_backend(backend), m_doorbell_notif(doorbell_notif), m_mount_flags(mount_flags) {
+  if (!m_doorbell_notif.is_null()) {
+    if (const auto self = sys::cap::mint(sys::NULL_CAP, m_doorbell_notif, sys::NULL_CAP,
+                                         sys::CapRights::Write, SELF_BELL_BADGE)) {
+      m_self_bell = *self;
+    }
+  }
+}
+
+FsServer::~FsServer() noexcept {
+  for (std::size_t i = 0; i < MAX_RINGS; ++i) {
+    if (m_rings[i].active) {
+      close_ring_slot(i);
+    }
+  }
+
+  if (!m_self_bell.is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, m_self_bell);
+    m_self_bell = sys::NULL_CAP;
+  }
+
+  while (HandleSlot* h = m_handles.first()) {
+    release_handle(h);
+  }
+
+  m_buffers.clear();
+
+  while (NodeState* n = m_nodes.first()) {
+    m_nodes.erase(*n);
+    delete n;
+  }
+
+  while (OwnerQuota* q = m_quotas.first()) {
+    m_quotas.erase(*q);
+    delete q;
+  }
+}
+
+Rights FsServer::root_rights(MountFlags badge_flags) const noexcept {
+  MountFlags eff = m_mount_flags | badge_flags;
+  if (rt::vfs::has_flag(m_backend.info().caps, rt::vfs::FsCaps::ReadOnly)) {
+    eff = eff | MountFlags::ReadOnly;
+  }
+
+  return rt::vfs::attenuate_by_mount(Rights::All, eff);
+}
+
+FsServer::HandleSlot* FsServer::find_handle(std::uint64_t owner, std::uint32_t handle_id) noexcept {
+  const auto key = std::pair{owner, handle_id};
+  HandleSlot* slot = m_handles.lower_bound(
+      key, [](const HandleSlot& s, const std::pair<std::uint64_t, std::uint32_t>& k) noexcept {
+        return s.owner_badge != k.first ? s.owner_badge < k.first : s.handle_id < k.second;
+      });
+
+  return (slot != nullptr && slot->owner_badge == owner && slot->handle_id == handle_id) ? slot
+                                                                                         : nullptr;
+}
+
+FsServer::NodeState* FsServer::find_node(std::uint64_t node_id) noexcept {
+  NodeState* st = m_nodes.lower_bound(
+      node_id, [](const NodeState& n, std::uint64_t id) noexcept { return n.node_id < id; });
+  return (st != nullptr && st->node_id == node_id) ? st : nullptr;
+}
+
+FsServer::OwnerQuota* FsServer::find_quota(std::uint64_t owner) noexcept {
+  OwnerQuota* q =
+      m_quotas.lower_bound(owner, [](const OwnerQuota& item, std::uint64_t badge) noexcept {
+        return item.owner_badge < badge;
+      });
+
+  return (q != nullptr && q->owner_badge == owner) ? q : nullptr;
+}
+
+FsServer::OwnerQuota* FsServer::find_or_create_quota(std::uint64_t owner) noexcept {
+  if (OwnerQuota* existing = find_quota(owner)) {
+    return existing;
+  }
+
+  auto* q = new (std::nothrow_t{}) OwnerQuota{};
+  if (q == nullptr) [[unlikely]] {
+    return nullptr;
+  }
+
+  q->owner_badge = owner;
+  m_quotas.insert(*q);
+  return q;
+}
+
+void FsServer::maybe_prune_quota(OwnerQuota* quota) noexcept {
+  if (quota != nullptr && quota->handle_count == 0 && quota->buffer_count == 0 &&
+      quota->ring_count == 0) {
+    m_quotas.erase(*quota);
+    delete quota;
+  }
+}
+
+sys::Result<std::pair<std::uint64_t, Rights>> FsServer::resolve_dir_cap(
+    std::uint64_t owner, MountFlags badge_flags, std::uint32_t dir_handle) noexcept {
+  if (dir_handle == 0) {
+    return std::pair{std::uint64_t{0}, root_rights(badge_flags)};
+  }
+
+  HandleSlot* dir = find_handle(owner, dir_handle);
+  if (dir == nullptr) {
+    return std::unexpected(sys::Error::NotFound);
+  }
+
+  if (dir->kind != NodeKind::Directory) [[unlikely]] {
+    return std::unexpected(sys::Error::InvalidArgument);
+  }
+
+  return std::pair{dir->node_id, rt::vfs::attenuate_by_mount(dir->rights, badge_flags)};
+}
+
+bool FsServer::check_share_compat(std::uint64_t node_id, Rights rights, ShareMode share) noexcept {
+  const NodeState* st = find_node(node_id);
+  if (st == nullptr) {
+    return true;
+  }
+
+  const bool want_r = rt::vfs::has_right(rights, Rights::Read);
+  const bool want_w = rt::vfs::has_right(rights, Rights::Write);
+  const bool allow_r = rt::vfs::has_share(share, ShareMode::Read);
+  const bool allow_w = rt::vfs::has_share(share, ShareMode::Write);
+
+  if ((want_r && st->deny_read > 0) || (want_w && st->deny_write > 0)) {
+    return false;
+  }
+
+  if ((!allow_r && st->readers > 0) || (!allow_w && st->writers > 0)) {
+    return false;
+  }
+
+  return true;
+}
+
+bool FsServer::can_delete_node(std::uint64_t node_id) noexcept {
+  const NodeState* st = find_node(node_id);
+  return st == nullptr || st->deny_delete == 0;
+}
+
+void FsServer::track_node_open(std::uint64_t node_id, Rights rights, ShareMode share,
+                               NodeState*& spare) noexcept {
+  NodeState* st = find_node(node_id);
+  if (st == nullptr) {
+    st = spare;
+    spare = nullptr;
+    if (st == nullptr) [[unlikely]] {
+      return;
+    }
+
+    st->node_id = node_id;
+    m_nodes.insert(*st);
+  }
+
+  ++st->open_count;
+  if (rt::vfs::has_right(rights, Rights::Read)) ++st->readers;
+  if (rt::vfs::has_right(rights, Rights::Write)) ++st->writers;
+  if (!rt::vfs::has_share(share, ShareMode::Read)) ++st->deny_read;
+  if (!rt::vfs::has_share(share, ShareMode::Write)) ++st->deny_write;
+  if (!rt::vfs::has_share(share, ShareMode::Delete)) ++st->deny_delete;
+}
+
+void FsServer::track_node_close(std::uint64_t node_id, Rights rights, ShareMode share) noexcept {
+  NodeState* st = find_node(node_id);
+  if (st == nullptr) {
+    return;
+  }
+
+  if (rt::vfs::has_right(rights, Rights::Read) && st->readers > 0) --st->readers;
+  if (rt::vfs::has_right(rights, Rights::Write) && st->writers > 0) --st->writers;
+  if (!rt::vfs::has_share(share, ShareMode::Read) && st->deny_read > 0) --st->deny_read;
+  if (!rt::vfs::has_share(share, ShareMode::Write) && st->deny_write > 0) --st->deny_write;
+  if (!rt::vfs::has_share(share, ShareMode::Delete) && st->deny_delete > 0) --st->deny_delete;
+  if (--st->open_count == 0) {
+    m_nodes.erase(*st);
+    delete st;
+  }
+}
+
+std::uint32_t FsServer::alloc_handle_id(std::uint64_t owner) noexcept {
+  while (true) {
+    std::uint32_t id = m_next_handle_id++;
+    if (id == 0) {
+      id = m_next_handle_id++;
+    }
+
+    if (find_handle(owner, id) == nullptr) {
+      return id;
+    }
+  }
+}
+
+std::uint32_t FsServer::alloc_ring_id() noexcept {
+  while (true) {
+    std::uint32_t id = m_next_ring_id++;
+    if (id == 0) {
+      id = m_next_ring_id++;
+    }
+
+    bool collision = false;
+    for (const auto& r : m_rings) {
+      if (r.active && r.ring_id == id) {
+        collision = true;
+        break;
+      }
+    }
+
+    if (!collision) {
+      return id;
+    }
+  }
+}
+
+void FsServer::release_handle(HandleSlot* slot) noexcept {
+  for (auto& r : m_rings) {
+    if (r.active && r.last_handle == slot) {
+      r.last_handle = nullptr;
+      r.last_handle_id = 0;
+    }
+  }
+
+  const std::uint64_t owner = slot->owner_badge;
+  const std::uint64_t node_id = slot->node_id;
+  const Rights rights = slot->rights;
+  const ShareMode share = slot->share;
+
+  m_handles.erase(*slot);
+  --m_handle_count;
+  delete slot;
+
+  track_node_close(node_id, rights, share);
+  m_backend.close(node_id);
+
+  if (OwnerQuota* q = find_quota(owner)) {
+    if (q->handle_count > 0) {
+      --q->handle_count;
+    }
+
+    maybe_prune_quota(q);
+  }
+}
+
+void FsServer::clear_last_buf(const rt::SharedBufferSlot* slot) noexcept {
+  for (auto& r : m_rings) {
+    if (r.active && r.last_buf == slot) {
+      r.last_buf = nullptr;
+      r.last_buf_id = 0;
+    }
+  }
+}
+
+void FsServer::release_buffer(rt::SharedBufferSlot* slot) noexcept {
+  clear_last_buf(slot);
+  const std::uint64_t owner = slot->owner_badge;
+  m_buffers.erase(slot);
+
+  if (OwnerQuota* q = find_quota(owner)) {
+    if (q->buffer_count > 0) {
+      --q->buffer_count;
+    }
+    maybe_prune_quota(q);
+  }
+}
+
+void FsServer::close_ring_slot(std::size_t idx) noexcept {
+  RingSlot& slot = m_rings[idx];
+  const std::uint64_t owner = slot.owner_badge;
+  const bool was_active = slot.active;
+
+  slot.ring = rt::IoRingDriver<rt::vfs::FsSqe, rt::vfs::FsCqe, rt::vfs::RING_CAPACITY>{
+      nullptr, sys::NULL_CAP, sys::NULL_CAP};
+  slot.last_handle = nullptr;
+  slot.last_handle_id = 0;
+  slot.last_buf = nullptr;
+  slot.last_buf_id = 0;
+
+  if (slot.layout != nullptr) {
+    (void)sys::mem::unmap(slot.layout);
+    slot.layout = nullptr;
+  }
+
+  if (!slot.client_bell.is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, slot.client_bell);
+    slot.client_bell = sys::NULL_CAP;
+  }
+
+  if (!slot.ring_vmo.is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, slot.ring_vmo);
+    slot.ring_vmo = sys::NULL_CAP;
+  }
+
+  slot.ring_id = 0;
+  slot.owner_badge = 0;
+  slot.badge_flags = MountFlags::None;
+  slot.active = false;
+  m_requeue_mask &= ~(std::uint32_t{1} << idx);
+
+  if (was_active) {
+    if (OwnerQuota* q = find_quota(owner)) {
+      if (q->ring_count > 0) {
+        --q->ring_count;
+      }
+
+      maybe_prune_quota(q);
+    }
+  }
+}
+
+void FsServer::release_owner(std::uint64_t owner) noexcept {
+  for (std::size_t i = 0; i < MAX_RINGS; ++i) {
+    if (m_rings[i].active && m_rings[i].owner_badge == owner) {
+      close_ring_slot(i);
+    }
+  }
+
+  while (true) {
+    HandleSlot* slot = m_handles.lower_bound(
+        owner,
+        [](const HandleSlot& s, std::uint64_t badge) noexcept { return s.owner_badge < badge; });
+    if (slot == nullptr || slot->owner_badge != owner) {
+      break;
+    }
+    release_handle(slot);
+  }
+
+  m_buffers.release_owner(owner, [this](const rt::SharedBufferSlot* slot) noexcept {
+    clear_last_buf(slot);
+    if (OwnerQuota* q = find_quota(slot->owner_badge)) {
+      if (q->buffer_count > 0) {
+        --q->buffer_count;
+      }
+
+      maybe_prune_quota(q);
+    }
+  });
+}
+
+Reply FsServer::handle_rpc(const rt::rpc::Request& req) noexcept {
+  const auto op = static_cast<FsOp>(req.label());
+  const std::uint64_t raw_badge = req.badge();
+  const std::uint64_t owner = rt::vfs::unpack_badge_owner(raw_badge);
+  const MountFlags badge_flags = rt::vfs::unpack_badge_mount_flags(raw_badge);
+
+  switch (op) {
+    case FsOp::Open:
+      return handle_open(req, owner, badge_flags);
+    case FsOp::Close:
+      return handle_close(req, owner);
+    case FsOp::StatHandle:
+      return handle_stat_handle(req, owner);
+    case FsOp::StatPath:
+      return handle_stat_path(req, owner, badge_flags);
+    case FsOp::ReadInline:
+      return handle_read_inline(req, owner);
+    case FsOp::WriteInline:
+      return handle_write_inline(req, owner);
+    case FsOp::RegisterBuffer:
+      return handle_register_buffer(req, owner);
+    case FsOp::UnregisterBuffer:
+      return handle_unregister_buffer(req, owner);
+    case FsOp::ReadVmo:
+      return handle_vmo_io(req, owner, false);
+    case FsOp::WriteVmo:
+      return handle_vmo_io(req, owner, true);
+    case FsOp::OpenRing:
+      return handle_open_ring(req, owner, badge_flags);
+    case FsOp::CloseRing:
+      return handle_close_ring(req, owner);
+    case FsOp::Truncate:
+      return handle_truncate(req, owner);
+    case FsOp::ReadDir:
+      return handle_readdir(req, owner);
+    case FsOp::Mkdir:
+      return handle_mkdir(req, owner, badge_flags);
+    case FsOp::Unlink:
+      return handle_unlink(req, owner, badge_flags);
+    case FsOp::Rename:
+      return handle_rename(req, owner, badge_flags);
+    case FsOp::Sync:
+      return handle_sync(req, owner, badge_flags);
+    case FsOp::GetBackingVmo:
+      return handle_get_backing_vmo(req, owner);
+    case FsOp::FsInfo:
+      return handle_fs_info(req, badge_flags);
+    case FsOp::ReleaseOwner:
+      return handle_release_owner(req);
+  }
+
+  req.release_caps(0);
+  return Reply::error(sys::Error::InvalidOpcode);
+}
+}  // namespace user::vfs_server

@@ -46,7 +46,7 @@ class Barrier {
   }
 
  public:
-  void reset(const std::uint32_t participants) noexcept {
+  void reset(std::uint32_t participants) noexcept {
     utils::PreemptGuard guard{m_lock};
     m_active = participants;
     m_arrived = 0;
@@ -87,7 +87,7 @@ std::atomic<std::uint32_t> g_started_aps{0};
 std::atomic<std::uint32_t> g_finished_cpus{0};
 std::atomic<bool> g_run_over{false};
 
-void run_share(const std::uint32_t cpu) noexcept {
+void run_share(std::uint32_t cpu) noexcept {
   g_shared_test->body(cpu);
   g_barrier.leave();
   g_finished_cpus.fetch_add(1, std::memory_order_release);
@@ -95,7 +95,7 @@ void run_share(const std::uint32_t cpu) noexcept {
 
 // Ends QEMU when it has an isa-debug-exit device at the port: it exits with (code << 1) | 1.
 // Elsewhere nothing listens there, and the write goes nowhere.
-void report_to_emulator([[maybe_unused]] const bool passed) noexcept {
+void report_to_emulator([[maybe_unused]] bool passed) noexcept {
 #ifdef EREBUS_KTEST_EXIT_PORT
   hw::IoResource{hw::IoType::PMIO, EREBUS_KTEST_EXIT_PORT}.write<std::uint32_t>(0, passed ? 0 : 1);
 #endif
@@ -124,7 +124,7 @@ void run_user_image(std::uint32_t) noexcept {
   }
 #endif
 
-  proc::Process* const process = g_start_user_tests != nullptr ? g_start_user_tests() : nullptr;
+  proc::Process* process = g_start_user_tests != nullptr ? g_start_user_tests() : nullptr;
   if (process == nullptr) {
     ::ktest::detail::fail(KTEST_HERE, "the boot modules have no user test image to run");
     return;
@@ -167,7 +167,7 @@ constexpr TestCase USER_IMAGE{
 };
 }  // namespace
 
-void run_all(const StartUserTests start_user_tests) noexcept {
+void run_all(StartUserTests start_user_tests) noexcept {
   ::ktest::detail::print("running {} tests on {} CPUs\n",
                          ::ktest::detail::registered_tests().size() + 1, hw::smp::online_cpus());
 
@@ -222,7 +222,7 @@ std::uint32_t participant() noexcept { return kernel::hw::percpu::id(); }
 
 // Straight to the console, without the logger's level and location prefix: every line already
 // says where it comes from.
-void write(const std::string_view line) noexcept { kernel::utils::logger::write_console(line); }
+void write(std::string_view line) noexcept { kernel::utils::logger::write_console(line); }
 
 std::uint64_t now_ns() noexcept { return kernel::drivers::SystemClock::now().raw_ns(); }
 
@@ -241,7 +241,7 @@ void run_everywhere(const detail::TestCase& test) noexcept {
   // its last look at the round, so this keeps knocking until they have all answered.
   const std::uint32_t me = hw::percpu::id();
   while (g_started_aps.load(std::memory_order_acquire) != g_participants - 1) {
-    hw::smp::for_each_online([me](const std::uint32_t cpu) {
+    hw::smp::for_each_online([me](std::uint32_t cpu) {
       if (cpu != me) {
         hw::ipi::send_reschedule(cpu);
       }

@@ -7,7 +7,7 @@ namespace ktest::strings {
 namespace {
 alignas(64) char g_buffer[BUFFER_BYTES];
 
-void fill_chars(char* chars, const std::size_t count, const char c) noexcept {
+void fill_chars(char* chars, std::size_t count, char c) noexcept {
   for (std::size_t i = 0; i < count; ++i) {
     chars[i] = c;
   }

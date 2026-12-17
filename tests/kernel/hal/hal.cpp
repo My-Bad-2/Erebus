@@ -11,7 +11,7 @@ using hw::Feature;
 
 static_assert(hw::map_leaf_to_index(0xD, 1) != 0xFFFFFFFF, "CPUID traps in a VM: keep this cached");
 
-[[nodiscard]] constexpr bool bit(const std::uint32_t value, const std::uint32_t index) noexcept {
+[[nodiscard]] constexpr bool bit(std::uint32_t value, std::uint32_t index) noexcept {
   return ((value >> index) & 1) != 0;
 }
 }  // namespace

@@ -11,7 +11,7 @@ namespace kernel::core::ipc {
 namespace {
 memory::heap::KmemCache* g_node_cache = nullptr;
 
-[[nodiscard]] constexpr std::uint16_t next_generation(const std::uint16_t current) noexcept {
+[[nodiscard]] constexpr std::uint16_t next_generation(std::uint16_t current) noexcept {
   const auto next = static_cast<std::uint16_t>((current + 1) & CapId::MAX_GEN);
   return next == 0 ? 1 : next;
 }
@@ -337,7 +337,7 @@ std::expected<CapId, Error> CSpace::move(CapId src, CSpace& dest) noexcept {
   } guard{m_lock, dest.m_lock};
 
   const std::uint32_t n = index >> NODE_BITS;
-  CapTableNode* const node = m_nodes[n].load_writer_locked();
+  CapTableNode* node = m_nodes[n].load_writer_locked();
   const std::uint32_t slot_idx = index & (SLOTS_PER_NODE - 1);
   if (node == nullptr ||
       node->slots[slot_idx].generation.load(std::memory_order_relaxed) != generation) [[unlikely]] {
@@ -354,7 +354,7 @@ std::expected<CapId, Error> CSpace::move(CapId src, CSpace& dest) noexcept {
     return std::unexpected(Error::AccessDenied);
   }
 
-  const CapObject* const object = header.object();
+  const CapObject* object = header.object();
   if (object == &dest) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -464,7 +464,7 @@ std::expected<CapEntry, Error> CSpace::take_one_shot(CapId id, CapType type,
   return CapEntry{.header = taken->header, .badge = taken->badge};
 }
 
-std::expected<std::uint32_t, Error> CSpace::revoke(const CapId id) noexcept {
+std::expected<std::uint32_t, Error> CSpace::revoke(CapId id) noexcept {
   CapRef<CapObject> retained;
   std::uint64_t new_epoch;
   {

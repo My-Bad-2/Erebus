@@ -14,8 +14,8 @@ user::rt::CondVar g_guard_cv{};
 extern "C" {
 [[noreturn]] void abort() noexcept { user::rt::abort(); }
 
-[[noreturn]] void __assert_fail(const char* const assertion, const char* const file,
-                                const unsigned int line, const char* const function) noexcept {
+[[noreturn]] void __assert_fail(const char* assertion, const char* file, unsigned int line,
+                                const char* function) noexcept {
   user::sys::debug::print("Assertion `{}` failed at {}:{} in {}.", assertion, file, line, function);
   user::rt::abort();
 }
@@ -52,7 +52,7 @@ int __cxa_guard_acquire(std::uint64_t* guard) noexcept {
   }
 }
 
-void __cxa_guard_release(std::uint64_t* const guard) noexcept {
+void __cxa_guard_release(std::uint64_t* guard) noexcept {
   {
     user::rt::LockGuard lock{g_guard_mutex};
     const std::atomic_ref state(*guard);
@@ -62,7 +62,7 @@ void __cxa_guard_release(std::uint64_t* const guard) noexcept {
   g_guard_cv.notify_all();
 }
 
-void __cxa_guard_abort(std::uint64_t* const guard) noexcept {
+void __cxa_guard_abort(std::uint64_t* guard) noexcept {
   {
     user::rt::LockGuard lock{g_guard_mutex};
     const std::atomic_ref state(*guard);

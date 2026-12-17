@@ -10,7 +10,7 @@ struct RWStateWord {
   std::uint32_t m_data{0};
 
   constexpr RWStateWord() noexcept = default;
-  explicit constexpr RWStateWord(const std::uint32_t raw) noexcept : m_data(raw) {}
+  explicit constexpr RWStateWord(std::uint32_t raw) noexcept : m_data(raw) {}
 
   BF_RW(std::uint8_t, writer_locked, 0, 8)
   BF_BIT_RW(writer_waiting, 8)

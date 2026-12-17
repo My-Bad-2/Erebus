@@ -8,7 +8,7 @@ namespace {
 alignas(64) std::uint8_t g_a[BUFFER_BYTES];
 alignas(64) std::uint8_t g_b[BUFFER_BYTES];
 
-[[nodiscard]] int sign(const int value) noexcept { return (value > 0) - (value < 0); }
+[[nodiscard]] int sign(int value) noexcept { return (value > 0) - (value < 0); }
 }  // namespace
 
 KTEST(Memcmp, finds_the_first_difference_at_every_position) {

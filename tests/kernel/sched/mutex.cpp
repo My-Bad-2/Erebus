@@ -80,7 +80,7 @@ void hold(Holder* holder) noexcept {
 }
 
 // Class and weight change together under a lock this does not hold, so it takes a look at both.
-[[nodiscard]] bool has_class(const Holder& holder, const PriorityClass priority) noexcept {
+[[nodiscard]] bool has_class(const Holder& holder, PriorityClass priority) noexcept {
   const Thread* thread = thread_of(holder);
   return thread != nullptr && thread->priority_class() == priority &&
          thread->weight() == sched::priority_to_weight(priority);

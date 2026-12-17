@@ -11,6 +11,8 @@
 #include "sys/syscalls.hpp"
 
 namespace user::dma {
+using sys::PAGE_SIZE;
+
 namespace detail {
 struct IovaRange {
   std::uint64_t base{0};
@@ -286,7 +288,7 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
     return std::unexpected(mapped.error());
   }
 
-  auto* const virt = static_cast<std::byte*>(*mapped);
+  auto* virt = static_cast<std::byte*>(*mapped);
   ulib::memset(virt, 0, *aligned);
 
   ulib::Vector<sys::DmaSegment> segs{};

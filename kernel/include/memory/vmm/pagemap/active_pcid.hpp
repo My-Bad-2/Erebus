@@ -29,20 +29,20 @@ class ActivePcidTracker {
 
   [[nodiscard]] bool valid() const noexcept { return m_mask && m_cpu_pcids; }
 
-  void mark(const std::uint32_t cpu_id, const std::uint16_t pcid) noexcept {
+  void mark(std::uint32_t cpu_id, std::uint16_t pcid) noexcept {
     m_cpu_pcids[cpu_id].store(pcid, std::memory_order_relaxed);
     m_mask[cpu_id / 64].fetch_or(1ul << (cpu_id % 64), std::memory_order_release);
   }
 
-  void unmark(const std::uint32_t cpu_id) noexcept {
+  void unmark(std::uint32_t cpu_id) noexcept {
     m_mask[cpu_id / 64].fetch_and(~(1ul << (cpu_id % 64)), std::memory_order_release);
   }
 
-  [[nodiscard]] bool test(const std::uint32_t cpu_id) const noexcept {
+  [[nodiscard]] bool test(std::uint32_t cpu_id) const noexcept {
     return (m_mask[cpu_id / 64].load(std::memory_order_acquire) & (1ul << (cpu_id % 64))) != 0;
   }
 
-  [[nodiscard]] bool has_other_cpus(const std::uint32_t my_cpu) const noexcept {
+  [[nodiscard]] bool has_other_cpus(std::uint32_t my_cpu) const noexcept {
     const std::uint32_t my_block = my_cpu / 64;
     const std::uint64_t self_bit = 1ul << (my_cpu % 64);
 

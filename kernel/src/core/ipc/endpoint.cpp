@@ -121,13 +121,13 @@ void Endpoint::finish(ThreadIpcContext& ctx, Error result, bool sync) noexcept {
   // lets a concurrent Notification::signal() holding Thread::m_wake_next drop this wakeup and
   // run Scheduler::wake() before Done is visible.
   hw::percpu::preempt_disable();
-  sched::Thread* const thread = publish(ctx, result);
+  sched::Thread* thread = publish(ctx, result);
   (void)sched::Scheduler::wake(thread, sync);
   thread->release();
   hw::percpu::preempt_enable();
 }
 
-sched::Thread* Endpoint::publish(ThreadIpcContext& ctx, const Error result) noexcept {
+sched::Thread* Endpoint::publish(ThreadIpcContext& ctx, Error result) noexcept {
   KASSERT(ctx.m_wait.load(std::memory_order_relaxed) == IpcWait::Matched ||
           ctx.m_wait.load(std::memory_order_relaxed) == IpcWait::AwaitingReply);
   KASSERT(ctx.m_queued_on == nullptr);
@@ -141,7 +141,7 @@ sched::Thread* Endpoint::publish(ThreadIpcContext& ctx, const Error result) noex
 }
 
 namespace {
-void wake_partner(sched::Thread*& partner, const bool sync = false) noexcept {
+void wake_partner(sched::Thread*& partner, bool sync = false) noexcept {
   if (sched::Thread* thread = std::exchange(partner, nullptr)) {
     (void)sched::Scheduler::wake(thread, sync);
     thread->release();
@@ -183,7 +183,7 @@ void Endpoint::deliver(const ThreadIpcContext& sender, const Message& message, s
                        Message& into) noexcept {
   into.tag = message.tag;
   into.badge = badge;
-  into.regs = message.regs;
+  into.words = message.words;
   into.tag.set_flags(is_call ? MsgFlags::ReplyRequired : MsgFlags::None);
 
   // The words past the registers, as far as both sides have room for them.
@@ -229,12 +229,12 @@ void Endpoint::deliver(const ThreadIpcContext& sender, const Message& message, s
       continue;
     }
 
-    if (item.move_cap > 1) [[unlikely]] {
+    if (item.move > 1) [[unlikely]] {
       transfer_err = Error::InvalidArgument;
       break;
     }
 
-    const bool move = item.move_cap != 0;
+    const bool move = item.move != 0;
     item_was_moved[i] = move;
     const auto granted = move ? sender.cspace()->move(item.src_cap, *receiver.cspace())
                               : copy_or_mint(*sender.cspace(), *receiver.cspace(), item);
@@ -593,7 +593,7 @@ std::expected<sched::Thread*, Error> Endpoint::answer(ThreadIpcContext& ctx,
 }
 
 std::expected<void, Error> Endpoint::reply(ThreadIpcContext& ctx, const Message& message,
-                                           const bool sync) noexcept {
+                                           bool sync) noexcept {
   auto answered = answer(ctx, message);
   if (!answered) [[unlikely]] {
     return std::unexpected(answered.error());

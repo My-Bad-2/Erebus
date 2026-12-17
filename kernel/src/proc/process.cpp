@@ -44,7 +44,7 @@ void on_user_fault(const hw::interrupts::Event& event) noexcept {
 
   // A thread told to exit ends on its way back to ring 3 anyway, so its fault needn't end the
   // process. Nor does one told while its handler had the fault, which gave up waiting for that.
-  const sched::Thread* const self = sched::current();
+  const sched::Thread* self = sched::current();
   if (self->exit_requested()) {
     return;
   }
@@ -74,7 +74,7 @@ Process* current_process() noexcept {
   return process != nullptr ? process : g_kernel_process;
 }
 
-Process* Process::allocate(const std::string_view name) noexcept {
+Process* Process::allocate(std::string_view name) noexcept {
   const auto memory = g_process_cache->alloc();
   if (!memory) {
     return nullptr;
@@ -123,9 +123,9 @@ void Process::destroy_address_space() noexcept {
   free_address_space(space);
 }
 
-auto Process::create(const std::string_view name, Process* parent) noexcept
+auto Process::create(std::string_view name, Process* parent) noexcept
     -> std::expected<Process*, Error> {
-  Process* const owner = parent != nullptr ? parent : current_process();
+  Process* owner = parent != nullptr ? parent : current_process();
 
   // The tree's quota, or a new tree's. Process 0 has none to share.
   memory::QuotaRef quota = owner->m_quota.get() != nullptr
@@ -183,17 +183,15 @@ auto Process::create(const std::string_view name, Process* parent) noexcept
   return process;
 }
 
-auto Process::spawn_thread(const std::string_view name, const memory::VirtualAddress entry,
-                           const std::uint64_t arg,
+auto Process::spawn_thread(std::string_view name, memory::VirtualAddress entry, std::uint64_t arg,
                            const sched::UserThreadCreateOptions& opts) noexcept
     -> std::expected<sched::Thread*, Error> {
   return spawn_thread(name, entry, arg, opts, nullptr, nullptr);
 }
 
-auto Process::spawn_thread(const std::string_view name, const memory::VirtualAddress entry,
-                           const std::uint64_t arg, const sched::UserThreadCreateOptions& opts,
-                           const ThreadSetup setup, void* const setup_context) noexcept
-    -> std::expected<sched::Thread*, Error> {
+auto Process::spawn_thread(std::string_view name, memory::VirtualAddress entry, std::uint64_t arg,
+                           const sched::UserThreadCreateOptions& opts, ThreadSetup setup,
+                           void* setup_context) noexcept -> std::expected<sched::Thread*, Error> {
   if (const auto reserved = reserve_thread(); !reserved) {
     return std::unexpected(reserved.error());
   }
@@ -202,8 +200,8 @@ auto Process::spawn_thread(const std::string_view name, const memory::VirtualAdd
                        setup_context);
 }
 
-auto Process::spawn_thread_copy(const std::string_view name, const hw::user::ResumeFrame& at,
-                                const ThreadSetup setup, void* const setup_context) noexcept
+auto Process::spawn_thread_copy(std::string_view name, const hw::user::ResumeFrame& at,
+                                ThreadSetup setup, void* setup_context) noexcept
     -> std::expected<sched::Thread*, Error> {
   if (const auto reserved = reserve_thread(); !reserved) {
     return std::unexpected(reserved.error());
@@ -225,9 +223,8 @@ std::expected<void, Error> Process::reserve_thread() noexcept {
   return {};
 }
 
-auto Process::launch_thread(const std::expected<sched::Thread*, Error>& created,
-                            const ThreadSetup setup, void* const setup_context) noexcept
-    -> std::expected<sched::Thread*, Error> {
+auto Process::launch_thread(const std::expected<sched::Thread*, Error>& created, ThreadSetup setup,
+                            void* setup_context) noexcept -> std::expected<sched::Thread*, Error> {
   if (!created) {
     bool last;
     {
@@ -272,9 +269,8 @@ auto Process::launch_thread(const std::expected<sched::Thread*, Error>& created,
   return thread;
 }
 
-auto Process::fork_address_space(const std::string_view name) noexcept
-    -> std::expected<Process*, Error> {
-  memory::vmm::AddressSpace* const src = acquire_address_space();
+auto Process::fork_address_space(std::string_view name) noexcept -> std::expected<Process*, Error> {
+  memory::vmm::AddressSpace* src = acquire_address_space();
   if (src == nullptr) {
     return std::unexpected(Error::InvalidState);
   }
@@ -295,10 +291,9 @@ auto Process::fork_address_space(const std::string_view name) noexcept
   return *child;
 }
 
-auto Process::fork(const std::string_view name, const memory::VirtualAddress entry,
-                   const std::uint64_t arg, const sched::UserThreadCreateOptions& opts,
-                   const ThreadSetup setup, void* const setup_context) noexcept
-    -> std::expected<Process*, Error> {
+auto Process::fork(std::string_view name, memory::VirtualAddress entry, std::uint64_t arg,
+                   const sched::UserThreadCreateOptions& opts, ThreadSetup setup,
+                   void* setup_context) noexcept -> std::expected<Process*, Error> {
   const auto child = fork_address_space(name);
   if (!child) {
     return child;
@@ -313,9 +308,8 @@ auto Process::fork(const std::string_view name, const memory::VirtualAddress ent
   return *child;
 }
 
-auto Process::fork_here(const std::string_view name, const hw::user::ResumeFrame& at,
-                        const ThreadSetup setup, void* const setup_context) noexcept
-    -> std::expected<Process*, Error> {
+auto Process::fork_here(std::string_view name, const hw::user::ResumeFrame& at, ThreadSetup setup,
+                        void* setup_context) noexcept -> std::expected<Process*, Error> {
   if (sched::current()->process() != this) [[unlikely]] {
     return std::unexpected(Error::InvalidState);
   }
@@ -335,7 +329,7 @@ auto Process::fork_here(const std::string_view name, const hw::user::ResumeFrame
   return *child;
 }
 
-void Process::exit(const int status) noexcept {
+void Process::exit(int status) noexcept {
   if (this == g_kernel_process) [[unlikely]] {
     return;
   }
@@ -462,7 +456,7 @@ void Process::discard() noexcept {
   free(this);
 }
 
-bool Process::has_child_locked(const ProcessId target) const noexcept {
+bool Process::has_child_locked(ProcessId target) const noexcept {
   for (const Process& child : m_children) {
     if (target == ANY_CHILD || child.m_pid == target) {
       return true;
@@ -472,7 +466,7 @@ bool Process::has_child_locked(const ProcessId target) const noexcept {
   return false;
 }
 
-bool Process::reap_locked(const ProcessId target, int* out_status, ProcessId& found,
+bool Process::reap_locked(ProcessId target, int* out_status, ProcessId& found,
                           Process*& zombie) noexcept {
   for (Process& child : m_children) {
     if ((target == ANY_CHILD || child.m_pid == target) && child.state() == ProcessState::Zombie) {
@@ -490,13 +484,13 @@ bool Process::reap_locked(const ProcessId target, int* out_status, ProcessId& fo
   return false;
 }
 
-auto Process::wait_child(const ProcessId target, int* out_status) noexcept
+auto Process::wait_child(ProcessId target, int* out_status) noexcept
     -> std::expected<ProcessId, Error> {
   return wait_child_for(target, klib::Duration::nanoseconds(INT64_MAX), out_status);
 }
 
-auto Process::wait_child_for(const ProcessId target, const klib::Duration timeout,
-                             int* out_status) noexcept -> std::expected<ProcessId, Error> {
+auto Process::wait_child_for(ProcessId target, klib::Duration timeout, int* out_status) noexcept
+    -> std::expected<ProcessId, Error> {
   const bool forever = timeout == klib::Duration::nanoseconds(INT64_MAX);
   const klib::TimePoint deadline =
       forever ? klib::TimePoint{} : drivers::SystemClock::now() + timeout;
@@ -565,7 +559,7 @@ void initialize() noexcept {
   hw::interrupts::InterruptManager::set_user_fault_handler(&on_user_fault);
 }
 
-void set_fault_forwarder(const FaultForwarder forwarder) noexcept {
+void set_fault_forwarder(FaultForwarder forwarder) noexcept {
   g_fault_forwarder.store(forwarder, std::memory_order_release);
 }
 }  // namespace kernel::proc

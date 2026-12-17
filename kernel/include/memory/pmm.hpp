@@ -18,7 +18,7 @@ extern Page* g_vmemmap_base;
 extern std::uint64_t g_max_pfn;
 }  // namespace detail
 
-[[nodiscard, gnu::always_inline]] inline bool pfn_valid(const std::uint64_t pfn) noexcept {
+[[nodiscard, gnu::always_inline]] inline bool pfn_valid(std::uint64_t pfn) noexcept {
   return pfn < detail::g_max_pfn;
 }
 
@@ -26,7 +26,7 @@ extern std::uint64_t g_max_pfn;
   return static_cast<std::uint64_t>(page - detail::g_vmemmap_base);
 }
 
-[[nodiscard, gnu::always_inline]] inline Page* pfn_to_page(const std::uint64_t pfn) noexcept {
+[[nodiscard, gnu::always_inline]] inline Page* pfn_to_page(std::uint64_t pfn) noexcept {
   if (!pfn_valid(pfn)) [[unlikely]] {
     utils::logger::fatal("PMM: pfn_to_page out of bounds (PFN: {}, MAX: {})\n", pfn,
                          detail::g_max_pfn);
@@ -39,7 +39,7 @@ extern std::uint64_t g_max_pfn;
   return PhysicalAddress{page_to_pfn(pg) * PAGE_SIZE};
 }
 
-[[nodiscard, gnu::always_inline]] inline Page* phys_to_page(const PhysicalAddress phys) noexcept {
+[[nodiscard, gnu::always_inline]] inline Page* phys_to_page(PhysicalAddress phys) noexcept {
   return pfn_to_page(phys.value() / PAGE_SIZE);
 }
 

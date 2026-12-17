@@ -179,7 +179,7 @@ class PciHarness {
 }  // namespace
 
 KTEST(PciService, discovers_topology_and_enforces_exclusive_claims) {
-  const auto* const bi = rt::boot_info();
+  const auto* bi = rt::boot_info();
   if (bi == nullptr || bi->pci_config_count == 0 || bi->initrd.is_null()) {
     KTEST_SKIP("no ECAM or initrd on this machine");
   }
@@ -220,7 +220,7 @@ KTEST(PciService, discovers_topology_and_enforces_exclusive_claims) {
 }
 
 KTEST(PciService, enforces_iommu_before_bus_master) {
-  const auto* const bi = rt::boot_info();
+  const auto* bi = rt::boot_info();
   if (bi == nullptr || bi->pci_config_count == 0 || bi->initrd.is_null()) {
     KTEST_SKIP("no ECAM or initrd on this machine");
   }
@@ -267,7 +267,7 @@ KTEST(PciService, enforces_iommu_before_bus_master) {
 }
 
 KTEST(PciService, drives_edu_mmio_msi_and_live_cpu_migration) {
-  const auto* const bi = rt::boot_info();
+  const auto* bi = rt::boot_info();
   if (bi == nullptr || bi->pci_config_count == 0 || bi->initrd.is_null()) {
     KTEST_SKIP("no ECAM or initrd on this machine");
   }
@@ -291,12 +291,12 @@ KTEST(PciService, drives_edu_mmio_msi_and_live_cpu_migration) {
 
   const auto mapped = sys::dev::mmio_map(bar->mmio);
   KREQUIRE_OK(mapped);
-  auto* const regs = static_cast<volatile std::byte*>(*mapped) + bar->offset;
+  auto* regs = static_cast<volatile std::byte*>(*mapped) + bar->offset;
 
-  const auto read32 = [regs](const std::size_t off) noexcept {
+  const auto read32 = [regs](std::size_t off) noexcept {
     return *reinterpret_cast<const volatile std::uint32_t*>(regs + off);
   };
-  const auto write32 = [regs](const std::size_t off, const std::uint32_t val) noexcept {
+  const auto write32 = [regs](std::size_t off, std::uint32_t val) noexcept {
     *reinterpret_cast<volatile std::uint32_t*>(regs + off) = val;
   };
 
@@ -351,7 +351,7 @@ KTEST(PciService, drives_edu_mmio_msi_and_live_cpu_migration) {
 }
 
 KTEST(PciService, rejects_bar_mapping_overlapping_msix_table) {
-  const auto* const bi = rt::boot_info();
+  const auto* bi = rt::boot_info();
   if (bi == nullptr || bi->pci_config_count == 0 || bi->initrd.is_null()) {
     KTEST_SKIP("no ECAM or initrd on this machine");
   }
@@ -397,7 +397,7 @@ KTEST(PciService, rejects_bar_mapping_overlapping_msix_table) {
 }
 
 KTEST(PciService, isolates_raw_config_bridges_and_supports_cap_lookup_and_irq_release) {
-  const auto* const bi = rt::boot_info();
+  const auto* bi = rt::boot_info();
   if (bi == nullptr || bi->pci_config_count == 0 || bi->initrd.is_null()) {
     KTEST_SKIP("no ECAM or initrd on this machine");
   }

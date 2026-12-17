@@ -12,7 +12,7 @@
 
 namespace user::rt::elf {
 namespace {
-constexpr std::size_t PAGE_SIZE = 4096;
+using sys::PAGE_SIZE;
 constexpr std::uint64_t USER_MIN_ADDR = PAGE_SIZE;
 constexpr std::uint64_t USER_MAX_ADDR = 0x0000'8000'0000'0000ul;
 constexpr std::size_t MAX_LOAD_SEGMENTS = 32;

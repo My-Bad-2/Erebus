@@ -45,7 +45,7 @@ class PageMap {
   // Frees a table that is out of the tree once no walker can still be in it.
   static void free_table_later(PhysicalAddress table) noexcept;
 
-  static constexpr std::size_t level_coverage(const std::uint8_t lvl) noexcept {
+  static constexpr std::size_t level_coverage(std::uint8_t lvl) noexcept {
     return PAGE_SIZE << ((lvl - 1) * 9);
   }
 

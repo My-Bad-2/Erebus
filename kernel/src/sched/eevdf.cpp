@@ -7,8 +7,8 @@
 namespace kernel::sched {
 namespace {
 // `divq` handles 128-by-64 division in one instruction whenever quotient < 2^64.
-[[nodiscard, gnu::always_inline]] std::uint64_t div128_by_64(const __uint128_t num,
-                                                             const std::uint64_t den) noexcept {
+[[nodiscard, gnu::always_inline]] std::uint64_t div128_by_64(__uint128_t num,
+                                                             std::uint64_t den) noexcept {
   const auto hi = static_cast<std::uint64_t>(num >> 64);
   if (hi < den) [[likely]] {
     auto lo = static_cast<std::uint64_t>(num);
@@ -162,7 +162,7 @@ void EevdfQueue::yield_current() const noexcept {
 
 // Keeps w * (V - v), what the entity is owed: v' = V - (V - v) * w / w'. Both sum(w * v) and W
 // then change by (w' - w) * V and (w' - w), so V stays put and nobody's eligibility changes.
-void EevdfQueue::reweight(Entity& entity, const std::uint32_t weight) noexcept {
+void EevdfQueue::reweight(Entity& entity, std::uint32_t weight) noexcept {
   KASSERT(entity.is_queued() || &entity == m_current);
 
   const bool queued = entity.is_queued();

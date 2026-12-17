@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include <atomic>
+#include <bitmask.hpp>
 #include <cstdint>
 #include <expected>
 #include <new>
@@ -19,22 +20,13 @@ enum class CacheFlags : std::uint8_t {
   RedZone = 1 << 0,  // Guard word after every object, checked on free (catches overruns).
   Poison = 1 << 1,   // Fill freed objects with a pattern, checked on alloc (catches UAF).
 };
+}  // namespace kernel::memory::heap
 
-[[nodiscard]] constexpr CacheFlags operator|(const CacheFlags a, const CacheFlags b) noexcept {
-  return static_cast<CacheFlags>(static_cast<std::uint8_t>(a) | static_cast<std::uint8_t>(b));
-}
+template <>
+struct erebus::enable_bitmask_ops<kernel::memory::heap::CacheFlags> : std::true_type {};
 
-[[nodiscard]] constexpr CacheFlags operator&(const CacheFlags a, const CacheFlags b) noexcept {
-  return static_cast<CacheFlags>(static_cast<std::uint8_t>(a) & static_cast<std::uint8_t>(b));
-}
-
-[[nodiscard]] constexpr CacheFlags operator~(const CacheFlags a) noexcept {
-  return static_cast<CacheFlags>(~static_cast<std::uint8_t>(a));
-}
-
-[[nodiscard]] constexpr bool has_flag(const CacheFlags flags, const CacheFlags flag) noexcept {
-  return (static_cast<std::uint8_t>(flags) & static_cast<std::uint8_t>(flag)) != 0;
-}
+namespace kernel::memory::heap {
+using klib::has_flag;
 
 struct alignas(std::hardware_destructive_interference_size) CpuCache {
   void* local_freelist{nullptr};  // Objects of `page` freed by this CPU.

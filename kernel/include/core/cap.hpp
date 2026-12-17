@@ -3,6 +3,7 @@
 #include <atomic>
 #include <bitfield.hpp>
 #include <cstdint>
+#include <erebus/abi.hpp>
 #include <expected>
 #include <memory>
 #include <utility>
@@ -13,120 +14,15 @@
 #include "utils/assert.hpp"
 
 namespace kernel::core::ipc {
-enum class CapType : std::uint8_t {
-  Null = 0,           // An empty slot.
-  Endpoint = 1,       // Synchronous IPC (ipc::Endpoint).
-  Notification = 2,   // Asynchronous signals, a word of bits (ipc::Notification).
-  Reply = 3,          // The right to answer one call, once (ipc::Reply).
-  VmObject = 4,       // Memory that can be mapped into several address spaces (SharedVmObject).
-  Mmio = 5,           // Device registers (ipc::MmioRegion).
-  IrqHandler = 6,     // A device interrupt, delivered as a notification (ipc::IrqHandler).
-  DmaPool = 7,        // A quota of pinned memory for devices to read and write (ipc::DmaPool).
-  CSpace = 8,         // A capability space (ipc::CSpace).
-  Thread = 9,         // A thread (ipc::ThreadCap).
-  Process = 10,       // A process (ipc::ProcessCap).
-  DmaDomain = 11,     // What the devices attached to it reach with DMA (ipc::DmaDomain).
-  Iommu = 12,         // Making DMA domains and attaching devices to them (ipc::IommuControl).
-  IrqControl = 13,    // Making interrupts for devices to raise (ipc::IrqControl).
-  DeviceMemory = 14,  // Making capabilities to device registers (ipc::DeviceMemory).
-  IoPort = 15,        // x86 PMIO port range [base, base + count) (ipc::IoPort).
-};
-static_assert(std::to_underlying(CapType::IoPort) <= 0xF);
+using ::erebus::abi::CapFlags;
+using ::erebus::abi::CapId;
+using ::erebus::abi::CapRights;
+using ::erebus::abi::CapType;
+using ::erebus::abi::has_rights;
 
-enum class CapRights : std::uint8_t {
-  None = 0,
-  Read = 1 << 0,        // Receive on an endpoint, wait on a notification, map read-only.
-  Write = 1 << 1,       // Send or call on an endpoint, signal a notification, map writable.
-  Grant = 1 << 2,       // Send capabilities along with a message.
-  GrantReply = 1 << 3,  // Let the reply to a call carry capabilities back.
-  Mint = 1 << 4,        // Make copies with a new badge, or a part of the object.
-  Revoke = 1 << 5,      // Revoke every capability derived from this original.
-  Manage = 1 << 6,      // Configure the object: bind, acknowledge, pin, see where its memory
-                        // is in RAM, and the like.
-  Execute = 1 << 7,     // Map executable.
-
-  All = 0xFF,
-  ReadWrite = Read | Write,
-  ClientCall = Write | GrantReply,
-  ServerEndpoint = Read | Write | Grant | GrantReply | Mint | Revoke | Manage,
-  DriverFull = Read | Write | Mint | Revoke | Manage,
-};
-
-[[nodiscard]] constexpr CapRights operator|(const CapRights a, const CapRights b) noexcept {
-  return static_cast<CapRights>(std::to_underlying(a) | std::to_underlying(b));
+[[nodiscard]] constexpr bool has_cap_flag(CapFlags flags, CapFlags test) noexcept {
+  return erebus::has_all_flags(flags, test);
 }
-
-[[nodiscard]] constexpr CapRights operator&(const CapRights a, const CapRights b) noexcept {
-  return static_cast<CapRights>(std::to_underlying(a) & std::to_underlying(b));
-}
-
-[[nodiscard]] constexpr CapRights operator~(const CapRights a) noexcept {
-  return static_cast<CapRights>(~std::to_underlying(a));
-}
-
-[[nodiscard]] constexpr bool has_rights(const CapRights held, const CapRights required) noexcept {
-  return (std::to_underlying(held) & std::to_underlying(required)) == std::to_underlying(required);
-}
-
-enum class CapFlags : std::uint8_t {
-  None = 0,
-  OneShot = 1 << 0,   // Used once, by CSpace::consume(). Can be moved, never copied.
-  Badged = 1 << 1,    // Carries a badge, which nobody can change anymore.
-  Pinned = 1 << 2,    // Cannot be deleted or moved; goes with its CSpace, or by revocation.
-  Original = 1 << 3,  // Made by CSpace::insert(); revokes what was derived from it.
-};
-static_assert(std::to_underlying(CapFlags::Original) <= 0xF);
-
-[[nodiscard]] constexpr CapFlags operator|(const CapFlags a, const CapFlags b) noexcept {
-  return static_cast<CapFlags>(std::to_underlying(a) | std::to_underlying(b));
-}
-
-[[nodiscard]] constexpr CapFlags operator&(const CapFlags a, const CapFlags b) noexcept {
-  return static_cast<CapFlags>(std::to_underlying(a) & std::to_underlying(b));
-}
-
-[[nodiscard]] constexpr CapFlags operator~(const CapFlags a) noexcept {
-  return static_cast<CapFlags>(~std::to_underlying(a));
-}
-
-[[nodiscard]] constexpr bool has_cap_flag(const CapFlags flags, const CapFlags test) noexcept {
-  return (std::to_underlying(flags) & std::to_underlying(test)) == std::to_underlying(test);
-}
-
-static_assert(std::to_underlying(CapType::DeviceMemory) <= 0xFu);
-static_assert(std::to_underlying(CapFlags::Original) <= 0xFu);
-
-class CapId {
-  std::uint32_t m_data{0};
-
- public:
-  static constexpr std::uint32_t INDEX_BITS = 20;
-  static constexpr std::uint32_t GEN_BITS = 12;
-  static constexpr std::uint32_t MAX_SLOTS = 1 << INDEX_BITS;
-  static constexpr std::uint16_t MAX_GEN = (1 << GEN_BITS) - 1;
-
-  constexpr CapId() noexcept = default;
-  constexpr explicit CapId(const std::uint32_t raw) noexcept : m_data(raw) {}
-
-  [[nodiscard]] static constexpr CapId make(const std::uint32_t index,
-                                            const std::uint16_t generation) noexcept {
-    CapId id{};
-    id.set_index(index);
-    id.set_generation(generation);
-    return id;
-  }
-
-  [[nodiscard]] static constexpr CapId null() noexcept { return CapId{0}; }
-
-  [[nodiscard]] constexpr std::uint32_t raw() const noexcept { return m_data; }
-  [[nodiscard]] constexpr bool is_null() const noexcept { return m_data == 0; }
-  [[nodiscard]] constexpr explicit operator bool() const noexcept { return m_data != 0; }
-
-  BF_RW(std::uint32_t, index, 0, INDEX_BITS)
-  BF_RW(std::uint16_t, generation, INDEX_BITS, GEN_BITS)
-
-  [[nodiscard]] constexpr bool operator==(const CapId&) const noexcept = default;
-};
 
 inline constexpr CapId INVALID_CAP_ID = CapId::null();
 
@@ -184,7 +80,7 @@ class alignas(16) CapObject {
   [[nodiscard]] std::size_t charged() const noexcept { return m_charge.bytes(); }
 
  protected:
-  constexpr CapObject(const CapType type, const Hook destroy, const Hook unreachable) noexcept
+  constexpr CapObject(CapType type, Hook destroy, Hook unreachable) noexcept
       : m_type(type), m_destroy(destroy), m_unreachable(unreachable) {}
 
   // Gives back whatever the object was charged, as it is about to be freed.
@@ -192,11 +88,11 @@ class alignas(16) CapObject {
 
   void adopt_charge(memory::QuotaCharge&& charge) noexcept { m_charge = std::move(charge); }
 
-  [[nodiscard]] std::expected<void, Error> charge_more(const std::size_t bytes) noexcept {
+  [[nodiscard]] std::expected<void, Error> charge_more(std::size_t bytes) noexcept {
     return m_charge.grow(bytes);
   }
 
-  void uncharge(const std::size_t bytes) noexcept { m_charge.shrink(bytes); }
+  void uncharge(std::size_t bytes) noexcept { m_charge.shrink(bytes); }
 
  private:
   friend class CSpace;
@@ -324,7 +220,7 @@ class TypedCapObject : public CapObject {
 
   template <typename... Args>
   [[nodiscard]] static std::expected<CapRef<Derived>, Error> create_charged(
-      memory::Quota* const quota, Args&&... args) noexcept {
+      memory::Quota* quota, Args&&... args) noexcept {
     auto charge = memory::QuotaCharge::take(quota, sizeof(Derived));
     if (!charge) [[unlikely]] {
       return std::unexpected(charge.error());
@@ -347,9 +243,9 @@ class CapHeader {
 
  public:
   constexpr CapHeader() noexcept = default;
-  constexpr explicit CapHeader(const std::uint64_t raw) noexcept : m_data(raw) {}
+  constexpr explicit CapHeader(std::uint64_t raw) noexcept : m_data(raw) {}
 
-  [[nodiscard]] static bool is_representable(const void* const object) noexcept {
+  [[nodiscard]] static bool is_representable(const void* object) noexcept {
     const auto raw = reinterpret_cast<std::uintptr_t>(object);
     const auto sign_extended =
         static_cast<std::uint64_t>(static_cast<std::int64_t>(raw << 16) >> 16);
@@ -357,9 +253,8 @@ class CapHeader {
   }
 
   // Requires: is_representable(object).
-  [[nodiscard]] static CapHeader make(const CapType type, const CapRights rights,
-                                      const CapFlags flags, const std::uint16_t generation,
-                                      const void* const object) noexcept {
+  [[nodiscard]] static CapHeader make(CapType type, CapRights rights, CapFlags flags,
+                                      std::uint16_t generation, const void* object) noexcept {
     KASSERT(is_representable(object));
     CapHeader header{};
     header.set_type(type);
@@ -403,7 +298,7 @@ struct CapEntry {
   [[nodiscard]] constexpr CapFlags flags() const noexcept { return header.get_flags(); }
   [[nodiscard]] CapObject* object() const noexcept { return header.object(); }
 
-  [[nodiscard]] constexpr bool has(const CapRights required) const noexcept {
+  [[nodiscard]] constexpr bool has(CapRights required) const noexcept {
     return has_rights(rights(), required);
   }
 
@@ -422,7 +317,7 @@ struct Held {
   CapFlags flags{CapFlags::None};
   std::uint64_t badge{0};
 
-  [[nodiscard]] constexpr bool has(const CapRights required) const noexcept {
+  [[nodiscard]] constexpr bool has(CapRights required) const noexcept {
     return has_rights(rights, required);
   }
 };

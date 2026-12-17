@@ -11,18 +11,16 @@
 namespace kernel::memory {
 class Quota {
  public:
-  [[nodiscard]] static constexpr std::size_t root_limit_for(
-      const std::size_t total_bytes) noexcept {
+  [[nodiscard]] static constexpr std::size_t root_limit_for(std::size_t total_bytes) noexcept {
     return total_bytes / 4 * 3;
   }
 
-  [[nodiscard]] static constexpr std::size_t tree_limit_for(
-      const std::size_t total_bytes) noexcept {
+  [[nodiscard]] static constexpr std::size_t tree_limit_for(std::size_t total_bytes) noexcept {
     return total_bytes / 2;
   }
 
   // Requires: parent, if there is one, comes with a reference for this to keep.
-  Quota(const std::size_t limit, Quota* const parent) noexcept : m_limit(limit), m_parent(parent) {}
+  Quota(std::size_t limit, Quota* parent) noexcept : m_limit(limit), m_parent(parent) {}
 
   Quota(const Quota&) = delete;
   Quota& operator=(const Quota&) = delete;
@@ -50,7 +48,7 @@ class Quota {
   void uncharge_here(std::size_t bytes) noexcept;
 
   const std::size_t m_limit;
-  Quota* const m_parent;  // With a reference.
+  Quota* m_parent;  // With a reference.
   std::atomic<std::size_t> m_used{0};
   std::atomic<std::uint32_t> m_refs{1};
 };

@@ -10,7 +10,7 @@ namespace user::testing {
 namespace {
 // Where a child made by ProcFork starts. It has no thread-local storage, so it sticks to calls
 // that need none, and it has an empty CSpace.
-[[noreturn]] void exit_with_arg(const std::uint64_t arg) noexcept {
+[[noreturn]] void exit_with_arg(std::uint64_t arg) noexcept {
   (void)sys::proc::exit(static_cast<int>(arg));
   __builtin_trap();
 }
@@ -128,7 +128,7 @@ KTEST(Process, wait_refuses_a_status_outside_user_space_before_it_collects) {
     __builtin_trap();
   }
 
-  auto* const kernel_half = reinterpret_cast<int*>(0xFFFF'8000'0000'0000);
+  auto* kernel_half = reinterpret_cast<int*>(0xFFFF'8000'0000'0000);
   KEXPECT_ERROR(sys::proc::wait(forked->child_pid, kernel_half), sys::Error::InvalidArgument);
 
   // Refused before anything was done: the child is still there to collect.

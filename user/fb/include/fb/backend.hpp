@@ -5,59 +5,12 @@
 #include <cstdint>
 #include <span>
 
+#include "rt/fb.hpp"
 #include "sys/abi.hpp"
 #include "sys/errors.hpp"
 
 namespace user::fb {
-struct Rect {
-  std::uint32_t x{0};
-  std::uint32_t y{0};
-  std::uint32_t w{0};
-  std::uint32_t h{0};
-
-  [[nodiscard]] constexpr bool empty() const noexcept { return w == 0 || h == 0; }
-  [[nodiscard]] constexpr std::uint64_t right() const noexcept { return std::uint64_t{x} + w; }
-  [[nodiscard]] constexpr std::uint64_t bottom() const noexcept { return std::uint64_t{y} + h; }
-  [[nodiscard]] constexpr std::uint64_t area() const noexcept { return std::uint64_t{w} * h; }
-
-  [[nodiscard]] constexpr Rect clip(std::uint32_t max_w, std::uint32_t max_h) const noexcept {
-    if (empty() || x >= max_w || y >= max_h) {
-      return {};
-    }
-
-    return {
-        .x = x,
-        .y = y,
-        .w = static_cast<std::uint32_t>(std::min<std::uint64_t>(right(), max_w) - x),
-        .h = static_cast<std::uint32_t>(std::min<std::uint64_t>(bottom(), max_h) - y),
-    };
-  }
-
-  [[nodiscard]] constexpr bool contains(const Rect& o) const noexcept {
-    return !o.empty() && x <= o.x && y <= o.y && right() >= o.right() && bottom() >= o.bottom();
-  }
-
-  [[nodiscard]] constexpr Rect unite(const Rect& o) const noexcept {
-    if (empty()) {
-      return o;
-    }
-
-    if (o.empty()) {
-      return *this;
-    }
-
-    const std::uint32_t nx = std::min(x, o.x);
-    const std::uint32_t ny = std::min(y, o.y);
-    const std::uint64_t w = std::max(right(), o.right()) - nx;
-    const std::uint64_t h = std::max(bottom(), o.bottom()) - ny;
-    return {
-        .x = nx,
-        .y = ny,
-        .w = static_cast<std::uint32_t>(std::min<std::uint64_t>(w, ~std::uint32_t{0})),
-        .h = static_cast<std::uint32_t>(std::min<std::uint64_t>(h, ~std::uint32_t{0})),
-    };
-  }
-};
+using Rect = rt::fb::DirtyRect;
 
 enum class PixelKind : std::uint8_t { Bgrx8888, Rgbx8888, Bgr888, Rgb888, CustomMask };
 

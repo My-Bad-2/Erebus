@@ -54,7 +54,7 @@ struct TlsView {
   };
 }
 
-void look_from_a_thread(void* const context) noexcept {
+void look_from_a_thread(void* context) noexcept {
   *static_cast<TlsView*>(context) = look_at_tls();
   t_initialised = 0;  // its own copy
 }

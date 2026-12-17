@@ -6,15 +6,13 @@ namespace ktest {
 namespace {
 // The "C" locale's classes, written out plainly. Every function gets every unsigned char value
 // and EOF; the bytes from 0x80 up and EOF belong to no class.
-[[nodiscard]] constexpr bool in(const int c, const int lo, const int hi) noexcept {
-  return c >= lo && c <= hi;
-}
+[[nodiscard]] constexpr bool in(int c, int lo, int hi) noexcept { return c >= lo && c <= hi; }
 
-[[nodiscard]] constexpr bool lower(const int c) noexcept { return in(c, 'a', 'z'); }
-[[nodiscard]] constexpr bool upper(const int c) noexcept { return in(c, 'A', 'Z'); }
-[[nodiscard]] constexpr bool digit(const int c) noexcept { return in(c, '0', '9'); }
-[[nodiscard]] constexpr bool alpha(const int c) noexcept { return lower(c) || upper(c); }
-[[nodiscard]] constexpr bool graph(const int c) noexcept { return in(c, '!', '~'); }
+[[nodiscard]] constexpr bool lower(int c) noexcept { return in(c, 'a', 'z'); }
+[[nodiscard]] constexpr bool upper(int c) noexcept { return in(c, 'A', 'Z'); }
+[[nodiscard]] constexpr bool digit(int c) noexcept { return in(c, '0', '9'); }
+[[nodiscard]] constexpr bool alpha(int c) noexcept { return lower(c) || upper(c); }
+[[nodiscard]] constexpr bool graph(int c) noexcept { return in(c, '!', '~'); }
 
 constexpr int EOF_VALUE = -1;
 }  // namespace

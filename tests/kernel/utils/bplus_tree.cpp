@@ -14,7 +14,7 @@ std::uint64_t g_values[KEYS];
 using Tree = utils::BPlusTree<std::uint64_t, std::uint64_t, 128, utils::NullLock>;
 
 // Checks size, lookups, floor lookups and in-order iteration against the model.
-void verify(Tree& tree, const std::size_t count) noexcept {
+void verify(Tree& tree, std::size_t count) noexcept {
   KEXPECT_EQ(tree.size(), count);
 
   std::uint64_t floor_key = 0;
@@ -40,7 +40,7 @@ void verify(Tree& tree, const std::size_t count) noexcept {
   std::uint64_t prev = 0;
   std::size_t seen = 0;
   bool ordered = true;
-  tree.range(0, KEYS, [&](const std::uint64_t k, const std::uint64_t value) {
+  tree.range(0, KEYS, [&](std::uint64_t k, std::uint64_t value) {
     ordered = ordered && g_present[k] && value == g_values[k] && (seen == 0 || k > prev);
     prev = k;
     ++seen;

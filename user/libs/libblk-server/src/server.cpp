@@ -6,6 +6,8 @@
 #include <utility>
 
 #include "blk_server/backend.hpp"
+#include "rt/cap.hpp"
+#include "rt/log.hpp"
 
 namespace user::blk_server {
 BlockDriverServer::BlockDriverServer(sys::CapId doorbell_notif) noexcept
@@ -18,25 +20,13 @@ BlockDriverServer::~BlockDriverServer() noexcept {
     }
   }
 
-  while (BufferSlot* const b = m_buffers.first()) {
-    m_buffers.erase(*b);
-    if (b->ptr != nullptr) {
-      (void)sys::mem::unmap(b->ptr);
-    }
+  m_buffers.clear();
 
-    if (!b->vmo.is_null()) {
-      (void)sys::cap::remove(sys::NULL_CAP, b->vmo);
-    }
-
-    delete b;
-  }
-
-  while (DeviceSlot* const d = m_devices.first()) {
+  while (DeviceSlot* d = m_devices.first()) {
     m_devices.erase(*d);
     delete d;
   }
 
-  m_buffer_count = 0;
   m_device_count = 0;
 }
 
@@ -44,15 +34,6 @@ std::uint32_t BlockDriverServer::alloc_device_id() noexcept {
   while (true) {
     const std::uint32_t id = m_next_device_id++;
     if (id != 0 && find_device(id) == nullptr) {
-      return id;
-    }
-  }
-}
-
-std::uint32_t BlockDriverServer::alloc_buffer_id(std::uint64_t owner_badge) noexcept {
-  while (true) {
-    const std::uint32_t id = m_next_buf_id++;
-    if (id != 0 && find_buffer(id, owner_badge) == nullptr) {
       return id;
     }
   }
@@ -89,7 +70,7 @@ sys::Result<std::uint32_t> BlockDriverServer::add_backend(BlockBackend& backend)
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  auto* const dev = new (std::nothrow_t{}) DeviceSlot{};
+  auto* dev = new (std::nothrow_t{}) DeviceSlot{};
   if (dev == nullptr) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfMemory);
   }
@@ -111,7 +92,7 @@ sys::Result<std::uint32_t> BlockDriverServer::add_backend(BlockBackend& backend)
 }
 
 BlockDriverServer::DeviceSlot* BlockDriverServer::find_device(std::uint32_t id) noexcept {
-  DeviceSlot* const candidate = m_devices.lower_bound(
+  DeviceSlot* candidate = m_devices.lower_bound(
       id, [](const DeviceSlot& item, std::uint32_t key) noexcept { return item.id < key; });
   if (candidate != nullptr && candidate->id == id) {
     return candidate;
@@ -120,44 +101,18 @@ BlockDriverServer::DeviceSlot* BlockDriverServer::find_device(std::uint32_t id) 
   return nullptr;
 }
 
-BlockDriverServer::BufferSlot* BlockDriverServer::find_buffer(std::uint32_t id,
-                                                              std::uint64_t owner_badge) noexcept {
-  struct Key {
-    std::uint64_t badge;
-    std::uint32_t id;
-  } const key{owner_badge, id};
-
-  BufferSlot* candidate =
-      m_buffers.lower_bound(key, [](const BufferSlot& item, const Key& k) noexcept {
-        return item.owner_badge != k.badge ? item.owner_badge < k.badge : item.id < k.id;
-      });
-  if (candidate != nullptr && candidate->owner_badge == owner_badge && candidate->id == id) {
-    return candidate;
-  }
-
-  return nullptr;
-}
-
-void BlockDriverServer::release_buffer(BufferSlot* buf) noexcept {
+void BlockDriverServer::clear_last_buf(const rt::SharedBufferSlot* buf) noexcept {
   for (QueueSlot& q : m_queues) {
     if (q.active && q.last_buf == buf) {
       q.last_buf = nullptr;
       q.last_buf_id = 0;
     }
   }
+}
 
-  m_buffers.erase(*buf);
-  --m_buffer_count;
-
-  if (buf->ptr != nullptr) {
-    (void)sys::mem::unmap(buf->ptr);
-  }
-
-  if (!buf->vmo.is_null()) {
-    (void)sys::cap::remove(sys::NULL_CAP, buf->vmo);
-  }
-
-  delete buf;
+void BlockDriverServer::release_buffer(rt::SharedBufferSlot* buf) noexcept {
+  clear_last_buf(buf);
+  m_buffers.erase(buf);
 }
 
 void BlockDriverServer::close_queue(QueueSlot& slot) noexcept {
@@ -192,7 +147,7 @@ rt::blk::CqEntry BlockDriverServer::process_sqe(QueueSlot& q,
       .status = sys::Error::Success,
   };
 
-  DeviceSlot* const dev = q.device;
+  DeviceSlot* dev = q.device;
   if (dev == nullptr || dev->backend == nullptr) [[unlikely]] {
     cqe.status = sys::Error::NotFound;
     return cqe;
@@ -251,9 +206,10 @@ rt::blk::CqEntry BlockDriverServer::process_sqe(QueueSlot& q,
   }
 
   const std::uint64_t byte_len = *mul;
-  BufferSlot* buf = (sqe.buf_id != 0 && q.last_buf_id == sqe.buf_id) ? q.last_buf : nullptr;
+  rt::SharedBufferSlot* buf =
+      (sqe.buf_id != 0 && q.last_buf_id == sqe.buf_id) ? q.last_buf : nullptr;
   if (buf == nullptr) {
-    buf = find_buffer(sqe.buf_id, q.owner_badge);
+    buf = m_buffers.find(q.owner_badge, sqe.buf_id);
     if (buf == nullptr) [[unlikely]] {
       cqe.status = sys::Error::NotFound;
       return cqe;
@@ -370,7 +326,7 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
         return Reply::error(body.error());
       }
 
-      const DeviceSlot* const dev = find_device(body->device_id);
+      const DeviceSlot* dev = find_device(body->device_id);
       if (dev == nullptr) {
         return Reply::error(sys::Error::NotFound);
       }
@@ -379,10 +335,10 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
     }
 
     case DriverOp::RegisterBuffer: {
-      const auto body = req.read<rt::blk::RegisterBufferReq>();
+      const auto body = req.read<rt::RegisterBufferReq>();
       const sys::CapId vmo = req.cap(0);
       if (!body || vmo.is_null() || body->size_bytes == 0 ||
-          (body->size_bytes % rt::blk::PAGE_SIZE) != 0 || body->size_bytes > MAX_BUFFER_BYTES)
+          (body->size_bytes % sys::PAGE_SIZE) != 0 || body->size_bytes > MAX_BUFFER_BYTES)
           [[unlikely]] {
         req.release_caps(0);
         return Reply::error(sys::Error::InvalidArgument);
@@ -390,48 +346,28 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
 
       req.release_caps(1);
 
-      if (m_buffer_count >= MAX_BUFFERS) [[unlikely]] {
+      if (m_buffers.size() >= MAX_BUFFERS) [[unlikely]] {
         (void)sys::cap::remove(sys::NULL_CAP, vmo);
         return Reply::error(sys::Error::OutOfMemory);
       }
 
-      auto* const slot = new (std::nothrow_t{}) BufferSlot{};
-      if (slot == nullptr) [[unlikely]] {
-        (void)sys::cap::remove(sys::NULL_CAP, vmo);
-        return Reply::error(sys::Error::OutOfMemory);
+      const auto inserted =
+          m_buffers.insert(req.badge(), vmo, body->size_bytes, body->writable != 0);
+      if (!inserted) [[unlikely]] {
+        return Reply::error(inserted.error());
       }
 
-      const bool writable = body->writable != 0;
-      const auto access = writable ? sys::AccessFlags::ReadWrite : sys::AccessFlags::Read;
-      const std::size_t pages = static_cast<std::size_t>(body->size_bytes / rt::blk::PAGE_SIZE);
-      const auto mapped = sys::mem::map_object(vmo, access, 0, pages);
-      if (!mapped) [[unlikely]] {
-        delete slot;
-        (void)sys::cap::remove(sys::NULL_CAP, vmo);
-        return Reply::error(mapped.error());
-      }
-
-      const std::uint32_t id = alloc_buffer_id(req.badge());
-      slot->id = id;
-      slot->owner_badge = req.badge();
-      slot->vmo = vmo;
-      slot->ptr = static_cast<std::byte*>(*mapped);
-      slot->size = static_cast<std::size_t>(body->size_bytes);
-      slot->writable = writable;
-
-      m_buffers.insert(*slot);
-      ++m_buffer_count;
-      return Reply::ok(rt::blk::BufferReply{.buf_id = id});
+      return Reply::ok(rt::BufferReply{.buf_id = (*inserted)->id});
     }
 
     case DriverOp::UnregisterBuffer: {
       req.release_caps(0);
-      const auto body = req.read<rt::blk::BufferIdReq>();
+      const auto body = req.read<rt::BufferIdReq>();
       if (!body) [[unlikely]] {
         return Reply::error(body.error());
       }
 
-      BufferSlot* const buf = find_buffer(body->buf_id, req.badge());
+      rt::SharedBufferSlot* buf = m_buffers.find(req.badge(), body->buf_id);
       if (buf == nullptr) {
         return Reply::error(sys::Error::NotFound);
       }
@@ -445,12 +381,12 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
       const sys::CapId ring_vmo = req.cap(0);
       const sys::CapId client_bell = req.cap(1);
       constexpr std::size_t min_bytes =
-          ulib::maths::align_up(sizeof(rt::blk::RingLayout), rt::blk::PAGE_SIZE);
-      constexpr std::size_t ring_pages = min_bytes / rt::blk::PAGE_SIZE;
+          ulib::maths::align_up(sizeof(rt::blk::RingLayout), sys::PAGE_SIZE);
+      constexpr std::size_t ring_pages = min_bytes / sys::PAGE_SIZE;
 
-      DeviceSlot* const dev = body ? find_device(body->device_id) : nullptr;
+      DeviceSlot* dev = body ? find_device(body->device_id) : nullptr;
       if (!body || ring_vmo.is_null() || client_bell.is_null() || body->ring_bytes < min_bytes ||
-          (body->ring_bytes % rt::blk::PAGE_SIZE) != 0 || dev == nullptr) [[unlikely]] {
+          (body->ring_bytes % sys::PAGE_SIZE) != 0 || dev == nullptr) [[unlikely]] {
         req.release_caps(0);
         return Reply::error(dev == nullptr && body && !ring_vmo.is_null() && !client_bell.is_null()
                                 ? sys::Error::NotFound
@@ -481,7 +417,7 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
         return Reply::error(mapped.error());
       }
 
-      auto* const layout = static_cast<rt::blk::RingLayout*>(*mapped);
+      auto* layout = static_cast<rt::blk::RingLayout*>(*mapped);
       const std::uint32_t qid = alloc_queue_id();
 
       QueueSlot& q = m_queues[slot_idx];
@@ -554,7 +490,7 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
         return Reply::error(body.error());
       }
 
-      DeviceSlot* const parent = find_device(body->parent_id);
+      DeviceSlot* parent = find_device(body->parent_id);
       if (parent == nullptr || parent->parent_id != 0) [[unlikely]] {
         return Reply::error(sys::Error::NotFound);
       }
@@ -568,7 +504,7 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
         return Reply::error(sys::Error::OutOfMemory);
       }
 
-      auto* const slice = new (std::nothrow_t{}) DeviceSlot{};
+      auto* slice = new (std::nothrow_t{}) DeviceSlot{};
       if (slice == nullptr) [[unlikely]] {
         return Reply::error(sys::Error::OutOfMemory);
       }
@@ -608,7 +544,7 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
         return Reply::error(body.error());
       }
 
-      DeviceSlot* const slice = find_device(body->device_id);
+      DeviceSlot* slice = find_device(body->device_id);
       if (slice == nullptr || slice->parent_id == 0) {
         return Reply::error(sys::Error::NotFound);
       }
@@ -631,7 +567,7 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
         return Reply::error(sys::Error::AccessDenied);
       }
 
-      const auto body = req.read<rt::blk::OwnerReq>();
+      const auto body = req.read<rt::rpc::OwnerReq>();
       if (!body || body->owner_badge == 0) [[unlikely]] {
         return Reply::error(sys::Error::InvalidArgument);
       }
@@ -642,15 +578,8 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
         }
       }
 
-      BufferSlot* b = m_buffers.lower_bound(body->owner_badge,
-                                            [](const BufferSlot& item, std::uint64_t key) noexcept {
-                                              return item.owner_badge < key;
-                                            });
-      while (b != nullptr && b->owner_badge == body->owner_badge) {
-        BufferSlot* const next = BufferTree::next(*b);
-        release_buffer(b);
-        b = next;
-      }
+      m_buffers.release_owner(
+          body->owner_badge, [this](const rt::SharedBufferSlot* b) noexcept { clear_last_buf(b); });
 
       return Reply::ok();
     }
@@ -659,5 +588,51 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
       req.release_caps(0);
       return Reply::error(sys::Error::NotImplemented);
   }
+}
+
+int serve_driver(std::span<BlockBackend*> backends) noexcept {
+  const auto ep_res = sys::cap::create_endpoint();
+  const auto doorbell_res = sys::cap::create_notification();
+  rt::UniqueCap ep{ep_res ? *ep_res : sys::NULL_CAP};
+  rt::UniqueCap doorbell{doorbell_res ? *doorbell_res : sys::NULL_CAP};
+  if (!ep || !doorbell) {
+    rt::log::error("failed to allocate IPC capabilities");
+    return 1;
+  }
+
+  BlockDriverServer drv{doorbell.get()};
+  std::array<std::uint32_t, rt::blk::MAX_DRIVER_DEVICES> local_ids{};
+  std::uint32_t id_count = 0;
+
+  for (BlockBackend* b : backends) {
+    if (b == nullptr || id_count >= rt::blk::MAX_DRIVER_DEVICES) {
+      break;
+    }
+
+    if (const auto id = drv.add_backend(*b)) {
+      local_ids[id_count++] = *id;
+    }
+  }
+
+  if (id_count == 0) {
+    rt::log::error("failed to register any backend slots");
+    return 1;
+  }
+
+  const auto mgr = rt::blk::ManagerClient::connect();
+  if (!mgr) {
+    rt::log::error("failed to connect to blk_mgr: {}", sys::to_string(mgr.error()));
+    return 1;
+  }
+
+  if (const auto reg = mgr->register_driver(ep.get(), {local_ids.data(), id_count}); !reg) {
+    rt::log::error("register_driver failed: {}", sys::to_string(reg.error()));
+    return 1;
+  }
+
+  rt::rpc::Server server{ep.get(), doorbell.get()};
+  (void)server.run([&](const rt::rpc::Request& req) noexcept { return drv.handle_rpc(req); },
+                   [&](std::uint64_t bits) noexcept { drv.handle_doorbell(bits); });
+  return 0;
 }
 }  // namespace user::blk_server

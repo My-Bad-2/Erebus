@@ -154,8 +154,8 @@ class alignas(std::hardware_destructive_interference_size) IrqHandler final
 
 class alignas(16) MmioRegion final : public TypedCapObject<MmioRegion, CapType::Mmio> {
  public:
-  constexpr MmioRegion(const memory::PhysicalAddress base, const std::size_t size,
-                       const memory::vmm::CacheMode cache) noexcept
+  constexpr MmioRegion(memory::PhysicalAddress base, std::size_t size,
+                       memory::vmm::CacheMode cache) noexcept
       : m_base(base), m_size(size), m_cache(cache) {}
 
   [[nodiscard]] static std::expected<CapRef<MmioRegion>, Error> create(
@@ -182,10 +182,7 @@ class alignas(16) MmioRegion final : public TypedCapObject<MmioRegion, CapType::
   memory::vmm::CacheMode m_cache;
 };
 
-struct DmaSegment {
-  memory::PhysicalAddress phys_addr{};
-  std::size_t size_bytes{0};
-};
+using ::erebus::abi::DmaSegment;
 
 struct DmaBufferAllocation {
   memory::VirtualAddress virt_addr{};
@@ -197,7 +194,7 @@ class DmaDomain;
 
 class alignas(16) DmaPool final : public TypedCapObject<DmaPool, CapType::DmaPool> {
  public:
-  explicit DmaPool(const std::size_t quota) noexcept : m_quota(quota) {}
+  explicit DmaPool(std::size_t quota) noexcept : m_quota(quota) {}
   ~DmaPool() noexcept;
 
   [[nodiscard]] static std::expected<CapRef<DmaPool>, Error> create(std::size_t quota) noexcept;

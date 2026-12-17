@@ -17,7 +17,7 @@ namespace {
 using detail::TestCase;
 
 // Source paths relative to the tests directory, which is where nearly all failures are.
-[[nodiscard]] std::string_view short_path(const std::string_view path) noexcept {
+[[nodiscard]] std::string_view short_path(std::string_view path) noexcept {
   if (const auto tests = path.rfind("/tests/"); tests != std::string_view::npos) {
     return path.substr(tests + 1);
   }
@@ -87,7 +87,7 @@ Totals run_one(const TestCase& test) noexcept {
   return {};
 }
 
-Totals run_tests(const Order order) noexcept {
+Totals run_tests(Order order) noexcept {
   Totals totals;
   for (const TestCase& test : registered_tests()) {
     if (test.order == order) {
@@ -107,7 +107,7 @@ void report(const Totals& totals) noexcept {
   }
 }
 
-void fail(const std::source_location where, const std::string_view message) noexcept {
+void fail(std::source_location where, std::string_view message) noexcept {
   g_failures.fetch_add(1, std::memory_order_relaxed);
 
   const std::string_view suite = g_current != nullptr ? g_current->suite : "?";
@@ -123,8 +123,8 @@ void fail(const std::source_location where, const std::string_view message) noex
 
 void skip(const char* reason) noexcept { g_skip_reason.store(reason, std::memory_order_release); }
 
-bool compare_strings(const std::string_view a, const std::string_view b, const char* expr_a,
-                     const char* expr_b, const std::source_location where) noexcept {
+bool compare_strings(std::string_view a, std::string_view b, const char* expr_a, const char* expr_b,
+                     std::source_location where) noexcept {
   if (a == b) {
     return true;
   }
@@ -133,9 +133,9 @@ bool compare_strings(const std::string_view a, const std::string_view b, const c
   return false;
 }
 
-bool compare_byte_spans(const std::span<const std::byte> a, const std::span<const std::byte> b,
+bool compare_byte_spans(std::span<const std::byte> a, std::span<const std::byte> b,
                         const char* expr_a, const char* expr_b,
-                        const std::source_location where) noexcept {
+                        std::source_location where) noexcept {
   const std::size_t common = std::min(a.size(), b.size());
   std::size_t at = 0;
   while (at < common && a[at] == b[at]) {

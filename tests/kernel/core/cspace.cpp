@@ -39,13 +39,13 @@ using klib::Duration;
 }
 
 // What a lookup says about @p id, in a read section of its own.
-[[nodiscard]] std::expected<ipc::CapEntry, Error> look(const CSpace& cs, const CapId id,
-                                                       const CapRights required = CapRights::None) {
+[[nodiscard]] std::expected<ipc::CapEntry, Error> look(const CSpace& cs, CapId id,
+                                                       CapRights required = CapRights::None) {
   const utils::rcu::ReadGuard rcu;
   return cs.lookup(id, rcu, required);
 }
 
-[[nodiscard]] bool found(const CSpace& cs, const CapId id) { return look(cs, id).has_value(); }
+[[nodiscard]] bool found(const CSpace& cs, CapId id) { return look(cs, id).has_value(); }
 }  // namespace
 
 KTEST(CSpace, a_capability_is_found_until_it_is_removed_and_never_again) {

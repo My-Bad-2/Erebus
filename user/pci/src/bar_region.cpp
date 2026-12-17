@@ -7,7 +7,7 @@
 
 namespace user::pci {
 namespace {
-constexpr std::size_t PAGE_SIZE = 4096;
+using sys::PAGE_SIZE;
 
 struct PageRange {
   std::uint64_t start{0};  // Inclusive byte offset from BAR page base.

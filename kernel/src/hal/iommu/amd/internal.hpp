@@ -12,18 +12,14 @@
 #include "utils/lock.hpp"
 
 namespace kernel::hw::iommu::amd::detail {
-inline constexpr std::size_t MAX_UNITS = 8;
+using iommu::detail::MAX_IOAPICS;
+using iommu::detail::MAX_RESERVED;
+using iommu::detail::MAX_UNITS;
+using Range = iommu::detail::SourceRange;
 inline constexpr std::size_t MAX_RANGES = 32;
-inline constexpr std::size_t MAX_IOAPICS = 8;
-inline constexpr std::size_t MAX_RESERVED = 16;
 inline constexpr std::size_t MAX_TABLES = 256;
 inline constexpr std::size_t MAX_SEGMENTS = 4;
 inline constexpr std::uint32_t MAX_PASID_BITS = 16;
-
-struct Range {
-  std::uint16_t first;
-  std::uint16_t last;
-};
 
 struct IoApic {
   std::uint8_t id;

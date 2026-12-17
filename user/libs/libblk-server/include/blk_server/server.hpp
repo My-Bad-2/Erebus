@@ -4,11 +4,13 @@
 #include <avl_tree.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 #include "blk_server/backend.hpp"
 #include "rt/blk.hpp"
 #include "rt/io_ring.hpp"
 #include "rt/rpc.hpp"
+#include "rt/shared_buffer.hpp"
 #include "sys/abi.hpp"
 #include "sys/errors.hpp"
 
@@ -36,28 +38,13 @@ class BlockDriverServer {
     }
   };
 
-  struct BufferSlot : ulib::AvlNode {
-    std::uint32_t id{0};
-    std::uint64_t owner_badge{0};
-    sys::CapId vmo{sys::NULL_CAP};
-    std::byte* ptr{nullptr};
-    std::size_t size{0};
-    bool writable{false};
-  };
-
-  struct BufferTraits {
-    [[nodiscard]] static bool less(const BufferSlot& a, const BufferSlot& b) noexcept {
-      return a.owner_badge != b.owner_badge ? a.owner_badge < b.owner_badge : a.id < b.id;
-    }
-  };
-
   struct QueueSlot {
     std::uint32_t id{0};
     std::uint32_t device_id{0};
     std::uint64_t owner_badge{0};
     DeviceSlot* device{nullptr};
     std::uint32_t last_buf_id{0};
-    BufferSlot* last_buf{nullptr};
+    rt::SharedBufferSlot* last_buf{nullptr};
     sys::CapId ring_vmo{sys::NULL_CAP};
     sys::CapId client_bell{sys::NULL_CAP};
     rt::blk::RingLayout* layout{nullptr};
@@ -67,26 +54,22 @@ class BlockDriverServer {
   };
 
   using DeviceTree = ulib::AvlTree<DeviceSlot, DeviceTraits>;
-  using BufferTree = ulib::AvlTree<BufferSlot, BufferTraits>;
 
   sys::CapId m_doorbell_notif{sys::NULL_CAP};
   std::uint32_t m_next_device_id{1};
-  std::uint32_t m_next_buf_id{1};
   std::uint32_t m_next_queue_id{1};
 
   DeviceTree m_devices{};
-  BufferTree m_buffers{};
+  rt::SharedBufferTable m_buffers{};
   std::size_t m_device_count{0};
-  std::size_t m_buffer_count{0};
   std::array<QueueSlot, MAX_QUEUES> m_queues{};
 
   [[nodiscard]] DeviceSlot* find_device(std::uint32_t id) noexcept;
-  [[nodiscard]] BufferSlot* find_buffer(std::uint32_t id, std::uint64_t owner_badge) noexcept;
   [[nodiscard]] std::uint32_t alloc_device_id() noexcept;
-  [[nodiscard]] std::uint32_t alloc_buffer_id(std::uint64_t owner_badge) noexcept;
   [[nodiscard]] std::uint32_t alloc_queue_id() noexcept;
 
-  void release_buffer(BufferSlot* buf) noexcept;
+  void clear_last_buf(const rt::SharedBufferSlot* buf) noexcept;
+  void release_buffer(rt::SharedBufferSlot* buf) noexcept;
   static void close_queue(QueueSlot& slot) noexcept;
   void drain_queue(std::size_t idx) noexcept;
   [[nodiscard]] rt::blk::CqEntry process_sqe(QueueSlot& q, const rt::blk::SqEntry& sqe) noexcept;
@@ -104,4 +87,8 @@ class BlockDriverServer {
   [[nodiscard]] rt::rpc::Reply handle_rpc(const rt::rpc::Request& req) noexcept;
   void handle_doorbell(std::uint64_t bits) noexcept;
 };
+
+// Creates IPC capabilities, registers up to MAX_DRIVER_DEVICES backends with `blk_mgr`, and runs
+// the RPC/doorbell server loop until exit.
+[[nodiscard]] int serve_driver(std::span<BlockBackend*> backends) noexcept;
 }  // namespace user::blk_server

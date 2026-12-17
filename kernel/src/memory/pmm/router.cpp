@@ -50,7 +50,7 @@ void Router::initialize(std::uint32_t active_nodes, NumaNode** nodes_array,
 
     // Same tier first, then slower tiers (DDR -> CXL -> PMEM), and only then faster ones: spilling
     // into HBM is a waste of a scarce resource.
-    const auto tier_penalty = [source_tier](const MemoryTier t) -> int {
+    const auto tier_penalty = [source_tier](MemoryTier t) -> int {
       if (t == source_tier) {
         return 0;
       }
@@ -174,8 +174,7 @@ void Router::free_single(Page* page, std::uint8_t order) const noexcept {
   }
 }
 
-void Router::free_bulk(const std::span<Page* const> pages,
-                       const std::uint8_t order) const noexcept {
+void Router::free_bulk(std::span<Page*> pages, std::uint8_t order) const noexcept {
   utils::IrqDisableGuard irq_guard;
   const std::uint32_t cpu = hw::percpu::id();
   const std::uint32_t local_node = hw::percpu::numa_node_id();

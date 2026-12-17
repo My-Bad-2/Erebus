@@ -39,7 +39,7 @@ struct GsiLine {
   [[nodiscard]] bool level() const noexcept { return trigger == hw::apic::TriggerMode::Level; }
 
   // Requires: lock held.
-  void set_masked(const bool mask) noexcept {
+  void set_masked(bool mask) noexcept {
     if (masked != mask) {
       masked = mask;
       (void)(mask ? hw::apic::io_apic_manager.mask_gsi(gsi)
@@ -58,7 +58,7 @@ sched::Mutex g_lines_lock{};
 std::uint32_t g_line_vectors{0};  // Bit n: FIRST_LINE_VECTOR + n is allocated.
 static_assert(IrqHandler::LAST_LINE_VECTOR - IrqHandler::FIRST_LINE_VECTOR + 1 == 32);
 
-[[nodiscard]] constexpr bool is_line_vector(const std::uint8_t vector) noexcept {
+[[nodiscard]] constexpr bool is_line_vector(std::uint8_t vector) noexcept {
   return vector >= IrqHandler::FIRST_LINE_VECTOR && vector <= IrqHandler::LAST_LINE_VECTOR;
 }
 
@@ -161,7 +161,7 @@ void look_for_pending(void* arg) noexcept {
   }
 }
 
-void drain(const std::uint32_t cpu, const std::uint8_t first, const std::uint32_t count) noexcept {
+void drain(std::uint32_t cpu, std::uint8_t first, std::uint32_t count) noexcept {
   while (true) {
     PendingLook look{.first = first, .count = count, .pending = false};
     if (!hw::ipi::call(cpu, &look_for_pending, &look) || !look.pending) {
@@ -271,7 +271,7 @@ hw::interrupts::InterruptStatus IrqHandler::on_interrupt(const hw::interrupts::E
   return hw::interrupts::InterruptStatus::Handled;
 }
 
-void IrqHandler::register_handler(const std::uint8_t index) noexcept {
+void IrqHandler::register_handler(std::uint8_t index) noexcept {
   using hw::interrupts::InterruptManager;
   Placement& placement = m_placements[index];
   placement.registered = true;
@@ -283,7 +283,7 @@ void IrqHandler::register_handler(const std::uint8_t index) noexcept {
   }
 }
 
-void IrqHandler::retire(const std::uint8_t index) noexcept {
+void IrqHandler::retire(std::uint8_t index) noexcept {
   using hw::interrupts::InterruptManager;
   Placement& placement = m_placements[index];
   if (placement.registered) {
@@ -518,7 +518,7 @@ void IrqHandler::finish_later(void* self) noexcept {
   }
 }
 
-std::expected<void, Error> IrqHandler::finish_move(const CapRights rights) noexcept {
+std::expected<void, Error> IrqHandler::finish_move(CapRights rights) noexcept {
   if (!has_rights(rights, CapRights::Manage)) [[unlikely]] {
     return std::unexpected(Error::AccessDenied);
   }

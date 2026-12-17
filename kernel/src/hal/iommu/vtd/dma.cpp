@@ -123,7 +123,7 @@ void refresh_unit_mask(Domain& domain) noexcept {
 }
 }  // namespace
 
-std::expected<void, Error> attach_legacy_impl(Unit& unit, Domain& domain, const Source source,
+std::expected<void, Error> attach_legacy_impl(Unit& unit, Domain& domain, Source source,
                                               const AttachOptions& options) noexcept {
   if (domain.passthrough && !unit.caps.passthrough()) [[unlikely]] {
     return std::unexpected(Error::NotImplemented);
@@ -445,7 +445,7 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
     };
 
     if (!domain.first_stage) {
-      for_each_am([&](const std::uint64_t cur, const std::uint8_t am) {
+      for_each_am([&](std::uint64_t cur, std::uint8_t am) {
         detail::invalidate_iotlb_page(unit, domain.id, cur, am);
       });
     }
@@ -456,7 +456,7 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
         if ((st == Stage::First || st == Stage::Nested) &&
             detail::unit_for(attachment.source) == &unit) {
           const std::uint32_t pasid = detail::pasid_of(attachment.options);
-          for_each_am([&](const std::uint64_t cur, const std::uint8_t am) {
+          for_each_am([&](std::uint64_t cur, std::uint8_t am) {
             detail::invalidate_pasid_iotlb_page(unit, domain.id, pasid, cur, am);
           });
         }

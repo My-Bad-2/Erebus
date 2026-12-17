@@ -17,7 +17,7 @@ class Alarm {
 
  public:
   Alarm() noexcept = default;
-  explicit Alarm(const klib::TimePoint deadline, const klib::Duration slack = {}) noexcept {
+  explicit Alarm(klib::TimePoint deadline, klib::Duration slack = {}) noexcept {
     set(deadline, slack);
   }
 

@@ -262,7 +262,6 @@ SwizzledIntx Topology::swizzle_intx(const DeviceDescriptor& dev) const noexcept 
 
 bool Topology::bar_page_overlaps_other(Bdf owner, std::uint64_t phys_page_start,
                                        std::uint64_t phys_page_end) const noexcept {
-  constexpr std::uint64_t PAGE_SIZE = 4096;
   for (const DeviceDescriptor& dev : m_devices.view()) {
     if (dev.bdf == owner) {
       continue;
@@ -273,10 +272,10 @@ bool Topology::bar_page_overlaps_other(Bdf owner, std::uint64_t phys_page_start,
         continue;
       }
 
-      const std::uint64_t other_start = ulib::maths::align_down(bar.base, PAGE_SIZE);
+      const std::uint64_t other_start = ulib::maths::align_down(bar.base, sys::PAGE_SIZE);
       const auto other_raw_end = ulib::maths::checked_add(bar.base, bar.size);
       const auto other_end = other_raw_end
-                                 ? ulib::maths::align_up_checked(*other_raw_end, PAGE_SIZE)
+                                 ? ulib::maths::align_up_checked(*other_raw_end, sys::PAGE_SIZE)
                                  : std::optional<std::uint64_t>{};
       if (!other_end) {
         continue;
@@ -291,7 +290,7 @@ bool Topology::bar_page_overlaps_other(Bdf owner, std::uint64_t phys_page_start,
   return false;
 }
 
-sys::Result<void> Topology::upsert_device(DeviceDescriptor desc) noexcept {
+sys::Result<void> Topology::upsert_device(DeviceDescriptor&& desc) noexcept {
   const auto view = m_devices.view();
   const auto it = std::ranges::lower_bound(view, desc.bdf, {}, &DeviceDescriptor::bdf);
   if (it != view.end() && it->bdf == desc.bdf) {

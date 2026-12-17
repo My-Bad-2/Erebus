@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector.hpp>
 
+#include "rt/cap.hpp"
 #include "rt/log.hpp"
 #include "rt/process_builder.hpp"
 #include "rt/registry.hpp"
@@ -17,15 +18,6 @@
 
 namespace user::root {
 namespace {
-struct UnmapGuard {
-  void* ptr{nullptr};
-  ~UnmapGuard() noexcept {
-    if (ptr != nullptr) {
-      (void)sys::mem::unmap(ptr);
-    }
-  }
-};
-
 struct TrackerTarget {
   std::uint64_t owner_badge{0};
   std::uint32_t release_owner_op{0};
@@ -58,7 +50,7 @@ ProcessManager::ChildNode* ProcessManager::find_child_by_pid(sys::ProcessId pid)
 }
 
 ProcessManager::ChildNode* ProcessManager::find_child_by_badge(std::uint64_t badge) noexcept {
-  ChildNode* const candidate = m_by_badge.lower_bound(
+  ChildNode* candidate = m_by_badge.lower_bound(
       badge, [](const ChildNode& item, std::uint64_t key) noexcept { return item.badge < key; });
   if (candidate != nullptr && candidate->badge == badge) {
     return candidate;
@@ -80,7 +72,7 @@ void ProcessManager::launch_initrd(const sys::BootInfo& bi, const Supervisors& s
     return;
   }
 
-  UnmapGuard unmap_initrd{*mapped};
+  rt::MappedRegion unmap_initrd{*mapped};
   std::span archive{static_cast<const std::byte*>(*mapped), bi.initrd_size};
 
   // Badge 0 is supervisor (root_task); badge 1 is anonymous ServiceRegistry/service discovery.
@@ -106,7 +98,7 @@ void ProcessManager::launch_initrd(const sys::BootInfo& bi, const Supervisors& s
       return true;
     }
 
-    auto* const node = new (std::nothrow_t{}) ChildNode{};
+    auto* node = new (std::nothrow_t{}) ChildNode{};
     if (node == nullptr) [[unlikely]] {
       rt::log::error("out of memory before launching '{}'", name);
       return true;
@@ -165,7 +157,7 @@ void ProcessManager::cleanup_pid(sys::ProcessId target_pid, sys::CapId registry_
 
   for (std::size_t idx = 0; idx < worklist.size(); ++idx) {
     const sys::ProcessId pid = worklist[idx];
-    ChildNode* const node = find_child_by_pid(pid);
+    ChildNode* node = find_child_by_pid(pid);
     if (node == nullptr) {
       continue;
     }
@@ -215,7 +207,7 @@ void ProcessManager::cleanup_pid(sys::ProcessId target_pid, sys::CapId registry_
         auto probe = sys::proc::wait(svc->pid, &svc_status, 1);
         if (!probe && probe.error() == sys::Error::Timeout) {
           (void)rt::rpc::call_void(t.endpoint, t.release_owner_op,
-                                   rt::registry::OwnerPayload{.owner_badge = badge});
+                                   rt::rpc::OwnerReq{.owner_badge = badge});
         } else {
           if (probe) {
             rt::log::info("child pid {} exited with status {}", *probe, svc_status);
@@ -248,7 +240,7 @@ void ProcessManager::reap_all(sys::CapId registry_ep) noexcept {
     cleanup_pid(*pid, registry_ep);
   }
 
-  while (ChildNode* const node = m_by_pid.first()) {
+  while (ChildNode* node = m_by_pid.first()) {
     m_by_pid.erase(*node);
     m_by_badge.erase(*node);
     drop_spawned_caps(node->spawned);

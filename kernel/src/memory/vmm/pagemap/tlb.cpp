@@ -112,7 +112,7 @@ bool flush_pcid_range_invpcid(std::uint16_t pcid, VirtualAddress start, std::siz
 }
 
 // Kernel translations can be cached anywhere; user ones only where the map was loaded.
-bool is_shootdown_target(const std::uint32_t cpu, const void* ctx) noexcept {
+bool is_shootdown_target(std::uint32_t cpu, const void* ctx) noexcept {
   const auto* req = static_cast<const ShootdownRequest*>(ctx);
   return req->pmap->is_kernel() || req->base_virt.is_upper_half() ||
          req->pmap->cpu_tracker().test(cpu);
@@ -123,8 +123,8 @@ void run_shootdown(void* arg) noexcept {
   ShootdownCoordinator::local_invalidate(req->pmap, req->base_virt, req->size_bytes, req->stride);
 }
 
-void remote_shootdown_ipi(PageMap* pmap, const VirtualAddress virt, const std::size_t size_bytes,
-                          const PageSize stride, std::uint32_t) noexcept {
+void remote_shootdown_ipi(PageMap* pmap, VirtualAddress virt, std::size_t size_bytes,
+                          PageSize stride, std::uint32_t) noexcept {
   ShootdownCoordinator::local_invalidate(pmap, virt, size_bytes, stride);
 
   // The request lives on our stack: call_many() does not return before every target is done.
@@ -138,9 +138,8 @@ void remote_shootdown_ipi(PageMap* pmap, const VirtualAddress virt, const std::s
   (void)hw::ipi::call_many(&is_shootdown_target, &req, &run_shootdown, &req, hw::ipi::Wait::Yes);
 }
 
-void remote_shootdown_invlpgb(PageMap* pmap, const VirtualAddress virt,
-                              const std::size_t size_bytes, const PageSize stride,
-                              const std::uint32_t my_cpu) noexcept {
+void remote_shootdown_invlpgb(PageMap* pmap, VirtualAddress virt, std::size_t size_bytes,
+                              PageSize stride, std::uint32_t my_cpu) noexcept {
   const bool global = pmap->is_kernel() || virt.is_upper_half();
   if (global) {
     // Kernel translations are global and INVLPGB reaches the issuing CPU too.
@@ -410,7 +409,7 @@ void ShootdownCoordinator::retire(PageMap* pmap) noexcept {
   }
 
   // Only a CPU that loaded the map can have it loaded now, and those are all in its tracker.
-  const auto loaded_it = [](const std::uint32_t cpu, const void* map) noexcept {
+  const auto loaded_it = [](std::uint32_t cpu, const void* map) noexcept {
     return static_cast<const PageMap*>(map)->cpu_tracker().test(cpu);
   };
 

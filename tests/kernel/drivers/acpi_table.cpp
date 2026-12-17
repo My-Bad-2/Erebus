@@ -35,7 +35,7 @@ struct Table {
     }
   }
 
-  [[nodiscard]] SubtableView view(const std::size_t length) const& noexcept {
+  [[nodiscard]] SubtableView view(std::size_t length) const& noexcept {
     return SubtableView{std::span{bytes}.first(std::min(length, kCapacity))};
   }
 
@@ -47,8 +47,7 @@ struct Table {
 };
 
 // Whether walking `view` yields exactly the given subtable types.
-[[nodiscard]] bool yields(const SubtableView view,
-                          const std::initializer_list<std::uint8_t> types) noexcept {
+[[nodiscard]] bool yields(SubtableView view, std::initializer_list<std::uint8_t> types) noexcept {
   const std::uint8_t* next = types.begin();
   for (const acpi_entry_hdr* hdr : view) {
     if (next == types.end() || hdr->type != *next) {

@@ -34,9 +34,9 @@ void write_octal(std::span<std::byte> field, std::uint64_t value) noexcept {
   field.back() = std::byte{0};
 }
 
-void stamp_tar_header(std::span<std::byte> hdr, const std::string_view name,
-                      const std::string_view prefix, const std::size_t payload_size,
-                      const char type = '0', const std::uint32_t mode = 0644) noexcept {
+void stamp_tar_header(std::span<std::byte> hdr, std::string_view name, std::string_view prefix,
+                      std::size_t payload_size, char type = '0',
+                      std::uint32_t mode = 0644) noexcept {
   ulib::memset(hdr.data(), 0, TAR_BLOCK);
   ulib::memcpy(hdr.data(), name.data(), name.size());
   write_octal(hdr.subspan(100, 8), mode);
@@ -194,7 +194,7 @@ KTEST(Heap, overaligned_large_allocations_do_not_collide_with_slab_magic) {
   constexpr std::uint64_t PAGE_MAGIC = 0x4552454255535047ULL;
 
   // Prime the large cache with a 4 KiB mapping holding PAGE_MAGIC in every 8-byte word.
-  void* const seed = rt::heap::alloc_aligned(64, 3000);
+  void* seed = rt::heap::alloc_aligned(64, 3000);
   KREQUIRE(seed != nullptr);
   auto* words = static_cast<std::uint64_t*>(seed);
   const std::size_t count = rt::heap::usable_size(seed) / sizeof(std::uint64_t);
@@ -205,7 +205,7 @@ KTEST(Heap, overaligned_large_allocations_do_not_collide_with_slab_magic) {
 
   // Allocate with 256-byte alignment (places payload at +256, leaving offset 0 before LargeHeader).
   for (const std::size_t align : {128uz, 256uz, 512uz, 1024uz}) {
-    void* const ptr = rt::heap::alloc_aligned(align, 3000);
+    void* ptr = rt::heap::alloc_aligned(align, 3000);
     KREQUIRE(ptr != nullptr);
     KEXPECT_EQ(reinterpret_cast<std::uintptr_t>(ptr) % align, 0u);
     KEXPECT_GE(rt::heap::usable_size(ptr), 3000u);

@@ -1,15 +1,15 @@
 #pragma once
 
 #include <cstddef>
+#include <erebus/abi.hpp>
 
 namespace kernel::memory {
-inline constexpr std::size_t PAGE_SHIFT_4KB = 12;
-inline constexpr std::size_t PAGE_SHIFT_2MB = 21;
-inline constexpr std::size_t PAGE_SHIFT_1GB = 30;
-
-inline constexpr std::size_t PAGE_SIZE = 1ul << PAGE_SHIFT_4KB;
-inline constexpr std::size_t PAGE_SIZE_2MB = 1ul << PAGE_SHIFT_2MB;
-inline constexpr std::size_t PAGE_SIZE_1GB = 1ul << PAGE_SHIFT_1GB;
+using ::erebus::abi::PAGE_SHIFT_1GB;
+using ::erebus::abi::PAGE_SHIFT_2MB;
+using ::erebus::abi::PAGE_SHIFT_4KB;
+using ::erebus::abi::PAGE_SIZE;
+using ::erebus::abi::PAGE_SIZE_1GB;
+using ::erebus::abi::PAGE_SIZE_2MB;
 
 void initialize();
 }  // namespace kernel::memory

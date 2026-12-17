@@ -9,11 +9,13 @@ Userland is organized under `user/`:
 | `user/libs/libproc/`            | `erebus::proc` (`user::rt`) | userspace `tar` reader, W^X static ELF64 loader, and `ProcessBuilder`                              |
 | `user/libs/libdma/`             | `erebus::dma` (`user::dma`) | DMA buffer pool/domain and PCI BAR MMIO window wrappers                                            |
 | `user/libs/libblk-server/`      | `erebus::blk_server`       | reusable userspace block driver RPC/IoRing server framework                                         |
+| `user/libs/libvfs-server/`      | `erebus::vfs_server`       | reusable userspace filesystem RPC/`IoRing` server framework (`FsServer`, `FsBackend`)                |
 | `user/root/`                    | `user::root`               | the root task (`user.elf`), running the service registry, fault monitor, and `initrd.tar` launcher  |
 | `user/pci/`                     | `user::pci`                | PCI/PCIe bus service (`pci.elf` packed into `initrd.tar`)                                           |
 | `user/acpi/`                    | `user::acpi`               | ACPI/uACPI service (`acpi.elf` packed into `initrd.tar`)                                            |
 | `user/fb/`                      | `user::fb`                 | Framebuffer console and surface compositor service (`fb.elf` packed into `initrd.tar`)              |
 | `user/blk_mgr/`                 | `user::blk_mgr`            | Block device manager, GPT/MBR partition prober, and slice coordinator (`blk_mgr.elf`)               |
+| `user/vfs/`                     | `user::vfs`                | Virtual filesystem manager (`vfs.elf`), hosting `/` (`TmpFs`) and `/dev` (`DevTmpFs`)                |
 | `user/ramdisk/`                 | `user::ramdisk`            | VMO-backed RAM disk block driver (`ramdisk.elf`)                                                    |
 | `user/ahci/`                    | `user::ahci`               | AHCI 1.3.1 SATA block driver (`ahci.elf`)                                                           |
 | `user/nvme/`                    | `user::nvme`               | PCIe NVMe block driver (`nvme.elf`)                                                                 |
@@ -338,6 +340,14 @@ S5 and `Reboot`; `SleepS3` currently returns `NotImplemented`) are restricted to
   `Read`/`Write`/`Flush`/`Discard` (DSM Deallocate), and running NVMe Normal Shutdown (`CC.SHN = 1`)
   on teardown.
 
+### Virtual filesystem (`user/libs/libvfs-server/`, `user/vfs/`, `rt/vfs.hpp`)
+
+`vfs.elf` publishes `"vfs"` (`rt::vfs::MGR_PROTOCOL_ID`) with `PerClientBadge | TrackOwner` and
+mounts built-in `TmpFs` (`/`) and `DevTmpFs` (`/dev`) servers over `erebus::vfs_server` (`FsServer`).
+Clients resolve mounts once through `VfsClient` or `Namespace` and issue direct 1-hop `FsClient`,
+`SharedBuffer`, `RingSession`, or `File` calls over `erebus.vfs.fs.v1` with badge-enforced
+`MountFlags` and NT `ShareMode` isolation. See [vfs.md](vfs.md).
+
 ## Logging and printing
 
 `sys::debug::print()` formats with `ulib` (`kformat`) and writes directly to the kernel log,
@@ -359,12 +369,13 @@ process-wide `default_logger()` facade with `trace`, `debug`, `info`, `warn`, `e
 ## Tests
 
 The user test image (`user_test.elf`) links `erebus::rt`, `erebus::proc`, `erebus::dma`,
-`erebus::blk_server`, `root_objects`, `fb_objects`, `blk_mgr_objects`, `ramdisk_objects`,
-`ahci_objects`, `nvme_objects`, `user/root/src/main.cpp`, `tests/user/`, and `tests/klib/`, with
-`EREBUS_USER_TESTS` defined. `tests/user/` covers syscalls, runtime, capabilities, IPC rings, `log.cpp`,
-`acpi_service.cpp`, `pci_service.cpp`, `fb_blitter.cpp`, `fb_service.cpp`, `blk.cpp`, `ahci.cpp`,
-`nvme.cpp`, `services.cpp` (including dynamic `ServiceRegistry` protocol/badging/tracker tests), and
-cycle-accurate microbenchmarks (`bench.cpp`, `fb_bench.cpp` using `tests/framework/bench.hpp`). `ninja -C build check` (and `qemu_iommu` behind
+`erebus::blk_server`, `erebus::vfs_server`, `root_objects`, `fb_objects`, `blk_mgr_objects`,
+`ramdisk_objects`, `ahci_objects`, `nvme_objects`, `vfs_objects`, `user/root/src/main.cpp`,
+`tests/user/`, and `tests/klib/`, with `EREBUS_USER_TESTS` defined. `tests/user/` covers syscalls,
+runtime, capabilities, IPC rings, `log.cpp`, `acpi_service.cpp`, `pci_service.cpp`,
+`fb_blitter.cpp`, `fb_service.cpp`, `blk.cpp`, `ahci.cpp`, `nvme.cpp`, `vfs.cpp`, `services.cpp`
+(including dynamic `ServiceRegistry` protocol/badging/tracker tests), and cycle-accurate
+microbenchmarks (`bench.cpp`, `fb_bench.cpp` using `tests/framework/bench.hpp`). `ninja -C build check` (and `qemu_iommu` behind
 Intel VT-d / AMD-Vi) boots `kernel_test` with `user_test` as its root task and expects exit status 0.
 `KTEST_ALL_CPUS` runs on one `rt::Thread` per online CPU (`sys::thread::cpu_count()`, up to 64);
 `KTEST_LAST` and `KTEST_DESTRUCTIVE` run single-CPU cleanup and teardown tests after `Normal` tests.
@@ -385,17 +396,19 @@ Intel VT-d / AMD-Vi) boots `kernel_test` with `user_test` as its root task and e
 | File | What's in it |
 |---|---|
 | `user/CMakeLists.txt` | `add_user_image()`, `add_initrd_elf()`, and `initrd.tar` packing |
-| `user/libs/CMakeLists.txt` | umbrella `CMakeLists.txt` adding the five static libraries |
+| `user/libs/CMakeLists.txt` | umbrella `CMakeLists.txt` adding the six static libraries |
 | `user/libs/libsys/` | `erebus::sys`: `include/sys/{abi,errors,invoker,syscalls}.hpp`, `src/syscalls.cpp` |
-| `user/libs/librt/` | `erebus::rt`: `start`, `tls`, `thread`, `sync`, `heap`, `cxxabi`, `io_ring`, `rpc`, `registry`, `log`, service client headers (`pci`, `acpi`, `fb`, `blk`) |
+| `user/libs/librt/` | `erebus::rt`: `start`, `tls`, `thread`, `sync`, `heap`, `cxxabi`, `io_ring`, `rpc`, `registry`, `log`, service client headers (`pci`, `acpi`, `fb`, `blk`, `vfs/{types,path,client}`) |
 | `user/libs/libproc/` | `erebus::proc`: `include/rt/{tar,elf,process_builder}.hpp`, `src/{elf,process_builder}.cpp` |
 | `user/libs/libdma/` | `erebus::dma`: `include/dma/dma.hpp`, `src/dma.cpp` |
 | `user/libs/libblk-server/` | `erebus::blk_server`: `include/blk_server/{backend,server}.hpp`, `src/server.cpp` |
+| `user/libs/libvfs-server/` | `erebus::vfs_server`: `include/vfs_server/{backend,server}.hpp`, `src/{server,ops,ring}.cpp` |
 | `user/root/include/root/`, `user/root/src/` | `root_objects`: `root/{registry,fault_monitor,supervisors,service_policy,launcher,cap_util}.hpp`, `main` |
 | `user/pci/` | PCI/PCIe bus service (`pci/{ecam,topology,bar,caps,irq,acpi_irq,iommu,power,sriov}`) |
 | `user/acpi/` | ACPI/uACPI service (`acpi/{osal,pci_bridge,service}`, `kernel_api`) |
 | `user/fb/` | Framebuffer service (`fb/{limine_backend,blitter,dirty,service,console/,font/}`) |
 | `user/blk_mgr/` | Block manager and GPT/MBR partition prober (`blk_mgr/{partition,service}`, `main`) |
+| `user/vfs/` | Virtual filesystem manager (`vfs/{mem_tree,tmpfs,devtmpfs,service}`, `main`) |
 | `user/ramdisk/` | RAM disk block driver (`ramdisk/backend`, `main`) |
 | `user/ahci/` | AHCI/SATA block driver (`ahci/{regs,controller}`, `main`) |
 | `user/nvme/` | NVMe block driver (`nvme/{regs,controller}`, `main`) |

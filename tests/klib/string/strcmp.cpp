@@ -9,7 +9,7 @@ namespace {
 alignas(4096) char g_left[8192];
 alignas(4096) char g_right[8192];
 
-[[nodiscard]] int sign(const int value) noexcept { return (value > 0) - (value < 0); }
+[[nodiscard]] int sign(int value) noexcept { return (value > 0) - (value < 0); }
 }  // namespace
 
 KTEST(Strcmp, orders_strings_as_unsigned_char) {

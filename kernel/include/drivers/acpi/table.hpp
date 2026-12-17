@@ -209,7 +209,7 @@ class Table {
   template <AcpiStruct T>
     requires(sizeof(T) >= sizeof(acpi_sdt_hdr))
   [[nodiscard]] std::expected<T, Status> read_partial(
-      const std::size_t min_length = sizeof(T)) const noexcept {
+      std::size_t min_length = sizeof(T)) const noexcept {
     if (!m_table.hdr) [[unlikely]] {
       return std::unexpected(UACPI_STATUS_NOT_FOUND);
     }

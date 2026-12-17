@@ -11,7 +11,7 @@ class Control {
   std::uint32_t m_data;
 
  public:
-  constexpr explicit Control(const std::uint32_t raw = 0) noexcept : m_data(raw) {}
+  constexpr explicit Control(std::uint32_t raw = 0) noexcept : m_data(raw) {}
   [[nodiscard]] constexpr std::uint32_t raw() const noexcept { return m_data; }
 
   BF_BIT_RW(enable, 0)
@@ -26,7 +26,7 @@ class Byte {
   std::uint8_t m_data;
 
  public:
-  constexpr explicit Byte(const std::uint8_t raw = 0) noexcept : m_data(raw) {}
+  constexpr explicit Byte(std::uint8_t raw = 0) noexcept : m_data(raw) {}
   [[nodiscard]] constexpr std::uint8_t raw() const noexcept { return m_data; }
 
   BF_RW(std::uint8_t, low, 0, 4)
@@ -37,7 +37,7 @@ class Full {
   std::uint64_t m_data;
 
  public:
-  constexpr explicit Full(const std::uint64_t raw = 0) noexcept : m_data(raw) {}
+  constexpr explicit Full(std::uint64_t raw = 0) noexcept : m_data(raw) {}
   BF_RW(std::uint64_t, all, 0, 64)
 };
 }  // namespace

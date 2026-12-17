@@ -8,7 +8,7 @@
 #include "memory/heap.hpp"
 
 namespace kernel::testing::rcu_nodes {
-inline void jitter(Rng& rng, const std::uint64_t most = 512) noexcept {
+inline void jitter(Rng& rng, std::uint64_t most = 512) noexcept {
   for (std::uint64_t spin = rng.next() % most; spin != 0; --spin) {
     asm volatile("" ::: "memory");
   }
@@ -51,7 +51,7 @@ class Pool {
     }
   }
 
-  [[nodiscard]] Node* make(const std::uint64_t value) noexcept {
+  [[nodiscard]] Node* make(std::uint64_t value) noexcept {
     const auto memory = m_cache->alloc();
     if (!memory) {
       return nullptr;

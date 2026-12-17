@@ -103,7 +103,7 @@ KTEST(Ipc, a_sender_and_a_receiver_meet_whoever_comes_first) {
   KEXPECT(receiver.result == Error::Success);
   KEXPECT_EQ(receiver.got.tag.get_label(), 0x51u);
   KEXPECT_EQ(receiver.got.badge, 0xBAD9Eu);
-  KEXPECT_EQ(receiver.got.regs[5], 6u);
+  KEXPECT_EQ(receiver.got.words[5], 6u);
   KEXPECT(!ipc::has_msg_flag(receiver.got.tag.get_flags(), MsgFlags::ReplyRequired));
 
   // The other way round: the sender waits in the queue until a receiver turns up.
@@ -157,7 +157,7 @@ KTEST(Ipc, a_call_waits_for_the_answer) {
                      ipc::has_msg_flag(request.tag.get_flags(), MsgFlags::ReplyRequired);
                  KEXPECT(ctx.has_caller());
                  (void)sched::sleep_for(A_MOMENT);  // the caller waits all along
-                 KEXPECT(Endpoint::reply(ctx, Message{0x60, request.regs[0] + 1}).has_value());
+                 KEXPECT(Endpoint::reply(ctx, Message{0x60, request.words[0] + 1}).has_value());
                  KEXPECT(Endpoint::reply(ctx, Message{0x60}).error() == Error::NotFound);
                  s->done.store(true, std::memory_order_release);
                },
@@ -167,7 +167,7 @@ KTEST(Ipc, a_call_waits_for_the_answer) {
   Message answer{};
   KEXPECT(endpoint->call(ctx, Message{0x61, 41}, answer, 0, CapRights::Write).has_value());
   KEXPECT_EQ(answer.tag.get_label(), 0x60u);
-  KEXPECT_EQ(answer.regs[0], 42u);
+  KEXPECT_EQ(answer.words[0], 42u);
   KEXPECT(wait_for([&] { return server.done.load(std::memory_order_acquire); }));
   KEXPECT(server.saw_reply_required);
 }
@@ -223,11 +223,11 @@ KTEST(Ipc, servers_answer_many_clients_each_their_own) {
                      }
 
                      // The badge says who called.
-                     if (request.badge != request.regs[0] + 1) {
+                     if (request.badge != request.words[0] + 1) {
                        s->wrong.fetch_add(1, std::memory_order_relaxed);
                      }
 
-                     answer = Message{0x71, request.regs[0], request.regs[1] * 3 + 1};
+                     answer = Message{0x71, request.words[0], request.words[1] * 3 + 1};
                      ++local;
                    }
 
@@ -247,7 +247,7 @@ KTEST(Ipc, servers_answer_many_clients_each_their_own) {
                      Message answer{};
                      const auto called = c->shared->endpoint->call(
                          ctx, Message{0x70, c->id, n}, answer, c->id + 1, CapRights::Write);
-                     if (!called || answer.regs[0] != c->id || answer.regs[1] != n * 3 + 1) {
+                     if (!called || answer.words[0] != c->id || answer.words[1] != n * 3 + 1) {
                        c->shared->wrong.fetch_add(1, std::memory_order_relaxed);
                      }
                    }
@@ -294,7 +294,7 @@ KTEST(Ipc, long_messages_and_capabilities_go_through_the_buffers) {
   }
 
   sent_buffer.send_caps[0] = {.src_cap = *copied, .rights_mask = CapRights::Read};
-  sent_buffer.send_caps[1] = {.src_cap = *moved, .move_cap = 1};
+  sent_buffer.send_caps[1] = {.src_cap = *moved, .move = 1};
   sent_buffer.send_caps[2] = {
       .src_cap = *copied, .rights_mask = CapRights::ReadWrite, .new_badge = 77};
 
@@ -448,22 +448,22 @@ KTEST(Ipc, a_saved_reply_is_answered_later_and_a_dropped_one_fails_the_call) {
 
   KREQUIRE(start("first", +caller, &first) != nullptr);
   KEXPECT(endpoint->recv(ctx, request, CapRights::Read).has_value());
-  KEXPECT_EQ(request.regs[0], 1u);
+  KEXPECT_EQ(request.words[0], 1u);
   const auto saved = Endpoint::save_reply(ctx);
   KREQUIRE(saved.has_value());
   KEXPECT(!ctx.has_caller());
 
   KREQUIRE(start("second", +caller, &second) != nullptr);
   KEXPECT(endpoint->recv(ctx, request, CapRights::Read).has_value());
-  KEXPECT_EQ(request.regs[0], 2u);
+  KEXPECT_EQ(request.words[0], 2u);
   KEXPECT(Endpoint::reply(ctx, Message{0xA1, 20}).has_value());
   KEXPECT(wait_for([&] { return second.done.load(std::memory_order_acquire); }));
   KEXPECT(!first.done.load(std::memory_order_acquire));
 
   KEXPECT(Endpoint::reply_with(ctx, *saved, Message{0xA1, 10}).has_value());
   KEXPECT(wait_for([&] { return first.done.load(std::memory_order_acquire); }));
-  KEXPECT(first.result == Error::Success && first.answer.regs[0] == 10);
-  KEXPECT(second.result == Error::Success && second.answer.regs[0] == 20);
+  KEXPECT(first.result == Error::Success && first.answer.words[0] == 10);
+  KEXPECT(second.result == Error::Success && second.answer.words[0] == 20);
   KEXPECT(Endpoint::reply_with(ctx, *saved, Message{0xA1}).error() == Error::NotFound);
 
   // A reply capability that goes without an answer.
@@ -690,7 +690,7 @@ KTEST(Notification, a_bound_receiver_loses_neither_messages_nor_signals) {
                      s->bits |= got.badge;
                      ++s->wakeups;
                    } else {
-                     s->out_of_order += got.regs[0] == s->messages ? 0 : 1;
+                     s->out_of_order += got.words[0] == s->messages ? 0 : 1;
                      ++s->messages;
                    }
                  }

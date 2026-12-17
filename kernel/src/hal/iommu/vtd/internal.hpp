@@ -18,15 +18,11 @@ struct acpi_dmar_drhd;
 struct acpi_dmar_rmrr;
 
 namespace kernel::hw::iommu::vtd::detail {
-inline constexpr std::size_t MAX_UNITS = 8;
+using iommu::detail::MAX_IOAPICS;
+using iommu::detail::MAX_RESERVED;
+using iommu::detail::MAX_UNITS;
+using Range = iommu::detail::SourceRange;
 inline constexpr std::size_t MAX_SCOPES = 32;
-inline constexpr std::size_t MAX_IOAPICS = 8;
-inline constexpr std::size_t MAX_RESERVED = 16;
-
-struct Range {
-  std::uint16_t first;
-  std::uint16_t last;
-};
 
 struct IoApicScope {
   std::uint8_t id;

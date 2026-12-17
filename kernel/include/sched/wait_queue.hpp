@@ -78,7 +78,7 @@ class WaitQueue {
   }
 
   template <std::predicate Pred>
-  [[nodiscard]] bool wait_until(const klib::TimePoint deadline, Pred&& pred) noexcept {
+  [[nodiscard]] bool wait_until(klib::TimePoint deadline, Pred&& pred) noexcept {
     if (pred()) {
       return true;
     }
@@ -108,7 +108,7 @@ class WaitQueue {
   }
 
   template <std::predicate Pred>
-  [[nodiscard]] bool wait_for(const klib::Duration timeout, Pred&& pred) noexcept {
+  [[nodiscard]] bool wait_for(klib::Duration timeout, Pred&& pred) noexcept {
     return wait_until(drivers::SystemClock::now().saturating_add(timeout),
                       std::forward<Pred>(pred));
   }

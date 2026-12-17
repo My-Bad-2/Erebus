@@ -17,13 +17,13 @@ uacpi_status uacpi_kernel_get_rsdp(uacpi_phys_addr* out_rsdp_address) {
   return UACPI_STATUS_OK;
 }
 
-void* uacpi_kernel_map(const uacpi_phys_addr addr, uacpi_size) {
+void* uacpi_kernel_map(uacpi_phys_addr addr, uacpi_size) {
   return reinterpret_cast<void*>(addr + boot::hhdm_request.response->offset);
 }
 
 void uacpi_kernel_unmap(void*, uacpi_size) {}
 
-void uacpi_kernel_log(const uacpi_log_level lvl, const uacpi_char* str) {
+void uacpi_kernel_log(uacpi_log_level lvl, const uacpi_char* str) {
   using namespace kernel::utils;
 
   switch (lvl) {

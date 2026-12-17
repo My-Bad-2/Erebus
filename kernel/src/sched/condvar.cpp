@@ -34,11 +34,11 @@ bool CondVar::wait_locked(Mutex& mutex, const klib::TimePoint* deadline) noexcep
 
 void CondVar::wait(Mutex& mutex) noexcept { (void)wait_locked(mutex, nullptr); }
 
-bool CondVar::wait_for(Mutex& mutex, const klib::Duration timeout) noexcept {
+bool CondVar::wait_for(Mutex& mutex, klib::Duration timeout) noexcept {
   return wait_until(mutex, drivers::SystemClock::now().saturating_add(timeout));
 }
 
-bool CondVar::wait_until(Mutex& mutex, const klib::TimePoint deadline) noexcept {
+bool CondVar::wait_until(Mutex& mutex, klib::TimePoint deadline) noexcept {
   return wait_locked(mutex, &deadline);
 }
 }  // namespace kernel::sched

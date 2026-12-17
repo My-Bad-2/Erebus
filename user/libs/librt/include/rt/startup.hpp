@@ -3,6 +3,7 @@
 #include <maths.hpp>
 #include <optional>
 #include <span>
+#include <string_util.hpp>
 #include <string_view>
 
 #include "rt/runtime.hpp"
@@ -43,14 +44,7 @@ struct StartupInfo {
     sys::CapId cap;
     std::uint32_t flags;
 
-    [[nodiscard]] std::string_view name_view() const noexcept {
-      std::size_t len = 0;
-      while (len < MAX_NAME && name[len] != '\0') {
-        ++len;
-      }
-
-      return {name, len};
-    }
+    [[nodiscard]] std::string_view name_view() const noexcept { return ulib::bounded_cstr(name); }
   };
   static_assert(sizeof(NamedCap) == 32);
 
@@ -85,7 +79,7 @@ struct StartupInfo {
     return {reinterpret_cast<const sys::BootInfo::PciConfig*>(base), pci_config_count};
   }
 
-  [[nodiscard]] const NamedCap* find_cap_entry(const std::string_view key) const noexcept {
+  [[nodiscard]] const NamedCap* find_cap_entry(std::string_view key) const noexcept {
     for (const NamedCap& entry : caps()) {
       if (entry.name_view() == key) {
         return &entry;
@@ -95,12 +89,12 @@ struct StartupInfo {
     return nullptr;
   }
 
-  [[nodiscard]] bool has_cap(const std::string_view key) const noexcept {
+  [[nodiscard]] bool has_cap(std::string_view key) const noexcept {
     return find_cap_entry(key) != nullptr;
   }
 
-  [[nodiscard]] sys::CapId find_cap(const std::string_view key) const noexcept {
-    const NamedCap* const entry = find_cap_entry(key);
+  [[nodiscard]] sys::CapId find_cap(std::string_view key) const noexcept {
+    const NamedCap* entry = find_cap_entry(key);
     return entry != nullptr ? entry->cap : sys::NULL_CAP;
   }
 

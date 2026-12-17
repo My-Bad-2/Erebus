@@ -13,7 +13,7 @@
 namespace user::testing {
 namespace {
 // A system call with a number the typed wrappers cannot express.
-[[nodiscard]] std::int64_t raw_syscall(const std::uint64_t number) noexcept {
+[[nodiscard]] std::int64_t raw_syscall(std::uint64_t number) noexcept {
   std::int64_t rax = static_cast<std::int64_t>(number);
   asm volatile("syscall" : "+a"(rax) : : "rcx", "r11", "memory");
   return rax;
@@ -93,7 +93,7 @@ KTEST(Syscall, keeps_the_direction_flag) {
 // would show.
 KTEST_ALL_CPUS(Syscall, keeps_the_vector_registers_across_a_sleep, cpu) {
   using Vector = long long __attribute__((vector_size(16)));
-  const auto mark = [cpu](const long long lane) {
+  const auto mark = [cpu](long long lane) {
     return static_cast<long long>(0xF00D'0000'0000 + (std::uint64_t{cpu} << 16)) + lane;
   };
 
@@ -142,7 +142,7 @@ KTEST(Threads, set_priority_updates_self_and_other_threads) {
 
   auto thread = rt::Thread::spawn(
       "prio",
-      [](void* const raw) noexcept {
+      [](void* raw) noexcept {
         const auto& ctx = *static_cast<const GateContext*>(raw);
         (void)sys::ipc::wait(ctx.gate);
       },

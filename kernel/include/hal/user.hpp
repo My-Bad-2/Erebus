@@ -25,12 +25,11 @@ inline constexpr std::uint64_t INITIAL_RFLAGS = 0x202;
   return lower_half_end() - memory::PAGE_SIZE;
 }
 
-[[nodiscard]] inline bool is_user_address(const memory::VirtualAddress addr) noexcept {
+[[nodiscard]] inline bool is_user_address(memory::VirtualAddress addr) noexcept {
   return addr.value() >= memory::PAGE_SIZE && addr.value() < user_space_end();
 }
 
-[[nodiscard]] inline bool is_user_range(const memory::VirtualAddress addr,
-                                        const std::size_t size) noexcept {
+[[nodiscard]] inline bool is_user_range(memory::VirtualAddress addr, std::size_t size) noexcept {
   return size == 0 || (is_user_address(addr) && size <= user_space_end() - addr.value());
 }
 
@@ -41,7 +40,7 @@ struct ResumeFrame {
   std::uint64_t rflags;
 };
 
-[[nodiscard]] constexpr std::uint64_t user_rflags(const std::uint64_t rflags) noexcept {
+[[nodiscard]] constexpr std::uint64_t user_rflags(std::uint64_t rflags) noexcept {
   constexpr std::uint64_t USER_CHANGEABLE = 0x0000'0000'0024'0DD5;  // CF PF AF ZF SF TF DF OF AC ID
   return (rflags & USER_CHANGEABLE) | INITIAL_RFLAGS;
 }
@@ -63,7 +62,7 @@ DECLARE_STATIC_CALL(void, write_user_gs_base, std::uint64_t base);
   return read_user_gs_base();
 }
 
-[[gnu::always_inline]] inline void write_gs_base(const std::uint64_t base) noexcept {
+[[gnu::always_inline]] inline void write_gs_base(std::uint64_t base) noexcept {
   write_user_gs_base(base);
 }
 

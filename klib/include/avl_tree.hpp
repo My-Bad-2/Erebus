@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "internal/compiler.h"
 
@@ -51,6 +53,22 @@ template <typename Traits, typename T>
 concept AvlMemberNode = requires(const T& item, const AvlNode* node) {
   { Traits::node(item) } noexcept -> std::same_as<const AvlNode&>;
   { Traits::item(node) } noexcept -> std::same_as<const T*>;
+};
+
+template <typename T, AvlNode T::* Member>
+struct AvlMember {
+  static_assert(std::is_standard_layout_v<T>, "AvlMember requires standard-layout T");
+
+  [[nodiscard]] static const AvlNode& node(const T& item) noexcept { return item.*Member; }
+
+  [[nodiscard]] static const T* item(const AvlNode* node) noexcept {
+    if (node == nullptr) {
+      return nullptr;
+    }
+
+    const auto offset = reinterpret_cast<std::uintptr_t>(&(static_cast<T*>(nullptr)->*Member));
+    return reinterpret_cast<const T*>(reinterpret_cast<const std::byte*>(node) - offset);
+  }
 };
 
 template <typename T, typename Traits>
@@ -245,7 +263,7 @@ class AvlTree {
 
   [[nodiscard]] constexpr bool is_subtree_consistent(const AvlNode* node, const T* min_item,
                                                      const T* max_item,
-                                                     const int depth = 0) const noexcept {
+                                                     int depth = 0) const noexcept {
     if (node == nullptr) {
       return true;
     }

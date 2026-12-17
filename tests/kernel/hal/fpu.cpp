@@ -74,7 +74,7 @@ using RestoreFn = void (*)(const void*, std::uint64_t) noexcept;
 
 // Takes the registers to the area and back, with something else in them in between.
 template <SaveFn save, RestoreFn restore>
-void check_round_trip(const std::uint32_t cpu) noexcept {
+void check_round_trip(std::uint32_t cpu) noexcept {
   const TestArea area;
   KREQUIRE(area.get() != nullptr);
 

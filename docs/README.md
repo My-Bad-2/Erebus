@@ -30,11 +30,12 @@ don't need.
 | [Data structures](data-structures.md) | shared (`klib`/`ulib`) and kernel containers and when to use which |
 | [klib](klib.md) | `klib`/`ulib` (`KLIB_NAMESPACE`), C library, formatted printing, shared helpers |
 | [User space](user-runtime.md) | static libraries, syscalls, runtime, dynamic registry, `initrd` launcher, core services & block stack |
+| [VFS](vfs.md) | virtual filesystem control/data planes, `libvfs-server`, `TmpFs`, `DevTmpFs`, `Namespace`, and `IoRing` I/O |
 
 ## The big picture
 
 ```text
-  user space    root task -> PCI, ACPI, FB & blk_mgr services -> drivers (`ramdisk`, `ahci`, `nvme`), servers
+  user space    root task -> PCI, ACPI, FB, blk_mgr & VFS services -> drivers (`ramdisk`, `ahci`, `nvme`), servers
                     |  capabilities, messages, shared memory
   ------------------+-------------------------------------------------------------
   kernel        system calls -> capabilities and IPC -> processes

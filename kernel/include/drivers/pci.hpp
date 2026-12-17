@@ -19,8 +19,8 @@ struct Address {
     return static_cast<std::uint16_t>((bus << 8) | (device << 3) | function);
   }
 
-  [[nodiscard]] static constexpr Address from_requester_id(const std::uint16_t segment,
-                                                           const std::uint16_t rid) noexcept {
+  [[nodiscard]] static constexpr Address from_requester_id(std::uint16_t segment,
+                                                           std::uint16_t rid) noexcept {
     return Address{
         .segment = segment,
         .bus = static_cast<std::uint8_t>(rid >> 8),

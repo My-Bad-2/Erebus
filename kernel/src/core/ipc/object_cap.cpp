@@ -153,7 +153,7 @@ std::expected<sched::ThreadStats, Error> ThreadCap::read_stats(CapRights rights)
   return m_thread->stats();
 }
 
-std::expected<void, Error> ThreadCap::bind_notification(const CapRights rights,
+std::expected<void, Error> ThreadCap::bind_notification(CapRights rights,
                                                         Notification& notification) noexcept {
   if (!has_rights(rights, CapRights::Manage)) [[unlikely]] {
     return std::unexpected(Error::AccessDenied);
@@ -166,7 +166,7 @@ std::expected<void, Error> ThreadCap::bind_notification(const CapRights rights,
   return notification.bind(m_ipc);
 }
 
-std::expected<void, Error> ThreadCap::unbind_notification(const CapRights rights) noexcept {
+std::expected<void, Error> ThreadCap::unbind_notification(CapRights rights) noexcept {
   if (!has_rights(rights, CapRights::Manage)) [[unlikely]] {
     return std::unexpected(Error::AccessDenied);
   }

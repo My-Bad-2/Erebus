@@ -12,10 +12,10 @@ using rt::fb::AttachReq;
 using rt::fb::ConsoleWriteReq;
 using rt::fb::InfoReply;
 using rt::fb::Op;
-using rt::fb::OwnerReq;
 using rt::fb::PresentReq;
 using rt::fb::SurfaceIdReq;
 using rt::fb::SurfaceReply;
+using rt::rpc::OwnerReq;
 using rt::rpc::Reader;
 using rt::rpc::Reply;
 }  // namespace
@@ -304,11 +304,7 @@ Reply FbService::handle_present(const Reader& req) noexcept {
   if (hdr->rect_count <= 1) {
     const Rect single = hdr->rect_count == 0
                             ? Rect{.x = 0, .y = 0, .w = view.width, .h = view.height}
-                            : Rect{.x = raw_rects[0].x,
-                                   .y = raw_rects[0].y,
-                                   .w = raw_rects[0].w,
-                                   .h = raw_rects[0].h}
-                                  .clip(view.width, view.height);
+                            : raw_rects[0].clip(view.width, view.height);
 
     rt::LockGuard guard{m_present_lock};
     if (!m_console_suppressed && m_console.set_active != nullptr) {
@@ -322,8 +318,7 @@ Reply FbService::handle_present(const Reader& req) noexcept {
   } else {
     DirtyRegion<rt::fb::MAX_INLINE_RECTS> dirty{};
     for (std::uint32_t i = 0; i < hdr->rect_count; ++i) {
-      const auto& r = raw_rects[i];
-      dirty.add({.x = r.x, .y = r.y, .w = r.w, .h = r.h}, view.width, view.height);
+      dirty.add(raw_rects[i], view.width, view.height);
     }
 
     rt::LockGuard guard{m_present_lock};

@@ -46,7 +46,7 @@ class Barrier {
   }
 
  public:
-  void reset(const std::uint32_t participants) noexcept {
+  void reset(std::uint32_t participants) noexcept {
     m_lock.lock();
     m_active = participants;
     m_arrived = 0;
@@ -90,7 +90,7 @@ struct Share {
   std::uint32_t index;
 };
 
-void participate(void* const context) noexcept {
+void participate(void* context) noexcept {
   const auto& share = *static_cast<const Share*>(context);
   t_participant = share.index;
   share.test->body(share.index);
@@ -125,7 +125,7 @@ std::string_view participant_kind() noexcept { return "thread"; }
 std::uint32_t participant() noexcept { return t_participant; }
 
 // DebugLog makes a line of it on the kernel's console, newline and all.
-void write(const std::string_view line) noexcept { (void)user::sys::debug::log(line); }
+void write(std::string_view line) noexcept { (void)user::sys::debug::log(line); }
 
 std::uint64_t now_ns() noexcept { return user::sys::time::now(); }
 

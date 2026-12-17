@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <kformat.hpp>
-#include <source_location>
+#include <log_common.hpp>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -15,81 +15,15 @@
 #include "sys/syscalls.hpp"
 
 namespace user::rt::log {
-enum class Level : std::uint8_t { Trace = 0, Debug = 1, Info = 2, Warn = 3, Error = 4, Fatal = 5 };
+using ulib::log::Level;
+using ulib::log::LINE_BUFFER_SIZE;
+template <typename... Args>
+using LogLocStr = ulib::log::LocStr<Args...>;
+
 enum class Sink : std::uint8_t { Framebuffer = 0, Debug = 1 };
 
 inline constexpr std::size_t MAX_TAG_LEN = 31;
-inline constexpr std::size_t LINE_BUFFER_SIZE = 512;
 inline constexpr std::uint64_t DEFAULT_RETRY_INTERVAL_NS = 500'000'000ull;
-
-namespace detail {
-inline constexpr int FILE_WIDTH = 14;
-inline constexpr int LINE_WIDTH = 4;
-inline constexpr int ORIGIN_WIDTH = FILE_WIDTH + 1 + LINE_WIDTH;
-
-struct LogStyle {
-  ulib::color::fg f;
-  ulib::color::bg b;
-  ulib::color::style s;
-};
-
-[[nodiscard]] constexpr LogStyle get_level_style(const Level lvl) noexcept {
-  using namespace ulib;
-
-  switch (lvl) {
-    case Level::Trace:
-      return {.f = color::fg::white, .b = color::bg::reset, .s = color::style::dim};
-    case Level::Debug:
-      return {.f = color::fg::cyan, .b = color::bg::reset, .s = color::style::none};
-    case Level::Info:
-      return {.f = color::fg::green, .b = color::bg::reset, .s = color::style::none};
-    case Level::Warn:
-      return {.f = color::fg::yellow, .b = color::bg::reset, .s = color::style::bold};
-    case Level::Error:
-      return {.f = color::fg::red, .b = color::bg::reset, .s = color::style::bold};
-    case Level::Fatal:
-      return {.f = color::fg::white, .b = color::bg::red, .s = color::style::bold};
-    default:
-      return {.f = color::fg::reset, .b = color::bg::reset, .s = color::style::none};
-  }
-}
-
-[[nodiscard]] constexpr std::string_view level_name(const Level lvl) noexcept {
-  switch (lvl) {
-    case Level::Trace:
-      return "TRC";
-    case Level::Debug:
-      return "DBG";
-    case Level::Info:
-      return "INF";
-    case Level::Warn:
-      return "WRN";
-    case Level::Error:
-      return "ERR";
-    case Level::Fatal:
-      return "FTL";
-    default:
-      return "???";
-  }
-}
-
-[[nodiscard]] constexpr std::string_view basename(const std::string_view path) noexcept {
-  const auto idx = path.find_last_of("/\\");
-  return (idx == std::string_view::npos) ? path : path.substr(idx + 1);
-}
-}  // namespace detail
-
-template <typename... Args>
-struct LogLocStr {
-  ulib::format_string<Args...> fmt;
-  std::string_view file;
-  std::uint_least32_t line;
-
-  template <std::size_t N>
-  consteval LogLocStr(const char (&s)[N],
-                      const std::source_location l = std::source_location::current()) noexcept
-      : fmt(s), file(detail::basename(l.file_name())), line(l.line()) {}
-};
 
 // Thread-safe userspace logger that writes to the framebuffer console (`fb` service) first and
 // falls back automatically to `sys::debug::print()` whenever `fb` is unavailable or disconnects.
@@ -139,7 +73,7 @@ class Logger {
                      std::string_view msg) noexcept;
 
   template <typename... Args>
-  Sink print(const ulib::format_string<Args...> fmt, Args&&... args) noexcept {
+  Sink print(ulib::format_string<Args...> fmt, Args&&... args) noexcept {
     char buf_mem[LINE_BUFFER_SIZE];
     ulib::StringBuffer buf{buf_mem, sizeof(buf_mem)};
     ulib::format_to(buf, fmt, std::forward<Args>(args)...);
@@ -147,7 +81,7 @@ class Logger {
   }
 
   template <typename... Args>
-  Sink println(const ulib::format_string<Args...> fmt, Args&&... args) noexcept {
+  Sink println(ulib::format_string<Args...> fmt, Args&&... args) noexcept {
     char buf_mem[LINE_BUFFER_SIZE];
     ulib::StringBuffer buf{buf_mem, sizeof(buf_mem)};
     ulib::format_to(buf, fmt, std::forward<Args>(args)...);
@@ -164,7 +98,7 @@ class Logger {
   }
 
   template <Level Lvl, typename... Args>
-  Sink log(const LogLocStr<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+  Sink log(const LogLocStr<std::type_identity_t<Args>...>& fmt, Args&&... args) noexcept {
     if (static_cast<std::uint8_t>(Lvl) < static_cast<std::uint8_t>(min_level())) {
       return Sink::Debug;
     }
@@ -176,32 +110,32 @@ class Logger {
   }
 
   template <typename... Args>
-  Sink trace(const LogLocStr<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+  Sink trace(const LogLocStr<std::type_identity_t<Args>...>& fmt, Args&&... args) noexcept {
     return log<Level::Trace>(fmt, std::forward<Args>(args)...);
   }
 
   template <typename... Args>
-  Sink debug(const LogLocStr<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+  Sink debug(const LogLocStr<std::type_identity_t<Args>...>& fmt, Args&&... args) noexcept {
     return log<Level::Debug>(fmt, std::forward<Args>(args)...);
   }
 
   template <typename... Args>
-  Sink info(const LogLocStr<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+  Sink info(const LogLocStr<std::type_identity_t<Args>...>& fmt, Args&&... args) noexcept {
     return log<Level::Info>(fmt, std::forward<Args>(args)...);
   }
 
   template <typename... Args>
-  Sink warn(const LogLocStr<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+  Sink warn(const LogLocStr<std::type_identity_t<Args>...>& fmt, Args&&... args) noexcept {
     return log<Level::Warn>(fmt, std::forward<Args>(args)...);
   }
 
   template <typename... Args>
-  Sink error(const LogLocStr<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+  Sink error(const LogLocStr<std::type_identity_t<Args>...>& fmt, Args&&... args) noexcept {
     return log<Level::Error>(fmt, std::forward<Args>(args)...);
   }
 
   template <typename... Args>
-  [[noreturn, gnu::cold]] void fatal(const LogLocStr<std::type_identity_t<Args>...> fmt,
+  [[noreturn, gnu::cold]] void fatal(const LogLocStr<std::type_identity_t<Args>...>& fmt,
                                      Args&&... args) noexcept {
     char buf_mem[LINE_BUFFER_SIZE];
     ulib::StringBuffer buf{buf_mem, sizeof(buf_mem)};
@@ -240,47 +174,47 @@ inline void detach_framebuffer() noexcept { default_logger().detach_framebuffer(
 inline Sink write(std::string_view text) noexcept { return default_logger().write(text); }
 
 template <typename... Args>
-inline Sink print(const ulib::format_string<Args...> fmt, Args&&... args) noexcept {
+inline Sink print(ulib::format_string<Args...> fmt, Args&&... args) noexcept {
   return default_logger().print(fmt, std::forward<Args>(args)...);
 }
 
 template <typename... Args>
-inline Sink println(const ulib::format_string<Args...> fmt, Args&&... args) noexcept {
+inline Sink println(ulib::format_string<Args...> fmt, Args&&... args) noexcept {
   return default_logger().println(fmt, std::forward<Args>(args)...);
 }
 
 template <Level Lvl, typename... Args>
-inline Sink log(const LogLocStr<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+inline Sink log(const LogLocStr<std::type_identity_t<Args>...>& fmt, Args&&... args) noexcept {
   return default_logger().log<Lvl>(fmt, std::forward<Args>(args)...);
 }
 
 template <typename... Args>
-inline Sink trace(const LogLocStr<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+inline Sink trace(const LogLocStr<std::type_identity_t<Args>...>& fmt, Args&&... args) noexcept {
   return default_logger().trace(fmt, std::forward<Args>(args)...);
 }
 
 template <typename... Args>
-inline Sink debug(const LogLocStr<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+inline Sink debug(const LogLocStr<std::type_identity_t<Args>...>& fmt, Args&&... args) noexcept {
   return default_logger().debug(fmt, std::forward<Args>(args)...);
 }
 
 template <typename... Args>
-inline Sink info(const LogLocStr<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+inline Sink info(const LogLocStr<std::type_identity_t<Args>...>& fmt, Args&&... args) noexcept {
   return default_logger().info(fmt, std::forward<Args>(args)...);
 }
 
 template <typename... Args>
-inline Sink warn(const LogLocStr<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+inline Sink warn(const LogLocStr<std::type_identity_t<Args>...>& fmt, Args&&... args) noexcept {
   return default_logger().warn(fmt, std::forward<Args>(args)...);
 }
 
 template <typename... Args>
-inline Sink error(const LogLocStr<std::type_identity_t<Args>...> fmt, Args&&... args) noexcept {
+inline Sink error(const LogLocStr<std::type_identity_t<Args>...>& fmt, Args&&... args) noexcept {
   return default_logger().error(fmt, std::forward<Args>(args)...);
 }
 
 template <typename... Args>
-[[noreturn, gnu::cold]] inline void fatal(const LogLocStr<std::type_identity_t<Args>...> fmt,
+[[noreturn, gnu::cold]] inline void fatal(const LogLocStr<std::type_identity_t<Args>...>& fmt,
                                           Args&&... args) noexcept {
   default_logger().fatal(fmt, std::forward<Args>(args)...);
 }

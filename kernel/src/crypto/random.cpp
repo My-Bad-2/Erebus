@@ -71,7 +71,7 @@ template <typename Read>
 }
 
 void detect_hardware() noexcept {
-  const hw::CpuInfo* const cpu = hw::profile_manager.get_current();
+  const hw::CpuInfo* cpu = hw::profile_manager.get_current();
   const bool has_rdrand = cpu->has<hw::Feature::RDRAND>();
   const bool has_rdseed = cpu->has<hw::Feature::RDSEED>();
 
@@ -166,7 +166,7 @@ void absorb(Blake2b& pool, const T& value) noexcept {
   pool.update(std::as_bytes(std::span{&value, 1}));
 }
 
-void absorb_jitter(Blake2b& pool, const int rounds) noexcept {
+void absorb_jitter(Blake2b& pool, int rounds) noexcept {
   std::array<std::uint64_t, 64> samples{};
   std::array<std::uint8_t, 256> scratch{};
 
@@ -327,7 +327,7 @@ void initialize() noexcept {
   }
 }
 
-void add_entropy(const std::span<const std::byte> data) noexcept {
+void add_entropy(std::span<const std::byte> data) noexcept {
   utils::IrqSaveGuard guard(g_pool_lock);
   g_pool.update(data);
 }

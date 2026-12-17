@@ -9,8 +9,8 @@
 
 namespace user::rt {
 namespace {
-[[noreturn]] void thread_main(const std::uint64_t raw) noexcept {
-  auto* const tcb = reinterpret_cast<tls::Tcb*>(raw);
+[[noreturn]] void thread_main(std::uint64_t raw) noexcept {
+  auto* tcb = reinterpret_cast<tls::Tcb*>(raw);
 
   const auto installed = tls::install(tcb);
   const auto buf_ready = installed.and_then(
@@ -59,8 +59,7 @@ Thread::~Thread() noexcept {
   }
 }
 
-sys::Result<Thread> Thread::spawn(const std::string_view name, const Entry entry,
-                                  void* const context) noexcept {
+sys::Result<Thread> Thread::spawn(std::string_view name, Entry entry, void* context) noexcept {
   if (entry == nullptr) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
   }
@@ -109,7 +108,7 @@ sys::Result<void> Thread::join() noexcept {
     return std::unexpected(signalled.error());
   }
 
-  tls::Tcb* const tcb = std::exchange(m_tcb, nullptr);
+  tls::Tcb* tcb = std::exchange(m_tcb, nullptr);
   const sys::Error failure = tcb->failure;
 
   (void)sys::cap::remove(sys::NULL_CAP, tcb->done);

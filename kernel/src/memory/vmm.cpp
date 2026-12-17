@@ -40,7 +40,7 @@ std::array<DeviceBlock, MAX_DEVICE_BLOCKS> g_device_blocks{};
 std::atomic<std::size_t> g_device_block_count{0};
 utils::TicketSpinlock g_device_blocks_lock{};
 
-[[nodiscard]] constexpr CacheMode determine_cache_mode(const std::uint64_t limine_type) noexcept {
+[[nodiscard]] constexpr CacheMode determine_cache_mode(std::uint64_t limine_type) noexcept {
   switch (limine_type) {
     case LIMINE_MEMMAP_USABLE:
     case LIMINE_MEMMAP_ACPI_RECLAIMABLE:
@@ -62,7 +62,7 @@ struct PageFaultErrorCode {
   std::uint32_t m_data;
 
  public:
-  explicit PageFaultErrorCode(const std::uint32_t data) noexcept : m_data(data) {}
+  explicit PageFaultErrorCode(std::uint32_t data) noexcept : m_data(data) {}
 
   BF_BIT_RO(present, 0)
   BF_BIT_RO(write, 1)
@@ -148,8 +148,8 @@ class PageFaultDispatcher {
 
 PageFaultDispatcher pf_dispatcher;
 
-void map_or_die(PageMap& pagemap, const VirtualAddress virt, const PhysicalAddress phys,
-                const std::size_t size, const AccessFlags flags, const CacheMode cache) noexcept {
+void map_or_die(PageMap& pagemap, VirtualAddress virt, PhysicalAddress phys, std::size_t size,
+                AccessFlags flags, CacheMode cache) noexcept {
   if (const auto res = pagemap.map_range(virt, phys, size, flags, cache); !res) [[unlikely]] {
     utils::logger::fatal("VMM: failed to map {} -> {} ({} bytes): error {}\n", virt, phys, size,
                          std::to_underlying(res.error()));
@@ -159,12 +159,12 @@ void map_or_die(PageMap& pagemap, const VirtualAddress virt, const PhysicalAddre
 
 AddressSpace* kernel_space() noexcept { return g_kernel_space; }
 
-void set_user_space_lookup(const UserSpaceLookup lookup) noexcept {
+void set_user_space_lookup(UserSpaceLookup lookup) noexcept {
   g_user_space_lookup.store(lookup, std::memory_order_release);
 }
 
-std::expected<VirtualAddress, Error> map_device_registers(const PhysicalAddress phys,
-                                                          const std::size_t size) noexcept {
+std::expected<VirtualAddress, Error> map_device_registers(PhysicalAddress phys,
+                                                          std::size_t size) noexcept {
   if (size == 0) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -196,12 +196,12 @@ std::expected<VirtualAddress, Error> map_device_registers(const PhysicalAddress 
     g_device_block_count.store(count + 1, std::memory_order_release);
   }
 
-  return g_kernel_space->map_mmio(base, *span).transform([offset](const VirtualAddress va) {
+  return g_kernel_space->map_mmio(base, *span).transform([offset](VirtualAddress va) {
     return va + static_cast<VirtualAddress::OffsetType>(offset);
   });
 }
 
-bool is_kernel_device(const PhysicalAddress phys, const std::size_t size) noexcept {
+bool is_kernel_device(PhysicalAddress phys, std::size_t size) noexcept {
   const std::uint64_t start = phys.value();
   const std::uint64_t end = size > ~start ? ~std::uint64_t{0} : start + size;
   const std::size_t count = g_device_block_count.load(std::memory_order_acquire);
@@ -214,7 +214,7 @@ bool is_kernel_device(const PhysicalAddress phys, const std::size_t size) noexce
   return false;
 }
 
-void initialize(const std::span<limine_memmap_entry*> memmap) noexcept {
+void initialize(std::span<limine_memmap_entry*> memmap) noexcept {
   initialize_hw();
   AddressSpace::initialize();
 
@@ -254,8 +254,7 @@ void initialize(const std::span<limine_memmap_entry*> memmap) noexcept {
   const std::uint64_t kernel_phys_base = boot::executable_address_request.response->physical_base;
   const std::uint64_t kernel_virt_base = boot::executable_address_request.response->virtual_base;
 
-  const auto map_kernel_section = [&](std::uint8_t* start, std::uint8_t* end,
-                                      const AccessFlags flags) {
+  const auto map_kernel_section = [&](std::uint8_t* start, std::uint8_t* end, AccessFlags flags) {
     const auto start_v = VirtualAddress(start).align_down(PAGE_SIZE);
     const auto end_v = VirtualAddress(end).align_up(PAGE_SIZE);
 

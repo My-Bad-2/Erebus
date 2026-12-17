@@ -199,7 +199,7 @@ sys::Result<std::uint32_t> NvmeController::submit_sync(QueuePair& qp, SqEntry& c
 
   cmd.cid = cid;
 
-  auto* const sq = reinterpret_cast<SqEntry*>(qp.sq_buf.virt());
+  auto* sq = reinterpret_cast<SqEntry*>(qp.sq_buf.virt());
   sq[qp.sq_tail] = cmd;
   qp.sq_tail = static_cast<std::uint16_t>((qp.sq_tail + 1u) % qp.depth);
 
@@ -287,9 +287,9 @@ sys::Result<std::uint32_t> NvmeController::submit_sync(QueuePair& qp, SqEntry& c
 
 void NvmeController::set_bounce_prps(SqEntry& cmd, std::size_t byte_len) const noexcept {
   cmd.prp1 = m_bounce_prp1;
-  if (byte_len <= dma::PAGE_SIZE) {
+  if (byte_len <= sys::PAGE_SIZE) {
     cmd.prp2 = 0;
-  } else if (byte_len <= 2u * dma::PAGE_SIZE) {
+  } else if (byte_len <= 2u * sys::PAGE_SIZE) {
     cmd.prp2 = m_bounce_prp2_direct;
   } else {
     cmd.prp2 = m_prp_buf.device_addr();
@@ -299,13 +299,13 @@ void NvmeController::set_bounce_prps(SqEntry& cmd, std::size_t byte_len) const n
 sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
                                                    std::uint8_t mpsmin) noexcept {
   // Identify Controller (CNS = 0x01) into first 4 KiB of m_bounce_buf.
-  ulib::memset(m_bounce_buf.virt(), 0, dma::PAGE_SIZE);
+  ulib::memset(m_bounce_buf.virt(), 0, sys::PAGE_SIZE);
   SqEntry id_ctrl = SqEntry::identify_controller(m_bounce_prp1);
   if (const auto res = submit_sync(m_admin, id_ctrl, false); !res) [[unlikely]] {
     return std::unexpected(res.error());
   }
 
-  const std::span<const std::byte, 4096> ctrl_raw{m_bounce_buf.virt(), dma::PAGE_SIZE};
+  const std::span<const std::byte, 4096> ctrl_raw{m_bounce_buf.virt(), sys::PAGE_SIZE};
   const IdentifyControllerInfo ctrl_info = parse_identify_controller(ctrl_raw, mpsmin);
   m_supports_flush = ctrl_info.supports_flush;
   m_supports_dsm = ctrl_info.supports_dsm;
@@ -316,11 +316,11 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
 
   // Active Namespace ID List (CNS = 0x02); fall back to 1..min(NN, MAX_NAMESPACES) if rejected.
   ulib::Vector<std::uint32_t> nsids{};
-  ulib::memset(m_bounce_buf.virt(), 0, dma::PAGE_SIZE);
+  ulib::memset(m_bounce_buf.virt(), 0, sys::PAGE_SIZE);
   SqEntry ns_list = SqEntry::identify_active_ns_list(m_bounce_prp1);
 
   if (submit_sync(m_admin, ns_list, false)) {
-    const auto* const ids = reinterpret_cast<const std::uint32_t*>(m_bounce_buf.virt());
+    const auto* ids = reinterpret_cast<const std::uint32_t*>(m_bounce_buf.virt());
     for (std::size_t i = 0; i < 1024 && nsids.size() < MAX_NAMESPACES; ++i) {
       if (ids[i] == 0) {
         break;
@@ -340,13 +340,13 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
   }
 
   for (const std::uint32_t nsid : nsids) {
-    ulib::memset(m_bounce_buf.virt(), 0, dma::PAGE_SIZE);
+    ulib::memset(m_bounce_buf.virt(), 0, sys::PAGE_SIZE);
     SqEntry id_ns = SqEntry::identify_namespace(nsid, m_bounce_prp1);
     if (!submit_sync(m_admin, id_ns, false)) {
       continue;
     }
 
-    const std::span<const std::byte, 4096> ns_raw{m_bounce_buf.virt(), dma::PAGE_SIZE};
+    const std::span<const std::byte, 4096> ns_raw{m_bounce_buf.virt(), sys::PAGE_SIZE};
     const auto ns_info = parse_identify_namespace(ns_raw);
     if (!ns_info || ns_info->block_size > m_max_transfer_bytes) {
       continue;
@@ -454,11 +454,11 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
   out.m_io.qid = 1;
   out.m_io.depth = static_cast<std::uint16_t>(std::min<std::uint32_t>(IO_Q_DEPTH, max_entries));
 
-  auto asq = out.m_dma.alloc(dma::PAGE_SIZE);
-  auto acq = out.m_dma.alloc(dma::PAGE_SIZE);
-  auto iosq = out.m_dma.alloc(dma::PAGE_SIZE);
-  auto iocq = out.m_dma.alloc(dma::PAGE_SIZE);
-  auto prp = out.m_dma.alloc(dma::PAGE_SIZE);
+  auto asq = out.m_dma.alloc(sys::PAGE_SIZE);
+  auto acq = out.m_dma.alloc(sys::PAGE_SIZE);
+  auto iosq = out.m_dma.alloc(sys::PAGE_SIZE);
+  auto iocq = out.m_dma.alloc(sys::PAGE_SIZE);
+  auto prp = out.m_dma.alloc(sys::PAGE_SIZE);
   auto bounce = out.m_dma.alloc(BOUNCE_BYTES);
   if (!asq || !acq || !iosq || !iocq || !prp || !bounce) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfMemory);
@@ -474,14 +474,14 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
   // Precompute PRP1, direct PRP2, and the static PRP2 list for the fixed bounce buffer once.
   std::array<std::uint64_t, BOUNCE_PAGES> bounce_pages{};
   auto populated =
-      populate_prp_pages(bounce_pages, out.m_bounce_buf.segments(), BOUNCE_PAGES, dma::PAGE_SIZE);
+      populate_prp_pages(bounce_pages, out.m_bounce_buf.segments(), BOUNCE_PAGES, sys::PAGE_SIZE);
   if (!populated) [[unlikely]] {
     return std::unexpected(populated.error());
   }
 
   out.m_bounce_prp1 = bounce_pages[0];
   out.m_bounce_prp2_direct = bounce_pages[1];
-  auto* const prp_list = reinterpret_cast<std::uint64_t*>(out.m_prp_buf.virt());
+  auto* prp_list = reinterpret_cast<std::uint64_t*>(out.m_prp_buf.virt());
   for (std::size_t i = 1; i < BOUNCE_PAGES; ++i) {
     prp_list[i - 1] = bounce_pages[i];
   }
@@ -601,7 +601,7 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
 
 sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
                                                       const blk_server::IoRequest& req) noexcept {
-  const NamespaceInfo* const ns = find_namespace(nsid);
+  const NamespaceInfo* ns = find_namespace(nsid);
   if (ns == nullptr) [[unlikely]] {
     return std::unexpected(sys::Error::NotFound);
   }

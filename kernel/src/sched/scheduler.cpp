@@ -89,7 +89,7 @@ void finish_place_locked(RunQueue& rq, Thread* thread, const std::uint32_t targe
 
 // Requires: the thread's cpu_id() is target already, which was set where the old one allowed it.
 // next: run it next on this CPU, if fairness allows (RunQueue::hint_next_locked()).
-void place(Thread* thread, const std::uint32_t target, const bool next = false) noexcept {
+void place(Thread* thread, std::uint32_t target, bool next = false) noexcept {
   utils::IrqDisableGuard irq_guard;
   RunQueue& rq = Scheduler::cpu_runqueue(target);
   rq.lock();
@@ -117,7 +117,7 @@ void WakeList::add(Thread& thread) noexcept {
   m_last = &thread;
 }
 
-void WakeList::wake_all(const bool sync) noexcept {
+void WakeList::wake_all(bool sync) noexcept {
   Thread* thread = m_first;
   m_first = nullptr;
   m_last = nullptr;
@@ -159,7 +159,7 @@ void Scheduler::initialize_cpu() noexcept {
 
 bool Scheduler::is_initialized() noexcept { return g_initialized.load(std::memory_order_acquire); }
 
-NumaDomain& Scheduler::numa_domain(const std::uint32_t node_id) noexcept {
+NumaDomain& Scheduler::numa_domain(std::uint32_t node_id) noexcept {
   return smp::node_area(node_id)->scheduler;
 }
 
@@ -206,7 +206,7 @@ auto Scheduler::enqueue(Thread* thread) noexcept -> std::expected<void, Error> {
   return {};
 }
 
-bool Scheduler::wake(Thread* thread, const bool sync) noexcept {
+bool Scheduler::wake(Thread* thread, bool sync) noexcept {
   utils::IrqDisableGuard irq_guard;
 
   // It is what runs when nothing else does, so it never leaves. While the system boots it waits
@@ -268,7 +268,7 @@ bool Scheduler::wake(Thread* thread, const bool sync) noexcept {
   return true;
 }
 
-void Scheduler::apply_priority(Thread& thread, const Priority priority) noexcept {
+void Scheduler::apply_priority(Thread& thread, Priority priority) noexcept {
   if (thread.is_idle()) {
     return;
   }
@@ -317,7 +317,7 @@ void Scheduler::apply_priority(Thread& thread, const Priority priority) noexcept
 void Scheduler::prepare_to_block() noexcept { current()->set_state(ThreadState::Blocked); }
 void Scheduler::cancel_block() noexcept { current()->set_state(ThreadState::Running); }
 
-void Scheduler::switch_away(const PickMode mode) noexcept {
+void Scheduler::switch_away(PickMode mode) noexcept {
   const hw::RFlags flags = hw::irq::save();
   hw::percpu::preempt_disable();
 
@@ -376,7 +376,7 @@ bool Scheduler::hand_over_to(Thread& next) noexcept {
   hw::percpu::preempt_disable();
 
   RunQueue& rq = hw::percpu::runqueue();
-  Thread* const prev = current();
+  Thread* prev = current();
   rq.lock();
 
   // Under this lock next's cpu_id can't change, and as it isn't running here, it's fully off the
@@ -392,7 +392,7 @@ bool Scheduler::hand_over_to(Thread& next) noexcept {
   hw::percpu::clear_reschedule();
   const std::uint64_t now = now_ns();
   rq.update_clock_locked(now);
-  Thread* const chosen = rq.hand_over_locked(*prev, next);
+  Thread* chosen = rq.hand_over_locked(*prev, next);
   arm_slice_timer(rq, now);
 
   // Placed, and with this lock held nobody can run it, let alone reap it, before the switch.
@@ -500,7 +500,7 @@ void Scheduler::return_to_user() noexcept {
   }
 }
 
-KillableWait::KillableWait(const bool allowed) noexcept
+KillableWait::KillableWait(bool allowed) noexcept
     : m_self(current()), m_killable(allowed && !m_self->is_kthread()) {
   if (m_killable) {
     m_self->set_killable(true);

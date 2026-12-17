@@ -66,7 +66,7 @@ class Fixture {
     return *created;
   }
 
-  [[nodiscard]] Thread* make(const PriorityClass priority) noexcept {
+  [[nodiscard]] Thread* make(PriorityClass priority) noexcept {
     return make(ThreadCreateOptions{.priority = priority});
   }
 
@@ -81,7 +81,7 @@ class Fixture {
   }
 
   // What a CPU does after the decision: the chosen thread becomes the one that is running.
-  Thread* run_next(Thread& prev, const PickMode mode = PickMode::Voluntary) noexcept {
+  Thread* run_next(Thread& prev, PickMode mode = PickMode::Voluntary) noexcept {
     Thread* next = queue.pick_next_locked(prev, mode);
     next->set_state(ThreadState::Running);
     return next;

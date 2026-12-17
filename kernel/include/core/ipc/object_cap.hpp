@@ -23,11 +23,7 @@ struct Event;
 }  // namespace kernel::hw::interrupts
 
 namespace kernel::core::ipc {
-enum class FaultMsgLabel : std::uint32_t {
-  PageFault = 0xFA01u,      // regs: address, access, RIP, thread ID.
-  UserException = 0xFA02u,  // regs: vector, error code, RIP, thread ID.
-  CapFault = 0xFA03u,       // regs: the CapId, the error, RIP, thread ID.
-};
+using FaultMsgLabel = ::erebus::abi::FaultLabel;
 
 class alignas(std::hardware_destructive_interference_size) ThreadCap final
     : public TypedCapObject<ThreadCap, CapType::Thread> {
@@ -54,7 +50,7 @@ class alignas(std::hardware_destructive_interference_size) ThreadCap final
 
   // The calling thread's, or null for a thread without one. The thread keeps it alive.
   [[nodiscard]] static ThreadCap* current() noexcept {
-    const ThreadIpcContext* const ctx = current_context();
+    const ThreadIpcContext* ctx = current_context();
     return ctx != nullptr ? ctx->owner() : nullptr;
   }
 

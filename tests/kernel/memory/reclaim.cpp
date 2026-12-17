@@ -36,7 +36,7 @@ struct Counted {
   std::size_t pages{7};
 };
 
-std::size_t count_call(const std::uint32_t node_id, void* context) noexcept {
+std::size_t count_call(std::uint32_t node_id, void* context) noexcept {
   auto* counted = static_cast<Counted*>(context);
   counted->last_node.store(node_id, std::memory_order_relaxed);
   counted->calls.fetch_add(1, std::memory_order_acq_rel);

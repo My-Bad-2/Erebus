@@ -19,7 +19,7 @@ char* strtok_r(char* __restrict str, const char* __restrict delim,
     return nullptr;
   }
 
-  char* const token = str;
+  char* token = str;
   str += strcspn(str, delim);
   if (*str != '\0') {
     *str = '\0';

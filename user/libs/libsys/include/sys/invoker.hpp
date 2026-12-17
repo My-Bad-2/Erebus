@@ -30,7 +30,7 @@ struct DualReturn {
 
 class SyscallInvoker {
   template <SyscallArg T>
-  [[nodiscard, gnu::always_inline]] static constexpr std::uint64_t to_reg(const T arg) noexcept {
+  [[nodiscard, gnu::always_inline]] static constexpr std::uint64_t to_reg(T arg) noexcept {
     using CleanT = std::remove_cvref_t<T>;
     if constexpr (std::same_as<CleanT, std::nullptr_t>) {
       return 0;
@@ -49,7 +49,7 @@ class SyscallInvoker {
   }
 
   template <typename T>
-  [[nodiscard, gnu::always_inline]] static constexpr T from_reg(const long raw) noexcept {
+  [[nodiscard, gnu::always_inline]] static constexpr T from_reg(long raw) noexcept {
     if constexpr (std::is_void_v<T>) {
       return;
     } else if constexpr (std::same_as<T, CapId>) {
@@ -64,8 +64,7 @@ class SyscallInvoker {
  public:
   template <SyscallArg... Args>
     requires(sizeof...(Args) <= 6)
-  [[nodiscard, gnu::always_inline]] static long invoke_raw(Syscall sysno,
-                                                           const Args... args) noexcept {
+  [[nodiscard, gnu::always_inline]] static long invoke_raw(Syscall sysno, Args... args) noexcept {
     constexpr std::size_t N = sizeof...(Args);
     long ret = std::to_underlying(sysno);
 
@@ -124,7 +123,7 @@ class SyscallInvoker {
   template <SyscallArg... Args>
     requires(sizeof...(Args) <= 6)
   [[nodiscard, gnu::always_inline]] static auto invoke_dual_raw(Syscall sysno,
-                                                                const Args... args) noexcept
+                                                                Args... args) noexcept
       -> DualReturn {
     constexpr std::size_t N = sizeof...(Args);
     long ret = std::to_underlying(sysno);
@@ -186,7 +185,7 @@ class SyscallInvoker {
 
   template <SyscallArg... Args>
     requires(sizeof...(Args) <= 6)
-  [[nodiscard, gnu::always_inline]] static auto invoke(Syscall sysno, const Args... args) noexcept
+  [[nodiscard, gnu::always_inline]] static auto invoke(Syscall sysno, Args... args) noexcept
       -> Result<long> {
     const long ret = invoke_raw(sysno, args...);
     if (ret < 0) [[unlikely]] {
@@ -198,8 +197,7 @@ class SyscallInvoker {
 
   template <typename R, SyscallArg... Args>
     requires(sizeof...(Args) <= 6)
-  [[nodiscard, gnu::always_inline]] static auto invoke_as(Syscall sysno,
-                                                          const Args... args) noexcept
+  [[nodiscard, gnu::always_inline]] static auto invoke_as(Syscall sysno, Args... args) noexcept
       -> Result<R> {
     const long ret = invoke_raw(sysno, args...);
     if (ret < 0) [[unlikely]] {
@@ -248,8 +246,8 @@ class SyscallInvoker {
     return {};
   }
 
-  [[nodiscard, gnu::always_inline]] static auto invoke_ipc_recv(const Syscall sysno,
-                                                                const CapId endpoint) noexcept
+  [[nodiscard, gnu::always_inline]] static auto invoke_ipc_recv(Syscall sysno,
+                                                                CapId endpoint) noexcept
       -> Result<Message> {
     long rax = std::to_underlying(sysno);
     std::uint64_t rdi = endpoint.raw();
@@ -278,8 +276,7 @@ class SyscallInvoker {
     return out;
   }
 
-  [[nodiscard, gnu::always_inline]] static auto invoke_ipc_call(const Syscall sysno,
-                                                                const CapId endpoint,
+  [[nodiscard, gnu::always_inline]] static auto invoke_ipc_call(Syscall sysno, CapId endpoint,
                                                                 const Message& outgoing) noexcept
       -> Result<Message> {
     long rax = std::to_underlying(sysno);
@@ -310,8 +307,7 @@ class SyscallInvoker {
 
   template <SyscallArg... Args>
     requires(sizeof...(Args) <= 6)
-  [[nodiscard, gnu::always_inline]] auto operator()(const Syscall sysno,
-                                                    const Args... args) const noexcept
+  [[nodiscard, gnu::always_inline]] auto operator()(Syscall sysno, Args... args) const noexcept
       -> Result<long> {
     return invoke(sysno, args...);
   }

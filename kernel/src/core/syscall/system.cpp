@@ -15,12 +15,10 @@
 
 namespace kernel::core::syscall::handlers {
 namespace {
-constexpr std::size_t MAX_LOG_BYTES = 512;
 constexpr std::uint64_t SLEEP_ABSOLUTE = 1u << 0;
 
-void sanitize_printable(const std::span<char> text) noexcept {
-  std::ranges::replace_if(
-      text, [](const char c) { return c != '\t' && (c < 0x20 || c > 0x7E); }, '?');
+void sanitize_printable(std::span<char> text) noexcept {
+  std::ranges::replace_if(text, [](char c) { return c != '\t' && (c < 0x20 || c > 0x7E); }, '?');
 }
 
 // FS and GS bases live in the saved state and, while the thread runs, in the CPU, where user
@@ -36,7 +34,7 @@ class [[nodiscard]] NoPreemption {
 
 // 0, or an address user code could use. The CPU would raise #GP for one that is not canonical,
 // and in the kernel, which is where the base is loaded.
-[[nodiscard]] bool is_valid_base(const std::uint64_t base) noexcept {
+[[nodiscard]] bool is_valid_base(std::uint64_t base) noexcept {
   return base == 0 || hw::user::is_user_address(memory::VirtualAddress{base});
 }
 }  // namespace

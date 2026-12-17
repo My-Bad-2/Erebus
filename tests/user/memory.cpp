@@ -16,7 +16,7 @@ namespace user::testing {
 namespace {
 constexpr std::size_t PAGE = 4096;
 
-[[nodiscard]] bool all_zero(const std::span<const std::byte> bytes) noexcept {
+[[nodiscard]] bool all_zero(std::span<const std::byte> bytes) noexcept {
   for (const std::byte b : bytes) {
     if (b != std::byte{0}) {
       return false;
@@ -26,7 +26,7 @@ constexpr std::size_t PAGE = 4096;
   return true;
 }
 
-[[nodiscard]] std::span<std::byte> bytes_at(void* const at, const std::size_t size) noexcept {
+[[nodiscard]] std::span<std::byte> bytes_at(void* at, std::size_t size) noexcept {
   return {static_cast<std::byte*>(at), size};
 }
 
@@ -37,7 +37,7 @@ struct CopyRace {
   std::atomic<std::uint64_t> copies{0};
 };
 
-void copy_until_told(void* const context) noexcept {
+void copy_until_told(void* context) noexcept {
   auto& race = *static_cast<CopyRace*>(context);
   while (!race.stop.load(std::memory_order_relaxed)) {
     // MemInfo writes 40 bytes to wherever it is told. While the page is not there, it fails.
@@ -109,7 +109,7 @@ KTEST(Memory, a_hint_on_memory_already_there_is_refused) {
 KTEST(Memory, protect_takes_permissions_away_and_gives_them_back) {
   const auto memory = sys::mem::allocate(PAGE);
   KREQUIRE_OK(memory);
-  auto* const word = static_cast<volatile std::uint64_t*>(*memory);
+  auto* word = static_cast<volatile std::uint64_t*>(*memory);
   *word = 1;
 
   KREQUIRE_OK(sys::mem::protect(*memory, PAGE, sys::AccessFlags::Read));
@@ -186,8 +186,8 @@ KTEST(Memory, a_shared_object_shows_the_same_pages_wherever_it_is_mapped) {
   KREQUIRE_OK(second);
   KEXPECT_NE(*first, *second);
 
-  auto* const one = static_cast<volatile std::uint64_t*>(*first);
-  auto* const other = static_cast<volatile std::uint64_t*>(*second);
+  auto* one = static_cast<volatile std::uint64_t*>(*first);
+  auto* other = static_cast<volatile std::uint64_t*>(*second);
   one[0] = 0x1111;
   one[PAGE / sizeof(std::uint64_t)] = 0x2222;
   KEXPECT_EQ(other[0], 0x1111u);
@@ -249,7 +249,7 @@ KTEST(Memory, a_page_unmapped_under_a_copy_is_never_written_after_it_is_gone) {
 
   const auto first = sys::mem::allocate(PAGE, POPULATED);
   KREQUIRE_OK(first);
-  void* const target = *first;
+  void* target = *first;
 
   CopyRace race{.target = target};
   auto copier = rt::Thread::spawn("copier", &copy_until_told, &race);
@@ -270,7 +270,7 @@ KTEST(Memory, a_page_unmapped_under_a_copy_is_never_written_after_it_is_gone) {
   };
 
   const std::uint64_t give_up = sys::time::now() + LIMIT_NS;
-  const auto enough = [&](const int round) {
+  const auto enough = [&](int round) {
     return round >= ROUNDS &&
            (race.copies.load() - copies_before >= MIN_COPIES || sys::time::now() >= give_up);
   };

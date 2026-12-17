@@ -2,6 +2,7 @@
 #include "hal/hal.hpp"
 #include "hal/interrupts/interrupt_manager.hpp"
 #include "hal/interrupts/interrupts.hpp"
+#include "hal/msr.hpp"
 #include "hal/smp/percpu.hpp"
 #include "hal/syscall.hpp"
 #include "hal/user.hpp"
@@ -17,8 +18,6 @@ constexpr std::size_t HARDWARE_FRAME_BYTES = 5 * sizeof(std::uint64_t);
 constexpr std::size_t IST_PERCPU_SLOT =
     SAVED_REGISTERS_BYTES + VECTOR_AND_ERROR_BYTES + HARDWARE_FRAME_BYTES;
 static_assert(SAVED_REGISTERS_BYTES == 15 * sizeof(std::uint64_t));
-
-constexpr std::uint32_t IA32_GS_BASE = 0xC0000101;
 
 constexpr std::uint8_t FRED_SYSCALL_VECTOR = 1;
 constexpr std::uint32_t IDT_ERROR_CODE = 1u << 1;
@@ -87,7 +86,7 @@ constexpr std::uint32_t IDT_ERROR_CODE = 1u << 1;
                "iretq\n\t"
                :
                : [dispatch] "s"(&dispatch_legacy_ist), [slot] "i"(IST_PERCPU_SLOT),
-                 [gs_msr] "i"(IA32_GS_BASE)
+                 [gs_msr] "i"(MSR_IA32_GS_BASE)
                : "memory");
 }
 

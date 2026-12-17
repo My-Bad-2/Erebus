@@ -151,7 +151,7 @@ consteval bool spans_are_non_empty() {
 
 static_assert(spans_are_non_empty(), "every syscall family must contain at least one slot");
 
-[[nodiscard]] consteval std::size_t index_of(const Syscall call) {
+[[nodiscard]] consteval std::size_t index_of(Syscall call) {
   return SPANS[std::to_underlying(family_of(call))].first + function_of(call);
 }
 
@@ -194,7 +194,7 @@ constexpr std::array<Handler, HANDLER_COUNT> HANDLERS = build_handlers();
   return index & mask;
 }
 
-[[nodiscard]] Handler find(const std::uint64_t number) noexcept {
+[[nodiscard]] Handler find(std::uint64_t number) noexcept {
   // Bits above the family make it one no table has, so they need no check of their own.
   const std::uint64_t family = number >> FUNCTION_BITS;
   const std::uint64_t function = number & FUNCTION_MASK;

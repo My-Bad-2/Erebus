@@ -1,5 +1,6 @@
 #include "hal/hal.hpp"
 
+#include "hal/msr.hpp"
 #include "hal/smp/cpu_info.hpp"
 #include "hal/smp/ipi.hpp"
 
@@ -7,9 +8,6 @@ namespace kernel::hw {
 namespace {
 bool g_fsgsbase = false;
 std::size_t g_clflush_size = 64;
-
-constexpr std::uint32_t IA32_FS_BASE = 0xC0000100;
-constexpr std::uint32_t IA32_GS_BASE = 0xC0000101;
 
 void idle_generic(const std::atomic<std::uint32_t>* work) noexcept {
   irq::disable();
@@ -135,7 +133,7 @@ REGISTER_STATIC_CALL_ALT_PRIO(cache_flush_range, flush_clwb, 200, Feature::CLWB)
 
 namespace read {
 namespace {
-std::uint64_t read_gs() noexcept { return msr(IA32_GS_BASE); }
+std::uint64_t read_gs() noexcept { return msr(MSR_IA32_GS_BASE); }
 std::uint64_t rdgsbase() noexcept {
   std::uint64_t base;
   asm volatile("rdgsbase %0"
@@ -145,7 +143,7 @@ std::uint64_t rdgsbase() noexcept {
   return base;
 }
 
-std::uint64_t read_fs() noexcept { return msr(IA32_FS_BASE); }
+std::uint64_t read_fs() noexcept { return msr(MSR_IA32_FS_BASE); }
 std::uint64_t rdfsbase() noexcept {
   std::uint64_t base;
   asm volatile("rdfsbase %0"
@@ -165,7 +163,7 @@ REGISTER_STATIC_CALL_ALT(read_fs_base, rdfsbase, Feature::FSGSBASE);
 
 namespace write {
 namespace {
-void write_gs(std::uint64_t base) noexcept { msr(IA32_GS_BASE, base); }
+void write_gs(std::uint64_t base) noexcept { msr(MSR_IA32_GS_BASE, base); }
 void wrgsbase(std::uint64_t base) noexcept {
   asm volatile("wrgsbase %0"
                : /* No Output */
@@ -173,7 +171,7 @@ void wrgsbase(std::uint64_t base) noexcept {
                : "memory");
 }
 
-void write_fs(std::uint64_t base) noexcept { msr(IA32_FS_BASE, base); }
+void write_fs(std::uint64_t base) noexcept { msr(MSR_IA32_FS_BASE, base); }
 void wrfsbase(std::uint64_t base) noexcept {
   asm volatile("wrfsbase %0"
                : /* No Output */

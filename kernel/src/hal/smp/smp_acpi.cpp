@@ -142,7 +142,7 @@ void assign_nmi_sources() noexcept {
   const std::span uids{index, g_possible};
   std::ranges::sort(uids, {}, &UidIndex::uid);
 
-  const auto apply = [](CpuEntry& e, const std::uint8_t lint, const std::uint16_t flags) {
+  const auto apply = [](CpuEntry& e, std::uint8_t lint, std::uint16_t flags) {
     e.nmi_lints |= static_cast<std::uint8_t>(1u << lint);
     if ((flags & ACPI_MADT_POLARITY_MASK) == ACPI_MADT_POLARITY_ACTIVE_LOW) {
       e.nmi_active_low |= static_cast<std::uint8_t>(1u << lint);

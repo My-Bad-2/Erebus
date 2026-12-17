@@ -23,7 +23,7 @@ constexpr std::uint64_t HOST_BRIDGE = sys::dev::pci_function(0, 0, 0, 0);
 constexpr std::uint64_t NOWHERE = sys::dev::pci_function(0x7FFF, 0, 0, 0);
 
 [[nodiscard]] CapId iommu() noexcept {
-  const sys::BootInfo* const info = rt::boot_info();
+  const sys::BootInfo* info = rt::boot_info();
   return info != nullptr ? info->iommu : NULL_CAP;
 }
 

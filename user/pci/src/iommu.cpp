@@ -137,7 +137,7 @@ sys::Result<sys::CapId> DeviceIommu::attach(const EcamSpace& ecam, sys::CapId io
 
   const sys::dev::AttachOptions opts{
       .device_iotlb = req.enable_ats,
-      .queue_depth = req.enable_ats ? caps.ats.queue_depth : static_cast<std::uint8_t>(0),
+      .ats_queue_depth = req.enable_ats ? caps.ats.queue_depth : static_cast<std::uint8_t>(0),
       .pasid = req.pasid,
       .nested = req.nested,
       .first_stage_root = req.first_stage_root,

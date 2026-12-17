@@ -7,7 +7,9 @@
 #include <bitfield.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <endian.hpp>
 #include <expected>
+#include <pci_regs.hpp>
 #include <span>
 #include <string_view>
 
@@ -15,9 +17,9 @@
 #include "sys/errors.hpp"
 
 namespace user::nvme {
-inline constexpr std::uint8_t PCI_CLASS_STORAGE = 0x01;
-inline constexpr std::uint8_t PCI_SUBCLASS_NVME = 0x08;
-inline constexpr std::uint8_t PCI_PROGIF_NVME = 0x02;
+inline constexpr std::uint8_t PCI_CLASS_STORAGE = erebus::pci::CLASS_STORAGE;
+inline constexpr std::uint8_t PCI_SUBCLASS_NVME = erebus::pci::SUBCLASS_NVME;
+inline constexpr std::uint8_t PCI_PROGIF_NVME = erebus::pci::PROGIF_NVME;
 
 // BAR0 Controller Registers (NVMe Base Spec §3.1).
 namespace reg {
@@ -304,27 +306,6 @@ struct alignas(16) CqEntry {
 };
 static_assert(sizeof(CqEntry) == 16);
 
-namespace detail {
-[[nodiscard]] constexpr std::uint16_t read_u16_le(std::span<const std::byte, 4096> raw,
-                                                  std::size_t off) noexcept {
-  return static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(raw[off])) |
-         static_cast<std::uint16_t>(
-             static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(raw[off + 1])) << 8);
-}
-
-[[nodiscard]] constexpr std::uint32_t read_u32_le(std::span<const std::byte, 4096> raw,
-                                                  std::size_t off) noexcept {
-  return static_cast<std::uint32_t>(read_u16_le(raw, off)) |
-         (static_cast<std::uint32_t>(read_u16_le(raw, off + 2)) << 16);
-}
-
-[[nodiscard]] constexpr std::uint64_t read_u64_le(std::span<const std::byte, 4096> raw,
-                                                  std::size_t off) noexcept {
-  return static_cast<std::uint64_t>(read_u32_le(raw, off)) |
-         (static_cast<std::uint64_t>(read_u32_le(raw, off + 4)) << 32);
-}
-}  // namespace detail
-
 struct IdentifyControllerInfo {
   std::uint32_t nn{0};
   std::uint8_t mdts{0};
@@ -347,7 +328,7 @@ struct IdentifyControllerInfo {
 [[nodiscard]] constexpr IdentifyControllerInfo parse_identify_controller(
     std::span<const std::byte, 4096> raw, std::uint8_t mpsmin) noexcept {
   IdentifyControllerInfo info{};
-  info.nn = detail::read_u32_le(raw, 516);
+  info.nn = ulib::endian::load_le32(raw, 516);
   info.mdts = std::to_integer<std::uint8_t>(raw[77]);
 
   if (info.mdts != 0) {
@@ -357,7 +338,7 @@ struct IdentifyControllerInfo {
         static_cast<std::size_t>(4096ull << std::min<std::uint32_t>(shift, 30u));
   }
 
-  const std::uint16_t oncs = detail::read_u16_le(raw, 520);
+  const std::uint16_t oncs = ulib::endian::load_le16(raw, 520);
   const std::uint8_t vwc = std::to_integer<std::uint8_t>(raw[525]);
   info.supports_flush = (vwc & 1u) != 0;
   info.supports_dsm = (oncs & ONCS_DSM) != 0;
@@ -398,8 +379,8 @@ struct IdentifyNamespaceInfo {
 
 [[nodiscard]] constexpr sys::Result<IdentifyNamespaceInfo> parse_identify_namespace(
     std::span<const std::byte, 4096> raw) noexcept {
-  const std::uint64_t nsze = detail::read_u64_le(raw, 0);
-  const std::uint64_t ncap = detail::read_u64_le(raw, 8);
+  const std::uint64_t nsze = ulib::endian::load_le64(raw, 0);
+  const std::uint64_t ncap = ulib::endian::load_le64(raw, 8);
   if (nsze == 0) [[unlikely]] {
     return std::unexpected(sys::Error::NotFound);
   }
@@ -413,7 +394,7 @@ struct IdentifyNamespaceInfo {
     return std::unexpected(sys::Error::InvalidState);
   }
 
-  std::uint32_t lbaf = detail::read_u32_le(raw, 128 + static_cast<std::size_t>(flbas_idx) * 4);
+  std::uint32_t lbaf = ulib::endian::load_le32(raw, 128 + static_cast<std::size_t>(flbas_idx) * 4);
   const auto ms = static_cast<std::uint16_t>(lbaf & 0xFFFF);
   const auto lbads = static_cast<std::uint8_t>((lbaf >> 16) & 0xFF);
   if (ms != 0 || lbads < 9u || lbads > 16u) [[unlikely]] {

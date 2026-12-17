@@ -78,7 +78,7 @@ class InterruptManager {
 
   static constexpr std::uint32_t MAX_VECTOR_BLOCK = 32;
 
-  [[nodiscard]] static constexpr bool is_dynamic_vector(const std::uint8_t vector) noexcept {
+  [[nodiscard]] static constexpr bool is_dynamic_vector(std::uint8_t vector) noexcept {
     return vector >= FIRST_DYNAMIC_VECTOR && vector <= LAST_DYNAMIC_VECTOR;
   }
 

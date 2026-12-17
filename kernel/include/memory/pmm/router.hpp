@@ -57,7 +57,7 @@ class Router {
                   const std::uint32_t* slit_latencies, EarlyAllocFn alloc) noexcept;
 
   [[nodiscard]] std::uint32_t get_active_nodes() const noexcept { return m_num_active_nodes; }
-  [[nodiscard]] NumaNode& get_node(const std::uint32_t node_id) const noexcept {
+  [[nodiscard]] NumaNode& get_node(std::uint32_t node_id) const noexcept {
     return *m_routing_table[node_id].node;
   }
 
@@ -67,7 +67,7 @@ class Router {
                          std::span<Page*> out_span) const noexcept;
 
   void free_single(Page* page, std::uint8_t order) const noexcept;
-  void free_bulk(std::span<Page* const> pages, std::uint8_t order) const noexcept;
+  void free_bulk(std::span<Page*> pages, std::uint8_t order) const noexcept;
 };
 
 inline Router g_router;

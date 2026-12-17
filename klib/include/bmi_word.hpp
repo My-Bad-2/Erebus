@@ -12,30 +12,30 @@ class BmiWord {
   alignas(8) std::atomic<std::uint64_t> m_mask{~std::uint64_t{0}};
 
   // `count` ones starting at bit `idx`; `idx + count` must not exceed 64.
-  [[nodiscard]] static constexpr std::uint64_t run_mask(const std::uint32_t idx,
-                                                        const std::uint32_t count) noexcept {
+  [[nodiscard]] static constexpr std::uint64_t run_mask(std::uint32_t idx,
+                                                        std::uint32_t count) noexcept {
     return (count >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << count) - 1) << idx;
   }
 
  public:
   constexpr BmiWord() noexcept = default;
 
-  constexpr explicit BmiWord(const std::uint64_t mask) noexcept : m_mask{mask} {}
+  constexpr explicit BmiWord(std::uint64_t mask) noexcept : m_mask{mask} {}
 
   BmiWord(const BmiWord&) = delete;
   BmiWord& operator=(const BmiWord&) = delete;
 
-  void release_bit(const std::uint32_t idx) noexcept {
+  void release_bit(std::uint32_t idx) noexcept {
     [[assume(idx < 64)]];
     m_mask.fetch_or(std::uint64_t{1} << idx, std::memory_order_release);
   }
 
-  void release_contiguous(const std::uint32_t idx, const std::uint32_t count) noexcept {
+  void release_contiguous(std::uint32_t idx, std::uint32_t count) noexcept {
     [[assume(idx < 64 && count > 0 && idx + count <= 64)]];
     m_mask.fetch_or(run_mask(idx, count), std::memory_order_release);
   }
 
-  [[nodiscard]] bool acquire_specific(const std::uint32_t idx) noexcept {
+  [[nodiscard]] bool acquire_specific(std::uint32_t idx) noexcept {
     [[assume(idx < 64)]];
     const std::uint64_t target = std::uint64_t{1} << idx;
     // Skip exclusive cache-line ownership (LOCK ANDQ) when the bit is already clear.
@@ -61,7 +61,7 @@ class BmiWord {
     return 64;
   }
 
-  [[nodiscard]] std::uint32_t acquire_contiguous(const std::uint32_t count) noexcept {
+  [[nodiscard]] std::uint32_t acquire_contiguous(std::uint32_t count) noexcept {
     [[assume(count > 0 && count <= 64)]];
     const std::uint64_t base_mask =
         count == 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << count) - 1);
@@ -102,7 +102,7 @@ class BmiWord {
   [[nodiscard]] bool is_full() const noexcept { return snapshot() == 0; }
   [[nodiscard]] bool is_empty() const noexcept { return snapshot() == ~std::uint64_t{0}; }
 
-  std::uint64_t reset(const std::uint64_t new_mask = ~std::uint64_t{0}) noexcept {
+  std::uint64_t reset(std::uint64_t new_mask = ~std::uint64_t{0}) noexcept {
     return m_mask.exchange(new_mask, std::memory_order_acq_rel);
   }
 };

@@ -390,7 +390,7 @@ void poll_faults() noexcept {
   }
 }
 
-bool enable_fault_interrupts(const std::uint32_t destination, const std::uint8_t vector) noexcept {
+bool enable_fault_interrupts(std::uint32_t destination, std::uint8_t vector) noexcept {
   const bool x2apic = percpu::lapic().mode() == apic::ApicMode::x2APIC;
   const auto uses_xt = [x2apic](const detail::Unit& unit) {
     return x2apic && (unit.features & regs::EFR_X2APIC) != 0;

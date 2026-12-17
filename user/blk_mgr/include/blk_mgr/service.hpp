@@ -34,31 +34,13 @@ class BlockManagerService {
   };
   static_assert(std::is_standard_layout_v<DeviceEntry>);
 
-  template <ulib::AvlNode DeviceEntry::* Member>
-  struct DeviceMember {
-    [[nodiscard]] static const ulib::AvlNode& node(const DeviceEntry& item) noexcept {
-      return item.*Member;
-    }
-
-    [[nodiscard]] static const DeviceEntry* item(const ulib::AvlNode* node) noexcept {
-      if (node == nullptr) {
-        return nullptr;
-      }
-
-      const auto offset =
-          reinterpret_cast<std::uintptr_t>(&(static_cast<DeviceEntry*>(nullptr)->*Member));
-      return reinterpret_cast<const DeviceEntry*>(reinterpret_cast<const std::byte*>(node) -
-                                                  offset);
-    }
-  };
-
-  struct DeviceGlobalTraits : DeviceMember<&DeviceEntry::global_node> {
+  struct DeviceGlobalTraits : ulib::AvlMember<DeviceEntry, &DeviceEntry::global_node> {
     [[nodiscard]] static bool less(const DeviceEntry& a, const DeviceEntry& b) noexcept {
       return a.global_id < b.global_id;
     }
   };
 
-  struct DeviceDriverTraits : DeviceMember<&DeviceEntry::driver_node> {
+  struct DeviceDriverTraits : ulib::AvlMember<DeviceEntry, &DeviceEntry::driver_node> {
     [[nodiscard]] static bool less(const DeviceEntry& a, const DeviceEntry& b) noexcept {
       return a.driver_id != b.driver_id ? a.driver_id < b.driver_id : a.global_id < b.global_id;
     }

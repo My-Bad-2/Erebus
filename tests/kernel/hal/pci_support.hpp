@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <pci_regs.hpp>
 
 #include "drivers/pci.hpp"
 #include "memory/address.hpp"
@@ -13,22 +14,22 @@
 namespace kernel::testing::pci_support {
 namespace pci = drivers::pci;
 
-inline constexpr std::uint16_t VENDOR_ID = 0x00;
-inline constexpr std::uint16_t COMMAND = 0x04;
-inline constexpr std::uint16_t STATUS = 0x06;
-inline constexpr std::uint16_t CLASS = 0x08;  ///< Revision, then interface, subclass and class.
-inline constexpr std::uint16_t HEADER_TYPE = 0x0E;
-inline constexpr std::uint16_t BAR0 = 0x10;
-inline constexpr std::uint16_t CAPABILITIES = 0x34;
+inline constexpr std::uint16_t VENDOR_ID = erebus::pci::REG_VENDOR_ID;
+inline constexpr std::uint16_t COMMAND = erebus::pci::REG_COMMAND;
+inline constexpr std::uint16_t STATUS = erebus::pci::REG_STATUS;
+inline constexpr std::uint16_t CLASS = erebus::pci::REG_REVISION_ID;
+inline constexpr std::uint16_t HEADER_TYPE = erebus::pci::REG_HEADER_TYPE;
+inline constexpr std::uint16_t BAR0 = erebus::pci::REG_BAR0;
+inline constexpr std::uint16_t CAPABILITIES = erebus::pci::REG_CAP_PTR;
 
-inline constexpr std::uint16_t COMMAND_MEMORY = 1u << 1;
-inline constexpr std::uint16_t COMMAND_BUS_MASTER = 1u << 2;
-inline constexpr std::uint16_t COMMAND_INTX_DISABLE = 1u << 10;
-inline constexpr std::uint8_t CAP_MSI = 0x05;
+inline constexpr std::uint16_t COMMAND_MEMORY = erebus::pci::COMMAND_MEMORY;
+inline constexpr std::uint16_t COMMAND_BUS_MASTER = erebus::pci::COMMAND_BUS_MASTER;
+inline constexpr std::uint16_t COMMAND_INTX_DISABLE = erebus::pci::COMMAND_INTX_DISABLE;
+inline constexpr std::uint8_t CAP_MSI = erebus::pci::CAP_MSI;
 
 // The first function of segment 0 with these IDs, by a sweep of every bus.
-[[nodiscard]] inline std::optional<pci::Address> find(const std::uint16_t vendor,
-                                                      const std::uint16_t device) noexcept {
+[[nodiscard]] inline std::optional<pci::Address> find(std::uint16_t vendor,
+                                                      std::uint16_t device) noexcept {
   const std::uint32_t wanted = (std::uint32_t{device} << 16) | vendor;
   for (unsigned bus = 0; bus < 256; ++bus) {
     for (std::uint8_t slot = 0; slot < 32; ++slot) {
@@ -58,8 +59,8 @@ struct MemoryBar {
 };
 
 // Memory BAR @p index of an endpoint, sized by the usual write of all ones with decoding off.
-[[nodiscard]] inline std::optional<MemoryBar> memory_bar(const pci::Address function,
-                                                         const unsigned index) noexcept {
+[[nodiscard]] inline std::optional<MemoryBar> memory_bar(pci::Address function,
+                                                         unsigned index) noexcept {
   const auto reg = static_cast<std::uint16_t>(BAR0 + index * 4);
   const std::uint32_t low = pci::read<std::uint32_t>(function, reg).value_or(0);
   if ((low & 1) != 0) {
@@ -96,18 +97,17 @@ struct MemoryBar {
                    .size = static_cast<std::size_t>(~mask + 1)};
 }
 
-[[nodiscard]] inline bool set_command(const pci::Address function,
-                                      const std::uint16_t bits) noexcept {
+[[nodiscard]] inline bool set_command(pci::Address function, std::uint16_t bits) noexcept {
   const auto command = pci::read<std::uint16_t>(function, COMMAND);
   return command &&
          pci::write<std::uint16_t>(function, COMMAND, static_cast<std::uint16_t>(*command | bits));
 }
 
 // Where capability @p id is in the function's list.
-[[nodiscard]] inline std::optional<std::uint16_t> capability(const pci::Address function,
-                                                             const std::uint8_t id) noexcept {
-  constexpr std::uint16_t STATUS_CAPABILITIES = 1u << 4;
-  if ((pci::read<std::uint16_t>(function, STATUS).value_or(0) & STATUS_CAPABILITIES) == 0) {
+[[nodiscard]] inline std::optional<std::uint16_t> capability(pci::Address function,
+                                                             std::uint8_t id) noexcept {
+  if ((pci::read<std::uint16_t>(function, STATUS).value_or(0) & erebus::pci::STATUS_CAPABILITIES) ==
+      0) {
     return std::nullopt;
   }
 
@@ -127,14 +127,14 @@ struct MemoryBar {
 }
 
 // Points the function's MSI at @p address with @p data, one vector, and turns INTx off.
-[[nodiscard]] inline bool enable_msi(const pci::Address function, const std::uint64_t address,
-                                     const std::uint32_t data) noexcept {
+[[nodiscard]] inline bool enable_msi(pci::Address function, std::uint64_t address,
+                                     std::uint32_t data) noexcept {
   const auto cap = capability(function, CAP_MSI);
   if (!cap) {
     return false;
   }
 
-  const auto reg = [at = *cap](const std::uint16_t offset) {
+  const auto reg = [at = *cap](std::uint16_t offset) {
     return static_cast<std::uint16_t>(at + offset);
   };
 
@@ -159,7 +159,7 @@ struct MemoryBar {
   return set_command(function, COMMAND_INTX_DISABLE);
 }
 
-[[nodiscard]] inline bool disable_msi(const pci::Address function) noexcept {
+[[nodiscard]] inline bool disable_msi(pci::Address function) noexcept {
   const auto cap = capability(function, CAP_MSI);
   if (!cap) {
     return false;

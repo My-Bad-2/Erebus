@@ -15,7 +15,7 @@ class Semaphore {
   void pass_on() noexcept;
 
  public:
-  explicit Semaphore(const std::ptrdiff_t initial = 0) noexcept : m_count(initial) {
+  explicit Semaphore(std::ptrdiff_t initial = 0) noexcept : m_count(initial) {
     KASSERT(initial >= 0);
   }
 

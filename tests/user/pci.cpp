@@ -5,6 +5,7 @@
 // without an MCFG, skips what needs them.
 #include <cstddef>
 #include <cstdint>
+#include <pci_regs.hpp>
 
 #include "rt/runtime.hpp"
 #include "support.hpp"
@@ -21,16 +22,16 @@ constexpr std::size_t PAGE = 4096;
 constexpr std::uint64_t MILLISECOND = 1'000'000;
 
 // Configuration space.
-constexpr std::uint16_t VENDOR_ID = 0x00;
-constexpr std::uint16_t COMMAND = 0x04;
-constexpr std::uint16_t STATUS = 0x06;
-constexpr std::uint16_t BAR0 = 0x10;
-constexpr std::uint16_t CAPABILITIES = 0x34;
-constexpr std::uint16_t COMMAND_MEMORY = 1u << 1;
-constexpr std::uint16_t COMMAND_BUS_MASTER = 1u << 2;
-constexpr std::uint16_t COMMAND_INTX_DISABLE = 1u << 10;
-constexpr std::uint16_t STATUS_CAPABILITIES = 1u << 4;
-constexpr std::uint8_t CAP_MSI = 0x05;
+constexpr std::uint16_t VENDOR_ID = erebus::pci::REG_VENDOR_ID;
+constexpr std::uint16_t COMMAND = erebus::pci::REG_COMMAND;
+constexpr std::uint16_t STATUS = erebus::pci::REG_STATUS;
+constexpr std::uint16_t BAR0 = erebus::pci::REG_BAR0;
+constexpr std::uint16_t CAPABILITIES = erebus::pci::REG_CAP_PTR;
+constexpr std::uint16_t COMMAND_MEMORY = erebus::pci::COMMAND_MEMORY;
+constexpr std::uint16_t COMMAND_BUS_MASTER = erebus::pci::COMMAND_BUS_MASTER;
+constexpr std::uint16_t COMMAND_INTX_DISABLE = erebus::pci::COMMAND_INTX_DISABLE;
+constexpr std::uint16_t STATUS_CAPABILITIES = erebus::pci::STATUS_CAPABILITIES;
+constexpr std::uint8_t CAP_MSI = erebus::pci::CAP_MSI;
 constexpr std::uint16_t MSI_ENABLE = 1u << 0;
 constexpr std::uint16_t MSI_MULTIPLE = 0x7u << 4;
 constexpr std::uint16_t MSI_64BIT = 1u << 7;
@@ -55,7 +56,7 @@ constexpr std::uint64_t HOST_BRIDGE = sys::dev::pci_function(0, 0, 0, 0);
 
 [[nodiscard]] const BootInfo& boot_info() noexcept {
   // The tests run in the root task, which always has it; a run without would be broken at start.
-  const BootInfo* const info = rt::boot_info();
+  const BootInfo* info = rt::boot_info();
   if (info == nullptr) {
     __builtin_trap();
   }
@@ -64,12 +65,12 @@ constexpr std::uint64_t HOST_BRIDGE = sys::dev::pci_function(0, 0, 0, 0);
 }
 
 template <typename T>
-[[nodiscard]] T read(volatile std::uint8_t* const base, const std::size_t offset) noexcept {
+[[nodiscard]] T read(volatile std::uint8_t* base, const std::size_t offset) noexcept {
   return *reinterpret_cast<volatile T*>(base + offset);
 }
 
 template <typename T>
-void write(volatile std::uint8_t* const base, const std::size_t offset, const T value) noexcept {
+void write(volatile std::uint8_t* base, const std::size_t offset, const T value) noexcept {
   *reinterpret_cast<volatile T*>(base + offset) = value;
 }
 
@@ -77,9 +78,8 @@ void write(volatile std::uint8_t* const base, const std::size_t offset, const T 
 // null where no piece does: the function is the kernel's, or on no bus the windows have. Every
 // piece is mapped the first time, and stays mapped, as a bus driver would have them; where each
 // is goes in memory of its own, as there may be any number of them.
-[[nodiscard]] volatile std::uint8_t* config(const std::uint16_t segment, const unsigned bus,
-                                            const unsigned device,
-                                            const unsigned function) noexcept {
+[[nodiscard]] volatile std::uint8_t* config(std::uint16_t segment, unsigned bus, unsigned device,
+                                            unsigned function) noexcept {
   static volatile std::uint8_t** mapped = nullptr;
   static bool tried = false;
 
@@ -128,7 +128,7 @@ struct Edu {
   for (const BootInfo::PciConfig& piece : boot_info().pci_config()) {
     for (unsigned bus = piece.start_bus; piece.segment == 0 && bus <= piece.end_bus; ++bus) {
       for (unsigned device = 0; device < 32; ++device) {
-        volatile std::uint8_t* const at = config(0, bus, device, 0);
+        volatile std::uint8_t* at = config(0, bus, device, 0);
         if (at != nullptr && read<std::uint32_t>(at, VENDOR_ID) == EDU_IDS) {
           return Edu{.bus = static_cast<std::uint8_t>(bus),
                      .device = static_cast<std::uint8_t>(device),
@@ -147,8 +147,7 @@ struct Bar {
 };
 
 // Memory BAR @p index, sized by the usual write of all ones with decoding off.
-[[nodiscard]] sys::Result<Bar> memory_bar(volatile std::uint8_t* const config,
-                                          const unsigned index) noexcept {
+[[nodiscard]] sys::Result<Bar> memory_bar(volatile std::uint8_t* config, unsigned index) noexcept {
   const std::size_t reg = BAR0 + index * 4;
   const auto low = read<std::uint32_t>(config, reg);
   if ((low & 1) != 0) {
@@ -183,7 +182,7 @@ struct Bar {
 }
 
 // Where the MSI capability is, or 0.
-[[nodiscard]] std::size_t msi_capability(volatile std::uint8_t* const config) noexcept {
+[[nodiscard]] std::size_t msi_capability(volatile std::uint8_t* config) noexcept {
   if ((read<std::uint16_t>(config, STATUS) & STATUS_CAPABILITIES) == 0) {
     return 0;
   }
@@ -203,8 +202,7 @@ struct Bar {
 }
 
 // Points the function's MSI at what irq_create_msi() said, one vector, and turns INTx off.
-[[nodiscard]] bool enable_msi(volatile std::uint8_t* const config,
-                              const sys::dev::Msi& msi) noexcept {
+[[nodiscard]] bool enable_msi(volatile std::uint8_t* config, const sys::dev::Msi& msi) noexcept {
   const std::size_t at = msi_capability(config);
   if (at == 0) {
     return false;
@@ -226,7 +224,7 @@ struct Bar {
   return true;
 }
 
-void disable_msi(volatile std::uint8_t* const config) noexcept {
+void disable_msi(volatile std::uint8_t* config) noexcept {
   if (const std::size_t at = msi_capability(config); at != 0) {
     write<std::uint16_t>(
         config, at + 2,
@@ -235,8 +233,7 @@ void disable_msi(volatile std::uint8_t* const config) noexcept {
 }
 
 // The bits signalled on @p notification within @p timeout_ns, or 0.
-[[nodiscard]] std::uint64_t wait_for_signal(const CapId notification,
-                                            const std::uint64_t timeout_ns) noexcept {
+[[nodiscard]] std::uint64_t wait_for_signal(CapId notification, std::uint64_t timeout_ns) noexcept {
   const std::uint64_t deadline = sys::time::now() + timeout_ns;
   while (true) {
     const std::uint64_t bits = sys::ipc::poll(notification).value_or(0);
@@ -250,8 +247,8 @@ void disable_msi(volatile std::uint8_t* const config) noexcept {
 
 // Copies @p bytes with the edu's DMA engine and waits for it: from memory at @p address into the
 // device's buffer, or back. The engine runs on a 100 ms timer of QEMU's.
-[[nodiscard]] bool dma(volatile std::uint8_t* const registers, const std::uint64_t address,
-                       const std::size_t bytes, const bool to_memory) noexcept {
+[[nodiscard]] bool dma(volatile std::uint8_t* registers, std::uint64_t address, std::size_t bytes,
+                       bool to_memory) noexcept {
   write<std::uint64_t>(registers, EDU_DMA_SOURCE, to_memory ? EDU_BUFFER : address);
   write<std::uint64_t>(registers, EDU_DMA_DESTINATION, to_memory ? address : EDU_BUFFER);
   write<std::uint64_t>(registers, EDU_DMA_COUNT, bytes);
@@ -272,7 +269,7 @@ void disable_msi(volatile std::uint8_t* const config) noexcept {
 
 // The page says what it is, and what it lists is the root task's to use.
 KTEST(BootInfo, lists_what_the_root_task_gets) {
-  const BootInfo* const info = rt::boot_info();
+  const BootInfo* info = rt::boot_info();
   KREQUIRE(info != nullptr);
   KEXPECT_EQ(info->magic, BootInfo::MAGIC);
   KEXPECT_EQ(info->version, BootInfo::VERSION);
@@ -310,14 +307,14 @@ KTEST(Pci, configuration_space_reaches_the_host_bridge) {
     KTEST_SKIP("no ECAM (MCFG) on this machine");
   }
 
-  volatile std::uint8_t* const bridge = config(0, 0, 0, 0);
+  volatile std::uint8_t* bridge = config(0, 0, 0, 0);
   KREQUIRE(bridge != nullptr);
   KEXPECT_NE(read<std::uint16_t>(bridge, VENDOR_ID), 0xFFFFu);
 
   // q35 leaves most slots of bus 0 empty.
   bool empty_slot = false;
   for (unsigned device = 1; device < 32 && !empty_slot; ++device) {
-    volatile std::uint8_t* const at = config(0, 0, device, 0);
+    volatile std::uint8_t* at = config(0, 0, device, 0);
     if (at != nullptr && read<std::uint16_t>(at, VENDOR_ID) == 0xFFFF) {
       empty_slot = true;
       KEXPECT_EQ(read<std::uint32_t>(at, VENDOR_ID), 0xFFFFFFFFu);
@@ -342,7 +339,7 @@ KTEST(Pci, the_kernels_functions_are_left_out) {
   constexpr std::uint32_t CLASS_IOMMU = 0x0806;
   for (unsigned device = 0; device < 32; ++device) {
     for (unsigned function = 0; function < 8; ++function) {
-      volatile std::uint8_t* const at = config(0, 0, device, function);
+      volatile std::uint8_t* at = config(0, 0, device, function);
       if (at == nullptr || read<std::uint16_t>(at, VENDOR_ID) == 0xFFFF) {
         if (function == 0) {
           break;
@@ -491,7 +488,7 @@ KTEST(Pci, a_driver_in_ring_3_drives_the_edu) {
   KREQUIRE_OK(region);
   const auto mapped = sys::dev::mmio_map(*region);
   KREQUIRE_OK(mapped);
-  auto* const registers = static_cast<volatile std::uint8_t*>(*mapped);
+  auto* registers = static_cast<volatile std::uint8_t*>(*mapped);
   write<std::uint16_t>(edu->config, COMMAND,
                        static_cast<std::uint16_t>(read<std::uint16_t>(edu->config, COMMAND) |
                                                   COMMAND_MEMORY | COMMAND_BUS_MASTER));
@@ -527,7 +524,7 @@ KTEST(Pci, a_driver_in_ring_3_drives_the_edu) {
     KREQUIRE_OK(object);
     const auto memory = sys::mem::map_object(*object);
     KREQUIRE_OK(memory);
-    auto* const bytes = static_cast<volatile std::uint8_t*>(*memory);
+    auto* bytes = static_cast<volatile std::uint8_t*>(*memory);
     for (std::size_t i = 0; i < PAGE; ++i) {
       bytes[i] = static_cast<std::uint8_t>(PATTERN ^ i);
       bytes[PAGE + i] = 0;
@@ -577,7 +574,7 @@ KTEST(Pci, each_message_of_a_multi_message_msi_signals_its_own_bit) {
   KREQUIRE_OK(region);
   const auto mapped = sys::dev::mmio_map(*region);
   KREQUIRE_OK(mapped);
-  auto* const registers = static_cast<volatile std::uint8_t*>(*mapped);
+  auto* registers = static_cast<volatile std::uint8_t*>(*mapped);
   write<std::uint16_t>(edu->config, COMMAND,
                        static_cast<std::uint16_t>(read<std::uint16_t>(edu->config, COMMAND) |
                                                   COMMAND_MEMORY | COMMAND_BUS_MASTER));
@@ -627,7 +624,7 @@ KTEST(Pci, a_driver_moves_its_msi_to_another_cpu) {
   KREQUIRE_OK(region);
   const auto mapped = sys::dev::mmio_map(*region);
   KREQUIRE_OK(mapped);
-  auto* const registers = static_cast<volatile std::uint8_t*>(*mapped);
+  auto* registers = static_cast<volatile std::uint8_t*>(*mapped);
   write<std::uint16_t>(edu->config, COMMAND,
                        static_cast<std::uint16_t>(read<std::uint16_t>(edu->config, COMMAND) |
                                                   COMMAND_MEMORY | COMMAND_BUS_MASTER));

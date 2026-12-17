@@ -13,7 +13,7 @@ class WorkItem {
  public:
   using Callback = void (*)(void* context) noexcept;
 
-  constexpr explicit WorkItem(const Callback callback, void* context = nullptr) noexcept
+  constexpr explicit WorkItem(Callback callback, void* context = nullptr) noexcept
       : m_callback(callback), m_context(context) {}
 
   WorkItem(const WorkItem&) = delete;

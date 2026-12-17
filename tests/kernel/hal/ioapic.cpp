@@ -42,11 +42,11 @@ constexpr std::uint64_t TIMER_LEVEL = 1u << 1;
 constexpr std::uint64_t TIMER_ENABLE = 1u << 2;
 constexpr unsigned TIMER_ROUTE_SHIFT = 9;
 
-[[nodiscard]] constexpr std::size_t timer_config(const unsigned timer) noexcept {
+[[nodiscard]] constexpr std::size_t timer_config(unsigned timer) noexcept {
   return 0x100 + 0x20 * timer;
 }
 
-[[nodiscard]] constexpr std::size_t timer_comparator(const unsigned timer) noexcept {
+[[nodiscard]] constexpr std::size_t timer_comparator(unsigned timer) noexcept {
   return 0x108 + 0x20 * timer;
 }
 
@@ -113,15 +113,14 @@ struct Fired {
 
 // Clears the comparator's status, which lets go of a level-triggered line: the IOAPIC still waits
 // for the end of the interrupt, which the interrupt manager sends after this.
-hw::interrupts::InterruptStatus on_fire(const hw::interrupts::Event&,
-                                        void* const context) noexcept {
+hw::interrupts::InterruptStatus on_fire(const hw::interrupts::Event&, void* context) noexcept {
   auto* fired = static_cast<Fired*>(context);
   fired->comparator->registers.write<std::uint64_t>(STATUS, fired->comparator->mask());
   fired->count.fetch_add(1, std::memory_order_release);
   return hw::interrupts::InterruptStatus::Handled;
 }
 
-void arm(const Comparator& comparator, const bool level) noexcept {
+void arm(const Comparator& comparator, bool level) noexcept {
   const hw::MmioResource& registers = comparator.registers;
   const std::uint64_t config = registers.read<std::uint64_t>(timer_config(comparator.timer));
   const std::uint64_t armed = (config & ~(TIMER_LEVEL | (0x1Full << TIMER_ROUTE_SHIFT))) |
@@ -140,7 +139,7 @@ void disarm(const Comparator& comparator) noexcept {
 }
 
 // Fires the comparator twice through its pin in one trigger mode, and says how many arrived.
-[[nodiscard]] std::uint32_t fire_twice(const Comparator& comparator, const bool level) noexcept {
+[[nodiscard]] std::uint32_t fire_twice(const Comparator& comparator, bool level) noexcept {
   Fired fired{.comparator = &comparator};
   hw::interrupts::InterruptRegistration registration{&on_fire, &fired};
   hw::interrupts::InterruptManager::register_handler(HPET_VECTOR, &registration);

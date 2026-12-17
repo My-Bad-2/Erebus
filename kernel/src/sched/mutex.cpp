@@ -431,7 +431,7 @@ void Mutex::unlock_slow() noexcept {
   }
 }
 
-bool Mutex::try_lock_for(const klib::Duration timeout) noexcept {
+bool Mutex::try_lock_for(klib::Duration timeout) noexcept {
   if (try_lock()) {
     return true;
   }

@@ -65,9 +65,8 @@ struct Mapped {
 };
 
 template <typename T>
-[[nodiscard]] auto view(const std::span<const std::byte> image, const std::uint64_t offset,
-                        const std::uint64_t count) noexcept
-    -> std::expected<std::span<const T>, Error> {
+[[nodiscard]] auto view(std::span<const std::byte> image, std::uint64_t offset,
+                        std::uint64_t count) noexcept -> std::expected<std::span<const T>, Error> {
   const auto bytes = klib::maths::checked_mul(count, std::uint64_t{sizeof(T)});
   if (!bytes) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
@@ -78,7 +77,7 @@ template <typename T>
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const std::byte* const at = image.data() + offset;
+  const std::byte* at = image.data() + offset;
   if (reinterpret_cast<std::uintptr_t>(at) % alignof(T) != 0) [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }
@@ -304,13 +303,13 @@ class Patcher {
   Patcher(const Patcher&) = delete;
   Patcher& operator=(const Patcher&) = delete;
 
-  [[nodiscard]] std::expected<void, Error> set(const std::uint64_t address,
-                                               const std::uint64_t value) noexcept {
+  [[nodiscard]] std::expected<void, Error> set(std::uint64_t address,
+                                               std::uint64_t value) noexcept {
     return word(address).transform([value](std::uint64_t* slot) { *slot = value; });
   }
 
-  [[nodiscard]] std::expected<void, Error> add(const std::uint64_t address,
-                                               const std::uint64_t delta) noexcept {
+  [[nodiscard]] std::expected<void, Error> add(std::uint64_t address,
+                                               std::uint64_t delta) noexcept {
     return word(address).transform([delta](std::uint64_t* slot) { *slot += delta; });
   }
 
@@ -324,7 +323,7 @@ class Patcher {
   }
 
  private:
-  [[nodiscard]] std::expected<std::uint64_t*, Error> word(const std::uint64_t address) noexcept {
+  [[nodiscard]] std::expected<std::uint64_t*, Error> word(std::uint64_t address) noexcept {
     if (address % sizeof(std::uint64_t) != 0) [[unlikely]] {
       return std::unexpected(Error::InvalidAlignment);
     }
@@ -361,9 +360,9 @@ class Patcher {
   bool m_dirty{false};
 };
 
-[[nodiscard]] auto relocate(memory::vmm::AddressSpace& space,
-                            const std::span<const std::byte> image, const Plan& plan,
-                            const std::uintptr_t bias) noexcept -> std::expected<void, Error> {
+[[nodiscard]] auto relocate(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
+                            const Plan& plan, std::uintptr_t bias) noexcept
+    -> std::expected<void, Error> {
   const Elf64_Phdr& dynamic = *plan.dynamic;
   if (dynamic.p_filesz % sizeof(Elf64_Dyn) != 0) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
@@ -435,7 +434,7 @@ class Patcher {
 
   if (rela_size != 0) {
     const auto at = file_offset_of(plan, rela, rela_size);
-    const auto relas = at.and_then([&](const std::uint64_t offset) {
+    const auto relas = at.and_then([&](std::uint64_t offset) {
       return view<Elf64_Rela>(image, offset, rela_size / sizeof(Elf64_Rela));
     });
     if (!relas) [[unlikely]] {
@@ -473,7 +472,7 @@ class Patcher {
 
   if (relr_size != 0) {
     const auto at = file_offset_of(plan, relr, relr_size);
-    const auto words = at.and_then([&](const std::uint64_t offset) {
+    const auto words = at.and_then([&](std::uint64_t offset) {
       return view<Elf64_Xword>(image, offset, relr_size / sizeof(Elf64_Xword));
     });
 
@@ -552,7 +551,7 @@ class Patcher {
   return patcher.flush();
 }
 
-[[nodiscard]] bool is_executable(const Plan& plan, const std::uint64_t vaddr) noexcept {
+[[nodiscard]] bool is_executable(const Plan& plan, std::uint64_t vaddr) noexcept {
   for (std::size_t i = 0; i < plan.count; ++i) {
     const Segment& s = plan.segments[i];
     if (memory::vmm::has_flag(s.access, AccessFlags::Execute) && vaddr >= s.vaddr &&
@@ -564,7 +563,7 @@ class Patcher {
   return false;
 }
 
-[[nodiscard]] auto validate_internal(const std::span<const std::byte> image) noexcept
+[[nodiscard]] auto validate_internal(std::span<const std::byte> image) noexcept
     -> std::expected<ValidatedImage, Error> {
   const auto header = view<Elf64_Ehdr>(image, 0, 1);
   if (!header) [[unlikely]] {
@@ -603,20 +602,20 @@ struct ThreadNote {
   sched::ThreadId tid{sched::INVALID_THREAD_ID};
 };
 
-std::expected<void, Error> note_thread(sched::Thread& thread, void* const raw) noexcept {
+std::expected<void, Error> note_thread(sched::Thread& thread, void* raw) noexcept {
   auto& note = *static_cast<ThreadNote*>(raw);
   note.tid = thread.tid();
   return note.setup != nullptr ? note.setup(thread, note.context) : std::expected<void, Error>{};
 }
 }  // namespace
 
-auto validate(const std::span<const std::byte> image) noexcept
+auto validate(std::span<const std::byte> image) noexcept
     -> std::expected<const Elf64_Ehdr*, Error> {
   return validate_internal(image).transform([](const ValidatedImage& v) { return v.ehdr; });
 }
 
-auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> image,
-          const VirtualAddress pie_base) noexcept -> std::expected<LoadedImage, Error> {
+auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
+          VirtualAddress pie_base) noexcept -> std::expected<LoadedImage, Error> {
   const auto validated = validate_internal(image);
   if (!validated) [[unlikely]] {
     return std::unexpected(validated.error());
@@ -696,7 +695,7 @@ auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> ima
 
   std::array<Mapped, MAX_LOAD_SEGMENTS> mapped{};
   std::size_t mapped_count = 0;
-  const auto fail = [&](const Error error) -> std::expected<LoadedImage, Error> {
+  const auto fail = [&](Error error) -> std::expected<LoadedImage, Error> {
     while (mapped_count != 0) {
       (void)space.free(mapped[--mapped_count].base);
     }
@@ -785,22 +784,22 @@ auto load(memory::vmm::AddressSpace& space, const std::span<const std::byte> ima
   return result;
 }
 
-auto spawn_from_elf(const std::string_view name, const std::span<const std::byte> image,
-                    const std::uint64_t arg, const sched::UserThreadCreateOptions& opts,
-                    Process* const parent, const Process::ThreadSetup setup,
-                    void* const setup_context) noexcept -> std::expected<SpawnedProcess, Error> {
+auto spawn_from_elf(std::string_view name, std::span<const std::byte> image, std::uint64_t arg,
+                    const sched::UserThreadCreateOptions& opts, Process* parent,
+                    Process::ThreadSetup setup, void* setup_context) noexcept
+    -> std::expected<SpawnedProcess, Error> {
   const auto created = Process::create(name, parent);
   if (!created) [[unlikely]] {
     return std::unexpected(created.error());
   }
 
-  Process* const process = *created;
-  const auto fail = [&](const Error error) -> std::expected<SpawnedProcess, Error> {
+  Process* process = *created;
+  const auto fail = [&](Error error) -> std::expected<SpawnedProcess, Error> {
     process->discard();
     return std::unexpected(error);
   };
 
-  memory::vmm::AddressSpace* const space = process->address_space();
+  memory::vmm::AddressSpace* space = process->address_space();
   if (space == nullptr) [[unlikely]] {
     return fail(Error::InvalidState);
   }

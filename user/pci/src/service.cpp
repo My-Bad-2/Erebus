@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <new>
+#include <pci_regs.hpp>
 #include <span>
 
 #include "pci/power.hpp"
@@ -13,11 +14,9 @@
 
 namespace user::pci {
 namespace {
-constexpr std::uint8_t CLASS_DISPLAY = 0x03;
-
 [[nodiscard]] bool is_active_boot_display(const EcamSpace& ecam,
                                           const DeviceDescriptor& dev) noexcept {
-  if (dev.kind() != HeaderKind::Endpoint || dev.class_code != CLASS_DISPLAY) {
+  if (dev.kind() != HeaderKind::Endpoint || dev.class_code != erebus::pci::CLASS_DISPLAY) {
     return false;
   }
 
@@ -39,7 +38,7 @@ PciService::PciService(const EcamSpace& ecam, const Topology& topo, sys::CapId e
 
 PciService::~PciService() noexcept {
   for (std::size_t i = 0; i < m_slots.size(); ++i) {
-    Slot* const slot = m_slots[i];
+    Slot* slot = m_slots[i];
     if (slot != nullptr) {
       rt::LockGuard guard{slot->lock};
       if (slot->claimed.load(std::memory_order_relaxed)) {
@@ -60,7 +59,7 @@ sys::Result<void> PciService::init() noexcept {
 
   const auto devs = m_topo.devices();
   for (std::size_t i = 0; i < count; ++i) {
-    Slot* const slot = new (std::nothrow_t{}) Slot{};
+    Slot* slot = new (std::nothrow_t{}) Slot{};
     if (slot == nullptr || !m_slots.push_back(slot)) [[unlikely]] {
       delete slot;
       for (Slot* s : m_slots.view()) {
@@ -348,13 +347,13 @@ rt::rpc::Reply PciService::handle_discovery(const rt::rpc::Request& req) noexcep
         return rt::rpc::Reply::error(sys::Error::AccessDenied);
       }
 
-      const auto args = req.read<OwnerReq>();
+      const auto args = req.read<rt::rpc::OwnerReq>();
       if (!args || args->owner_badge == 0) {
         return rt::rpc::Reply::error(sys::Error::InvalidArgument);
       }
 
       for (std::size_t i = 0; i < m_slots.size(); ++i) {
-        Slot* const slot = m_slots[i];
+        Slot* slot = m_slots[i];
         if (!slot->claimed.load(std::memory_order_acquire)) {
           continue;
         }

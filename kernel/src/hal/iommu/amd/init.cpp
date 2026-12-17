@@ -95,8 +95,7 @@ namespace {
     return false;
   }
 
-  constexpr std::size_t WORDS_PER_LINE = 64 / sizeof(std::uint64_t);
-  unit.wait_word = &g_wait_page[index_of(unit) * WORDS_PER_LINE];
+  unit.wait_word = &g_wait_page[index_of(unit) * iommu::detail::WORDS_PER_LINE];
   unit.wait_word_phys = phys_of(unit.wait_word);
 
   const std::uint64_t* devices = device_table_for(unit.segment);
@@ -373,12 +372,12 @@ bool enable_dma() noexcept {
   return true;
 }
 
-memory::vmm::IoPteFormat format(const bool first_stage) noexcept {
+memory::vmm::IoPteFormat format(bool first_stage) noexcept {
   return first_stage ? memory::vmm::IoPteFormat::FirstStage : memory::vmm::IoPteFormat::AmdV1;
 }
 
 std::uint8_t levels(bool) noexcept { return regs::LEVELS; }
-std::uint64_t iova_limit(const bool first_stage) noexcept {
+std::uint64_t iova_limit(bool first_stage) noexcept {
   return first_stage ? std::uint64_t{1} << 47 : detail::g_empty->limit();
 }
 

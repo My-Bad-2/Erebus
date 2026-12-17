@@ -50,7 +50,7 @@ void SleepableDomain::destroy() noexcept {
   m_cpu_count = 0;
 }
 
-bool SleepableDomain::has_readers(const std::uint32_t generation) const noexcept {
+bool SleepableDomain::has_readers(std::uint32_t generation) const noexcept {
   const std::uint32_t g = generation & 1u;
   const Counters* per_cpu = m_per_cpu.load(std::memory_order_acquire);
   const std::uint32_t cpus = per_cpu != nullptr ? m_cpu_count : 0;
@@ -71,7 +71,7 @@ bool SleepableDomain::has_readers(const std::uint32_t generation) const noexcept
   return locks != unlocks;
 }
 
-void SleepableDomain::wait_until_drained(const std::uint32_t generation) const noexcept {
+void SleepableDomain::wait_until_drained(std::uint32_t generation) const noexcept {
   klib::Duration backoff = FIRST_BACKOFF;
   while (has_readers(generation)) {
     (void)sched::sleep_for(backoff);

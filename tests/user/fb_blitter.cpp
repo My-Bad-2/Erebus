@@ -172,8 +172,8 @@ KTEST(FbBlitter, stream_copy_alignment_and_lengths) {
     for (const std::size_t len : LENGTHS) {
       ulib::memset(dst.data(), static_cast<int>(CANARY), dst.size());
 
-      std::uint8_t* const target = dst.data() + GUARD + dst_off;
-      const std::uint8_t* const source = src.data() + (dst_off & 7u);
+      std::uint8_t* target = dst.data() + GUARD + dst_off;
+      const std::uint8_t* source = src.data() + (dst_off & 7u);
 
       fb::blitter::stream_copy(target, source, len);
       ulib::simd::sfence();
@@ -207,8 +207,8 @@ KTEST(FbBlitter, stream_swap_rb_alignment_and_lengths) {
     for (const std::size_t count : PIXELS) {
       ulib::memset(dst.data(), static_cast<int>(CANARY), dst.size());
 
-      std::uint8_t* const target = dst.data() + GUARD + off;
-      const auto* const source = reinterpret_cast<const std::uint8_t*>(src.data());
+      std::uint8_t* target = dst.data() + GUARD + off;
+      const auto* source = reinterpret_cast<const std::uint8_t*>(src.data());
       const std::size_t bytes = count * 4;
 
       fb::blitter::stream_swap_rb(target, source, count);

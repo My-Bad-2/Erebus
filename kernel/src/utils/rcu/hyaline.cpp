@@ -36,28 +36,27 @@ std::uint32_t g_state_count = 0;
 
 // The counters are written by their CPU alone, with interrupts off or preemption off, so a plain
 // update is enough. They are atomic for the CPUs that read them.
-void bump(std::atomic<std::uint64_t>& counter, const std::uint64_t by = 1) noexcept {
+void bump(std::atomic<std::uint64_t>& counter, std::uint64_t by = 1) noexcept {
   counter.store(counter.load(std::memory_order_relaxed) + by, std::memory_order_relaxed);
 }
 
 // PerCpu::rcu_reader of cpu. Read lock uses a locked increment; unlock uses plain add/dec.
-[[nodiscard]] std::uint64_t reader_word(const std::uint32_t cpu) noexcept {
+[[nodiscard]] std::uint64_t reader_word(std::uint32_t cpu) noexcept {
   return __atomic_load_n(&hw::percpu::cpu_area(cpu)->rcu_reader, __ATOMIC_ACQUIRE);
 }
 
-[[nodiscard]] constexpr bool is_reading(const std::uint64_t word) noexcept {
+[[nodiscard]] constexpr bool is_reading(std::uint64_t word) noexcept {
   return (word & hw::percpu::RCU_DEPTH_MASK) != 0;
 }
 
 // Whether a CPU whose word was seen has finished that outermost section since.
-[[nodiscard]] constexpr bool has_moved_on(const std::uint64_t now,
-                                          const std::uint64_t seen) noexcept {
+[[nodiscard]] constexpr bool has_moved_on(std::uint64_t now, std::uint64_t seen) noexcept {
   return now / hw::percpu::RCU_SECTION_DONE != seen / hw::percpu::RCU_SECTION_DONE;
 }
 
 // Spins until the section cpu was in when its word read seen is over. Keeps answering IPIs,
 // as the reader may be waiting for one from here, and gives the CPU away now and then if it can.
-void wait_for_reader(const std::uint32_t cpu, const std::uint64_t seen) noexcept {
+void wait_for_reader(std::uint32_t cpu, std::uint64_t seen) noexcept {
   for (std::uint32_t spins = 1; !has_moved_on(reader_word(cpu), seen); ++spins) {
     hw::ipi::poll();
     hw::cpu_relax();
@@ -127,8 +126,7 @@ void recycle(CpuState& st, RetireBatch* batch) noexcept {
 
 // Records every reader batch must wait for. Returns false only if waiter allocation failed inside
 // an interrupt context where synchronous waiting is unsafe.
-[[nodiscard]] bool find_readers(RetireBatch& batch, const bool allow_wait,
-                                bool& waits_for_me) noexcept {
+[[nodiscard]] bool find_readers(RetireBatch& batch, bool allow_wait, bool& waits_for_me) noexcept {
   // The other half of what makes this work is the locked increment in hw::percpu::rcu_read_lock().
   std::atomic_thread_fence(std::memory_order_seq_cst);
 
@@ -144,7 +142,7 @@ void recycle(CpuState& st, RetireBatch* batch) noexcept {
   }
 
   bool oom_deferred = false;
-  hw::smp::for_each_online([&](const std::uint32_t cpu) {
+  hw::smp::for_each_online([&](std::uint32_t cpu) {
     if (oom_deferred) {
       return;
     }
@@ -249,7 +247,7 @@ void arm_timer(CpuState& st) noexcept {
 
 // Seals batch (already counted in st.sealing), pushing it back to deferred_seal on hard-IRQ OOM.
 // Requires: the thread stays on st's CPU. Interrupts may be on when allow_wait is true.
-[[nodiscard]] bool seal(CpuState& st, RetireBatch* batch, const bool allow_wait = true) noexcept {
+[[nodiscard]] bool seal(CpuState& st, RetireBatch* batch, bool allow_wait = true) noexcept {
   bool waits_for_me = false;
   if (!find_readers(*batch, allow_wait, waits_for_me)) [[unlikely]] {
     IrqDisableGuard irq_guard;
@@ -276,7 +274,7 @@ void arm_timer(CpuState& st) noexcept {
   return true;
 }
 
-void flush_deferred(CpuState& st, const bool allow_wait) noexcept {
+void flush_deferred(CpuState& st, bool allow_wait) noexcept {
   while (true) {
     RetireBatch* batch;
     {
@@ -363,7 +361,7 @@ void on_dpc(void* context) { (void)reclaim_ready(*static_cast<CpuState*>(context
 
 // Before initialize() there is the BSP and nothing else, so the only reader there can be is the
 // caller: anything else may go at once.
-void reclaim_before_initialize(const Entry entry) noexcept {
+void reclaim_before_initialize(Entry entry) noexcept {
   if (hw::percpu::in_rcu_read()) [[unlikely]] {
     logger::fatal("rcu: retiring from a read section before rcu::initialize()\n");
   }
@@ -376,7 +374,7 @@ void reclaim_before_initialize(const Entry entry) noexcept {
 }
 
 // No memory for a batch to put it in: wait for the readers here, and reclaim it right away.
-void reclaim_without_batch(CpuState& st, const Entry entry) noexcept {
+void reclaim_without_batch(CpuState& st, Entry entry) noexcept {
   if (hw::percpu::in_rcu_read()) [[unlikely]] {
     // Waiting would be waiting for ourselves. Losing the memory beats freeing it under a reader.
     logger::warn("rcu: no memory to retire {} from a read section; it is leaked\n", entry.arg);
@@ -395,7 +393,7 @@ void reclaim_without_batch(CpuState& st, const Entry entry) noexcept {
   bump(st.reclaimed);
 }
 
-void enqueue(const Entry entry) noexcept {
+void enqueue(Entry entry) noexcept {
   KASSERT(!hw::percpu::in_nmi());
 
   if (g_states == nullptr) [[unlikely]] {
@@ -501,7 +499,7 @@ void retire_raw(void* ptr) noexcept {
   }
 }
 
-void call_after_grace_period(const RetireFn fn, void* arg) noexcept {
+void call_after_grace_period(RetireFn fn, void* arg) noexcept {
   if (fn != nullptr) [[likely]] {
     enqueue(Entry{.fn = fn, .arg = arg});
   }
@@ -554,7 +552,7 @@ void barrier() noexcept {
 
   // One CPU at a time: seal what it has, then wait for it to get through all of it. The timer and
   // the DPC of that CPU do the work; this only looks.
-  hw::smp::for_each_online([](const std::uint32_t cpu) {
+  hw::smp::for_each_online([](std::uint32_t cpu) {
     std::uint64_t target = 0;
     if (!hw::ipi::call(cpu, &flush_here, &target, hw::ipi::Wait::Yes)) [[unlikely]] {
       return;

@@ -25,7 +25,7 @@ enum class Op : std::uint32_t {
   GetByIndex = 2,       // IndexReq -> DeviceInfo
   Find = 3,             // FindReq -> FindReply
   Claim = 4,            // BdfReq -> ok_cap(badged device handle)
-  ReleaseOwner = 5,     // OwnerReq -> ok() (unbadged supervisor only)
+  ReleaseOwner = 5,     // rpc::OwnerReq -> ok() (unbadged supervisor only)
   RawConfigRead = 10,   // RawConfigReq -> Value Reply
   RawConfigWrite = 11,  // RawConfigReq -> ok()
   EnableIntx = 12,      // req: IntxReq -> IntxReply + 1 IrqHandler cap
@@ -231,10 +231,6 @@ struct FindCapReply {
 };
 static_assert(rpc::Payload<FindCapReply>);
 
-struct OwnerReq {
-  std::uint64_t owner_badge{0};
-};
-
 struct MrrsReq {
   std::uint16_t bytes{512};
   std::uint16_t reserved{0};
@@ -296,7 +292,7 @@ class DeviceHandle {
 
  public:
   constexpr DeviceHandle() noexcept = default;
-  explicit constexpr DeviceHandle(const sys::CapId ep) noexcept : m_ep(ep) {}
+  explicit constexpr DeviceHandle(sys::CapId ep) noexcept : m_ep(ep) {}
 
   DeviceHandle(const DeviceHandle&) = delete;
   DeviceHandle& operator=(const DeviceHandle&) = delete;
@@ -427,7 +423,7 @@ class DeviceHandle {
     return rpc::call_void(m_ep, std::to_underlying(Op::SetPower), PowerReq{.state = state});
   }
 
-  [[nodiscard]] sys::Result<VendorCapReply> vendor_cap(const std::uint32_t index) const noexcept {
+  [[nodiscard]] sys::Result<VendorCapReply> vendor_cap(std::uint32_t index) const noexcept {
     return rpc::call<VendorCapReply>(m_ep, std::to_underlying(Op::GetVendorCap),
                                      IndexReq{.index = index});
   }
@@ -485,20 +481,20 @@ class Client {
   sys::CapId m_ep{sys::NULL_CAP};
 
  public:
-  explicit constexpr Client(const sys::CapId ep) noexcept : m_ep(ep) {}
+  explicit constexpr Client(sys::CapId ep) noexcept : m_ep(ep) {}
 
   [[nodiscard]] sys::CapId endpoint() const noexcept { return m_ep; }
 
   [[nodiscard]] static sys::Result<Client> connect() noexcept {
     if (const auto* si = rt::startup_info()) {
       if (const sys::CapId ep = si->find_cap("pci"); !ep.is_null()) {
-        return sys::cap::copy(sys::NULL_CAP, ep, sys::NULL_CAP).transform([](const sys::CapId dup) {
+        return sys::cap::copy(sys::NULL_CAP, ep, sys::NULL_CAP).transform([](sys::CapId dup) {
           return Client{dup};
         });
       }
     }
 
-    return registry::wait_for("pci").transform([](const sys::CapId ep) { return Client{ep}; });
+    return registry::wait_for("pci").transform([](sys::CapId ep) { return Client{ep}; });
   }
 
   [[nodiscard]] sys::Result<std::uint32_t> count() const noexcept {
@@ -534,7 +530,7 @@ class Client {
       return std::unexpected(sys::Error::InvalidArgument);
     }
 
-    const OwnerReq req{.owner_badge = owner_badge};
+    const rpc::OwnerReq req{.owner_badge = owner_badge};
     return rpc::call_void(m_ep, std::to_underlying(Op::ReleaseOwner), req);
   }
 

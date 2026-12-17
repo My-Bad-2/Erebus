@@ -17,13 +17,11 @@ KmemCache* g_kmalloc_caches[NUM_KMALLOC_CACHES] = {nullptr};
 namespace {
 using namespace detail;
 
-std::size_t shrink_heap(const std::uint32_t node_id, void*) noexcept {
-  return shrink_node(node_id);
-}
+std::size_t shrink_heap(std::uint32_t node_id, void*) noexcept { return shrink_node(node_id); }
 
 Shrinker g_heap_shrinker{&shrink_heap, nullptr};
 
-[[nodiscard]] constexpr std::uint32_t size_to_index(const std::size_t size) noexcept {
+[[nodiscard]] constexpr std::uint32_t size_to_index(std::size_t size) noexcept {
   if (size <= MIN_ALLOC_SIZE) {
     return 0;
   }
@@ -56,7 +54,7 @@ void initialize() noexcept {
 
   char* cursor = DirectMap::phys_to_virt(*boot_phys).as<char>();
 
-  const auto carve_bootstrap_cache = [&](const std::uint32_t obj_size) -> KmemCache* {
+  const auto carve_bootstrap_cache = [&](std::uint32_t obj_size) -> KmemCache* {
     char* cache_mem = cursor;
     cursor += sizeof(KmemCache);
     auto* cpus = reinterpret_cast<CpuCache*>(cursor);
@@ -96,7 +94,7 @@ void initialize() noexcept {
   register_shrinker(g_heap_shrinker);
 }
 
-void* kmalloc(const std::size_t size, const std::size_t alignment) noexcept {
+void* kmalloc(std::size_t size, std::size_t alignment) noexcept {
   if (size == 0 || !std::has_single_bit(alignment)) [[unlikely]] {
     return nullptr;
   }
@@ -147,7 +145,7 @@ void kfree(void* ptr) noexcept {
   }
 }
 
-void* krealloc(void* ptr, const std::size_t new_size, const std::size_t align) noexcept {
+void* krealloc(void* ptr, std::size_t new_size, std::size_t align) noexcept {
   if (!std::has_single_bit(align)) [[unlikely]] {
     return nullptr;
   }
@@ -187,7 +185,7 @@ void* krealloc(void* ptr, const std::size_t new_size, const std::size_t align) n
 
 using namespace kernel::memory::heap;
 
-[[nodiscard]] void* operator new(const std::size_t size) {
+[[nodiscard]] void* operator new(std::size_t size) {
   void* ptr = kmalloc(size);
   if (!ptr) [[unlikely]] {
     kernel::utils::logger::fatal("Out of memory in operator new");
@@ -196,7 +194,7 @@ using namespace kernel::memory::heap;
   return ptr;
 }
 
-[[nodiscard]] void* operator new[](const std::size_t size) {
+[[nodiscard]] void* operator new[](std::size_t size) {
   void* ptr = kmalloc(size);
   if (!ptr) [[unlikely]] {
     kernel::utils::logger::fatal("Out of memory in operator new[]");
@@ -205,15 +203,15 @@ using namespace kernel::memory::heap;
   return ptr;
 }
 
-[[nodiscard]] void* operator new(const std::size_t size, const std::nothrow_t&) noexcept {
+[[nodiscard]] void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
   return kmalloc(size);
 }
 
-[[nodiscard]] void* operator new[](const std::size_t size, const std::nothrow_t&) noexcept {
+[[nodiscard]] void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
   return kmalloc(size);
 }
 
-[[nodiscard]] void* operator new(const std::size_t size, std::align_val_t alignment) {
+[[nodiscard]] void* operator new(std::size_t size, std::align_val_t alignment) {
   void* ptr = kmalloc(size, static_cast<std::size_t>(alignment));
   if (!ptr) [[unlikely]] {
     kernel::utils::logger::fatal("Out of memory in aligned operator new");
@@ -222,7 +220,7 @@ using namespace kernel::memory::heap;
   return ptr;
 }
 
-[[nodiscard]] void* operator new[](const std::size_t size, std::align_val_t alignment) {
+[[nodiscard]] void* operator new[](std::size_t size, std::align_val_t alignment) {
   void* ptr = kmalloc(size, static_cast<std::size_t>(alignment));
   if (!ptr) [[unlikely]] {
     kernel::utils::logger::fatal("Out of memory in aligned operator new[]");
@@ -231,12 +229,12 @@ using namespace kernel::memory::heap;
   return ptr;
 }
 
-[[nodiscard]] void* operator new(const std::size_t size, std::align_val_t alignment,
+[[nodiscard]] void* operator new(std::size_t size, std::align_val_t alignment,
                                  const std::nothrow_t&) noexcept {
   return kmalloc(size, static_cast<std::size_t>(alignment));
 }
 
-[[nodiscard]] void* operator new[](const std::size_t size, std::align_val_t alignment,
+[[nodiscard]] void* operator new[](std::size_t size, std::align_val_t alignment,
                                    const std::nothrow_t&) noexcept {
   return kmalloc(size, static_cast<std::size_t>(alignment));
 }
@@ -244,7 +242,7 @@ using namespace kernel::memory::heap;
 void operator delete(void* ptr) noexcept { kfree(ptr); }
 void operator delete[](void* ptr) noexcept { kfree(ptr); }
 
-void operator delete(void* ptr, const std::size_t size) noexcept {
+void operator delete(void* ptr, std::size_t size) noexcept {
   if (ptr == nullptr) [[unlikely]] {
     return;
   }
@@ -257,12 +255,12 @@ void operator delete(void* ptr, const std::size_t size) noexcept {
   kfree(ptr);
 }
 
-void operator delete[](void* ptr, const std::size_t size) noexcept { ::operator delete(ptr, size); }
+void operator delete[](void* ptr, std::size_t size) noexcept { ::operator delete(ptr, size); }
 
 void operator delete(void* ptr, std::align_val_t /* alignment */) noexcept { kfree(ptr); }
 void operator delete[](void* ptr, std::align_val_t /* alignment */) noexcept { kfree(ptr); }
 
-void operator delete(void* ptr, const std::size_t size, const std::align_val_t alignment) noexcept {
+void operator delete(void* ptr, std::size_t size, std::align_val_t alignment) noexcept {
   if (ptr == nullptr) [[unlikely]] {
     return;
   }
@@ -278,7 +276,6 @@ void operator delete(void* ptr, const std::size_t size, const std::align_val_t a
   kfree(ptr);
 }
 
-void operator delete[](void* ptr, const std::size_t size,
-                       const std::align_val_t alignment) noexcept {
+void operator delete[](void* ptr, std::size_t size, std::align_val_t alignment) noexcept {
   ::operator delete(ptr, size, alignment);
 }

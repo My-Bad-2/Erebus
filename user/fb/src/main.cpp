@@ -59,9 +59,8 @@ int main() noexcept {
 
   // Publish with PerClientBadge | TrackOwner and Grant (needed for AttachSurface VMO transfer);
   // keep badge=0 private.
-  constexpr auto PUBLIC_RIGHTS = sys::CapRights::ClientCall | sys::CapRights::Grant;
   const auto pub = rt::registry::publish_service(
-      rt::fb::SERVICE_NAME, rt::fb::PROTOCOL_ID, ep, PUBLIC_RIGHTS,
+      rt::fb::SERVICE_NAME, rt::fb::PROTOCOL_ID, ep, rt::registry::PUBLIC_SERVICE_RIGHTS,
       rt::registry::ServiceFlags::PerClientBadge | rt::registry::ServiceFlags::TrackOwner,
       std::to_underlying(rt::fb::Op::ReleaseOwner));
   if (!pub) {

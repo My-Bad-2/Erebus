@@ -101,29 +101,8 @@ namespace dev {
 // A first-stage domain has tables in the CPU's own format, with IOVAs below 2^47. On AMD-Vi only
 // those take PASIDs.
 [[nodiscard]] Result<CapId> domain_create(CapId iommu, bool first_stage = false) noexcept;
-// The requests a function makes without a PASID.
-inline constexpr std::uint32_t NO_PASID = ~std::uint32_t{0};
-
-struct AttachOptions {
-  // The function caches translations (its driver turns PCI ATS on), and is told to forget them on
-  // every unmap. queue_depth is from its ATS capability (0 means 32). Every attachment of a
-  // function has to agree on it.
-  bool device_iotlb{false};
-  std::uint8_t queue_depth{0};
-
-  // Only the requests tagged with this PASID. On AMD-Vi, into a first-stage domain only.
-  std::uint32_t pasid{NO_PASID};
-
-  // The function's own first-stage tables, at first_stage_root in the domain, translate first, and
-  // the domain translates what they say. After changing them, call domain_flush(). On VT-d that's a
-  // first-stage page table for this PASID. On AMD-Vi it's a GCR3 table for every PASID, with
-  // gcr3_levels levels below the root, attached for the untagged requests, which with
-  // untagged_first_stage go through the guest's PASID 0 too.
-  bool nested{false};
-  std::uint64_t first_stage_root{0};
-  std::uint8_t gcr3_levels{0};
-  bool untagged_first_stage{false};
-};
+using ::erebus::abi::AttachOptions;
+using ::erebus::abi::NO_PASID;
 
 [[nodiscard]] Result<void> domain_attach(CapId domain, CapId iommu, std::uint64_t function,
                                          const AttachOptions& options = {}) noexcept;
@@ -240,7 +219,7 @@ namespace debug {
 Result<void> log(std::string_view text) noexcept;
 
 template <typename... Args>
-void print(const ulib::format_string<Args...> fmt, Args&&... args) noexcept {
+void print(ulib::format_string<Args...> fmt, Args&&... args) noexcept {
   char line[MAX_LOG_BYTES + 1];
   ulib::StringBuffer sink{line, sizeof(line)};
   ulib::format_to(sink, fmt, std::forward<Args>(args)...);
