@@ -47,7 +47,7 @@ set_property(
 set(EREBUS_QEMU_EXTRA_ARGS "" CACHE STRING "Extra QEMU arguments for every target (a list)")
 set(
   EREBUS_QEMU_DISK_SIZE
-  "1M"
+  "64M"
   CACHE STRING
   "Size of the raw disk images created for the NVMe and SATA QEMU targets"
 )

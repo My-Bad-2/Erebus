@@ -18,6 +18,7 @@ namespace user::blk_mgr {
 namespace {
 // LBA 0 (MBR) + LBA 1 (GPT hdr) + LBA 2..33 (128 entries)
 constexpr std::uint32_t PROBE_SECTORS = 34;
+constexpr std::uint32_t BACKUP_PROBE_SECTORS = 33;
 constexpr std::uint32_t MAX_BLOCK_BYTES = 65536;
 }  // namespace
 
@@ -364,11 +365,36 @@ void BlockManagerService::probe_pending_disks() noexcept {
                     .buf_offset = 0,
                     .op = rt::blk::IoOp::Read,
                 };
+
                 const auto cqe = session->submit_sync(sqe);
                 if (cqe && cqe->status == sys::Error::Success) {
-                  parts = parse_partitions(
-                      std::span{static_cast<const std::byte*>(*mapped), *raw_bytes},
-                      info->block_size, info->block_count);
+                  const std::span prefix_span{static_cast<const std::byte*>(*mapped), *raw_bytes};
+                  parts = parse_partitions(prefix_span, info->block_size, info->block_count);
+
+                  // Primary GPT corrupt/unreadable on a protective-MBR disk: try backup GPT.
+                  if (parts.empty() && has_protective_mbr(prefix_span, info->block_size) &&
+                      info->block_count > PROBE_SECTORS) {
+                    std::uint32_t tail_sectors =
+                        std::min<std::uint64_t>(info->block_count - 1, BACKUP_PROBE_SECTORS);
+                    const std::uint64_t tail_start_lba = info->block_count - tail_sectors;
+                    const rt::blk::SqEntry tail_sqe{
+                        .user_data = 2,
+                        .lba = tail_start_lba,
+                        .count = tail_sectors,
+                        .buf_id = *buf_id,
+                        .buf_offset = 0,
+                        .op = rt::blk::IoOp::Read,
+                    };
+
+                    const auto tail_cqe = session->submit_sync(tail_sqe);
+                    if (tail_cqe && tail_cqe->status == sys::Error::Success) {
+                      const std::size_t tail_bytes =
+                          static_cast<std::size_t>(tail_sectors) * info->block_size;
+                      parts = parse_backup_gpt(
+                          std::span{static_cast<const std::byte*>(*mapped), tail_bytes},
+                          tail_start_lba, info->block_size, info->block_count);
+                    }
+                  }
                 }
               }
 
@@ -401,6 +427,11 @@ void BlockManagerService::probe_pending_disks() noexcept {
           .flags = 0,
           .start_lba = part.start_lba,
           .block_count = part.block_count,
+          .partition_index = part.index,
+          .mbr_type = part.mbr_type,
+          .is_gpt = static_cast<std::uint8_t>(part.is_gpt ? 1 : 0),
+          .type_guid = part.type_guid,
+          .unique_guid = part.unique_guid,
       };
 
       const auto base_name = published_info.name_view();
@@ -435,6 +466,11 @@ void BlockManagerService::probe_pending_disks() noexcept {
       slice_info.parent_id = global_id;
       slice_info.block_count = part.block_count;
       slice_info.flags = slice_info.flags | rt::blk::DeviceFlags::Slice;
+      slice_info.partition_index = part.index;
+      slice_info.mbr_type = part.mbr_type;
+      slice_info.is_gpt = static_cast<std::uint8_t>(part.is_gpt ? 1 : 0);
+      slice_info.type_guid = part.type_guid;
+      slice_info.unique_guid = part.unique_guid;
       ulib::memcpy(slice_info.name, sreq.name, rt::blk::MAX_NAME_LEN);
 
       dev->global_id = slice_global_id;

@@ -164,6 +164,17 @@ rt::blk::CqEntry BlockDriverServer::process_sqe(QueueSlot& q,
       return cqe;
   }
 
+  if (!rt::blk::is_valid_io_flags(sqe.flags)) [[unlikely]] {
+    cqe.status = sys::Error::InvalidFlags;
+    return cqe;
+  }
+
+  if (sqe.op != rt::blk::IoOp::Write && rt::blk::has_flag(sqe.flags, rt::blk::IoFlags::Fua))
+      [[unlikely]] {
+    cqe.status = sys::Error::InvalidFlags;
+    return cqe;
+  }
+
   if (sqe.op == rt::blk::IoOp::Flush) {
     const auto res = dev->backend->execute(IoRequest{.op = rt::blk::IoOp::Flush});
     cqe.status = res ? sys::Error::Success : res.error();
@@ -230,13 +241,17 @@ rt::blk::CqEntry BlockDriverServer::process_sqe(QueueSlot& q,
     return cqe;
   }
 
-  const auto res = dev->backend->execute(IoRequest{
+  const IoRequest req{
       .op = sqe.op,
+      .flags = sqe.flags,
       .lba = phys_lba,
       .block_count = sqe.count,
       .data = {buf->ptr + sqe.buf_offset, static_cast<std::size_t>(byte_len)},
-  });
+      .vmo = buf->vmo,
+      .vmo_offset = sqe.buf_offset,
+  };
 
+  const auto res = dev->backend->execute(req);
   if (!res) {
     cqe.status = res.error();
   } else {
@@ -518,6 +533,11 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
       info.parent_id = parent->id;
       info.block_count = body->block_count;
       info.flags = info.flags | rt::blk::DeviceFlags::Slice | extra_flags;
+      info.partition_index = body->partition_index;
+      info.mbr_type = body->mbr_type;
+      info.is_gpt = body->is_gpt;
+      info.type_guid = body->type_guid;
+      info.unique_guid = body->unique_guid;
       ulib::memcpy(info.name, body->name, rt::blk::MAX_NAME_LEN);
       info.name[rt::blk::MAX_NAME_LEN - 1] = '\0';
 

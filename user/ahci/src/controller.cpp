@@ -589,7 +589,7 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
 
   rt::blk::DeviceFlags flags = rt::blk::DeviceFlags::None;
   if (ident->supports_flush || ident->supports_flush_ext) {
-    flags = flags | rt::blk::DeviceFlags::SupportsFlush;
+    flags = flags | rt::blk::DeviceFlags::SupportsFlush | rt::blk::DeviceFlags::SupportsFua;
   }
 
   if (ident->supports_trim) {
@@ -882,6 +882,15 @@ sys::Result<std::uint32_t> AhciController::execute_io(std::uint32_t port_index,
     }
 
     done_blocks += chunk_blocks;
+  }
+
+  if (is_write && rt::blk::has_flag(req.flags, rt::blk::IoFlags::Fua) &&
+      (port->supports_flush || port->supports_flush_ext)) {
+    auto flushed =
+        issue_slot0(*port, FisRegH2D::flush(port->supports_flush_ext), false, {}, 0, use_irq);
+    if (!flushed) [[unlikely]] {
+      return std::unexpected(flushed.error());
+    }
   }
 
   return req.block_count;

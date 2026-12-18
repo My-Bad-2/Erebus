@@ -27,7 +27,7 @@ inline constexpr std::string_view MGR_SERVICE_NAME = "blk_mgr";
 inline constexpr registry::ProtocolId MGR_PROTOCOL_ID = registry::protocol_id("erebus.blk.mgr.v1");
 inline constexpr std::size_t RING_CAPACITY = 64;
 inline constexpr std::size_t MAX_NAME_LEN = 32;
-inline constexpr std::size_t MAX_LIST_ENTRIES = 8;
+inline constexpr std::size_t MAX_LIST_ENTRIES = 5;
 inline constexpr std::size_t MAX_DRIVER_DEVICES = 8;
 
 enum class DeviceFlags : std::uint32_t {
@@ -37,14 +37,28 @@ enum class DeviceFlags : std::uint32_t {
   Slice = 1u << 2,
   SupportsFlush = 1u << 3,
   SupportsDiscard = 1u << 4,
+  SupportsFua = 1u << 5,
+};
+
+enum class IoFlags : std::uint8_t {
+  None = 0,
+  Fua = 1u << 0,
 };
 }  // namespace user::rt::blk
 
 template <>
 struct erebus::enable_bitmask_ops<user::rt::blk::DeviceFlags> : std::true_type {};
 
+template <>
+struct erebus::enable_bitmask_ops<user::rt::blk::IoFlags> : std::true_type {};
+
 namespace user::rt::blk {
 using ulib::has_flag;
+
+[[nodiscard]] constexpr bool is_valid_io_flags(IoFlags flags) noexcept {
+  constexpr auto ALLOWED = std::to_underlying(IoFlags::Fua);
+  return (std::to_underlying(flags) & ~ALLOWED) == 0;
+}
 
 enum class IoOp : std::uint8_t {
   Read = 1,
@@ -60,7 +74,7 @@ struct alignas(8) SqEntry {
   std::uint32_t buf_id{0};
   std::uint32_t buf_offset{0};
   IoOp op{IoOp::Read};
-  std::uint8_t flags{0};
+  IoFlags flags{IoFlags::None};
   std::uint16_t reserved{0};
 };
 static_assert(SharedRingMessage<SqEntry> && sizeof(SqEntry) == 32);
@@ -80,6 +94,12 @@ struct DeviceInfo {
   std::uint64_t block_count{0};
   std::uint32_t parent_id{0};
   DeviceFlags flags{DeviceFlags::None};
+  std::uint32_t partition_index{0};  // 1-based for slices, 0 for whole disks
+  std::uint8_t mbr_type{0};
+  std::uint8_t is_gpt{0};
+  std::array<std::uint8_t, 2> reserved{};
+  std::array<std::uint8_t, 16> type_guid{};
+  std::array<std::uint8_t, 16> unique_guid{};
   char name[MAX_NAME_LEN]{};
 
   [[nodiscard]] std::string_view name_view() const noexcept { return ulib::bounded_cstr(name); }
@@ -92,6 +112,7 @@ struct DeviceInfo {
     }
   }
 };
+static_assert(sizeof(DeviceInfo) == 96);
 static_assert(rpc::Payload<DeviceInfo>);
 
 // Driver Control RPC (sent directly to each block driver process)
@@ -133,8 +154,15 @@ struct CreateSliceReq {
   std::uint32_t flags{0};
   std::uint64_t start_lba{0};
   std::uint64_t block_count{0};
+  std::uint32_t partition_index{0};
+  std::uint8_t mbr_type{0};
+  std::uint8_t is_gpt{0};
+  std::array<std::uint8_t, 2> reserved{};
+  std::array<std::uint8_t, 16> type_guid{};
+  std::array<std::uint8_t, 16> unique_guid{};
   char name[MAX_NAME_LEN]{};
 };
+static_assert(sizeof(CreateSliceReq) == 96);
 static_assert(rpc::Payload<CreateSliceReq>);
 
 struct SliceReply {
@@ -201,7 +229,8 @@ class DriverClient {
 
   [[nodiscard]] sys::Result<std::uint32_t> register_buffer(sys::CapId vmo, std::uint64_t size_bytes,
                                                            bool writable = true) const noexcept {
-    const auto rights = writable ? sys::CapRights::ReadWrite : sys::CapRights::Read;
+    const auto rights = writable ? (sys::CapRights::ReadWrite | sys::CapRights::Manage)
+                                 : (sys::CapRights::Read | sys::CapRights::Manage);
     const sys::CapTransfer cap{.src_cap = vmo, .rights_mask = rights};
     return rpc::call<BufferReply>(m_ep, std::to_underlying(DriverOp::RegisterBuffer),
                                   RegisterBufferReq{

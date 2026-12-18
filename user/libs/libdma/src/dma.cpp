@@ -173,6 +173,49 @@ void DmaBuffer::release() noexcept {
   m_segments.clear();
 }
 
+ExternalDmaMapping::ExternalDmaMapping(detail::DmaState* state, std::uint64_t iova_base,
+                                       std::size_t page_count) noexcept
+    : m_state(state), m_iova_base(iova_base), m_page_count(page_count) {
+  if (m_state != nullptr) {
+    m_state->retain();
+  }
+}
+
+ExternalDmaMapping::ExternalDmaMapping(ExternalDmaMapping&& other) noexcept
+    : m_state(std::exchange(other.m_state, nullptr)),
+      m_iova_base(std::exchange(other.m_iova_base, 0)),
+      m_page_count(std::exchange(other.m_page_count, 0)) {}
+
+ExternalDmaMapping& ExternalDmaMapping::operator=(ExternalDmaMapping&& other) noexcept {
+  if (this != &other) {
+    release();
+    m_state = std::exchange(other.m_state, nullptr);
+    m_iova_base = std::exchange(other.m_iova_base, 0);
+    m_page_count = std::exchange(other.m_page_count, 0);
+  }
+
+  return *this;
+}
+
+ExternalDmaMapping::~ExternalDmaMapping() noexcept { release(); }
+
+void ExternalDmaMapping::release() noexcept {
+  if (m_state != nullptr) {
+    if (!m_state->domain.is_null() && m_iova_base != 0) {
+      (void)sys::dev::domain_unmap(m_state->domain, m_iova_base);
+      const std::size_t bytes = m_page_count * PAGE_SIZE;
+      rt::LockGuard guard{m_state->lock};
+      m_state->free_iova_locked(m_iova_base, bytes);
+    }
+
+    m_state->release();
+    m_state = nullptr;
+  }
+
+  m_iova_base = 0;
+  m_page_count = 0;
+}
+
 DmaContext::DmaContext(DmaContext&& other) noexcept
     : m_state(std::exchange(other.m_state, nullptr)) {}
 
@@ -344,6 +387,75 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
   }
 
   return DmaBuffer{m_state, *vmo, virt, *aligned, first_addr, std::move(segs)};
+}
+
+sys::Result<ExternalDmaMapping> DmaContext::map_external(
+    sys::CapId vmo, std::size_t first_page, std::size_t page_count, bool device_writable,
+    std::span<std::uint64_t> out_page_addrs, std::span<std::byte> fault_span,
+    std::size_t fault_page_offset) const noexcept {
+  if (m_state == nullptr || vmo.is_null() || page_count == 0 || out_page_addrs.size() < page_count)
+      [[unlikely]] {
+    return std::unexpected(sys::Error::InvalidArgument);
+  }
+
+  const auto bytes = ulib::maths::checked_mul<std::size_t>(page_count, PAGE_SIZE);
+  if (!bytes) [[unlikely]] {
+    return std::unexpected(sys::Error::OutOfBounds);
+  }
+
+  if (!m_state->domain.is_null()) {
+    std::uint64_t iova = 0;
+    {
+      rt::LockGuard guard{m_state->lock};
+      const auto alloc_res = m_state->alloc_iova_locked(*bytes);
+      if (!alloc_res) [[unlikely]] {
+        return std::unexpected(alloc_res.error());
+      }
+
+      iova = *alloc_res;
+    }
+
+    const auto dmap =
+        sys::dev::domain_map(m_state->domain, vmo, first_page, page_count, iova, device_writable);
+    if (!dmap) [[unlikely]] {
+      rt::LockGuard guard{m_state->lock};
+      m_state->free_iova_locked(iova, *bytes);
+      return std::unexpected(dmap.error());
+    }
+
+    for (std::size_t p = 0; p < page_count; ++p) {
+      out_page_addrs[p] = iova + p * PAGE_SIZE;
+    }
+
+    return ExternalDmaMapping{m_state, iova, page_count};
+  }
+
+  // Physical-bypass DMA (no IOMMU): translate and pin each VMO page.
+  for (std::size_t p = 0; p < page_count; ++p) {
+    auto phys = sys::mem::translate_object(vmo, first_page + p);
+    if (!phys && phys.error() == sys::Error::NotFound && !fault_span.empty()) {
+      // Fault in a lazily allocated page via the driver's mapping, then retry once.
+      const std::size_t span_off = (p == 0) ? 0 : (p * PAGE_SIZE - fault_page_offset);
+      if (span_off < fault_span.size()) {
+        auto* touch = reinterpret_cast<volatile std::byte*>(fault_span.data() + span_off);
+        if (device_writable) {
+          *touch = std::byte{0};
+        } else {
+          (void)*touch;
+        }
+
+        phys = sys::mem::translate_object(vmo, first_page + p);
+      }
+    }
+
+    if (!phys) [[unlikely]] {
+      return std::unexpected(phys.error());
+    }
+
+    out_page_addrs[p] = *phys;
+  }
+
+  return ExternalDmaMapping{nullptr, 0, page_count};
 }
 
 MmioWindow::MmioWindow(MmioWindow&& other) noexcept

@@ -48,6 +48,31 @@ class DmaBuffer {
   }
 };
 
+class ExternalDmaMapping {
+  detail::DmaState* m_state{nullptr};
+  std::uint64_t m_iova_base{0};
+  std::size_t m_page_count{0};
+
+  ExternalDmaMapping(detail::DmaState* state, std::uint64_t iova_base,
+                     std::size_t page_count) noexcept;
+
+  friend class DmaContext;
+
+ public:
+  ExternalDmaMapping() noexcept = default;
+  ExternalDmaMapping(const ExternalDmaMapping&) = delete;
+  ExternalDmaMapping& operator=(const ExternalDmaMapping&) = delete;
+  ExternalDmaMapping(ExternalDmaMapping&& other) noexcept;
+  ExternalDmaMapping& operator=(ExternalDmaMapping&& other) noexcept;
+  ~ExternalDmaMapping() noexcept;
+
+  void release() noexcept;
+
+  [[nodiscard]] bool uses_iommu() const noexcept { return m_iova_base != 0; }
+  [[nodiscard]] std::uint64_t iova_base() const noexcept { return m_iova_base; }
+  [[nodiscard]] std::size_t page_count() const noexcept { return m_page_count; }
+};
+
 class DmaContext {
   detail::DmaState* m_state{nullptr};
 
@@ -71,6 +96,11 @@ class DmaContext {
 
   [[nodiscard]] sys::Result<DmaBuffer> alloc(
       std::size_t size_bytes, sys::CacheMode cache = sys::CacheMode::WriteBack) const noexcept;
+
+  [[nodiscard]] sys::Result<ExternalDmaMapping> map_external(
+      sys::CapId vmo, std::size_t first_page, std::size_t page_count, bool device_writable,
+      std::span<std::uint64_t> out_page_addrs, std::span<std::byte> fault_span = {},
+      std::size_t fault_page_offset = 0) const noexcept;
 };
 
 class MmioWindow {

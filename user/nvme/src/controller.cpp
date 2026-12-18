@@ -50,10 +50,12 @@ NvmeController::NvmeController(NvmeController&& other) noexcept
       m_admin(std::move(other.m_admin)),
       m_io(std::move(other.m_io)),
       m_prp_buf(std::move(other.m_prp_buf)),
+      m_zc_prp_buf(std::move(other.m_zc_prp_buf)),
       m_bounce_buf(std::move(other.m_bounce_buf)),
       m_bounce_prp1(std::exchange(other.m_bounce_prp1, 0)),
       m_bounce_prp2_direct(std::exchange(other.m_bounce_prp2_direct, 0)),
       m_max_transfer_bytes(std::exchange(other.m_max_transfer_bytes, BOUNCE_BYTES)),
+      m_zc_max_transfer_bytes(std::exchange(other.m_zc_max_transfer_bytes, ZC_MAX_BYTES)),
       m_irq(std::exchange(other.m_irq, sys::NULL_CAP)),
       m_irq_notif(std::exchange(other.m_irq_notif, sys::NULL_CAP)),
       m_io_iv(std::exchange(other.m_io_iv, 0)),
@@ -95,6 +97,8 @@ NvmeController& NvmeController::operator=(NvmeController&& other) noexcept {
     m_model = other.m_model;
     other.m_model.fill('\0');
     m_namespaces = std::move(other.m_namespaces);
+    m_zc_prp_buf = std::move(other.m_zc_prp_buf);
+    m_zc_max_transfer_bytes = std::exchange(other.m_zc_max_transfer_bytes, ZC_MAX_BYTES);
   }
 
   return *this;
@@ -137,6 +141,7 @@ void NvmeController::release() noexcept {
   m_irq_is_msix = false;
   m_bounce_prp1 = 0;
   m_bounce_prp2_direct = 0;
+  m_zc_max_transfer_bytes = ZC_MAX_BYTES;
   m_max_transfer_bytes = BOUNCE_BYTES;
   m_supports_flush = false;
   m_supports_dsm = false;
@@ -146,6 +151,7 @@ void NvmeController::release() noexcept {
 
   m_bounce_buf.release();
   m_prp_buf.release();
+  m_zc_prp_buf.release();
   m_io.sq_buf.release();
   m_io.cq_buf.release();
   m_admin.sq_buf.release();
@@ -313,6 +319,9 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
   m_max_transfer_bytes = ctrl_info.max_transfer_bytes != 0
                              ? std::min(BOUNCE_BYTES, ctrl_info.max_transfer_bytes)
                              : BOUNCE_BYTES;
+  m_zc_max_transfer_bytes = ctrl_info.max_transfer_bytes != 0
+                                ? std::min(ZC_MAX_BYTES, ctrl_info.max_transfer_bytes)
+                                : ZC_MAX_BYTES;
 
   // Active Namespace ID List (CNS = 0x02); fall back to 1..min(NN, MAX_NAMESPACES) if rejected.
   ulib::Vector<std::uint32_t> nsids{};
@@ -355,6 +364,7 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
     rt::blk::DeviceFlags flags = rt::blk::DeviceFlags::None;
     if (m_supports_flush) flags = flags | rt::blk::DeviceFlags::SupportsFlush;
     if (m_supports_dsm) flags = flags | rt::blk::DeviceFlags::SupportsDiscard;
+    flags = flags | rt::blk::DeviceFlags::SupportsFua;
 
     rt::blk::DeviceInfo info{
         .block_size = ns_info->block_size,
@@ -382,6 +392,73 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
 
   if (m_namespaces.empty()) {
     return std::unexpected(sys::Error::NotFound);
+  }
+
+  return {};
+}
+
+sys::Result<void> NvmeController::execute_zero_copy(std::uint32_t nsid, std::uint64_t start_lba,
+                                                    std::uint32_t block_count,
+                                                    std::uint32_t block_size, bool is_write,
+                                                    bool fua, bool use_irq,
+                                                    const blk_server::IoRequest& req) noexcept {
+  std::uint32_t max_blocks_per_cmd =
+      std::min(static_cast<std::uint32_t>(m_zc_max_transfer_bytes / block_size), MAX_NLB_PER_CMD);
+  if (max_blocks_per_cmd == 0) [[unlikely]] {
+    return std::unexpected(sys::Error::InvalidArgument);
+  }
+
+  // Up to 1 page in PRP1 + MAX_PRP_PAGES (512) entries in the PRP2 list = 513 pages max.
+  std::array<std::uint64_t, MAX_PRP_PAGES + 1> page_addrs{};
+  auto* prp_list = reinterpret_cast<std::uint64_t*>(m_zc_prp_buf.virt());
+
+  std::uint32_t done_blocks = 0;
+  while (done_blocks < block_count) {
+    const std::uint32_t chunk_blocks = std::min(max_blocks_per_cmd, block_count - done_blocks);
+    const std::size_t chunk_bytes = static_cast<std::size_t>(chunk_blocks) * block_size;
+    const std::size_t byte_off = static_cast<std::size_t>(done_blocks) * block_size;
+    const std::size_t cur_vmo_off = req.vmo_offset + byte_off;
+    const std::size_t first_page = cur_vmo_off / sys::PAGE_SIZE;
+    const std::size_t page_off = cur_vmo_off % sys::PAGE_SIZE;
+    const std::size_t num_pages = ulib::maths::div_round_up(page_off + chunk_bytes, sys::PAGE_SIZE);
+
+    if (num_pages == 0 || num_pages > page_addrs.size()) [[unlikely]] {
+      return std::unexpected(sys::Error::OutOfBounds);
+    }
+
+    auto mapping = m_dma.map_external(req.vmo, first_page, num_pages, /*device_writable=*/!is_write,
+                                      std::span{page_addrs.data(), num_pages},
+                                      req.data.subspan(byte_off, chunk_bytes), page_off);
+    if (!mapping) {
+      // Only safe to fall back to bounce if no chunks have been committed yet.
+      if (done_blocks == 0) {
+        return std::unexpected(mapping.error());
+      }
+
+      return std::unexpected(mapping.error());
+    }
+
+    std::uint64_t prp1 = page_addrs[0] + page_off;
+    std::uint64_t prp2 = 0;
+    if (num_pages == 2) {
+      prp2 = page_addrs[1];
+    } else if (num_pages > 2) {
+      for (std::size_t i = 1; i < num_pages; ++i) {
+        prp_list[i - 1] = page_addrs[i];
+      }
+
+      std::atomic_thread_fence(std::memory_order_release);
+      prp2 = m_zc_prp_buf.device_addr();
+    }
+
+    SqEntry cmd =
+        SqEntry::rw(is_write, nsid, start_lba + done_blocks, chunk_blocks, prp1, prp2, fua);
+    auto res = submit_sync(m_io, cmd, use_irq);
+    if (!res) [[unlikely]] {
+      return std::unexpected(res.error());
+    }
+
+    done_blocks += chunk_blocks;
   }
 
   return {};
@@ -459,8 +536,9 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
   auto iosq = out.m_dma.alloc(sys::PAGE_SIZE);
   auto iocq = out.m_dma.alloc(sys::PAGE_SIZE);
   auto prp = out.m_dma.alloc(sys::PAGE_SIZE);
+  auto zc_prp = out.m_dma.alloc(sys::PAGE_SIZE);
   auto bounce = out.m_dma.alloc(BOUNCE_BYTES);
-  if (!asq || !acq || !iosq || !iocq || !prp || !bounce) [[unlikely]] {
+  if (!asq || !acq || !iosq || !iocq || !prp || !zc_prp || !bounce) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfMemory);
   }
 
@@ -469,6 +547,7 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
   out.m_io.sq_buf = std::move(*iosq);
   out.m_io.cq_buf = std::move(*iocq);
   out.m_prp_buf = std::move(*prp);
+  out.m_zc_prp_buf = std::move(*zc_prp);
   out.m_bounce_buf = std::move(*bounce);
 
   // Precompute PRP1, direct PRP2, and the static PRP2 list for the fixed bounce buffer once.
@@ -662,28 +741,43 @@ sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const std::uint32_t max_blocks_per_cmd = std::min<std::uint32_t>(
-      static_cast<std::uint32_t>(m_max_transfer_bytes / block_size), MAX_NLB_PER_CMD);
+  const std::uint32_t max_blocks_per_cmd =
+      std::min(static_cast<std::uint32_t>(m_max_transfer_bytes / block_size), MAX_NLB_PER_CMD);
   if (max_blocks_per_cmd == 0) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
   const bool is_write = (req.op == rt::blk::IoOp::Write);
+  const bool fua = is_write && rt::blk::has_flag(req.flags, rt::blk::IoFlags::Fua);
   std::uint32_t done_blocks = 0;
+  if (!req.vmo.is_null() && (req.vmo_offset & 3u) == 0) {
+    const auto zc =
+        execute_zero_copy(nsid, req.lba, req.block_count, block_size, is_write, fua, use_irq, req);
+    if (zc) {
+      return req.block_count;
+    }
+
+    // Fall back to bounce buffer only when VMO lacks DMA/Manage rights; propagate real I/O errors.
+    if (zc.error() != sys::Error::AccessDenied) [[unlikely]] {
+      return std::unexpected(zc.error());
+    }
+  }
+
   while (done_blocks < req.block_count) {
     const std::uint32_t chunk_blocks = std::min(max_blocks_per_cmd, req.block_count - done_blocks);
-    const std::size_t chunk_bytes = static_cast<std::size_t>(chunk_blocks) * block_size;
-    const std::size_t byte_off = static_cast<std::size_t>(done_blocks) * block_size;
+    const auto chunk_bytes = static_cast<std::size_t>(chunk_blocks) * block_size;
+    const auto byte_off = static_cast<std::size_t>(done_blocks) * block_size;
     const std::uint64_t lba = req.lba + done_blocks;
 
     if (is_write) {
       ulib::memcpy(m_bounce_buf.virt(), req.data.data() + byte_off, chunk_bytes);
     }
 
-    SqEntry cmd = SqEntry::rw(is_write, nsid, lba, chunk_blocks, 0, 0);
+    SqEntry cmd = SqEntry::rw(is_write, nsid, lba, chunk_blocks, 0, 0, fua);
     set_bounce_prps(cmd, chunk_bytes);
 
-    if (const auto res = submit_sync(m_io, cmd, use_irq); !res) [[unlikely]] {
+    const auto res = submit_sync(m_io, cmd, use_irq);
+    if (!res) [[unlikely]] {
       return std::unexpected(res.error());
     }
 

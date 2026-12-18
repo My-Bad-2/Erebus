@@ -39,6 +39,7 @@ class NvmeController {
   static constexpr std::size_t BOUNCE_PAGES = BOUNCE_BYTES / sys::PAGE_SIZE;
   static constexpr std::size_t DMA_POOL_QUOTA = 1024 * 1024;
   static constexpr std::size_t MAX_NAMESPACES = 16;
+  static constexpr std::size_t ZC_MAX_BYTES = MAX_PRP_PAGES * sys::PAGE_SIZE;  // 2 MiB (512 PRPs)
 
   static_assert(ADMIN_Q_DEPTH * sizeof(SqEntry) <= sys::PAGE_SIZE);
   static_assert(IO_Q_DEPTH * sizeof(SqEntry) <= sys::PAGE_SIZE);
@@ -61,12 +62,15 @@ class NvmeController {
 
   QueuePair m_admin{};
   QueuePair m_io{};
+
   dma::DmaBuffer m_prp_buf{};
+  dma::DmaBuffer m_zc_prp_buf{};
   dma::DmaBuffer m_bounce_buf{};
 
   std::uint64_t m_bounce_prp1{0};
   std::uint64_t m_bounce_prp2_direct{0};
   std::size_t m_max_transfer_bytes{BOUNCE_BYTES};
+  std::size_t m_zc_max_transfer_bytes{ZC_MAX_BYTES};
 
   sys::CapId m_irq{sys::NULL_CAP};
   sys::CapId m_irq_notif{sys::NULL_CAP};
@@ -117,6 +121,12 @@ class NvmeController {
   void set_bounce_prps(SqEntry& cmd, std::size_t byte_len) const noexcept;
   [[nodiscard]] sys::Result<void> probe_namespaces(std::uint32_t ctrl_index,
                                                    std::uint8_t mpsmin) noexcept;
+
+  [[nodiscard]] sys::Result<void> execute_zero_copy(std::uint32_t nsid, std::uint64_t start_lba,
+                                                    std::uint32_t block_count,
+                                                    std::uint32_t block_size, bool is_write,
+                                                    bool fua, bool use_irq,
+                                                    const blk_server::IoRequest& req) noexcept;
 
  public:
   NvmeController(const NvmeController&) = delete;

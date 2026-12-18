@@ -251,9 +251,11 @@ struct alignas(64) SqEntry {
     return SqEntry{.opcode = NVM_FLUSH, .nsid = nsid};
   }
 
+  static constexpr std::uint32_t NVM_RW_FUA = 1u << 30;
+
   [[nodiscard]] static constexpr SqEntry rw(bool is_write, std::uint32_t nsid, std::uint64_t lba,
                                             std::uint32_t block_count, std::uint64_t prp1,
-                                            std::uint64_t prp2) noexcept {
+                                            std::uint64_t prp2, bool fua = false) noexcept {
     return SqEntry{
         .opcode = is_write ? NVM_WRITE : NVM_READ,
         .nsid = nsid,
@@ -261,7 +263,7 @@ struct alignas(64) SqEntry {
         .prp2 = prp2,
         .cdw10 = static_cast<std::uint32_t>(lba),
         .cdw11 = static_cast<std::uint32_t>(lba >> 32),
-        .cdw12 = block_count - 1u,
+        .cdw12 = (block_count - 1u) | (fua ? NVM_RW_FUA : 0u),
     };
   }
 

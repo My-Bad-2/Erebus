@@ -67,6 +67,27 @@ consteval std::array<std::uint32_t, 256> make_crc32_table() noexcept {
 
 constexpr std::array<std::uint32_t, 256> CRC32_TABLE = make_crc32_table();
 
+[[nodiscard]] std::uint32_t crc32_ieee_update(std::uint32_t crc,
+                                              std::span<const std::byte> data) noexcept {
+  for (std::byte raw : data) {
+    const std::uint8_t idx = static_cast<std::uint8_t>(crc) ^ std::to_integer<std::uint8_t>(raw);
+    crc = (crc >> 8) ^ CRC32_TABLE[idx];
+  }
+
+  return crc;
+}
+
+[[nodiscard]] std::uint32_t gpt_header_crc32(std::span<const std::byte> hdr_bytes) noexcept {
+  constexpr std::size_t CRC_OFF = offsetof(GptHeader, header_crc32);
+  constexpr std::array<std::byte, 4> ZEROS{};
+
+  std::uint32_t crc = 0xFFFFFFFF;
+  crc = crc32_ieee_update(crc, hdr_bytes.subspan(0, CRC_OFF));
+  crc = crc32_ieee_update(crc, ZEROS);
+  crc = crc32_ieee_update(crc, hdr_bytes.subspan(CRC_OFF + 4));
+  return ~crc;
+}
+
 [[nodiscard]] bool is_zero_guid(const std::uint8_t (&guid)[16]) noexcept {
   for (const std::uint8_t b : guid) {
     if (b != 0) {
@@ -76,16 +97,110 @@ constexpr std::array<std::uint32_t, 256> CRC32_TABLE = make_crc32_table();
 
   return true;
 }
+
+[[nodiscard]] bool parse_gpt_at(std::span<const std::byte> buf, std::uint64_t buf_start_lba,
+                                std::uint64_t expected_hdr_lba, std::uint32_t block_size,
+                                std::uint64_t total_blocks,
+                                ulib::Vector<PartitionDesc>& out) noexcept {
+  if (expected_hdr_lba < buf_start_lba) {
+    return false;
+  }
+
+  const auto hdr_off =
+      ulib::maths::checked_mul<std::uint64_t>(expected_hdr_lba - buf_start_lba, block_size);
+  if (!hdr_off || *hdr_off > buf.size() || buf.size() - *hdr_off < block_size) {
+    return false;
+  }
+
+  GptHeader hdr{};
+  ulib::memcpy(&hdr, buf.data() + *hdr_off, sizeof(hdr));
+
+  const bool usable_valid =
+      hdr.first_usable_lba <= hdr.last_usable_lba && hdr.last_usable_lba < total_blocks;
+  if (hdr.signature != GPT_SIGNATURE || hdr.my_lba != expected_hdr_lba || !usable_valid ||
+      hdr.header_size < sizeof(GptHeader) || hdr.header_size > block_size ||
+      hdr.size_of_partition_entry < sizeof(GptEntry) || hdr.num_partition_entries == 0 ||
+      hdr.num_partition_entries > MAX_GPT_ENTRIES) {
+    return false;
+  }
+
+  const std::uint32_t computed_hdr_crc =
+      gpt_header_crc32(buf.subspan(static_cast<std::size_t>(*hdr_off), hdr.header_size));
+  if (computed_hdr_crc != hdr.header_crc32) {
+    return false;
+  }
+
+  if (hdr.partition_entry_lba < buf_start_lba) {
+    return false;
+  }
+
+  const auto entry_off =
+      ulib::maths::checked_mul<std::uint64_t>(hdr.partition_entry_lba - buf_start_lba, block_size);
+  const auto entry_bytes = ulib::maths::checked_mul<std::uint64_t>(hdr.num_partition_entries,
+                                                                   hdr.size_of_partition_entry);
+  if (!entry_off || !entry_bytes || *entry_off > buf.size() ||
+      *entry_bytes > buf.size() - *entry_off) {
+    return false;
+  }
+
+  const auto entry_span =
+      buf.subspan(static_cast<std::size_t>(*entry_off), static_cast<std::size_t>(*entry_bytes));
+  if (crc32_ieee(entry_span) != hdr.partition_entry_array_crc32) {
+    return false;
+  }
+
+  for (std::uint32_t i = 0; i < hdr.num_partition_entries; ++i) {
+    GptEntry entry{};
+    const std::byte* src =
+        entry_span.data() + static_cast<std::size_t>(i) * hdr.size_of_partition_entry;
+    ulib::memcpy(&entry, src, sizeof(entry));
+
+    if (is_zero_guid(entry.type_guid) || entry.last_lba < entry.first_lba ||
+        entry.first_lba < hdr.first_usable_lba || entry.last_lba > hdr.last_usable_lba) {
+      continue;
+    }
+
+    PartitionDesc desc{
+        .index = i + 1,
+        .is_gpt = true,
+        .mbr_type = 0,
+        .start_lba = entry.first_lba,
+        .block_count = (entry.last_lba - entry.first_lba) + 1,
+    };
+    ulib::memcpy(desc.type_guid.data(), entry.type_guid, sizeof(entry.type_guid));
+    ulib::memcpy(desc.unique_guid.data(), entry.unique_guid, sizeof(entry.unique_guid));
+    (void)out.push_back(desc);
+  }
+
+  return true;
+}
 }  // namespace
 
 std::uint32_t crc32_ieee(std::span<const std::byte> data) noexcept {
-  std::uint32_t crc = 0xFFFFFFFF;
-  for (const std::byte raw : data) {
-    const std::uint8_t idx = static_cast<std::uint8_t>(crc) ^ std::to_integer<std::uint8_t>(raw);
-    crc = (crc >> 8) ^ CRC32_TABLE[idx];
+  return ~crc32_ieee_update(0xFFFFFFFF, data);
+}
+
+bool has_protective_mbr(std::span<const std::byte> prefix_bytes,
+                        std::uint32_t block_size) noexcept {
+  if (block_size < 512 || !std::has_single_bit(block_size) || prefix_bytes.size() < 512) {
+    return false;
   }
 
-  return ~crc;
+  if (std::to_integer<std::uint8_t>(prefix_bytes[510]) != 0x55 ||
+      std::to_integer<std::uint8_t>(prefix_bytes[511]) != 0xAA) {
+    return false;
+  }
+
+  for (std::uint32_t i = 0; i < 4; ++i) {
+    MbrEntry entry{};
+    ulib::memcpy(&entry, prefix_bytes.data() + 446 + static_cast<std::size_t>(i) * sizeof(entry),
+                 sizeof(entry));
+    if (entry.type == 0xEEu) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 ulib::Vector<PartitionDesc> parse_partitions(std::span<const std::byte> prefix_bytes,
@@ -96,68 +211,10 @@ ulib::Vector<PartitionDesc> parse_partitions(std::span<const std::byte> prefix_b
     return out;
   }
 
-  // Try GPT at LBA 1 first.
-  if (prefix_bytes.size() >= static_cast<std::size_t>(block_size) * 2) {
-    GptHeader hdr{};
-    ulib::memcpy(&hdr, prefix_bytes.data() + block_size, sizeof(hdr));
-
-    const bool usable_valid =
-        hdr.first_usable_lba <= hdr.last_usable_lba && hdr.last_usable_lba < total_blocks;
-    if (hdr.signature == GPT_SIGNATURE && hdr.my_lba == 1 && usable_valid &&
-        hdr.header_size >= sizeof(GptHeader) && hdr.header_size <= block_size &&
-        hdr.size_of_partition_entry >= sizeof(GptEntry) && hdr.num_partition_entries > 0 &&
-        hdr.num_partition_entries <= MAX_GPT_ENTRIES) {
-      std::array<std::byte, 512> hdr_copy{};
-      if (hdr.header_size <= hdr_copy.size()) {
-        ulib::memcpy(hdr_copy.data(), prefix_bytes.data() + block_size, hdr.header_size);
-        ulib::memset(hdr_copy.data() + offsetof(GptHeader, header_crc32), 0, sizeof(std::uint32_t));
-
-        const std::uint32_t computed_hdr_crc =
-            crc32_ieee(std::span{hdr_copy.data(), hdr.header_size});
-
-        const auto offset =
-            ulib::maths::checked_mul<std::uint64_t>(hdr.partition_entry_lba, block_size);
-        const auto bytes = ulib::maths::checked_mul<std::uint64_t>(hdr.num_partition_entries,
-                                                                   hdr.size_of_partition_entry);
-
-        const bool entries_in_bounds =
-            offset
-                .and_then([&](std::uint64_t off) {
-                  return off <= prefix_bytes.size() ? std::optional{prefix_bytes.size() - off}
-                                                    : std::nullopt;
-                })
-                .transform([&](std::uint64_t remaining) { return bytes && *bytes <= remaining; })
-                .value_or(false);
-
-        if (computed_hdr_crc == hdr.header_crc32 && entries_in_bounds) {
-          const auto entry_span = prefix_bytes.subspan(*offset, *bytes);
-          if (crc32_ieee(entry_span) == hdr.partition_entry_array_crc32) {
-            for (std::uint32_t i = 0; i < hdr.num_partition_entries; ++i) {
-              GptEntry entry{};
-              const std::byte* src =
-                  entry_span.data() + static_cast<std::size_t>(i) * hdr.size_of_partition_entry;
-              ulib::memcpy(&entry, src, sizeof(entry));
-
-              if (is_zero_guid(entry.type_guid) || entry.last_lba < entry.first_lba ||
-                  entry.first_lba < hdr.first_usable_lba || entry.last_lba > hdr.last_usable_lba) {
-                continue;
-              }
-
-              const std::uint64_t count = (entry.last_lba - entry.first_lba) + 1;
-              const PartitionDesc desc{
-                  .index = i + 1,
-                  .is_gpt = true,
-                  .start_lba = entry.first_lba,
-                  .block_count = count,
-              };
-              (void)out.push_back(desc);
-            }
-
-            return out;
-          }
-        }
-      }
-    }
+  // Try primary GPT at LBA 1 first.
+  if (parse_gpt_at(prefix_bytes, /*buf_start_lba=*/0, /*expected_hdr_lba=*/1, block_size,
+                   total_blocks, out)) {
+    return out;
   }
 
   // Fallback: legacy MBR at LBA 0.
@@ -184,12 +241,28 @@ ulib::Vector<PartitionDesc> parse_partitions(std::span<const std::byte> prefix_b
     const PartitionDesc desc{
         .index = i + 1,
         .is_gpt = false,
+        .mbr_type = entry.type,
         .start_lba = start,
         .block_count = count,
     };
     (void)out.push_back(desc);
   }
 
+  return out;
+}
+
+ulib::Vector<PartitionDesc> parse_backup_gpt(std::span<const std::byte> suffix_bytes,
+                                             std::uint64_t suffix_start_lba,
+                                             std::uint32_t block_size,
+                                             std::uint64_t total_blocks) noexcept {
+  ulib::Vector<PartitionDesc> out{};
+  if (block_size < 512 || !std::has_single_bit(block_size) || total_blocks < 2 ||
+      suffix_bytes.size() < block_size) {
+    return out;
+  }
+
+  (void)parse_gpt_at(suffix_bytes, suffix_start_lba, total_blocks - 1, block_size, total_blocks,
+                     out);
   return out;
 }
 }  // namespace user::blk_mgr
