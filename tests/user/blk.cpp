@@ -2,12 +2,11 @@
 // BlockManagerService probe/slice/ownership lifecycle.
 #include "rt/blk.hpp"
 
-#include <string.h>
-
 #include <array>
+#include <bit/endian.hpp>
 #include <cstddef>
 #include <cstdint>
-#include <endian.hpp>
+#include <cstring>
 #include <span>
 #include <utility>
 
@@ -37,7 +36,7 @@ void write_u64_le(std::byte* p, std::uint64_t v) noexcept {
 void build_gpt_image(std::span<std::byte> buf, std::uint64_t total_blocks, std::uint64_t p1_first,
                      std::uint64_t p1_last, std::uint64_t p2_first,
                      std::uint64_t p2_last) noexcept {
-  ulib::memset(buf.data(), 0, buf.size());
+  std::memset(buf.data(), 0, buf.size());
 
   // Protective MBR at LBA 0.
   buf[446 + 4] = std::byte{0xEE};
@@ -106,7 +105,7 @@ KTEST(BlkPartition, crc32_ieee_and_gpt_mbr_parsing) {
   KEXPECT_EQ(bad_gpt.size(), 0u);
 
   // Valid legacy MBR with two good entries and one out-of-bounds entry.
-  ulib::memset(disk.data(), 0, SECTOR_SIZE);
+  std::memset(disk.data(), 0, SECTOR_SIZE);
   disk[446 + 4] = std::byte{0x83};
   write_u32_le(&disk[446 + 8], 64);
   write_u32_le(&disk[446 + 12], 256);
@@ -205,7 +204,7 @@ KTEST(BlkDriver, ioring_read_write_discard_and_bounds) {
   for (std::size_t i = 0; i < 2048; ++i) {
     bytes[i] = static_cast<std::byte>((i * 13 + 7) & 0xFF);
   }
-  ulib::memset(bytes + 2048, 0, 2048);
+  std::memset(bytes + 2048, 0, 2048);
 
   const auto wr = session->submit_sync({
       .user_data = 11,
@@ -229,7 +228,7 @@ KTEST(BlkDriver, ioring_read_write_discard_and_bounds) {
   });
   KREQUIRE_OK(rd);
   KEXPECT_EQ(rd->status, sys::Error::Success);
-  KEXPECT_EQ(ulib::memcmp(bytes, bytes + 2048, 2048), 0);
+  KEXPECT_EQ(std::memcmp(bytes, bytes + 2048, 2048), 0);
 
   // Discard zeroes those sectors.
   const auto dc = session->submit_sync({
@@ -386,7 +385,7 @@ KTEST(BlkManager, probes_gpt_disk_creates_slices_and_enforces_bounds) {
   auto session = rt::blk::QueueSession::open(opened->driver_ep, opened->local_device_id);
   KREQUIRE_OK(session);
 
-  ulib::memset(*mapped, 0x5A, SECTOR_SIZE);
+  std::memset(*mapped, 0x5A, SECTOR_SIZE);
   const auto wr = session->submit_sync({
       .user_data = 1,
       .lba = 0,
@@ -405,7 +404,7 @@ KTEST(BlkManager, probes_gpt_disk_creates_slices_and_enforces_bounds) {
       .block_count = 1,
       .data = verify,
   }));
-  KEXPECT_EQ(ulib::memcmp(verify.data(), *mapped, SECTOR_SIZE), 0);
+  KEXPECT_EQ(std::memcmp(verify.data(), *mapped, SECTOR_SIZE), 0);
 
   const auto slice_oob = session->submit_sync({
       .user_data = 2,

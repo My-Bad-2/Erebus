@@ -5,8 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <erebus/pci_regs.hpp>
 #include <optional>
-#include <pci_regs.hpp>
 
 #include "drivers/pci.hpp"
 #include "memory/address.hpp"

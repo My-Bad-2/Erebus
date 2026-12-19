@@ -1,11 +1,11 @@
 // Runtime services hardening: TAR, ELF64 validation, large aligned heap cache isolation,
 // RPC framing/error handling, ProcessBuilder errors, and ServiceRegistry lifecycle.
 #include <elf.h>
-#include <string.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string_view>
 
@@ -37,19 +37,19 @@ void write_octal(std::span<std::byte> field, std::uint64_t value) noexcept {
 void stamp_tar_header(std::span<std::byte> hdr, std::string_view name, std::string_view prefix,
                       std::size_t payload_size, char type = '0',
                       std::uint32_t mode = 0644) noexcept {
-  ulib::memset(hdr.data(), 0, TAR_BLOCK);
-  ulib::memcpy(hdr.data(), name.data(), name.size());
+  std::memset(hdr.data(), 0, TAR_BLOCK);
+  std::memcpy(hdr.data(), name.data(), name.size());
   write_octal(hdr.subspan(100, 8), mode);
   write_octal(hdr.subspan(124, 12), payload_size);
   hdr[156] = static_cast<std::byte>(type);
-  ulib::memcpy(hdr.data() + 257, "ustar\0", 6);
+  std::memcpy(hdr.data() + 257, "ustar\0", 6);
   hdr[263] = std::byte{'0'};
   hdr[264] = std::byte{'0'};
   if (!prefix.empty()) {
-    ulib::memcpy(hdr.data() + 345, prefix.data(), prefix.size());
+    std::memcpy(hdr.data() + 345, prefix.data(), prefix.size());
   }
 
-  ulib::memset(hdr.data() + 148, ' ', 8);
+  std::memset(hdr.data() + 148, ' ', 8);
   std::uint64_t sum = 0;
   for (const std::byte b : hdr) {
     sum += static_cast<std::uint64_t>(b);
@@ -66,14 +66,14 @@ KTEST(Tar, validates_headers_paths_and_rejects_truncation) {
   const std::string_view payload = "erebus-driver-payload";
   stamp_tar_header(std::span{archive}.subspan(0, TAR_BLOCK), "./pci.elf", "./boot/drivers",
                    payload.size());
-  ulib::memcpy(archive.data() + TAR_BLOCK, payload.data(), payload.size());
+  std::memcpy(archive.data() + TAR_BLOCK, payload.data(), payload.size());
 
   const auto found = rt::tar::find_entry(archive, "boot/drivers/pci.elf");
   KREQUIRE_OK(found);
   KEXPECT_EQ(found->basename(), "pci.elf");
   KEXPECT(found->is_safe_path());
   KEXPECT_EQ(found->data.size(), payload.size());
-  KEXPECT_EQ(ulib::memcmp(found->data.data(), payload.data(), payload.size()), 0);
+  KEXPECT_EQ(std::memcmp(found->data.data(), payload.data(), payload.size()), 0);
 
   // Reject unsafe path traversal and absolute paths.
   rt::tar::Entry unsafe_parent{.name = "../etc/passwd", .type = '0'};

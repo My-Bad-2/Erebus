@@ -1,12 +1,11 @@
 #pragma once
 
-#include <string.h>
-
 #include <algorithm>
 #include <array>
-#include <avl_tree.hpp>
+#include <containers/avl_tree.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -164,7 +163,7 @@ template <typename NodeT>
     dst.node_id = child->target != nullptr ? child->target->id : 0;
     dst.kind = child->target != nullptr ? child->target->kind : rt::vfs::NodeKind::Unknown;
     dst.name_len = child->name_len;
-    ulib::memcpy(dst.name.data(), child->name.data(), child->name_len);
+    std::memcpy(dst.name.data(), child->name.data(), child->name_len);
     ++idx;
     batch.next_cursor = idx;
     child = ChildTree<NodeT>::next(*child);

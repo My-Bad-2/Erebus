@@ -1,7 +1,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <expected>
-#include <maths.hpp>
+#include <math/maths.hpp>
 
 #include "boot/boot.hpp"
 #include "core/ipc/driver_caps.hpp"

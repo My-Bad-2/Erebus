@@ -1,7 +1,7 @@
 #include "fb/service.hpp"
 
 #include <cstddef>
-#include <maths.hpp>
+#include <math/maths.hpp>
 
 #include "fb/dirty.hpp"
 #include "sys/syscalls.hpp"

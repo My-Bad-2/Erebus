@@ -1,11 +1,11 @@
 #include "rt/elf.hpp"
 
 #include <elf.h>
-#include <string.h>
 
 #include <array>
 #include <bit>
-#include <maths.hpp>
+#include <cstring>
+#include <math/maths.hpp>
 #include <optional>
 
 #include "sys/syscalls.hpp"
@@ -57,7 +57,7 @@ struct ValidatedSegment {
     }
 
     auto* dst = static_cast<std::byte*>(*staging) + page_off;
-    ulib::memcpy(dst, image.data() + phdr.p_offset, phdr.p_filesz);
+    std::memcpy(dst, image.data() + phdr.p_offset, phdr.p_filesz);
     (void)sys::mem::unmap(*staging);
   }
 
@@ -105,7 +105,7 @@ sys::Result<std::uint64_t> load_into(sys::CapId child_proc,
   }
 
   Elf64_Ehdr ehdr{};
-  ulib::memcpy(&ehdr, image.data(), sizeof(ehdr));
+  std::memcpy(&ehdr, image.data(), sizeof(ehdr));
 
   if (!is_valid_elf(ehdr)) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
@@ -127,7 +127,7 @@ sys::Result<std::uint64_t> load_into(sys::CapId child_proc,
   for (std::uint16_t i = 0; i < ehdr.e_phnum; ++i) {
     Elf64_Phdr phdr{};
     const std::size_t off = ehdr.e_phoff + std::size_t{i} * ehdr.e_phentsize;
-    ulib::memcpy(&phdr, image.data() + off, sizeof(phdr));
+    std::memcpy(&phdr, image.data() + off, sizeof(phdr));
 
     if (phdr.p_type != PT_LOAD) {
       continue;

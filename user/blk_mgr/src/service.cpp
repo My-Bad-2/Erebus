@@ -1,14 +1,13 @@
 #include "blk_mgr/service.hpp"
 
-#include <string.h>
-
 #include <algorithm>
 #include <bit>
-#include <kformat.hpp>
-#include <maths.hpp>
+#include <containers/vector.hpp>
+#include <cstring>
+#include <format/kformat.hpp>
+#include <math/maths.hpp>
 #include <new>
 #include <utility>
-#include <vector.hpp>
 
 #include "blk_mgr/partition.hpp"
 #include "rt/cap.hpp"
@@ -439,7 +438,7 @@ void BlockManagerService::probe_pending_disks() noexcept {
       ulib::StringBuffer sb{slice_name, sizeof(slice_name)};
       ulib::format_to(sb, "{}p{}", base_name, part.index);
       const std::string_view sv = sb.view();
-      ulib::memcpy(sreq.name, sv.data(), sv.size());
+      std::memcpy(sreq.name, sv.data(), sv.size());
 
       const auto slice_local_id = client.create_slice(sreq);
       if (!slice_local_id) {
@@ -471,7 +470,7 @@ void BlockManagerService::probe_pending_disks() noexcept {
       slice_info.is_gpt = static_cast<std::uint8_t>(part.is_gpt ? 1 : 0);
       slice_info.type_guid = part.type_guid;
       slice_info.unique_guid = part.unique_guid;
-      ulib::memcpy(slice_info.name, sreq.name, rt::blk::MAX_NAME_LEN);
+      std::memcpy(slice_info.name, sreq.name, rt::blk::MAX_NAME_LEN);
 
       dev->global_id = slice_global_id;
       dev->driver_id = driver_id;

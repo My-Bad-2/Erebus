@@ -1,4 +1,4 @@
-#include <string.h>
+#include <cstring>
 
 #include "buffers.hpp"
 #include "ktest.hpp"
@@ -13,22 +13,22 @@ alignas(4096) char g_right[8192];
 }  // namespace
 
 KTEST(Strcmp, orders_strings_as_unsigned_char) {
-  KEXPECT_EQ(KLIB_NAMESPACE::strcmp("Erebus", "Erebus"), 0);
-  KEXPECT_EQ(sign(KLIB_NAMESPACE::strcmp("Erebus", "Erebut")), -1);
-  KEXPECT_EQ(sign(KLIB_NAMESPACE::strcmp("Erebut", "Erebus")), 1);
-  KEXPECT_EQ(sign(KLIB_NAMESPACE::strcmp("Ere", "Erebus")), -1);
-  KEXPECT_EQ(sign(KLIB_NAMESPACE::strcmp("", "a")), -1);
+  KEXPECT_EQ(std::strcmp("Erebus", "Erebus"), 0);
+  KEXPECT_EQ(sign(std::strcmp("Erebus", "Erebut")), -1);
+  KEXPECT_EQ(sign(std::strcmp("Erebut", "Erebus")), 1);
+  KEXPECT_EQ(sign(std::strcmp("Ere", "Erebus")), -1);
+  KEXPECT_EQ(sign(std::strcmp("", "a")), -1);
   // 0xFF sorts after 'a' because the bytes compare as unsigned.
-  KEXPECT_EQ(sign(KLIB_NAMESPACE::strcmp("\xFF", "a")), 1);
+  KEXPECT_EQ(sign(std::strcmp("\xFF", "a")), 1);
 }
 
 KTEST(Strncmp, stops_at_the_count_and_the_terminator) {
-  KEXPECT_EQ(KLIB_NAMESPACE::strncmp("abc", "abd", 0), 0);
-  KEXPECT_EQ(KLIB_NAMESPACE::strncmp("abc", "abd", 2), 0);
-  KEXPECT_EQ(sign(KLIB_NAMESPACE::strncmp("abc", "abd", 3)), -1);
+  KEXPECT_EQ(std::strncmp("abc", "abd", 0), 0);
+  KEXPECT_EQ(std::strncmp("abc", "abd", 2), 0);
+  KEXPECT_EQ(sign(std::strncmp("abc", "abd", 3)), -1);
   // Nothing after a terminator counts, however long the count.
-  KEXPECT_EQ(KLIB_NAMESPACE::strncmp("ab\0x", "ab\0y", 8), 0);
-  KEXPECT_EQ(sign(KLIB_NAMESPACE::strncmp("ab", "abc", 64)), -1);
+  KEXPECT_EQ(std::strncmp("ab\0x", "ab\0y", 8), 0);
+  KEXPECT_EQ(sign(std::strncmp("ab", "abc", 64)), -1);
 }
 
 KTEST(Strncmp, finds_differences_at_every_position_and_alignment) {
@@ -40,13 +40,13 @@ KTEST(Strncmp, finds_differences_at_every_position_and_alignment) {
         a[i] = b[i] = static_cast<char>('a' + i % 26);
       }
       a[length] = b[length] = '\0';
-      KREQUIRE_EQ(KLIB_NAMESPACE::strcmp(a, b), 0);
+      KREQUIRE_EQ(std::strcmp(a, b), 0);
 
       const std::size_t at = length / 2;
       b[at] = static_cast<char>(a[at] + 1);
-      KREQUIRE_EQ(sign(KLIB_NAMESPACE::strcmp(a, b)), -1);
-      KREQUIRE_EQ(sign(KLIB_NAMESPACE::strncmp(b, a, length)), 1);
-      KREQUIRE_EQ(KLIB_NAMESPACE::strncmp(a, b, at), 0);
+      KREQUIRE_EQ(sign(std::strcmp(a, b)), -1);
+      KREQUIRE_EQ(sign(std::strncmp(b, a, length)), 1);
+      KREQUIRE_EQ(std::strncmp(a, b, at), 0);
     }
   }
 }
@@ -62,8 +62,8 @@ KTEST(Strncmp, handles_strings_against_a_page_end) {
     }
     a[length] = b[length] = '\0';
 
-    KREQUIRE_EQ(KLIB_NAMESPACE::strncmp(a, b, length + 1), 0);
-    KREQUIRE_EQ(KLIB_NAMESPACE::strcmp(a, b), 0);
+    KREQUIRE_EQ(std::strncmp(a, b, length + 1), 0);
+    KREQUIRE_EQ(std::strcmp(a, b), 0);
   }
 }
 }  // namespace ktest::strings

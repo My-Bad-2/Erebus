@@ -1,12 +1,11 @@
 #include "ahci/controller.hpp"
 
-#include <string.h>
-
 #include <algorithm>
 #include <atomic>
-#include <chrono.hpp>
-#include <kformat.hpp>
-#include <maths.hpp>
+#include <cstring>
+#include <format/kformat.hpp>
+#include <math/maths.hpp>
+#include <time/chrono.hpp>
 #include <utility>
 
 #include "rt/log.hpp"
@@ -324,7 +323,7 @@ sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D&
   }
 
   std::byte* base = port.meta_buf.virt();
-  ulib::memcpy(base + OFF_CTBA, &fis, sizeof(fis));
+  std::memcpy(base + OFF_CTBA, &fis, sizeof(fis));
 
   auto* prdt = reinterpret_cast<PrdtEntry*>(base + OFF_PRDT);
   const auto prdt_count = build_prdt(std::span{prdt, MAX_PRDT}, segs, byte_len, m_s64a);
@@ -561,7 +560,7 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
   };
 
   // IDENTIFY DEVICE (0xEC) into the first 512 B of m_bounce_buf (polled, before GHC.IE).
-  ulib::memset(m_bounce_buf.virt(), 0, 512);
+  std::memset(m_bounce_buf.virt(), 0, 512);
   const auto res =
       issue_slot0(active, FisRegH2D::identify(), false, m_bounce_buf.segments(), 512, false);
   if (!res) [[unlikely]] {
@@ -571,7 +570,7 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
   }
 
   std::array<std::uint16_t, 256> ident_words{};
-  ulib::memcpy(ident_words.data(), m_bounce_buf.virt(), sizeof(ident_words));
+  std::memcpy(ident_words.data(), m_bounce_buf.virt(), sizeof(ident_words));
 
   const auto ident = parse_identify(ident_words);
   if (!ident) [[unlikely]] {
@@ -866,7 +865,7 @@ sys::Result<std::uint32_t> AhciController::execute_io(std::uint32_t port_index,
     const std::uint64_t lba = req.lba + done_blocks;
 
     if (is_write) {
-      ulib::memcpy(m_bounce_buf.virt(), req.data.data() + byte_off, chunk_bytes);
+      std::memcpy(m_bounce_buf.virt(), req.data.data() + byte_off, chunk_bytes);
     }
 
     const FisRegH2D fis =
@@ -878,7 +877,7 @@ sys::Result<std::uint32_t> AhciController::execute_io(std::uint32_t port_index,
     }
 
     if (!is_write) {
-      ulib::memcpy(req.data.data() + byte_off, m_bounce_buf.virt(), chunk_bytes);
+      std::memcpy(req.data.data() + byte_off, m_bounce_buf.virt(), chunk_bytes);
     }
 
     done_blocks += chunk_blocks;

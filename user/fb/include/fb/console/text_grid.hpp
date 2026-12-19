@@ -1,8 +1,8 @@
 #pragma once
 
-#include <maths.hpp>
+#include <containers/vector.hpp>
+#include <math/maths.hpp>
 #include <span>
-#include <vector.hpp>
 
 #include "fb/console/palette.hpp"
 #include "fb/console/vt_parser.hpp"

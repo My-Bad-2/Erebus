@@ -2,8 +2,8 @@
 
 #include <array>
 #include <atomic>
+#include <bit/bmi_word.hpp>
 #include <bit>
-#include <bmi_word.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <expected>

@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono.hpp>
+#include <time/chrono.hpp>
 
 #include "core/ipc/object_cap.hpp"
 #include "hal/user.hpp"

@@ -2,9 +2,9 @@
 // DMA buffers, shared memory, threads and processes, and the limits each of them keeps.
 #include <array>
 #include <atomic>
-#include <chrono.hpp>
 #include <cstdint>
 #include <optional>
+#include <time/chrono.hpp>
 
 #include "../sched/support.hpp"
 #include "core/cspace.hpp"

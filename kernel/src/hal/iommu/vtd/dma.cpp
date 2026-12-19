@@ -1,6 +1,6 @@
 #include <algorithm>
 #include <bit>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <utility>
 
 #include "internal.hpp"
@@ -316,7 +316,7 @@ void detach_scalable_impl(Unit& unit, const Domain& domain, Source source,
     }
 
     (void)wait(unit);
-    klib::memset(entry, 0, 64);
+    std::memset(entry, 0, 64);
     flush(unit, entry, 64);
   }
 

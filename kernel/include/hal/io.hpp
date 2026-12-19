@@ -2,7 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <maths.hpp>
+#include <math/maths.hpp>
 
 #include "memory/address.hpp"
 #include "utils/assert.hpp"

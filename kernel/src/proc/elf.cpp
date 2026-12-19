@@ -4,7 +4,7 @@
 #include <array>
 #include <bit>
 #include <expected>
-#include <maths.hpp>
+#include <math/maths.hpp>
 
 #include "crypto/random.hpp"
 #include "hal/user.hpp"
@@ -571,7 +571,7 @@ class Patcher {
   }
 
   const Elf64_Ehdr& ehdr = header->front();
-  const bool valid_magic = klib::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0;
+  const bool valid_magic = std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0;
 
   const bool valid_ident = valid_magic && ehdr.e_ident[EI_CLASS] == ELFCLASS64 &&
                            ehdr.e_ident[EI_DATA] == ELFDATA2LSB &&

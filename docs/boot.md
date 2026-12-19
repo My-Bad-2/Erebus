@@ -154,8 +154,13 @@ RNG the seed rests on timing jitter and boot data alone, which may be guessable,
 `add_entropy()` accepts anything. Input an attacker knows or even chooses can't make the output
 worse, since the hash can't lose entropy that's already in the pool.
 
-The crypto code also has `secure_zero()`, which wipes memory in a way the compiler can't optimize
-away, and `equal_constant_time()` for comparing secrets without leaking where they differ.
+The portable primitives (`Blake2b`, `chacha20`, `ChaChaRng`, `secure_zero()`,
+`equal_constant_time()`) live in `common/crypto/include/crypto/` (`erebus::kcrypto` /
+`erebus::ucrypto`) under `KLIB_NAMESPACE::crypto`. `ChaCha20` dispatches through `common/simd`
+helpers when 128-bit SIMD is enabled in user space (using SSSE3/AVX-512 rotations where available)
+and falls back to scalar GPR in `-mgeneral-regs-only` kernel builds. `kernel/crypto/` holds only
+the hardware RNG validation,
+`fill_hardware_entropy` static-call dispatch, entropy pool locking, and per-CPU CSPRNG state.
 
 ## The serial console
 
@@ -180,8 +185,8 @@ functions. `glue/cxxabi.cpp` provides the few runtime hooks the compiler still e
   those.
 - A pointer into an ACPI table dies with the `Table` it came from.
 - A ChaCha20 key and nonce give 256 GiB of keystream. Asking for more repeats it.
-- `ChaChaRng` has no destructor, so it can live in per-CPU data. Call `wipe()` on copies you're done
-  with.
+- `ChaChaRng` wipes its key and buffer on destruction; static globals that outlive teardown use
+  `[[clang::no_destroy]]`. Call `wipe()` explicitly if you want to clear a live instance early.
 
 ## Where to find it
 
@@ -191,8 +196,8 @@ functions. `glue/cxxabi.cpp` provides the few runtime hooks the compiler still e
 | `kernel/include/boot/boot.hpp`                                             | Limine requests and `validate()`                |
 | `kernel/include/patch/static_call.hpp`, `kernel/src/patch/static_call.cpp` | static calls                                    |
 | `kernel/include/drivers/acpi/table.hpp`, `kernel/src/drivers/acpi.cpp`     | safe ACPI table access and SPCR setup           |
-| `kernel/include/crypto/random.hpp`                                         | the random generator                            |
-| `kernel/include/crypto/chacha20.hpp`, `blake2b.hpp`                        | the primitives behind it                        |
+| `kernel/include/crypto/random.hpp`, `kernel/src/crypto/random.cpp`         | the kernel CSPRNG and hardware RNG dispatch     |
+| `common/crypto/include/crypto/chacha20.hpp`, `blake2b.hpp`, `bytes.hpp`    | portable primitives shared with user space      |
 | `kernel/include/drivers/uart.hpp`                                          | the serial port                                 |
 | `kernel/src/glue/`                                                         | C++ runtime and uACPI hooks                     |
 | `cmake/scripts/make_initrd.py`                                             | packs `initrd.tar` for the second Limine module |

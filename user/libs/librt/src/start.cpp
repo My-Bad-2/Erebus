@@ -1,7 +1,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
-#include <maths.hpp>
+#include <math/maths.hpp>
 
 #include "rt/runtime.hpp"
 #include "rt/startup.hpp"

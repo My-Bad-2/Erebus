@@ -1,17 +1,28 @@
-# klib
+# Shared libraries (`common/`)
 
-klib is the small C and C++ library the kernel and the user programs are built against. A kernel
-can't use the host's C library: there's no operating system underneath it to call. So klib
-provides the parts that make sense without one: memory and string functions, number parsing,
-sorting, formatted printing, time types, and helpers for describing hardware registers.
+Shared code lives under `common/` as seven independent subprojects with a strict dependency DAG so
+one category cannot pull in or pollute another:
 
-It is built as two static libraries—`klib` for `erebus::kernel_abi` and `ulib` for
-`erebus::user_abi` (defining `KLIB_USER` and `KLIB_THREAD_LOCAL_STRTOK`)—with its headers marked
-`SYSTEM` so `memcpy()` and friends resolve to klib's implementations instead of a host C library.
-`klib/include/internal/compiler.h` defines `KLIB_NAMESPACE` as `klib` for kernel builds and `ulib`
-when `KLIB_USER` is defined, allowing shared headers and containers to live in one place without
-symbol collisions across ABIs. Its tests in `tests/klib/` are compiled into both `kernel_test` and
-`user_test` and run in QEMU via `ninja -C build check` (there are no host-side unit tests).
+| Subproject | CMake target(s) | Depends on | Contents |
+|---|---|---|---|
+| `common/base/` | `erebus::base` (`INTERFACE`) | — | `internal/compiler.h`, `bit/*`, `math/maths.hpp`, `text/*`, `time/chrono.hpp` |
+| `common/api/` | `erebus::api` (`INTERFACE`) | `erebus::base` | `erebus/abi.hpp`, `erebus/errors.hpp`, `erebus/pci_regs.hpp` |
+| `common/simd/` | `erebus::simd` (`INTERFACE`) | `erebus::base` | `simd/simd.hpp`, `simd/isa.hpp`, `simd/arch_x86.hpp` |
+| `common/libc/` | `erebus::klibc` / `erebus::ulibc` (`STATIC`) | `erebus::base`, `PRIVATE erebus::simd`, `erebus::cxx_headers` | ISO C headers, `<c*>` wrappers, `elf.h`, string/stdlib implementations |
+| `common/containers/` | `erebus::containers` (`INTERFACE`) | `erebus::base` | `allocator.hpp`, `avl_tree.hpp`, `bplus_tree.hpp`, `hashmap.hpp`, `linked_list.hpp`, `lock_policy.hpp`, `ring_buffer.hpp`, `vector.hpp` |
+| `common/crypto/` | `erebus::kcrypto` / `erebus::ucrypto` (`STATIC`) | `erebus::klibc` / `erebus::ulibc`, `PRIVATE erebus::simd` | `blake2b.hpp`, `chacha20.hpp`, `bytes.hpp` and implementations |
+| `common/format/` | `erebus::format` (`INTERFACE`) | `erebus::base` | `kformat.hpp` (PCH), `format_string.hpp`, `formatters.hpp`, `string_buffer.hpp`, `fixed_point.hpp`, `log.hpp` |
+
+A kernel can't use the host's C library: there's no operating system underneath it to call.
+`common/libc` and `common/crypto` are each built twice—for `erebus::kernel_abi` (`klibc`/`kcrypto`)
+and `erebus::user_abi` (`ulibc`/`ucrypto`, with `KLIB_USER` and `KLIB_THREAD_LOCAL_STRTOK`). All
+`common/` targets mark their headers `SYSTEM`. `common/libc` links `erebus::cxx_headers` after its
+own `include/` so `#include_next <cstdlib>` chains to `freestanding-cxx-hdrs-gnu`.
+`common/base/include/internal/compiler.h` defines `KLIB_NAMESPACE` as `klib` for kernel builds and
+`ulib` when `KLIB_USER` is defined, while `C_BEGIN_DECLS`/`C_END_DECLS` keep standard C library
+symbols at global `extern "C"` linkage. Shared tests in `tests/klib/` are compiled into both
+`kernel_test` and `user_test` and run in QEMU via `ninja -C build check` (there are no host-side
+unit tests).
 
 ## Formatted printing
 
@@ -101,8 +112,17 @@ take the lowest free slot or the lowest free run of slots. Operations that find 
 
 ## The C library parts
 
-`string.h`, `stdlib.h`, `ctype.h` and `assert.h` follow ISO C (using `KLIB_NOEXCEPT` in shared C/C++
-headers rather than redefining `noexcept`), with a few notes:
+`common/libc/include/` exposes both ISO C headers (`string.h`, `stdlib.h`, `ctype.h`,
+`inttypes.h`, `assert.h`) with global `extern "C"` linkage and C++ wrapper headers (`<cstring>`,
+`<cstdlib>`, `<cctype>`, `<cinttypes>`, `<cassert>`) that import the standard functions into
+`namespace std` (including `const`-correct `std::memchr`/`std::strchr`/`std::strrchr`/`std::strpbrk`/
+`std::strstr` and `std::abs`/`std::div` overloads). C++ code includes `<cstring>`, `<cstdlib>`,
+`<cctype>`, `<cinttypes>`, or `<cassert>` and calls `std::memset`, `std::strtol`, etc. directly
+without a `klib::`/`ulib::` prefix. POSIX extensions (`strnlen`, `strtok_r`) stay at global scope
+(`::strnlen`, `::strtok_r`). `<cstdlib>` uses `#include_next <cstdlib>` to chain into
+`freestanding-cxx-hdrs-gnu`'s freestanding `abort`/`atexit`/`exit`.
+
+Implementation notes:
 
 - `memcpy()`, `memmove()`, and `memset()` use unrolled SSE2 loops up to 512 bytes when `__SSE2__`
   is enabled (`ulib` user builds) or unrolled 64-bit GPR loops up to 256 bytes in
@@ -123,36 +143,36 @@ headers rather than redefining `noexcept`), with a few notes:
 - `assert()` calls `__assert_fail`, which the kernel and user runtime define to halt or abort with
   the condition and its location. `NDEBUG` compiles the checks out.
 
-## Shared containers, math, SIMD, and ELF definitions
+## Shared containers, crypto, math, SIMD, and ELF definitions
 
-Kernel-independent containers and helpers live in `klib/include/` under `KLIB_NAMESPACE` (`klib::`
-in the kernel, `ulib::` in user space):
+Headers under `common/` are split into isolated subprojects under `KLIB_NAMESPACE` (`klib::` in the
+kernel, `ulib::` in user space):
 
-- `avl_tree.hpp`, `linked_list.hpp`, `ring_buffer.hpp`, `vector.hpp`: freestanding containers
-  (`AvlTree`, `SList`, `MpscRingBuffer`, `MpmcRingBuffer`, `RingDeque`, `Vector`). See
+- `common/containers/` (`erebus::containers`): `allocator.hpp`, `avl_tree.hpp`, `bplus_tree.hpp`,
+  `hashmap.hpp`, `linked_list.hpp`, `lock_policy.hpp`, `ring_buffer.hpp`, `vector.hpp`. See
   [data-structures.md](data-structures.md).
-- `maths.hpp`: overflow-checked arithmetic (`checked_add`, `checked_mul`, `align_up_checked`),
-  rounding alignment/division (`align_up`, `align_down`, `div_round_up`), and power-of-two helpers.
-- `simd.hpp` (with `internal/detail/isa.hpp` and `internal/detail/arch_x86.hpp`): compile-time ISA
-  tuning (`isa::kTuning`), SWAR/BMI helpers, non-temporal fences (`sfence`), and `Simd<N>` /
-  `NativeSimd` (16/32/64-byte SSE2/AVX2/AVX-512 primitives including `broadcast_u32` and
-  `expand_bits_u32`, falling back to `x86-64-v2`-safe paths when newer ISA extensions are absent).
-- `elf.h`: ELF64 structures and constants shared by `kernel/src/proc/elf.cpp` and
-  `user/libs/libproc/src/elf.cpp`.
+- `common/crypto/` (`erebus::kcrypto` / `erebus::ucrypto`): `blake2b.hpp`, `chacha20.hpp`,
+  `bytes.hpp` (portable BLAKE2b, ChaCha20, `ChaChaRng`, `secure_zero()`, `equal_constant_time()`).
+  `chacha20.cpp` dispatches through `common/simd` (`simd::dispatch<16>` / `Simd<16>` helpers)
+  when 128-bit SIMD is enabled (`ucrypto`) and uses the GPR fallback in `-mgeneral-regs-only`
+  `kcrypto` builds.
+- `common/base/` (`erebus::base`): `internal/compiler.h`, `bit/{bitfield,bitmask,bmi_word,endian}.hpp`,
+  `math/maths.hpp` (overflow-checked arithmetic, alignment, power-of-two helpers),
+  `text/{kstring,string_util}.hpp`, and `time/chrono.hpp`.
+- `common/simd/` (`erebus::simd`): `simd/{simd,isa,arch_x86}.hpp` (`isa::kTuning`, `dispatch<Width>`,
+  SWAR/BMI helpers, `sfence()`, `Simd<N>` / `NativeSimd`).
+- `common/format/` (`erebus::format`): `format/{kformat,format_string,formatters,string_buffer,fixed_point,log}.hpp`.
+- `common/libc/include/elf.h`: ELF64 structures and constants shared by `kernel/src/proc/elf.cpp`
+  and `user/libs/libproc/src/elf.cpp`.
 
 ## Where to find it
 
-| File | What's in it |
+| Path | What's in it |
 |---|---|
-| `klib/include/internal/compiler.h` | `KLIB_NAMESPACE` (`klib`/`ulib`) and `KLIB_NOEXCEPT` |
-| `klib/include/avl_tree.hpp`, `linked_list.hpp`, `ring_buffer.hpp`, `vector.hpp` | shared freestanding containers |
-| `klib/include/maths.hpp` | overflow-checked math and alignment |
-| `klib/include/simd.hpp` | `Simd<N>`, `NativeSimd`, SWAR/BMI helpers, `sfence()` |
-| `klib/include/elf.h` | shared ELF64 definitions |
-| `klib/include/kformat.hpp` | `kprint()`, `format_to()` |
-| `klib/include/kformat/formatters.hpp` | `klib::formatter<T>` and the built-in ones |
-| `klib/include/chrono.hpp` | `Duration`, `TimePoint`, literals |
-| `klib/include/bitfield.hpp` | register field macros |
-| `klib/include/bmi_word.hpp` | 64-slot bit allocator |
-| `klib/include/fixed_point.hpp` | printing fractions |
-| `klib/include/string.h`, `stdlib.h`, `ctype.h`, `assert.h` | the C library parts |
+| `common/api/include/erebus/` | `abi.hpp`, `errors.hpp`, `pci_regs.hpp` (`erebus::api`) |
+| `common/base/include/` | `internal/compiler.h`, `bit/*`, `math/maths.hpp`, `text/*`, `time/chrono.hpp` |
+| `common/libc/include/` | `cstring`, `cstdlib`, `cctype`, `cinttypes`, `cassert`, `*.h`, `elf.h` |
+| `common/containers/include/containers/` | `avl_tree.hpp`, `linked_list.hpp`, `ring_buffer.hpp`, `vector.hpp`, `bplus_tree.hpp`, `hashmap.hpp`, `allocator.hpp`, `lock_policy.hpp` |
+| `common/crypto/include/crypto/` | `blake2b.hpp`, `chacha20.hpp`, `bytes.hpp` |
+| `common/format/include/format/` | `kformat.hpp`, `format_string.hpp`, `formatters.hpp`, `string_buffer.hpp`, `fixed_point.hpp`, `log.hpp` |
+| `common/simd/include/simd/` | `simd.hpp`, `isa.hpp`, `arch_x86.hpp` |

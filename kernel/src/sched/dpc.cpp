@@ -1,6 +1,6 @@
 #include "sched/dpc.hpp"
 
-#include <chrono.hpp>
+#include <time/chrono.hpp>
 #include <utility>
 
 #include "hal/hal.hpp"

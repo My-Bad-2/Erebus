@@ -1,7 +1,7 @@
 #include "patch/static_call.hpp"
 
 #include <atomic>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <span>
 
 #include "hal/hal.hpp"

@@ -2,13 +2,13 @@
 
 #include <array>
 #include <atomic>
-#include <bitfield.hpp>
+#include <bit/bitfield.hpp>
 #include <concepts>
+#include <containers/linked_list.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <erebus/abi.hpp>
 #include <expected>
-#include <linked_list.hpp>
 #include <new>
 #include <string_view>
 #include <type_traits>

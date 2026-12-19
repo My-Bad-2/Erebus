@@ -2,12 +2,11 @@
 // cross-thread remote frees, abandoned-page adoption, and multi-CPU contention.
 #include "rt/heap.hpp"
 
-#include <string.h>
-
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "ktest.hpp"
 #include "rt/sync.hpp"
@@ -151,7 +150,7 @@ KTEST(Heap, calloc_zeroes_reused_slab_cached_large_and_fresh_large) {
   // Dirty a slab slot, free it, then calloc it back.
   void* dirty_small = rt::heap::alloc(128);
   KREQUIRE(dirty_small != nullptr);
-  ulib::memset(dirty_small, 0xA5, 128);
+  std::memset(dirty_small, 0xA5, 128);
   rt::heap::free(dirty_small);
 
   void* zero_small = rt::heap::calloc(16, 8);
@@ -162,7 +161,7 @@ KTEST(Heap, calloc_zeroes_reused_slab_cached_large_and_fresh_large) {
   // Dirty a cacheable large VMA (4 KiB), free it into LargeCache, then calloc it back.
   void* dirty_med = rt::heap::alloc(4096);
   KREQUIRE(dirty_med != nullptr);
-  ulib::memset(dirty_med, 0x5A, 4096);
+  std::memset(dirty_med, 0x5A, 4096);
   rt::heap::free(dirty_med);
 
   void* zero_med = rt::heap::calloc(512, 8);

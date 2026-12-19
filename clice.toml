@@ -7,7 +7,7 @@ cache_dir = ".clice/cache"
 patterns = [
   "third_party/**",
   "kernel/include/boot/limine.h",
-  "klib/include/elf.h",
+  "common/libc/include/elf.h",
 ]
 lint = false
 background_index = false
@@ -21,11 +21,11 @@ lint = false
 background_index = false
 skip_function_body = true
 
-# Core OS subsystems (kernel, klib, userspace) and tests.
+# Core OS subsystems (kernel, common, userspace) and tests.
 # Strip LTO, frame-pointer elimination, and CMake PCH flags (-Xclang -include-pch *.pch)
 # while preserving the underlying -include <cmake_pch.hxx> forced include.
 [[rules]]
-patterns = ["kernel/**", "klib/**", "user/**", "tests/**"]
+patterns = ["kernel/**", "common/**", "user/**", "tests/**"]
 lint = true
 background_index = true
 skip_function_body = false

@@ -1,16 +1,15 @@
 #pragma once
 
-#include <string.h>
-
 #include <algorithm>
 #include <array>
+#include <containers/vector.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <span>
 #include <string_view>
 #include <utility>
-#include <vector.hpp>
 
 #include "rt/registry.hpp"
 #include "rt/rpc.hpp"
@@ -116,11 +115,11 @@ struct DeviceInfo {
   std::uint8_t pad{0};
 
   [[nodiscard]] std::string_view path_view() const noexcept {
-    return {path, ulib::strnlen(path, MAX_PATH_LEN)};
+    return {path, ::strnlen(path, MAX_PATH_LEN)};
   }
 
   [[nodiscard]] std::string_view hid_view() const noexcept {
-    return {hid, ulib::strnlen(hid, MAX_ID_LEN)};
+    return {hid, ::strnlen(hid, MAX_ID_LEN)};
   }
 };
 static_assert(rpc::Payload<DeviceInfo>);
@@ -135,13 +134,13 @@ struct PathReq {
     }
 
     PathReq out{};
-    ulib::memcpy(out.path, sv.data(), sv.size());
+    std::memcpy(out.path, sv.data(), sv.size());
     out.path[sv.size()] = '\0';
     return out;
   }
 
   [[nodiscard]] std::string_view view() const noexcept {
-    return {path, ulib::strnlen(path, MAX_PATH_LEN)};
+    return {path, ::strnlen(path, MAX_PATH_LEN)};
   }
 };
 static_assert(rpc::Payload<PathReq>);
@@ -199,7 +198,7 @@ struct GetTableReq {
     }
 
     GetTableReq req{.instance = instance, .offset = offset};
-    ulib::memcpy(req.signature, sig.data(), 4);
+    std::memcpy(req.signature, sig.data(), 4);
     return req;
   }
 };
@@ -262,7 +261,7 @@ class Client {
     }
 
     FindByHidReq req{.index = index};
-    ulib::memcpy(req.hid, hid.data(), hid.size());
+    std::memcpy(req.hid, hid.data(), hid.size());
     req.hid[hid.size()] = '\0';
     return rpc::call<DeviceInfo>(m_ep, std::to_underlying(Op::FindDeviceByHid), req);
   }
@@ -274,7 +273,7 @@ class Client {
     }
 
     ResourceReq req{.start_index = start_index};
-    ulib::memcpy(req.path, path.data(), path.size());
+    std::memcpy(req.path, path.data(), path.size());
     req.path[path.size()] = '\0';
     return rpc::call<ResourceReply>(m_ep, std::to_underlying(Op::GetDeviceResources), req);
   }
@@ -336,7 +335,7 @@ class Client {
 
     std::size_t copied = std::min<std::size_t>(first->chunk_length, first->total_length);
     if (copied > 0) {
-      ulib::memcpy(out.data(), first->data.data(), copied);
+      std::memcpy(out.data(), first->data.data(), copied);
     }
 
     while (copied < first->total_length) {
@@ -349,7 +348,7 @@ class Client {
       }
 
       const std::size_t n = std::min<std::size_t>(next->chunk_length, first->total_length - copied);
-      ulib::memcpy(out.data() + copied, next->data.data(), n);
+      std::memcpy(out.data() + copied, next->data.data(), n);
       copied += n;
     }
 

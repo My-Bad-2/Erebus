@@ -4,14 +4,14 @@
 #include <uacpi/tables.h>
 
 #include <atomic>
-#include <chrono.hpp>
+#include <containers/vector.hpp>
 #include <cstddef>
 #include <cstdint>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <new>
 #include <string_view>
+#include <time/chrono.hpp>
 #include <utility>
-#include <vector.hpp>
 
 #include "acpi/osal.hpp"
 #include "rt/heap.hpp"

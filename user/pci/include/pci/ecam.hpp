@@ -1,9 +1,9 @@
 #pragma once
 
 #include <concepts>
-#include <vector.hpp>
+#include <containers/vector.hpp>
+#include <math/maths.hpp>
 
-#include "maths.hpp"
 #include "pci/regs.hpp"
 #include "rt/sync.hpp"
 #include "sys/abi.hpp"

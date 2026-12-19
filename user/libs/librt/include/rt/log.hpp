@@ -3,8 +3,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <kformat.hpp>
-#include <log_common.hpp>
+#include <format/kformat.hpp>
+#include <format/log.hpp>
 #include <string_view>
 #include <type_traits>
 #include <utility>

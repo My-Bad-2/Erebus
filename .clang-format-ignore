@@ -1,6 +1,6 @@
 third_party/**
 third_party/*
 kernel/include/boot/limine.h
-klib/include/elf.h
+common/libc/include/elf.h
 build/**
 build-*/**

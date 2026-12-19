@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <array>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <memory>
 
 #include "drivers/acpi.hpp"

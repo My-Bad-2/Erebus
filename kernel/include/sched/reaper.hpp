@@ -1,7 +1,7 @@
 #pragma once
 
+#include <containers/linked_list.hpp>
 #include <cstdint>
-#include <linked_list.hpp>
 
 #include "sched/thread.hpp"
 

@@ -10,9 +10,9 @@
 
 #include <atomic>
 #include <bit>
-#include <chrono.hpp>
 #include <cstdint>
 #include <optional>
+#include <time/chrono.hpp>
 
 #include "../sched/support.hpp"
 #include "drivers/acpi.hpp"

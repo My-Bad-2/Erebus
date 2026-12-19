@@ -1,10 +1,10 @@
 #include "hal/smp/smp.hpp"
 
 #include <algorithm>
-#include <chrono.hpp>
 #include <cstddef>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <memory>
+#include <time/chrono.hpp>
 
 #include "hal/apic/ioapic.hpp"
 #include "hal/fpu.hpp"

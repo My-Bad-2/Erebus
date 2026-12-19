@@ -1,4 +1,4 @@
-#include <string.h>
+#include <cstring>
 
 #include "buffers.hpp"
 #include "ktest.hpp"
@@ -34,14 +34,14 @@ const char* last_of(const char* str, char ch) noexcept {
 
 KTEST(Strchr, finds_characters_and_the_terminator) {
   char str[] = "Erebus kernel";
-  KEXPECT_EQ(KLIB_NAMESPACE::strchr(str, 'k'), str + 7);
-  KEXPECT_EQ(KLIB_NAMESPACE::strchr(str, 'e'), str + 2);
-  KEXPECT_EQ(KLIB_NAMESPACE::strchr(str, 'Z'), nullptr);
-  KEXPECT_EQ(KLIB_NAMESPACE::strchr(str, '\0'), str + 13);
-  KEXPECT_EQ(KLIB_NAMESPACE::strrchr(str, 'e'), str + 11);
-  KEXPECT_EQ(KLIB_NAMESPACE::strrchr(str, 'E'), str);
-  KEXPECT_EQ(KLIB_NAMESPACE::strrchr(str, 'Z'), nullptr);
-  KEXPECT_EQ(KLIB_NAMESPACE::strrchr(str, '\0'), str + 13);
+  KEXPECT_EQ(std::strchr(str, 'k'), str + 7);
+  KEXPECT_EQ(std::strchr(str, 'e'), str + 2);
+  KEXPECT_EQ(std::strchr(str, 'Z'), nullptr);
+  KEXPECT_EQ(std::strchr(str, '\0'), str + 13);
+  KEXPECT_EQ(std::strrchr(str, 'e'), str + 11);
+  KEXPECT_EQ(std::strrchr(str, 'E'), str);
+  KEXPECT_EQ(std::strrchr(str, 'Z'), nullptr);
+  KEXPECT_EQ(std::strrchr(str, '\0'), str + 13);
 }
 
 // A byte before the string that matches, or is zero, borrowed into the first byte of the
@@ -52,20 +52,20 @@ KTEST(Strchr, ignores_the_bytes_before_the_string) {
     char* str = base + offset;
 
     base[offset - 1] = 'a';
-    KLIB_NAMESPACE::strcpy(str, "`bcd");
-    KEXPECT_EQ(KLIB_NAMESPACE::strchr(str, 'a'), nullptr);
+    std::strcpy(str, "`bcd");
+    KEXPECT_EQ(std::strchr(str, 'a'), nullptr);
 
     base[offset - 1] = '\0';
-    KLIB_NAMESPACE::strcpy(str, "\x01x");
-    KEXPECT_EQ(KLIB_NAMESPACE::strchr(str, 'x'), str + 1);
+    std::strcpy(str, "\x01x");
+    KEXPECT_EQ(std::strchr(str, 'x'), str + 1);
   }
 }
 
 // A byte equal to `ch ^ 1` right after a match used to be taken for the last match.
 KTEST(Strrchr, is_not_fooled_by_a_neighbour_of_the_match) {
   char* str = g_buffer + 128;
-  KLIB_NAMESPACE::strcpy(str, "xxxxxxbcxxxxxxxxx");
-  KEXPECT_EQ(KLIB_NAMESPACE::strrchr(str, 'b'), str + 6);
+  std::strcpy(str, "xxxxxxbcxxxxxxxxx");
+  KEXPECT_EQ(std::strrchr(str, 'b'), str + 6);
 }
 
 KTEST(Strchr, agrees_with_a_plain_loop_on_random_strings) {
@@ -82,8 +82,8 @@ KTEST(Strchr, agrees_with_a_plain_loop_on_random_strings) {
     str[length] = '\0';
 
     for (const char ch : WANTED) {
-      KREQUIRE_EQ(static_cast<const char*>(KLIB_NAMESPACE::strchr(str, ch)), first_of(str, ch));
-      KREQUIRE_EQ(static_cast<const char*>(KLIB_NAMESPACE::strrchr(str, ch)), last_of(str, ch));
+      KREQUIRE_EQ(static_cast<const char*>(std::strchr(str, ch)), first_of(str, ch));
+      KREQUIRE_EQ(static_cast<const char*>(std::strrchr(str, ch)), last_of(str, ch));
     }
   }
 }

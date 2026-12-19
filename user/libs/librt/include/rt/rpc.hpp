@@ -1,14 +1,13 @@
 #pragma once
 
-#include <string.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -57,7 +56,7 @@ inline std::uint8_t pack_bytes(std::span<const std::byte> data, sys::Message& ms
     msg.words[inline_bytes / sizeof(std::uint64_t)] = 0;
   }
 
-  ulib::memcpy(msg.words.data(), data.data(), inline_bytes);
+  std::memcpy(msg.words.data(), data.data(), inline_bytes);
 
   if (data.size() > inline_bytes) {
     const std::size_t extra_bytes = data.size() - inline_bytes;
@@ -65,7 +64,7 @@ inline std::uint8_t pack_bytes(std::span<const std::byte> data, sys::Message& ms
       overflow_out[extra_bytes / sizeof(std::uint64_t)] = 0;
     }
 
-    ulib::memcpy(overflow_out.data(), data.data() + inline_bytes, extra_bytes);
+    std::memcpy(overflow_out.data(), data.data() + inline_bytes, extra_bytes);
   }
 
   return total_words;
@@ -186,8 +185,8 @@ class Reader {
 
     if (byte_offset < INLINE_BYTES) {
       const std::size_t chunk = std::min(out.size(), INLINE_BYTES - byte_offset);
-      ulib::memcpy(out.data(), reinterpret_cast<const std::byte*>(m_msg.words.data()) + byte_offset,
-                   chunk);
+      std::memcpy(out.data(), reinterpret_cast<const std::byte*>(m_msg.words.data()) + byte_offset,
+                  chunk);
       copied = chunk;
     }
 
@@ -197,9 +196,9 @@ class Reader {
       }
 
       const std::size_t ov_off = byte_offset + copied - INLINE_BYTES;
-      ulib::memcpy(out.data() + copied,
-                   reinterpret_cast<const std::byte*>(m_buf->overflow_words.data()) + ov_off,
-                   out.size() - copied);
+      std::memcpy(out.data() + copied,
+                  reinterpret_cast<const std::byte*>(m_buf->overflow_words.data()) + ov_off,
+                  out.size() - copied);
     }
 
     return {};
@@ -220,11 +219,11 @@ class Reader {
     T value{};
     constexpr std::size_t INLINE_BYTES = sys::MsgTag::MAX_INLINE_WORDS * sizeof(std::uint64_t);
     const std::size_t inline_bytes = std::min(sizeof(T), INLINE_BYTES);
-    ulib::memcpy(&value, m_msg.words.data(), inline_bytes);
+    std::memcpy(&value, m_msg.words.data(), inline_bytes);
 
     if (sizeof(T) > inline_bytes) {
-      ulib::memcpy(reinterpret_cast<std::byte*>(&value) + inline_bytes,
-                   m_buf->overflow_words.data(), sizeof(T) - inline_bytes);
+      std::memcpy(reinterpret_cast<std::byte*>(&value) + inline_bytes, m_buf->overflow_words.data(),
+                  sizeof(T) - inline_bytes);
     }
 
     return value;

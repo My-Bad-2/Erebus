@@ -1,7 +1,7 @@
 #pragma once
 
-#include <chrono.hpp>
 #include <cstdint>
+#include <time/chrono.hpp>
 
 #include "sched/mutex.hpp"
 #include "sched/wait_queue.hpp"

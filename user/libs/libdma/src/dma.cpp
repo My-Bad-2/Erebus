@@ -1,9 +1,8 @@
 #include "dma/dma.hpp"
 
-#include <string.h>
-
 #include <atomic>
-#include <maths.hpp>
+#include <cstring>
+#include <math/maths.hpp>
 #include <new>
 #include <utility>
 
@@ -332,7 +331,7 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
   }
 
   auto* virt = static_cast<std::byte*>(*mapped);
-  ulib::memset(virt, 0, *aligned);
+  std::memset(virt, 0, *aligned);
 
   ulib::Vector<sys::DmaSegment> segs{};
   std::uint64_t first_addr = 0;

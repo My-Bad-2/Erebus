@@ -1,6 +1,7 @@
 #include "hal/smp/cpu_info.hpp"
 
-#include "string.h"
+#include <cstring>
+
 #include "utils/lock.hpp"
 
 namespace kernel::hw {
@@ -41,7 +42,7 @@ void CpuInfo::parse_brand() noexcept {
   if (m_max_ext_leaf >= 0x80000004) {
     for (std::uint32_t i = 0; i < 3; ++i) {
       auto r = query(0x80000002 + i);
-      klib::memcpy(m_brand_string.data() + (i * 16), &r, 16);
+      std::memcpy(m_brand_string.data() + (i * 16), &r, 16);
     }
   }
 }
@@ -205,9 +206,9 @@ void CpuInfo::parse_hypervisor() noexcept {
   if (m_is_virtualized) {
     const auto r = query(0x40000000);
     std::array<char, 13> hv{};
-    klib::memcpy(hv.data() + 0, &r.ebx, 4);
-    klib::memcpy(hv.data() + 4, &r.ecx, 4);
-    klib::memcpy(hv.data() + 8, &r.edx, 4);
+    std::memcpy(hv.data() + 0, &r.ebx, 4);
+    std::memcpy(hv.data() + 4, &r.ecx, 4);
+    std::memcpy(hv.data() + 8, &r.edx, 4);
 
     const std::string_view hv_sv{hv.data()};
     if (hv_sv == "KVMKVMKVM") {
@@ -266,9 +267,9 @@ void CpuInfo::initialize() noexcept {
   const auto r0 = query(0);
   m_max_leaf = r0.eax;
 
-  klib::memcpy(m_vendor_string.data(), &r0.ebx, 4);
-  klib::memcpy(m_vendor_string.data() + 4, &r0.edx, 4);
-  klib::memcpy(m_vendor_string.data() + 8, &r0.ecx, 4);
+  std::memcpy(m_vendor_string.data(), &r0.ebx, 4);
+  std::memcpy(m_vendor_string.data() + 4, &r0.edx, 4);
+  std::memcpy(m_vendor_string.data() + 8, &r0.ecx, 4);
 
   const std::string_view vendor_sv{m_vendor_string.data()};
   if (vendor_sv == "GenuineIntel") {

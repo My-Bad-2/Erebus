@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <array>
-#include <kformat.hpp>
+#include <format/kformat.hpp>
 #include <memory>
 
 #include "hal/smp/percpu.hpp"

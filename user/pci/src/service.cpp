@@ -2,8 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <erebus/pci_regs.hpp>
 #include <new>
-#include <pci_regs.hpp>
 #include <span>
 
 #include "pci/power.hpp"

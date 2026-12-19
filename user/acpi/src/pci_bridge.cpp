@@ -1,6 +1,6 @@
 #include "acpi/pci_bridge.hpp"
 
-#include <maths.hpp>
+#include <math/maths.hpp>
 
 #include "rt/pci.hpp"
 #include "rt/registry.hpp"

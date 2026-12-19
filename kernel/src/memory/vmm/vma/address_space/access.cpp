@@ -1,8 +1,7 @@
 // Kernel copies to and from an address space, page by page, each page a fault-path reader so no
 // unmap or fork can pull it away mid-copy. See docs/memory.md.
-#include <string.h>
-
 #include <algorithm>
+#include <cstring>
 
 #include "memory/pmm.hpp"
 #include "memory/vmm/vma/vma.hpp"
@@ -115,7 +114,7 @@ std::expected<void, Error> AddressSpace::write_bytes(VirtualAddress dest,
         std::min(PAGE_SIZE - (at.value() & (PAGE_SIZE - 1)), bytes.size() - done);
 
     const auto copied = with_page(at, AccessFlags::Write, [&](std::byte* to) {
-      klib::memcpy(to, bytes.data() + done, piece);
+      std::memcpy(to, bytes.data() + done, piece);
     });
 
     if (!copied) {
@@ -141,7 +140,7 @@ std::expected<void, Error> AddressSpace::read_bytes(VirtualAddress src,
         std::min(PAGE_SIZE - (at.value() & (PAGE_SIZE - 1)), out.size() - done);
 
     const auto copied = with_page(at, AccessFlags::Read, [&](const std::byte* from) {
-      klib::memcpy(out.data() + done, from, piece);
+      std::memcpy(out.data() + done, from, piece);
     });
 
     if (!copied) {

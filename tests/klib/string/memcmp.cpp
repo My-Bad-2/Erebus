@@ -1,4 +1,4 @@
-#include <string.h>
+#include <cstring>
 
 #include "buffers.hpp"
 #include "ktest.hpp"
@@ -19,7 +19,7 @@ KTEST(Memcmp, finds_the_first_difference_at_every_position) {
         std::uint8_t* b = g_b + align_b;
         fill_pattern(a, count, 9);
         fill_pattern(b, count, 9);
-        KREQUIRE_EQ(KLIB_NAMESPACE::memcmp(a, b, count), 0);
+        KREQUIRE_EQ(std::memcmp(a, b, count), 0);
 
         for (std::size_t at = 0; at < count; ++at) {
           // b is greater at `at`; a difference after that, the other way round, must not change
@@ -30,8 +30,8 @@ KTEST(Memcmp, finds_the_first_difference_at_every_position) {
             a[count - 1] = 0x90;
             b[count - 1] = 0x10;
           }
-          KREQUIRE_EQ(sign(KLIB_NAMESPACE::memcmp(a, b, count)), -1);
-          KREQUIRE_EQ(sign(KLIB_NAMESPACE::memcmp(b, a, count)), 1);
+          KREQUIRE_EQ(sign(std::memcmp(a, b, count)), -1);
+          KREQUIRE_EQ(sign(std::memcmp(b, a, count)), 1);
 
           fill_pattern(a, count, 9);
           fill_pattern(b, count, 9);
@@ -44,8 +44,8 @@ KTEST(Memcmp, finds_the_first_difference_at_every_position) {
 KTEST(Memcmp, compares_as_unsigned_char) {
   const std::uint8_t low[] = {0x01};
   const std::uint8_t high[] = {0xFF};
-  KEXPECT_LT(KLIB_NAMESPACE::memcmp(low, high, 1), 0);
-  KEXPECT_GT(KLIB_NAMESPACE::memcmp(high, low, 1), 0);
-  KEXPECT_EQ(KLIB_NAMESPACE::memcmp(low, high, 0), 0);
+  KEXPECT_LT(std::memcmp(low, high, 1), 0);
+  KEXPECT_GT(std::memcmp(high, low, 1), 0);
+  KEXPECT_EQ(std::memcmp(low, high, 0), 0);
 }
 }  // namespace ktest::strings

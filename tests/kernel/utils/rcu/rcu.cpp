@@ -5,8 +5,8 @@
 
 #include <array>
 #include <atomic>
-#include <chrono.hpp>
 #include <cstdint>
+#include <time/chrono.hpp>
 
 #include "../../sched/support.hpp"
 #include "drivers/clock.hpp"

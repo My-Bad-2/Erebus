@@ -1,6 +1,6 @@
 #include <algorithm>
 #include <array>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <new>
 #include <span>
 

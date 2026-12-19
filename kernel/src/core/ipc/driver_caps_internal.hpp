@@ -3,7 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <optional>
 
 #include "hal/smp/smp.hpp"

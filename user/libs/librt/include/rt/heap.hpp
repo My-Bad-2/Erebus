@@ -1,5 +1,6 @@
 #pragma once
 
+#include <containers/allocator.hpp>
 #include <cstddef>
 
 namespace user::rt::heap {
@@ -26,6 +27,23 @@ void on_thread_exit() noexcept;
 void purge() noexcept;
 
 [[nodiscard]] Stats stats() noexcept;
+
+struct Allocator {
+  [[nodiscard, gnu::always_inline]] void* allocate(std::size_t bytes,
+                                                   std::size_t alignment) noexcept {
+    if (bytes == 0) {
+      return nullptr;
+    }
+
+    return alloc_aligned(alignment, bytes);
+  }
+
+  [[gnu::always_inline]] void deallocate(void* ptr, std::size_t, std::size_t) noexcept {
+    free(ptr);
+  }
+};
+
+static_assert(ulib::Allocator<Allocator>);
 }  // namespace user::rt::heap
 
 extern "C" {

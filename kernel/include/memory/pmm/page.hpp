@@ -1,8 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <bit/bitfield.hpp>
 #include <bit>
-#include <bitfield.hpp>
 #include <cstdint>
 
 #include "hal/hal.hpp"

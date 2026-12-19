@@ -1,12 +1,11 @@
 #include "nvme/controller.hpp"
 
-#include <string.h>
-
 #include <algorithm>
 #include <atomic>
-#include <chrono.hpp>
-#include <kformat.hpp>
-#include <maths.hpp>
+#include <cstring>
+#include <format/kformat.hpp>
+#include <math/maths.hpp>
+#include <time/chrono.hpp>
 #include <utility>
 
 #include "sys/syscalls.hpp"
@@ -305,7 +304,7 @@ void NvmeController::set_bounce_prps(SqEntry& cmd, std::size_t byte_len) const n
 sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
                                                    std::uint8_t mpsmin) noexcept {
   // Identify Controller (CNS = 0x01) into first 4 KiB of m_bounce_buf.
-  ulib::memset(m_bounce_buf.virt(), 0, sys::PAGE_SIZE);
+  std::memset(m_bounce_buf.virt(), 0, sys::PAGE_SIZE);
   SqEntry id_ctrl = SqEntry::identify_controller(m_bounce_prp1);
   if (const auto res = submit_sync(m_admin, id_ctrl, false); !res) [[unlikely]] {
     return std::unexpected(res.error());
@@ -325,7 +324,7 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
 
   // Active Namespace ID List (CNS = 0x02); fall back to 1..min(NN, MAX_NAMESPACES) if rejected.
   ulib::Vector<std::uint32_t> nsids{};
-  ulib::memset(m_bounce_buf.virt(), 0, sys::PAGE_SIZE);
+  std::memset(m_bounce_buf.virt(), 0, sys::PAGE_SIZE);
   SqEntry ns_list = SqEntry::identify_active_ns_list(m_bounce_prp1);
 
   if (submit_sync(m_admin, ns_list, false)) {
@@ -349,7 +348,7 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
   }
 
   for (const std::uint32_t nsid : nsids) {
-    ulib::memset(m_bounce_buf.virt(), 0, sys::PAGE_SIZE);
+    std::memset(m_bounce_buf.virt(), 0, sys::PAGE_SIZE);
     SqEntry id_ns = SqEntry::identify_namespace(nsid, m_bounce_prp1);
     if (!submit_sync(m_admin, id_ns, false)) {
       continue;
@@ -715,7 +714,7 @@ sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
         .nlb = req.block_count,
         .slba = req.lba,
     };
-    ulib::memcpy(m_bounce_buf.virt(), &range, sizeof(range));
+    std::memcpy(m_bounce_buf.virt(), &range, sizeof(range));
 
     SqEntry cmd = SqEntry::dsm_deallocate(nsid, m_bounce_prp1, 1);
     return submit_sync(m_io, cmd, use_irq).transform([count = req.block_count](std::uint32_t) {
@@ -741,7 +740,7 @@ sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const std::uint32_t max_blocks_per_cmd =
+  const auto max_blocks_per_cmd =
       std::min(static_cast<std::uint32_t>(m_max_transfer_bytes / block_size), MAX_NLB_PER_CMD);
   if (max_blocks_per_cmd == 0) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
@@ -751,7 +750,7 @@ sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
   const bool fua = is_write && rt::blk::has_flag(req.flags, rt::blk::IoFlags::Fua);
   std::uint32_t done_blocks = 0;
   if (!req.vmo.is_null() && (req.vmo_offset & 3u) == 0) {
-    const auto zc =
+    auto zc =
         execute_zero_copy(nsid, req.lba, req.block_count, block_size, is_write, fua, use_irq, req);
     if (zc) {
       return req.block_count;
@@ -770,7 +769,7 @@ sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
     const std::uint64_t lba = req.lba + done_blocks;
 
     if (is_write) {
-      ulib::memcpy(m_bounce_buf.virt(), req.data.data() + byte_off, chunk_bytes);
+      std::memcpy(m_bounce_buf.virt(), req.data.data() + byte_off, chunk_bytes);
     }
 
     SqEntry cmd = SqEntry::rw(is_write, nsid, lba, chunk_blocks, 0, 0, fua);
@@ -782,7 +781,7 @@ sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
     }
 
     if (!is_write) {
-      ulib::memcpy(req.data.data() + byte_off, m_bounce_buf.virt(), chunk_bytes);
+      std::memcpy(req.data.data() + byte_off, m_bounce_buf.virt(), chunk_bytes);
     }
 
     done_blocks += chunk_blocks;

@@ -1,9 +1,8 @@
 #include "vfs/tmpfs.hpp"
 
-#include <string.h>
-
 #include <algorithm>
-#include <maths.hpp>
+#include <cstring>
+#include <math/maths.hpp>
 #include <new>
 
 #include "sys/syscalls.hpp"
@@ -107,7 +106,7 @@ sys::Result<void> TmpFs::link_child(Node& dir, std::string_view name, Node& chil
   }
 
   entry->name_len = static_cast<std::uint8_t>(name.size());
-  ulib::memcpy(entry->name.data(), name.data(), name.size());
+  std::memcpy(entry->name.data(), name.data(), name.size());
   entry->target = &child;
 
   dir.children.insert(*entry);
@@ -423,9 +422,9 @@ sys::Result<std::size_t> TmpFs::read(std::uint64_t node_id, std::uint64_t offset
       return std::unexpected(mapped_ok.error());
     }
 
-    ulib::memcpy(out.data(), n->mapped + offset, avail);
+    std::memcpy(out.data(), n->mapped + offset, avail);
   } else {
-    ulib::memset(out.data(), 0, avail);
+    std::memset(out.data(), 0, avail);
   }
 
   n->atime_ns = sys::time::now();
@@ -463,10 +462,10 @@ sys::Result<std::size_t> TmpFs::write(std::uint64_t node_id, std::uint64_t offse
 
   // Zero any sparse gap between old EOF and write offset.
   if (offset > n->size) {
-    ulib::memset(n->mapped + n->size, 0, static_cast<std::size_t>(offset - n->size));
+    std::memset(n->mapped + n->size, 0, static_cast<std::size_t>(offset - n->size));
   }
 
-  ulib::memcpy(n->mapped + offset, in.data(), in.size());
+  std::memcpy(n->mapped + offset, in.data(), in.size());
   if (*end > n->size) {
     n->size = *end;
   }
@@ -501,10 +500,10 @@ sys::Result<void> TmpFs::truncate(std::uint64_t node_id, std::uint64_t new_size)
       return cap;
     }
 
-    ulib::memset(n->mapped + n->size, 0, static_cast<std::size_t>(new_size - n->size));
+    std::memset(n->mapped + n->size, 0, static_cast<std::size_t>(new_size - n->size));
   } else if (new_size < n->size && n->mapped != nullptr) {
     // Zero the entire truncated region so re-growing or mapping cannot expose stale data.
-    ulib::memset(n->mapped + new_size, 0, static_cast<std::size_t>(n->size - new_size));
+    std::memset(n->mapped + new_size, 0, static_cast<std::size_t>(n->size - new_size));
 
     const std::size_t new_pages =
         static_cast<std::size_t>(ulib::maths::align_up(new_size, PAGE_SIZE) / PAGE_SIZE);
@@ -513,7 +512,7 @@ sys::Result<void> TmpFs::truncate(std::uint64_t node_id, std::uint64_t new_size)
       if (auto small_vmo = sys::cap::create_vmo(new_pages * PAGE_SIZE)) {
         if (auto small_map =
                 sys::mem::map_object(*small_vmo, sys::AccessFlags::ReadWrite, 0, new_pages)) {
-          ulib::memcpy(*small_map, n->mapped, static_cast<std::size_t>(new_size));
+          std::memcpy(*small_map, n->mapped, static_cast<std::size_t>(new_size));
           release_vmo(*n);
           n->vmo = *small_vmo;
           n->mapped = static_cast<std::byte*>(*small_map);
@@ -659,7 +658,7 @@ sys::Result<void> TmpFs::rename(std::uint64_t old_dir_node_id, std::string_view 
   old_parent->mtime_ns = now;
 
   src_entry->name_len = static_cast<std::uint8_t>(new_leaf.size());
-  ulib::memcpy(src_entry->name.data(), new_leaf.data(), new_leaf.size());
+  std::memcpy(src_entry->name.data(), new_leaf.data(), new_leaf.size());
   new_parent->children.insert(*src_entry);
   ++new_parent->child_count;
   src_node->parent = new_parent;

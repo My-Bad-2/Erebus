@@ -1,8 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <containers/linked_list.hpp>
 #include <cstdint>
-#include <linked_list.hpp>
 
 #include "hal/timer/timer.hpp"
 

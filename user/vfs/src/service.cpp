@@ -1,11 +1,10 @@
 #include "vfs/service.hpp"
 
-#include <string.h>
-
 #include <array>
+#include <containers/vector.hpp>
+#include <cstring>
 #include <new>
 #include <utility>
-#include <vector.hpp>
 
 #include "rt/registry.hpp"
 #include "sys/syscalls.hpp"
@@ -119,7 +118,7 @@ sys::Result<std::uint32_t> VfsService::mount_locked(std::string_view canonical_p
   entry->fs_ep = fs_ep;
   entry->flags = flags;
   entry->path_len = static_cast<std::uint16_t>(canonical_path.size());
-  ulib::memcpy(entry->path.data(), canonical_path.data(), canonical_path.size());
+  std::memcpy(entry->path.data(), canonical_path.data(), canonical_path.size());
 
   m_mounts.insert(*entry);
   ++m_mount_count;
@@ -269,7 +268,7 @@ Reply VfsService::handle_rpc(const rt::rpc::Request& req) noexcept {
           .flags = flags,
           .rel_path_len = static_cast<std::uint16_t>(rel.size()),
       };
-      ulib::memcpy(reply.rel_path.data(), rel.data(), rel.size());
+      std::memcpy(reply.rel_path.data(), rel.data(), rel.size());
 
       const std::array<sys::CapTransfer, 1> caps{
           sys::CapTransfer{.src_cap = badged, .rights_mask = CLIENT_FS_RIGHTS, .move = 1},

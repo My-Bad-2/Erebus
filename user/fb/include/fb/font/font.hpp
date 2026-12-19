@@ -1,9 +1,8 @@
 #pragma once
 
-#include <string.h>
-
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 
 namespace user::fb {
@@ -37,7 +36,7 @@ class BitmapFont {
     }
 
     Psf2Header hdr{};
-    ulib::memcpy(&hdr, blob.data(), sizeof(hdr));
+    std::memcpy(&hdr, blob.data(), sizeof(hdr));
 
     if (hdr.magic != Psf2Header::MAGIC || hdr.version != 0) {
       return false;

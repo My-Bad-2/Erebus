@@ -1,6 +1,6 @@
 #include <algorithm>
 #include <bit>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <new>
 
 #include "hal/smp/smp.hpp"
@@ -177,7 +177,7 @@ void* krealloc(void* ptr, std::size_t new_size, std::size_t align) noexcept {
     return nullptr;
   }
 
-  klib::memcpy(new_ptr, ptr, std::min(old_size, new_size));
+  std::memcpy(new_ptr, ptr, std::min(old_size, new_size));
   kfree(ptr);
   return new_ptr;
 }

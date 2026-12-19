@@ -1,4 +1,4 @@
-#include <ctype.h>
+#include <cctype>
 
 #include "ktest.hpp"
 
@@ -19,31 +19,30 @@ constexpr int EOF_VALUE = -1;
 
 KTEST(Ctype, classifies_every_byte_like_the_c_locale) {
   for (int c = EOF_VALUE; c <= 255; ++c) {
-    KREQUIRE_EQ(KLIB_NAMESPACE::islower(c), lower(c));
-    KREQUIRE_EQ(KLIB_NAMESPACE::isupper(c), upper(c));
-    KREQUIRE_EQ(KLIB_NAMESPACE::isdigit(c), digit(c));
-    KREQUIRE_EQ(KLIB_NAMESPACE::isalpha(c), alpha(c));
-    KREQUIRE_EQ(KLIB_NAMESPACE::isalnum(c), alpha(c) || digit(c));
-    KREQUIRE_EQ(KLIB_NAMESPACE::isxdigit(c), digit(c) || in(c, 'a', 'f') || in(c, 'A', 'F'));
-    KREQUIRE_EQ(KLIB_NAMESPACE::isspace(c), c == ' ' || in(c, '\t', '\r'));
-    KREQUIRE_EQ(KLIB_NAMESPACE::isblank(c), c == ' ' || c == '\t');
-    KREQUIRE_EQ(KLIB_NAMESPACE::isprint(c), in(c, ' ', '~'));
-    KREQUIRE_EQ(KLIB_NAMESPACE::isgraph(c), graph(c));
-    KREQUIRE_EQ(KLIB_NAMESPACE::iscntrl(c), in(c, 0, 0x1F) || c == 0x7F);
-    KREQUIRE_EQ(KLIB_NAMESPACE::ispunct(c), graph(c) && !alpha(c) && !digit(c));
+    KREQUIRE_EQ(std::islower(c), lower(c));
+    KREQUIRE_EQ(std::isupper(c), upper(c));
+    KREQUIRE_EQ(std::isdigit(c), digit(c));
+    KREQUIRE_EQ(std::isalpha(c), alpha(c));
+    KREQUIRE_EQ(std::isalnum(c), alpha(c) || digit(c));
+    KREQUIRE_EQ(std::isxdigit(c), digit(c) || in(c, 'a', 'f') || in(c, 'A', 'F'));
+    KREQUIRE_EQ(std::isspace(c), c == ' ' || in(c, '\t', '\r'));
+    KREQUIRE_EQ(std::isblank(c), c == ' ' || c == '\t');
+    KREQUIRE_EQ(std::isprint(c), in(c, ' ', '~'));
+    KREQUIRE_EQ(std::isgraph(c), graph(c));
+    KREQUIRE_EQ(std::iscntrl(c), in(c, 0, 0x1F) || c == 0x7F);
+    KREQUIRE_EQ(std::ispunct(c), graph(c) && !alpha(c) && !digit(c));
   }
 }
 
 KTEST(Ctype, converts_case_of_letters_only) {
   for (int c = EOF_VALUE; c <= 255; ++c) {
-    KREQUIRE_EQ(KLIB_NAMESPACE::tolower(c), upper(c) ? c + ('a' - 'A') : c);
-    KREQUIRE_EQ(KLIB_NAMESPACE::toupper(c), lower(c) ? c - ('a' - 'A') : c);
+    KREQUIRE_EQ(std::tolower(c), upper(c) ? c + ('a' - 'A') : c);
+    KREQUIRE_EQ(std::toupper(c), lower(c) ? c - ('a' - 'A') : c);
   }
 }
 
 KTEST(Ctype, works_in_constant_expressions) {
-  static_assert(KLIB_NAMESPACE::isalpha('q') && !KLIB_NAMESPACE::isalpha('7') &&
-                KLIB_NAMESPACE::toupper('q') == 'Q');
+  static_assert(std::isalpha('q') && !std::isalpha('7') && std::toupper('q') == 'Q');
   KEXPECT(true);
 }
 }  // namespace ktest

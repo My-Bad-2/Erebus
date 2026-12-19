@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -202,7 +202,7 @@ class Client {
     while (!text.empty()) {
       const std::size_t n = std::min(text.size(), MAX_CONSOLE_CHUNK);
       ConsoleWriteReq req{.len = static_cast<std::uint32_t>(n)};
-      ulib::memcpy(req.data.data(), text.data(), n);
+      std::memcpy(req.data.data(), text.data(), n);
       const std::size_t payload_bytes = offsetof(ConsoleWriteReq, data) + n;
       auto res = rpc::call_bytes(m_ep, std::to_underlying(Op::ConsoleWrite),
                                  {reinterpret_cast<const std::byte*>(&req), payload_bytes});

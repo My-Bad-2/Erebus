@@ -1,10 +1,10 @@
 #pragma once
 
 #include <atomic>
-#include <chrono.hpp>
 #include <concepts>
 #include <cstdint>
 #include <limits>
+#include <time/chrono.hpp>
 #include <utility>
 
 #include "drivers/clock.hpp"

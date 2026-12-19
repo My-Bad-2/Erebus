@@ -1,4 +1,4 @@
-#include <stdlib.h>
+#include <cstdlib>
 
 #include "ktest.hpp"
 
@@ -53,7 +53,7 @@ void sort_and_check(const std::size_t n, const std::size_t budget) noexcept {
   count_values(g_data, n, 1);
 
   g_comparisons = 0;
-  KLIB_NAMESPACE::qsort(g_data, n, sizeof(int), compare_ints);
+  std::qsort(g_data, n, sizeof(int), compare_ints);
 
   count_values(g_data, n, -1);
   KEXPECT(is_sorted(g_data, n));
@@ -115,7 +115,7 @@ KTEST(Qsort, stays_n_log_n_on_ordered_input) {
 
 KTEST(Qsort, handles_odd_element_sizes) {
   Wide data[] = {{"a", 99}, {"b", 1}, {"c", 50}, {"d", 42}};
-  KLIB_NAMESPACE::qsort(data, 4, sizeof(Wide), compare_wide);
+  std::qsort(data, 4, sizeof(Wide), compare_wide);
   KEXPECT_EQ(data[0].key, 1);
   KEXPECT_EQ(data[1].key, 42);
   KEXPECT_EQ(data[2].key, 50);
@@ -127,7 +127,7 @@ KTEST(Bsearch, finds_present_keys_only) {
   const int data[] = {0, 10, 20, 30, 40, 50, 60, 70, 80, 90};
   for (int key = -5; key <= 95; ++key) {
     const auto* found =
-        static_cast<const int*>(KLIB_NAMESPACE::bsearch(&key, data, 10, sizeof(int), compare_ints));
+        static_cast<const int*>(std::bsearch(&key, data, 10, sizeof(int), compare_ints));
     if (key % 10 == 0 && key >= 0 && key <= 90) {
       KREQUIRE_NE(found, nullptr);
       KEXPECT_EQ(*found, key);
@@ -137,7 +137,7 @@ KTEST(Bsearch, finds_present_keys_only) {
   }
 
   const int key = 30;
-  KEXPECT_EQ(KLIB_NAMESPACE::bsearch(&key, data, 0, sizeof(int), compare_ints), nullptr);
+  KEXPECT_EQ(std::bsearch(&key, data, 0, sizeof(int), compare_ints), nullptr);
 }
 
 // The gallop at the start must not run off either end of a large array.
@@ -151,8 +151,7 @@ KTEST(Bsearch, handles_both_ends_of_a_large_array) {
   const int beyond = 2000;
   const int odd = 999;
   const auto find = [](const int& key) {
-    return static_cast<const int*>(
-        KLIB_NAMESPACE::bsearch(&key, g_data, 1000, sizeof(int), compare_ints));
+    return static_cast<const int*>(std::bsearch(&key, g_data, 1000, sizeof(int), compare_ints));
   };
 
   KEXPECT_EQ(find(first), &g_data[0]);

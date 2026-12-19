@@ -1,12 +1,11 @@
-#include <string.h>
-
 #include <array>
+#include <containers/vector.hpp>
 #include <cstddef>
 #include <cstdint>
-#include <maths.hpp>
-#include <simd.hpp>
+#include <cstring>
+#include <math/maths.hpp>
+#include <simd/simd.hpp>
 #include <span>
-#include <vector.hpp>
 
 #include "fb/backend.hpp"
 #include "fb/blitter.hpp"
@@ -170,7 +169,7 @@ KTEST(FbBlitter, stream_copy_alignment_and_lengths) {
 
   for (const std::size_t dst_off : OFFSETS) {
     for (const std::size_t len : LENGTHS) {
-      ulib::memset(dst.data(), static_cast<int>(CANARY), dst.size());
+      std::memset(dst.data(), static_cast<int>(CANARY), dst.size());
 
       std::uint8_t* target = dst.data() + GUARD + dst_off;
       const std::uint8_t* source = src.data() + (dst_off & 7u);
@@ -205,7 +204,7 @@ KTEST(FbBlitter, stream_swap_rb_alignment_and_lengths) {
 
   for (const std::size_t off : BYTE_OFFSETS) {
     for (const std::size_t count : PIXELS) {
-      ulib::memset(dst.data(), static_cast<int>(CANARY), dst.size());
+      std::memset(dst.data(), static_cast<int>(CANARY), dst.size());
 
       std::uint8_t* target = dst.data() + GUARD + off;
       const auto* source = reinterpret_cast<const std::uint8_t*>(src.data());
@@ -236,7 +235,7 @@ KTEST(FbBlitter, partial_2d_blit_unaligned_pitch) {
   KREQUIRE(dst_buf.resize(static_cast<std::size_t>(DST_PITCH) * H));
 
   fill_pattern(src_buf.view(), 0xCAFEu);
-  ulib::memset(dst_buf.view().data(), static_cast<int>(CANARY), dst_buf.size());
+  std::memset(dst_buf.view().data(), static_cast<int>(CANARY), dst_buf.size());
 
   const Rect dirty = {.x = 19, .y = 5, .w = 43, .h = 11};
   const std::uint32_t x0 = ulib::maths::align_down(dirty.x, 16u);

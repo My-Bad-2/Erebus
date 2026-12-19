@@ -184,7 +184,7 @@ into an error. By default only the warnings that are almost always bugs stop the
 
 ```text
 kernel/        the kernel: boot, hal, memory, sched, proc, drivers, crypto, patch, utils
-klib/          the freestanding C library and kformat
+common/        shared subprojects: api/, base/, simd/, libc/, containers/, crypto/, format/
 user/          the ring-3 root task, userspace libraries, services, and drivers
 docs/          how each part works and why, and the system call reference
 tests/         the in-kernel test framework, and the tests

@@ -1,9 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <containers/vector.hpp>
 #include <cstdint>
-#include <maths.hpp>
-#include <vector.hpp>
+#include <math/maths.hpp>
 
 #include "fb/backend.hpp"
 #include "fb/blitter.hpp"

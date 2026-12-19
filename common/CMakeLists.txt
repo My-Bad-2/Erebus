@@ -1,0 +1,7 @@
+add_subdirectory(base)
+add_subdirectory(api)
+add_subdirectory(simd)
+add_subdirectory(libc)
+add_subdirectory(containers)
+add_subdirectory(crypto)
+add_subdirectory(format)

@@ -1,17 +1,16 @@
 #pragma once
 
-#include <string.h>
-
 #include <algorithm>
 #include <array>
-#include <bitmask.hpp>
+#include <bit/bitmask.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <span>
-#include <string_util.hpp>
 #include <string_view>
+#include <text/string_util.hpp>
 #include <utility>
 
 #include "rt/io_ring.hpp"
@@ -105,10 +104,10 @@ struct DeviceInfo {
   [[nodiscard]] std::string_view name_view() const noexcept { return ulib::bounded_cstr(name); }
 
   void set_name(std::string_view sv) noexcept {
-    ulib::memset(name, 0, MAX_NAME_LEN);
+    std::memset(name, 0, MAX_NAME_LEN);
     const std::size_t n = std::min(sv.size(), MAX_NAME_LEN - 1);
     if (n != 0) {
-      ulib::memcpy(name, sv.data(), n);
+      std::memcpy(name, sv.data(), n);
     }
   }
 };

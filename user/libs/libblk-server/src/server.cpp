@@ -1,7 +1,7 @@
 #include "blk_server/server.hpp"
 
 #include <bit>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <new>
 #include <utility>
 
@@ -538,7 +538,7 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
       info.is_gpt = body->is_gpt;
       info.type_guid = body->type_guid;
       info.unique_guid = body->unique_guid;
-      ulib::memcpy(info.name, body->name, rt::blk::MAX_NAME_LEN);
+      std::memcpy(info.name, body->name, rt::blk::MAX_NAME_LEN);
       info.name[rt::blk::MAX_NAME_LEN - 1] = '\0';
 
       slice->id = slice_id;

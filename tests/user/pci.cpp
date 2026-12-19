@@ -5,7 +5,7 @@
 // without an MCFG, skips what needs them.
 #include <cstddef>
 #include <cstdint>
-#include <pci_regs.hpp>
+#include <erebus/pci_regs.hpp>
 
 #include "rt/runtime.hpp"
 #include "support.hpp"

@@ -1,6 +1,6 @@
 #include <cstdint>
 #include <limits>
-#include <maths.hpp>
+#include <math/maths.hpp>
 
 #include "ktest.hpp"
 

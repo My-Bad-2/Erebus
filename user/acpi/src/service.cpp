@@ -1,6 +1,5 @@
 #include "acpi/service.hpp"
 
-#include <string.h>
 #include <uacpi/acpi.h>
 #include <uacpi/event.h>
 #include <uacpi/namespace.h>
@@ -15,7 +14,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <maths.hpp>
+#include <cstring>
+#include <math/maths.hpp>
 #include <string_view>
 
 #include "rt/pci.hpp"
@@ -30,7 +30,7 @@ void copy_cstr(char* dest, std::size_t dest_cap, std::string_view src) noexcept 
 
   const std::size_t n = std::min(src.size(), dest_cap - 1);
   if (n > 0) {
-    ulib::memcpy(dest, src.data(), n);
+    std::memcpy(dest, src.data(), n);
   }
 
   dest[n] = '\0';
@@ -847,7 +847,7 @@ rt::rpc::Reply AcpiService::handle_eval_integer(const rt::rpc::Reader& req) noex
 
   const auto args = req.read<rt::acpi::PathReq>();
   if (!args || args->path[0] == '\0' ||
-      ulib::strnlen(args->path, rt::acpi::MAX_PATH_LEN) >= rt::acpi::MAX_PATH_LEN) {
+      ::strnlen(args->path, rt::acpi::MAX_PATH_LEN) >= rt::acpi::MAX_PATH_LEN) {
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
 
@@ -908,7 +908,7 @@ rt::rpc::Reply AcpiService::handle_get_table(const rt::rpc::Reader& req) noexcep
   }
 
   char sig[5]{};
-  ulib::memcpy(sig, args->signature, 4);
+  std::memcpy(sig, args->signature, 4);
 
   uacpi_table tbl{};
   const uacpi_status st = uacpi_table_find_nth_by_signature(sig, args->instance, &tbl);
@@ -926,7 +926,7 @@ rt::rpc::Reply AcpiService::handle_get_table(const rt::rpc::Reader& req) noexcep
   const std::size_t avail = total - args->offset;
   const std::size_t chunk = std::min<std::size_t>(avail, rt::acpi::MAX_TABLE_CHUNK_BYTES);
   if (chunk > 0) {
-    ulib::memcpy(reply.data.data(), static_cast<const std::byte*>(tbl.ptr) + args->offset, chunk);
+    std::memcpy(reply.data.data(), static_cast<const std::byte*>(tbl.ptr) + args->offset, chunk);
   }
 
   reply.chunk_length = static_cast<std::uint32_t>(chunk);

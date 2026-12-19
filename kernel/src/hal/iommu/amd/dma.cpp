@@ -1,5 +1,5 @@
 #include <algorithm>
-#include <maths.hpp>
+#include <math/maths.hpp>
 
 #include "internal.hpp"
 #include "memory/heap.hpp"

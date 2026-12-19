@@ -1,12 +1,11 @@
 #pragma once
 
-#include <string.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <simd.hpp>
+#include <cstring>
+#include <simd/simd.hpp>
 #include <string_view>
 
 #include "fb/backend.hpp"
@@ -157,7 +156,7 @@ class FontRenderer {
            ++scale_y) {
         std::uint8_t* dup_scanline =
             dest.data + static_cast<std::size_t>(base_y + scale_y) * pitch + x_off_bytes;
-        ulib::memcpy(dup_scanline, first_scanline, copy_bytes);
+        std::memcpy(dup_scanline, first_scanline, copy_bytes);
       }
     }
   }

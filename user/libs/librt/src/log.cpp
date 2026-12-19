@@ -1,8 +1,7 @@
 #include "rt/log.hpp"
 
-#include <string.h>
-
 #include <algorithm>
+#include <cstring>
 
 #include "rt/fb.hpp"
 #include "rt/registry.hpp"
@@ -148,7 +147,7 @@ void Logger::set_tag(std::string_view tag) noexcept {
   LockGuard guard{m_lock};
   const std::size_t n = std::min(tag.size(), MAX_TAG_LEN);
   if (n > 0) {
-    ulib::memcpy(m_tag.data(), tag.data(), n);
+    std::memcpy(m_tag.data(), tag.data(), n);
   }
 
   m_tag[n] = '\0';
@@ -266,7 +265,7 @@ Sink Logger::write_leveled(Level level, std::string_view file, std::uint_least32
 
     tag_len = m_tag_len;
     if (tag_len > 0) {
-      ulib::memcpy(tag_copy.data(), m_tag.data(), tag_len);
+      std::memcpy(tag_copy.data(), m_tag.data(), tag_len);
     }
 
     if (try_probe_fb_locked(false)) {

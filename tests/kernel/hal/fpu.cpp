@@ -1,6 +1,6 @@
 #include "hal/fpu.hpp"
 
-#include <string.h>
+#include <cstring>
 
 #include "fpu_registers.hpp"
 #include "hal/hal.hpp"
@@ -43,8 +43,8 @@ class TestArea {
       return;
     }
 
-    klib::memset(m_memory, 0, fpu::area_size());
-    klib::memset(tail(), TAIL_PATTERN, TAIL_BYTES);
+    std::memset(m_memory, 0, fpu::area_size());
+    std::memset(tail(), TAIL_PATTERN, TAIL_BYTES);
     fpu::init_area(m_memory, fpu::state_mask());
   }
 

@@ -1,8 +1,8 @@
 #include "pci/bar.hpp"
 
 #include <cstdint>
-#include <maths.hpp>
-#include <pci_regs.hpp>
+#include <erebus/pci_regs.hpp>
+#include <math/maths.hpp>
 
 namespace user::pci {
 namespace {

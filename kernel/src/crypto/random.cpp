@@ -2,10 +2,10 @@
 
 #include <array>
 #include <atomic>
+#include <crypto/blake2b.hpp>
+#include <crypto/bytes.hpp>
 
 #include "boot/boot.hpp"
-#include "crypto/blake2b.hpp"
-#include "crypto/bytes.hpp"
 #include "drivers/clock.hpp"
 #include "hal/hal.hpp"
 #include "hal/smp/cpu_info.hpp"
@@ -18,18 +18,20 @@
 namespace kernel::crypto::random {
 namespace {
 using namespace klib::literals;
+using klib::crypto::Blake2b;
+using klib::crypto::ChaChaRng;
+using klib::crypto::secure_zero;
+namespace chacha20 = klib::crypto::chacha20;
 
 constexpr auto RESEED_INTERVAL = 60_s;
 constexpr std::size_t LARGE_REQUEST_BYTES = 256;
 constexpr int RDRAND_RETRIES = 10;
 constexpr int RDSEED_RETRIES = 64;
 
-struct HardwareRng {
-  std::atomic<bool> rdseed{false};
-  std::atomic<bool> rdrand{false};
-};
+constexpr std::uint8_t HW_RDRAND = 1u << 0;
+constexpr std::uint8_t HW_RDSEED = 1u << 1;
 
-HardwareRng g_hw{};
+std::atomic<std::uint8_t> g_hw_sources{0};
 
 [[nodiscard]] bool rdseed64(std::uint64_t& out) noexcept {
   for (int i = 0; i < RDSEED_RETRIES; ++i) {
@@ -51,6 +53,10 @@ HardwareRng g_hw{};
   }
 
   return false;
+}
+
+[[nodiscard]] bool rdseed_or_rdrand64(std::uint64_t& out) noexcept {
+  return rdseed64(out) || rdrand64(out);
 }
 
 // Some CPUs report success while returning a constant (all ones on several AMD families after a
@@ -78,8 +84,10 @@ void detect_hardware() noexcept {
   const bool rdrand_ok = has_rdrand && looks_random(rdrand64);
   const bool rdseed_ok = has_rdseed && looks_random(rdseed64);
 
-  g_hw.rdrand.store(rdrand_ok, std::memory_order_relaxed);
-  g_hw.rdseed.store(rdseed_ok, std::memory_order_relaxed);
+  std::uint8_t sources = 0;
+  if (rdrand_ok) sources |= HW_RDRAND;
+  if (rdseed_ok) sources |= HW_RDSEED;
+  g_hw_sources.store(sources, std::memory_order_relaxed);
 
   if (has_rdrand && !rdrand_ok) {
     utils::logger::warn("Random: RDRAND returns constant values; not using it.\n");
@@ -92,11 +100,12 @@ void detect_hardware() noexcept {
 
 std::size_t fill_hw_none(std::span<std::uint64_t>) noexcept { return 0; }
 
-std::size_t fill_hw_rdrand(std::span<std::uint64_t> words) noexcept {
+template <auto ReadFn>
+std::size_t fill_hw(std::span<std::uint64_t> words) noexcept {
   std::size_t filled = 0;
   for (std::uint64_t& word : words) {
     std::uint64_t value = 0;
-    if (rdrand64(value)) {
+    if (ReadFn(value)) {
       word ^= value;
       ++filled;
     }
@@ -105,30 +114,18 @@ std::size_t fill_hw_rdrand(std::span<std::uint64_t> words) noexcept {
   return filled;
 }
 
-std::size_t fill_hw_rdseed(std::span<std::uint64_t> words) noexcept {
-  std::size_t filled = 0;
-  for (std::uint64_t& word : words) {
-    std::uint64_t value = 0;
-    if (rdseed64(value)) {
-      word ^= value;
-      ++filled;
-    }
+[[nodiscard]] auto select_hw_filler(std::uint8_t sources) noexcept
+    -> std::size_t (*)(std::span<std::uint64_t>) noexcept {
+  if ((sources & (HW_RDSEED | HW_RDRAND)) == (HW_RDSEED | HW_RDRAND)) {
+    return &fill_hw<rdseed_or_rdrand64>;
   }
-
-  return filled;
-}
-
-std::size_t fill_hw_rdseed_or_rdrand(std::span<std::uint64_t> words) noexcept {
-  std::size_t filled = 0;
-  for (std::uint64_t& word : words) {
-    std::uint64_t value = 0;
-    if (rdseed64(value) || rdrand64(value)) {
-      word ^= value;
-      ++filled;
-    }
+  if (sources & HW_RDSEED) {
+    return &fill_hw<rdseed64>;
   }
-
-  return filled;
+  if (sources & HW_RDRAND) {
+    return &fill_hw<rdrand64>;
+  }
+  return &fill_hw_none;
 }
 }  // namespace
 
@@ -136,20 +133,6 @@ DECLARE_STATIC_CALL(std::size_t, fill_hardware_entropy, std::span<std::uint64_t>
 DEFINE_STATIC_CALL(fill_hardware_entropy, fill_hw_none);
 
 namespace {
-// Fills `words` from RDSEED/RDRAND, using direct flags before StaticCallPatcher runs.
-std::size_t read_hardware(std::span<std::uint64_t> words) noexcept {
-  return fill_hardware_entropy(words);
-}
-
-std::size_t read_hardware_initial(std::span<std::uint64_t> words) noexcept {
-  if (g_hw.rdseed.load(std::memory_order_relaxed)) {
-    return g_hw.rdrand.load(std::memory_order_relaxed) ? fill_hw_rdseed_or_rdrand(words)
-                                                       : fill_hw_rdseed(words);
-  }
-
-  return g_hw.rdrand.load(std::memory_order_relaxed) ? fill_hw_rdrand(words) : 0;
-}
-
 [[clang::no_destroy]] Blake2b g_pool{};
 [[clang::no_destroy]] ChaChaRng g_base{};
 
@@ -224,17 +207,14 @@ void absorb_boot_data(Blake2b& pool) noexcept {
   absorb(pool, hw::read_tsc());
 }
 
-// A key from the pool. The pool then carries on keyed with the other half of the same digest,
-// so neither the key and the pool states before it, nor those after, reveal one another.
-void extract_key(chacha20::Key& key) noexcept {
+// Extracts a key while re-keying the pool with the other half of the same digest, so pool states
+// before and after neither reveal each other nor the extracted key. Requires g_pool_lock held.
+void extract_key_locked(chacha20::Key& key) noexcept {
   std::array<std::byte, Blake2b::MAX_DIGEST_BYTES> digest{};
-  {
-    utils::IrqSaveGuard guard(g_pool_lock);
-    g_pool.finalize(digest);
-    g_pool = Blake2b{Blake2b::MAX_DIGEST_BYTES, std::span{digest}.first<32>()};
-  }
+  g_pool.finalize(digest);
+  g_pool = Blake2b{Blake2b::MAX_DIGEST_BYTES, std::span{digest}.first<32>()};
 
-  klib::memcpy(key.data(), digest.data() + 32, chacha20::KEY_BYTES);
+  std::memcpy(key.data(), digest.data() + 32, chacha20::KEY_BYTES);
   secure_zero(digest);
 }
 
@@ -242,12 +222,16 @@ void reseed() noexcept {
   std::array<std::uint64_t, 4> fresh{};
   fresh[0] = hw::read_tsc();
   fresh[1] = drivers::SystemClock::now().raw_ns();
-  (void)read_hardware(fresh);
-  add_entropy(std::as_bytes(std::span{fresh}));
-  secure_zero(fresh);
+  (void)fill_hardware_entropy(fresh);
 
   chacha20::Key key{};
-  extract_key(key);
+  {
+    utils::IrqSaveGuard guard(g_pool_lock);
+    absorb(g_pool, fresh);
+    extract_key_locked(key);
+  }
+  secure_zero(fresh);
+
   {
     utils::IrqSaveGuard guard(g_base_lock);
     g_base.reseed(key);
@@ -277,7 +261,8 @@ void initialize() noexcept {
     return;
   }
 
-  std::size_t hardware_words;
+  std::size_t hardware_words = 0;
+  std::uint8_t sources = 0;
   {
     utils::IrqSaveGuard init_guard(g_init_lock);
     if (g_generation.load(std::memory_order_relaxed) != 0) {
@@ -285,26 +270,26 @@ void initialize() noexcept {
     }
 
     detect_hardware();
+    sources = g_hw_sources.load(std::memory_order_relaxed);
 
+    // Use the selected filler directly because StaticCallPatcher has not run yet.
     std::array<std::uint64_t, 16> hardware{};
-    hardware_words = read_hardware_initial(hardware);
+    hardware_words = select_hw_filler(sources)(hardware);
+
+    chacha20::Key key{};
     {
       utils::IrqSaveGuard pool_guard(g_pool_lock);
       absorb(g_pool, hardware);
       absorb_jitter(g_pool, hardware_words == 0 ? 16 : 4);
       absorb_boot_data(g_pool);
+      extract_key_locked(key);
     }
-
     secure_zero(hardware);
 
     const std::uint64_t first_due =
         drivers::SystemClock::now().raw_ns() + static_cast<std::uint64_t>(RESEED_INTERVAL.to_ns());
     g_next_reseed_ns.store(first_due, std::memory_order_relaxed);
 
-    // Publishes g_generation == 1 with release ordering after g_hw and g_next_reseed_ns.
-    (void)read_hardware_initial(std::span<std::uint64_t>{});
-    chacha20::Key key{};
-    extract_key(key);
     {
       utils::IrqSaveGuard guard(g_base_lock);
       g_base.reseed(key);
@@ -314,11 +299,10 @@ void initialize() noexcept {
   }
 
   if (hardware_words != 0) {
-    const bool has_rdseed = g_hw.rdseed.load(std::memory_order_relaxed);
-    const bool has_rdrand = g_hw.rdrand.load(std::memory_order_relaxed);
-    const char* source = (has_rdseed && has_rdrand) ? "RDSEED/RDRAND"
-                         : has_rdseed               ? "RDSEED"
-                                                    : "RDRAND";
+    const char* source = ((sources & (HW_RDSEED | HW_RDRAND)) == (HW_RDSEED | HW_RDRAND))
+                             ? "RDSEED/RDRAND"
+                         : (sources & HW_RDSEED) ? "RDSEED"
+                                                 : "RDRAND";
     utils::logger::info("Random: seeded with {} bits from {}, timing jitter and boot data.\n",
                         hardware_words * 64, source);
   } else {
@@ -390,27 +374,15 @@ std::uint64_t below(std::uint64_t bound) noexcept {
   return static_cast<std::uint64_t>(product >> 64);
 }
 
-bool has_hardware_seed() noexcept {
-  return g_hw.rdseed.load(std::memory_order_relaxed) || g_hw.rdrand.load(std::memory_order_relaxed);
-}
+bool has_hardware_seed() noexcept { return g_hw_sources.load(std::memory_order_relaxed) != 0; }
 
 void patch_static_calls() noexcept {
-  const bool has_rdseed = g_hw.rdseed.load(std::memory_order_relaxed);
-  const bool has_rdrand = g_hw.rdrand.load(std::memory_order_relaxed);
-  if (!has_rdseed && !has_rdrand) {
+  // Runtime looks_random() validation prevents declarative REGISTER_STATIC_CALL_ALT.
+  const std::uint8_t sources = g_hw_sources.load(std::memory_order_relaxed);
+  if (sources == 0) {
     return;
   }
 
-  auto* target = &fill_hw_none;
-  if (has_rdseed && has_rdrand) {
-    target = &fill_hw_rdseed_or_rdrand;
-  } else if (has_rdseed) {
-    target = &fill_hw_rdseed;
-  } else {
-    target = &fill_hw_rdrand;
-  }
-
-  const std::array ops{patch::make_patch_op(&fill_hardware_entropy, target)};
-  (void)patch::StaticCallPatcher::patch(ops);
+  (void)patch::StaticCallPatcher::update(&fill_hardware_entropy, select_hw_filler(sources));
 }
 }  // namespace kernel::crypto::random

@@ -1,11 +1,10 @@
 #include "blk_mgr/partition.hpp"
 
-#include <string.h>
-
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <maths.hpp>
+#include <cstring>
+#include <math/maths.hpp>
 #include <optional>
 
 namespace user::blk_mgr {
@@ -113,7 +112,7 @@ constexpr std::array<std::uint32_t, 256> CRC32_TABLE = make_crc32_table();
   }
 
   GptHeader hdr{};
-  ulib::memcpy(&hdr, buf.data() + *hdr_off, sizeof(hdr));
+  std::memcpy(&hdr, buf.data() + *hdr_off, sizeof(hdr));
 
   const bool usable_valid =
       hdr.first_usable_lba <= hdr.last_usable_lba && hdr.last_usable_lba < total_blocks;
@@ -153,7 +152,7 @@ constexpr std::array<std::uint32_t, 256> CRC32_TABLE = make_crc32_table();
     GptEntry entry{};
     const std::byte* src =
         entry_span.data() + static_cast<std::size_t>(i) * hdr.size_of_partition_entry;
-    ulib::memcpy(&entry, src, sizeof(entry));
+    std::memcpy(&entry, src, sizeof(entry));
 
     if (is_zero_guid(entry.type_guid) || entry.last_lba < entry.first_lba ||
         entry.first_lba < hdr.first_usable_lba || entry.last_lba > hdr.last_usable_lba) {
@@ -167,8 +166,8 @@ constexpr std::array<std::uint32_t, 256> CRC32_TABLE = make_crc32_table();
         .start_lba = entry.first_lba,
         .block_count = (entry.last_lba - entry.first_lba) + 1,
     };
-    ulib::memcpy(desc.type_guid.data(), entry.type_guid, sizeof(entry.type_guid));
-    ulib::memcpy(desc.unique_guid.data(), entry.unique_guid, sizeof(entry.unique_guid));
+    std::memcpy(desc.type_guid.data(), entry.type_guid, sizeof(entry.type_guid));
+    std::memcpy(desc.unique_guid.data(), entry.unique_guid, sizeof(entry.unique_guid));
     (void)out.push_back(desc);
   }
 
@@ -193,8 +192,8 @@ bool has_protective_mbr(std::span<const std::byte> prefix_bytes,
 
   for (std::uint32_t i = 0; i < 4; ++i) {
     MbrEntry entry{};
-    ulib::memcpy(&entry, prefix_bytes.data() + 446 + static_cast<std::size_t>(i) * sizeof(entry),
-                 sizeof(entry));
+    std::memcpy(&entry, prefix_bytes.data() + 446 + static_cast<std::size_t>(i) * sizeof(entry),
+                sizeof(entry));
     if (entry.type == 0xEEu) {
       return true;
     }
@@ -226,8 +225,8 @@ ulib::Vector<PartitionDesc> parse_partitions(std::span<const std::byte> prefix_b
 
   for (std::uint32_t i = 0; i < 4; ++i) {
     MbrEntry entry{};
-    ulib::memcpy(&entry, prefix_bytes.data() + 446 + static_cast<std::size_t>(i) * sizeof(entry),
-                 sizeof(entry));
+    std::memcpy(&entry, prefix_bytes.data() + 446 + static_cast<std::size_t>(i) * sizeof(entry),
+                sizeof(entry));
     if (entry.type == 0 || entry.type == 0xEEu || entry.lba_count == 0) {
       continue;
     }

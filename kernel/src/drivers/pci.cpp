@@ -2,10 +2,10 @@
 
 #include <array>
 #include <cstddef>
-#include <maths.hpp>
+#include <erebus/pci_regs.hpp>
+#include <math/maths.hpp>
 #include <memory>
 #include <optional>
-#include <pci_regs.hpp>
 
 #include "drivers/acpi/table.hpp"
 #include "hal/io.hpp"

@@ -1,10 +1,10 @@
 #pragma once
 
-#include <bitfield.hpp>
+#include <bit/bitfield.hpp>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
-#include <pci_regs.hpp>
+#include <erebus/pci_regs.hpp>
 #include <string_view>
 
 #include "sys/syscalls.hpp"

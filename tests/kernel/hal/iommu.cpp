@@ -10,9 +10,9 @@
 
 #include <array>
 #include <atomic>
-#include <chrono.hpp>
 #include <cstdint>
 #include <optional>
+#include <time/chrono.hpp>
 
 #include "../sched/support.hpp"
 #include "core/ipc/driver_caps.hpp"

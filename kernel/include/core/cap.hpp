@@ -1,7 +1,7 @@
 #pragma once
 
 #include <atomic>
-#include <bitfield.hpp>
+#include <bit/bitfield.hpp>
 #include <cstdint>
 #include <erebus/abi.hpp>
 #include <expected>

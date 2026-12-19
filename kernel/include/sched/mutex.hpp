@@ -1,10 +1,10 @@
 #pragma once
 
 #include <atomic>
-#include <avl_tree.hpp>
-#include <chrono.hpp>
+#include <containers/avl_tree.hpp>
+#include <containers/linked_list.hpp>
 #include <cstdint>
-#include <linked_list.hpp>
+#include <time/chrono.hpp>
 
 #include "hal/smp/percpu.hpp"
 #include "sched/priority.hpp"

@@ -1,8 +1,7 @@
 #include "vfs/devtmpfs.hpp"
 
-#include <string.h>
-
 #include <array>
+#include <cstring>
 #include <new>
 
 #include "sys/syscalls.hpp"
@@ -228,7 +227,7 @@ sys::Result<DevTmpFs::ChildEntry*> DevTmpFs::link_child_locked(Node& dir, std::s
   }
 
   entry->name_len = static_cast<std::uint8_t>(name.size());
-  ulib::memcpy(entry->name.data(), name.data(), name.size());
+  std::memcpy(entry->name.data(), name.data(), name.size());
   entry->target = &child;
 
   dir.children.insert(*entry);
@@ -518,7 +517,7 @@ sys::Result<std::size_t> DevTmpFs::read(std::uint64_t node_id, std::uint64_t off
 
   if (builtin == Builtin::Zero) {
     if (!out.empty()) {
-      ulib::memset(out.data(), 0, out.size());
+      std::memset(out.data(), 0, out.size());
     }
 
     return out.size();
@@ -663,7 +662,7 @@ sys::Result<void> DevTmpFs::rename(std::uint64_t old_dir_node_id, std::string_vi
   old_parent->mtime_ns = now;
 
   src->name_len = static_cast<std::uint8_t>(new_leaf.size());
-  ulib::memcpy(src->name.data(), new_leaf.data(), new_leaf.size());
+  std::memcpy(src->name.data(), new_leaf.data(), new_leaf.size());
   new_parent->children.insert(*src);
   ++new_parent->child_count;
   node->parent = new_parent;

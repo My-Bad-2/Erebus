@@ -1,15 +1,15 @@
 #pragma once
 
+#include <concepts>
+#include <crypto/chacha20.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <type_traits>
 
-#include "crypto/chacha20.hpp"
-
 namespace kernel::crypto {
 struct CpuRandomState {
-  ChaChaRng generator{};
+  klib::crypto::ChaChaRng generator{};
   std::uint64_t generation = 0;
 };
 

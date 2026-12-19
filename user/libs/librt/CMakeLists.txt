@@ -36,7 +36,7 @@ target_sources(
 set_target_properties(librt PROPERTIES OUTPUT_NAME rt)
 add_library(erebus::rt ALIAS librt)
 
-target_link_libraries(librt PUBLIC erebus::sys)
+target_link_libraries(librt PUBLIC erebus::sys erebus::containers)
 target_link_options(librt INTERFACE "LINKER:-u,_start")
 
 erebus_code_quality(librt)

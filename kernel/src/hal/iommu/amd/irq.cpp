@@ -1,5 +1,5 @@
 #include <algorithm>
-#include <maths.hpp>
+#include <math/maths.hpp>
 
 #include "drivers/pci.hpp"
 #include "internal.hpp"
@@ -111,7 +111,7 @@ void point_device_at(const RemapTable& table) noexcept {
     return std::nullopt;
   }
 
-  klib::memcpy(bigger, table.entries, std::size_t{1} << table_bytes_log2(table.length));
+  std::memcpy(bigger, table.entries, std::size_t{1} << table_bytes_log2(table.length));
   const Outgrown old{.entries = table.entries, .order = table_order(table.length)};
   table.entries = bigger;
   table.length = length;

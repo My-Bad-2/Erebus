@@ -1,6 +1,5 @@
-#include <string.h>
-
 #include <atomic>
+#include <cstring>
 
 #include "ktest.hpp"
 #include "memory/heap.hpp"
@@ -30,7 +29,7 @@ void put_object(Rng& rng) noexcept {
     return;
   }
 
-  klib::memset(p, static_cast<std::uint8_t>(size), size);
+  std::memset(p, static_cast<std::uint8_t>(size), size);
   *static_cast<std::uint32_t*>(p) = size;
 
   if (void* prev = g_slots[rng.below(SLOTS)].exchange(p, std::memory_order_acq_rel)) {

@@ -50,15 +50,18 @@ target_sources(
       FILES "${generated_dir}/build_info.hpp"
 )
 
-# The C++ headers come before klib's: libstdc++'s <cstdlib> and friends reach klib's C headers
-# through #include_next, which only searches the directories after their own.
+# erebus::klibc transitively links erebus::base and erebus::cxx_headers after its
+# own include/ directory so #include_next <cstdlib> reaches freestanding-cxx-hdrs-gnu.
 target_link_libraries(
   kernel_objects
   PUBLIC
     erebus::kernel_abi
     erebus::warnings
-    erebus::cxx_headers
-    erebus::klib
+    erebus::klibc
+    erebus::api
+    erebus::containers
+    erebus::format
+    erebus::kcrypto
     uacpi::uacpi
     Zydis
     lgrt

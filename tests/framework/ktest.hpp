@@ -59,7 +59,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <kformat.hpp>
+#include <format/kformat.hpp>
 #include <source_location>
 #include <span>
 #include <string_view>

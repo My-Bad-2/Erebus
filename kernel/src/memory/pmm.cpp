@@ -1,6 +1,6 @@
 #include "memory/pmm.hpp"
 
-#include <string.h>
+#include <cstring>
 
 #include "hal/smp/ipi.hpp"
 #include "hal/smp/percpu.hpp"
@@ -26,7 +26,7 @@ struct EarlyBumpAllocator {
 
     curr = next;
     const VirtualAddress virt = DirectMap::phys_to_virt(curr);
-    klib::memset(virt.as<void>(), 0, size);
+    std::memset(virt.as<void>(), 0, size);
     return virt;
   }
 };
@@ -281,7 +281,7 @@ AllocResult alloc_pages(PageMobility mobility, std::uint8_t order) noexcept {
 
 AllocResult alloc_pages_zeroed(PageMobility mobility, std::uint8_t order) noexcept {
   if (const auto res = alloc_pages(mobility, order)) [[likely]] {
-    klib::memset(DirectMap::phys_to_virt(*res).as<void>(), 0, PAGE_SIZE << order);
+    std::memset(DirectMap::phys_to_virt(*res).as<void>(), 0, PAGE_SIZE << order);
     return res;
   }
 

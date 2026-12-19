@@ -1,8 +1,8 @@
 #pragma once
 
 #include <atomic>
-#include <chrono.hpp>
 #include <cstdint>
+#include <time/chrono.hpp>
 
 #include "hal/hal.hpp"
 #include "hal/io.hpp"

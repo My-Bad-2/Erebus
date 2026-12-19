@@ -1,10 +1,10 @@
 #include <algorithm>
 #include <array>
+#include <containers/vector.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <utility>
-#include <vector.hpp>
 
 #include "bench.hpp"
 #include "fb/blitter.hpp"

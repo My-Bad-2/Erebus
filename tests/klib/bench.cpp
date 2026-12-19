@@ -1,17 +1,16 @@
 #include "bench.hpp"
 
-#include <stdlib.h>
-#include <string.h>
-
 #include <algorithm>
 #include <array>
-#include <avl_tree.hpp>
-#include <bmi_word.hpp>
+#include <bit/bmi_word.hpp>
+#include <containers/avl_tree.hpp>
+#include <containers/ring_buffer.hpp>
+#include <containers/vector.hpp>
 #include <cstddef>
 #include <cstdint>
-#include <kformat.hpp>
-#include <ring_buffer.hpp>
-#include <vector.hpp>
+#include <cstdlib>
+#include <cstring>
+#include <format/kformat.hpp>
 
 #include "ktest.hpp"
 
@@ -48,14 +47,14 @@ KTEST(BenchKlib, memory_and_string_ops) {
   for (std::size_t i = 0; i < sizeof(g_src); ++i) {
     g_src[i] = static_cast<std::byte>((i * 131 + 17) & 0x7F);
   }
-  KLIB_NAMESPACE::memcpy(g_dst, g_src, sizeof(g_src));
+  std::memcpy(g_dst, g_src, sizeof(g_src));
 
   for (const std::size_t sz :
        {std::size_t{32}, std::size_t{128}, std::size_t{1024}, std::size_t{4096}}) {
     char name[48];
     KLIB_NAMESPACE::kprint(name, sizeof(name), "klib.memcpy_{}", sz);
     bench::report(name, 32, sz >= 1024 ? 512 : 2048, [&] {
-      void* p = KLIB_NAMESPACE::memcpy(g_dst, g_src, sz);
+      void* p = std::memcpy(g_dst, g_src, sz);
       bench::do_not_optimize(p);
       bench::clobber_memory();
     });
@@ -66,7 +65,7 @@ KTEST(BenchKlib, memory_and_string_ops) {
     char name[48];
     KLIB_NAMESPACE::kprint(name, sizeof(name), "klib.memset_{}", sz);
     bench::report(name, 32, sz >= 1024 ? 512 : 2048, [&] {
-      void* p = KLIB_NAMESPACE::memset(g_dst, 0x5A, sz);
+      void* p = std::memset(g_dst, 0x5A, sz);
       bench::do_not_optimize(p);
       bench::clobber_memory();
     });
@@ -76,68 +75,68 @@ KTEST(BenchKlib, memory_and_string_ops) {
     char name[48];
     KLIB_NAMESPACE::kprint(name, sizeof(name), "klib.memmove_back_{}", sz);
     bench::report(name, 32, sz >= 1024 ? 512 : 2048, [&] {
-      void* p = KLIB_NAMESPACE::memmove(g_dst + 16, g_dst, sz);
+      void* p = std::memmove(g_dst + 16, g_dst, sz);
       bench::do_not_optimize(p);
       bench::clobber_memory();
     });
   }
 
-  KLIB_NAMESPACE::memcpy(g_dst, g_src, 512);
+  std::memcpy(g_dst, g_src, 512);
   bench::report("klib.memcmp_64", 32, 2048, [] {
-    int r = KLIB_NAMESPACE::memcmp(g_dst, g_src, 64);
+    int r = std::memcmp(g_dst, g_src, 64);
     bench::do_not_optimize(r);
   });
   bench::report("klib.memcmp_512", 32, 1024, [] {
-    int r = KLIB_NAMESPACE::memcmp(g_dst, g_src, 512);
+    int r = std::memcmp(g_dst, g_src, 512);
     bench::do_not_optimize(r);
   });
 
   bench::report("klib.memchr_128", 32, 2048, [] {
-    void* p = KLIB_NAMESPACE::memchr(g_src, 0xFE, 128);
+    void* p = std::memchr(g_src, 0xFE, 128);
     bench::do_not_optimize(p);
   });
 
   init_strings(16);
   bench::report("klib.strlen_16", 32, 4096, [] {
-    std::size_t n = KLIB_NAMESPACE::strlen(g_str_a);
+    std::size_t n = std::strlen(g_str_a);
     bench::do_not_optimize(n);
   });
   init_strings(128);
   bench::report("klib.strlen_128", 32, 2048, [] {
-    std::size_t n = KLIB_NAMESPACE::strlen(g_str_a);
+    std::size_t n = std::strlen(g_str_a);
     bench::do_not_optimize(n);
   });
   init_strings(512);
   bench::report("klib.strlen_512", 32, 1024, [] {
-    std::size_t n = KLIB_NAMESPACE::strlen(g_str_a);
+    std::size_t n = std::strlen(g_str_a);
     bench::do_not_optimize(n);
   });
 
   init_strings(128);
   bench::report("klib.strchr_128", 32, 2048, [] {
-    char* p = KLIB_NAMESPACE::strchr(g_str_a, 'z');
+    char* p = std::strchr(g_str_a, 'z');
     bench::do_not_optimize(p);
   });
   bench::report("klib.strcmp_128", 32, 2048, [] {
-    int r = KLIB_NAMESPACE::strcmp(g_str_a, g_str_b);
+    int r = std::strcmp(g_str_a, g_str_b);
     bench::do_not_optimize(r);
   });
 
   init_strings(64);
   bench::report("klib.strcpy_64", 32, 2048, [] {
-    char* p = KLIB_NAMESPACE::strcpy(g_str_b, g_str_a);
+    char* p = std::strcpy(g_str_b, g_str_a);
     bench::do_not_optimize(p);
     bench::clobber_memory();
   });
   bench::report("klib.strcspn_64_4delim", 32, 1024, [] {
-    std::size_t n = KLIB_NAMESPACE::strcspn(g_str_a, ":;,=");
+    std::size_t n = std::strcspn(g_str_a, ":;,=");
     bench::do_not_optimize(n);
   });
 
   init_strings(256);
-  KLIB_NAMESPACE::memcpy(g_str_a + 180, "XYZ123", 6);
+  std::memcpy(g_str_a + 180, "XYZ123", 6);
   bench::report("klib.strstr_256_6", 32, 1024, [] {
-    char* p = KLIB_NAMESPACE::strstr(g_str_a, "XYZ123");
+    char* p = std::strstr(g_str_a, "XYZ123");
     bench::do_not_optimize(p);
   });
 }
@@ -145,12 +144,12 @@ KTEST(BenchKlib, memory_and_string_ops) {
 KTEST(BenchKlib, stdlib_kformat_and_containers) {
   bench::report("klib.strtol_dec10", 32, 2048, [] {
     char* end = nullptr;
-    long v = KLIB_NAMESPACE::strtol("  -1234567890 ", &end, 10);
+    long v = std::strtol("  -1234567890 ", &end, 10);
     bench::do_not_optimize(v);
   });
   bench::report("klib.strtol_hex16", 32, 2048, [] {
     char* end = nullptr;
-    long v = KLIB_NAMESPACE::strtol("0x7fff1234abcd", &end, 16);
+    long v = std::strtol("0x7fff1234abcd", &end, 16);
     bench::do_not_optimize(v);
   });
 
@@ -166,7 +165,7 @@ KTEST(BenchKlib, stdlib_kformat_and_containers) {
   };
   bench::report("klib.qsort_128_u64", 8, 64, [&] {
     std::array<std::uint64_t, 128> copy = unsorted;
-    KLIB_NAMESPACE::qsort(copy.data(), copy.size(), sizeof(std::uint64_t), cmp_u64);
+    std::qsort(copy.data(), copy.size(), sizeof(std::uint64_t), cmp_u64);
     bench::do_not_optimize(copy[0]);
   });
 
@@ -176,7 +175,7 @@ KTEST(BenchKlib, stdlib_kformat_and_containers) {
   }
   bench::report("klib.bsearch_256_u64", 32, 1024, [&] {
     const std::uint64_t key = sorted[173];
-    void* hit = KLIB_NAMESPACE::bsearch(&key, sorted.data(), sorted.size(), sizeof(key), cmp_u64);
+    void* hit = std::bsearch(&key, sorted.data(), sorted.size(), sizeof(key), cmp_u64);
     bench::do_not_optimize(hit);
   });
 

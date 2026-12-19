@@ -2,11 +2,10 @@
 // enforcement, VfsService mount/reparse/device/owner-cleanup lifecycle, and Namespace client.
 #include "rt/vfs.hpp"
 
-#include <string.h>
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -134,7 +133,7 @@ KTEST(VfsPath, canonicalize_validate_and_prefix_helpers) {
 
   std::array<char, rt::vfs::MAX_NAME + 3> long_name{};
   long_name[0] = '/';
-  ulib::memset(long_name.data() + 1, 'x', rt::vfs::MAX_NAME + 1);
+  std::memset(long_name.data() + 1, 'x', rt::vfs::MAX_NAME + 1);
   KEXPECT_ERROR(rt::vfs::canonicalize_path({long_name.data(), rt::vfs::MAX_NAME + 2}, buf),
                 sys::Error::InvalidArgument);
 
@@ -177,7 +176,7 @@ KTEST(TmpFs, crud_truncate_backing_vmo_readdir_and_atomic_rename) {
   for (std::size_t i = 0; i < 4; ++i) {
     KEXPECT_EQ(rbuf[i], std::byte{0});
   }
-  KEXPECT_EQ(ulib::memcmp(rbuf.data() + 4, msg.data(), msg.size()), 0);
+  KEXPECT_EQ(std::memcmp(rbuf.data() + 4, msg.data(), msg.size()), 0);
 
   // Append writes at EOF.
   const std::string_view tail = "!";
@@ -419,7 +418,7 @@ KTEST(FsServer, capabilities_share_modes_vmo_and_ioring) {
   auto sbuf = rt::vfs::SharedBuffer::create(*client_a, 4096, true);
   KREQUIRE_OK(sbuf);
   const std::string_view vmo_txt = "ZeroCopyVmoIO";
-  ulib::memcpy(sbuf->bytes().data(), vmo_txt.data(), vmo_txt.size());
+  std::memcpy(sbuf->bytes().data(), vmo_txt.data(), vmo_txt.size());
   KEXPECT_EQ(fh.write_vmo(sbuf->buf_id(), 64, 0, vmo_txt.size()).value(), vmo_txt.size());
   KEXPECT_ERROR(fh.read_vmo(sbuf->buf_id(), 0, 4090, 16), sys::Error::OutOfBounds);
 
@@ -428,7 +427,7 @@ KTEST(FsServer, capabilities_share_modes_vmo_and_ioring) {
   KREQUIRE_OK(ring);
 
   const std::string_view ring_txt = "AsyncRingData";
-  ulib::memcpy(sbuf->bytes().data() + 128, ring_txt.data(), ring_txt.size());
+  std::memcpy(sbuf->bytes().data() + 128, ring_txt.data(), ring_txt.size());
 
   const auto cqe_w = ring->submit_sync(rt::vfs::FsSqe{
       .user_data = 1,
@@ -454,7 +453,7 @@ KTEST(FsServer, capabilities_share_modes_vmo_and_ioring) {
   });
   KREQUIRE_OK(cqe_r);
   KEXPECT_EQ(cqe_r->status, sys::Error::Success);
-  KEXPECT_EQ(ulib::memcmp(sbuf->bytes().data() + 256, ring_txt.data(), ring_txt.size()), 0);
+  KEXPECT_EQ(std::memcmp(sbuf->bytes().data() + 256, ring_txt.data(), ring_txt.size()), 0);
 
   // Handle-0 RingOp::Sync requires Rights::Admin; badged client_b has Admin unless ReadOnly.
   const auto cqe_sync = ring->submit_sync(rt::vfs::FsSqe{
@@ -663,7 +662,7 @@ KTEST(VfsService, mount_reparse_namespace_and_dead_server_release_owner) {
           .reparse_flags = rt::vfs::MountFlags::ReadOnly,
           .reparse_len = static_cast<std::uint16_t>(rel_path.size()),
       };
-      ulib::memcpy(out.reparse_path.data(), rel_path.data(), rel_path.size());
+      std::memcpy(out.reparse_path.data(), rel_path.data(), rel_path.size());
       return out;
     }
 

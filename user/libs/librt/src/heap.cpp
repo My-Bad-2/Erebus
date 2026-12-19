@@ -1,14 +1,13 @@
 #include "rt/heap.hpp"
 
-#include <string.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <containers/linked_list.hpp>
 #include <cstdint>
-#include <linked_list.hpp>
-#include <maths.hpp>
+#include <cstring>
+#include <math/maths.hpp>
 #include <new>
 
 #include "rt/runtime.hpp"
@@ -584,7 +583,7 @@ thread_local ThreadHeap t_heap{};
 
   auto* result = reinterpret_cast<void*>(payload);
   if (zeroed && from_cache) {
-    ulib::memset(result, 0, size);
+    std::memset(result, 0, size);
   }
 
   return result;
@@ -711,7 +710,7 @@ void* calloc(std::size_t count, std::size_t size) noexcept {
 
   void* ptr = alloc(*total);
   if (ptr != nullptr) [[likely]] {
-    ulib::memset(ptr, 0, *total);
+    std::memset(ptr, 0, *total);
   }
 
   return ptr;
@@ -791,7 +790,7 @@ void* realloc(void* ptr, std::size_t new_size) noexcept {
     return nullptr;
   }
 
-  ulib::memcpy(next, ptr, std::min(old_usable, new_size));
+  std::memcpy(next, ptr, std::min(old_usable, new_size));
   free(ptr);
   return next;
 }

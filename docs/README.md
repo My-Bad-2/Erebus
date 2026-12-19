@@ -27,8 +27,8 @@ don't need.
 | [Time and timers](timers.md) | the clock and per-CPU timers |
 | [Devices](devices.md) | PCI, ACPI, the IOMMU, and the capabilities user-space drivers work with |
 | [Processes](processes.md) | the process tree, exit and wait, fork, loading ELF files |
-| [Data structures](data-structures.md) | shared (`klib`/`ulib`) and kernel containers and when to use which |
-| [klib](klib.md) | `klib`/`ulib` (`KLIB_NAMESPACE`), C library, formatted printing, shared helpers |
+| [Data structures](data-structures.md) | shared (`common/containers`, `klib`/`ulib`) and kernel containers and when to use which |
+| [klib](klib.md) | `common/` subprojects (`api`, `base`, `libc`, `simd`, `containers`, `crypto`, `format`) |
 | [User space](user-runtime.md) | static libraries, syscalls, runtime, dynamic registry, `initrd` launcher, core services & block stack |
 | [VFS](vfs.md) | virtual filesystem control/data planes, `libvfs-server`, `TmpFs`, `DevTmpFs`, `Namespace`, and `IoRing` I/O |
 

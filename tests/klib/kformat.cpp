@@ -1,9 +1,7 @@
-#include "kformat.hpp"
-
-#include <stdlib.h>
-#include <string.h>
-
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <format/kformat.hpp>
 #include <limits>
 #include <span>
 #include <string_view>
@@ -86,7 +84,7 @@ KTEST(KFormat, pointer_formatting) {
 
   const std::string_view result(buf);
   KREQUIRE(result.starts_with("Ptr: 0x"));
-  KEXPECT_EQ(KLIB_NAMESPACE::strtoull(buf + 7, nullptr, 16), reinterpret_cast<std::uintptr_t>(ptr));
+  KEXPECT_EQ(std::strtoull(buf + 7, nullptr, 16), reinterpret_cast<std::uintptr_t>(ptr));
 }
 
 KTEST(KFormat, null_pointer_formatting) {
@@ -127,7 +125,7 @@ KTEST(KFormat, custom_type_formatting) {
 
 KTEST(KFormat, exact_boundary_fit) {
   char tiny[6];
-  KLIB_NAMESPACE::memset(tiny, 0xAA, sizeof(tiny));
+  std::memset(tiny, 0xAA, sizeof(tiny));
 
   std::size_t needed = KLIB_NAMESPACE::kprint(tiny, sizeof(tiny), "{}", "Hello");
 
@@ -137,7 +135,7 @@ KTEST(KFormat, exact_boundary_fit) {
 
 KTEST(KFormat, strict_truncation) {
   char tiny[6];
-  KLIB_NAMESPACE::memset(tiny, 0xAA, sizeof(tiny));
+  std::memset(tiny, 0xAA, sizeof(tiny));
 
   std::size_t needed = KLIB_NAMESPACE::kprint(tiny, sizeof(tiny), "Kernel Panic");
 
@@ -260,7 +258,7 @@ KTEST(KFormat, chained_dynamic_widths) {
 
 KTEST(KFormat, zero_temp_boundary_truncation) {
   char tiny[8];
-  KLIB_NAMESPACE::memset(tiny, 0xAA, sizeof(tiny));
+  std::memset(tiny, 0xAA, sizeof(tiny));
 
   std::size_t needed = KLIB_NAMESPACE::kprint(tiny, sizeof(tiny), "{}", 123456789);
 
@@ -326,7 +324,7 @@ KTEST(KFormat, custom_specifier_dialects) {
   KLIB_NAMESPACE::kprint(buf, sizeof(buf), "Val: {:val}", val);
   KEXPECT_STREQ(buf, "Val: 0x00004000");
 
-  KLIB_NAMESPACE::memset(buf, 0, sizeof(buf));
+  std::memset(buf, 0, sizeof(buf));
   KLIB_NAMESPACE::kprint(buf, sizeof(buf), "Pres: {:pres}", val);
   KEXPECT_STREQ(buf, "Pres: [PY]");
 }
@@ -335,7 +333,7 @@ KTEST(KFormat, positional_arguments) {
   KLIB_NAMESPACE::kprint(buf, sizeof(buf), "Target: {1}, Source: {0}", "SRC", "DST");
   KEXPECT_STREQ(buf, "Target: DST, Source: SRC");
 
-  KLIB_NAMESPACE::memset(buf, 0, sizeof(buf));
+  std::memset(buf, 0, sizeof(buf));
   KLIB_NAMESPACE::kprint(buf, sizeof(buf), "Failed to lock {0}. (Object {0} is busy)", "Mutex_A");
   KEXPECT_STREQ(buf, "Failed to lock Mutex_A. (Object Mutex_A is busy)");
 }

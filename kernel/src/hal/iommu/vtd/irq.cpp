@@ -1,6 +1,6 @@
 #include <algorithm>
 #include <bit>
-#include <maths.hpp>
+#include <math/maths.hpp>
 
 #include "internal.hpp"
 #include "memory/heap.hpp"
@@ -59,7 +59,7 @@ void give_back_entries(const Unit& unit, std::uint32_t index, std::uint32_t coun
   }
 
   if (!wait(unit)) [[unlikely]] {
-    klib::memset(entries, 0, std::size_t{count} * 16);
+    std::memset(entries, 0, std::size_t{count} * 16);
     give_back_entries(unit, *index, count);
     return std::unexpected(Error::HardwareError);
   }
@@ -83,7 +83,7 @@ bool enable_interrupt_remapping(Unit& unit, bool extended) noexcept {
     return false;
   }
 
-  klib::memset(unit.irt_used, 0, entries / 8);
+  std::memset(unit.irt_used, 0, entries / 8);
   unit.irt_entries = entries;
 
   constexpr std::uint64_t EIME = 1u << 11;
@@ -218,7 +218,7 @@ void release(Remapped handle) noexcept {
 
   const detail::Guard guard{unit.lock};
   std::uint64_t* entries = &unit.irt[handle.index * 2];
-  klib::memset(entries, 0, handle.count * 16);
+  std::memset(entries, 0, handle.count * 16);
   detail::flush(unit, entries, handle.count * 16);
   for (std::uint32_t i = 0; i < handle.count; ++i) {
     detail::invalidate_interrupt(unit, handle.index + i);

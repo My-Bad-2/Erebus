@@ -1,6 +1,6 @@
 #include "sched/thread.hpp"
 
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <memory>
 
 #include "crypto/random.hpp"
@@ -580,7 +580,7 @@ auto Thread::create_user_copy(std::string_view name, proc::Process* process,
     KASSERT(to.fpu_buffer_size == from.fpu_buffer_size && to.xsave_mask == from.xsave_mask);
 
     hw::fpu::saves(from.fpu_storage, from.xsave_mask);
-    klib::memcpy(to.fpu_storage, from.fpu_storage, from.fpu_buffer_size);
+    std::memcpy(to.fpu_storage, from.fpu_storage, from.fpu_buffer_size);
 
     const bool bases_may_differ = hw::user::can_change_bases();
     to.fs_base = bases_may_differ ? hw::read::fs_base() : from.fs_base;
@@ -723,7 +723,7 @@ auto Thread::enable_fpu_context() noexcept -> std::expected<void, Error> {
 
   const std::size_t size = hw::fpu::area_size();
   const std::uint64_t mask = hw::fpu::state_mask();
-  klib::memset(*area, 0, size);
+  std::memset(*area, 0, size);
   hw::fpu::init_area(*area, mask);
 
   m_arch.xsave_mask = mask;
@@ -772,7 +772,7 @@ auto Thread::request_amx_context() noexcept -> std::expected<void, Error> {
 
   const std::size_t size = hw::fpu::area_size(true);
   const std::uint64_t mask = hw::fpu::state_mask(true);
-  klib::memset(*area, 0, size);
+  std::memset(*area, 0, size);
 
   void* old_area;
   {
@@ -783,7 +783,7 @@ auto Thread::request_amx_context() noexcept -> std::expected<void, Error> {
     // the area, and tile data, not being in XSTATE_BV yet, starts out in its initial state.
     old_area = m_arch.fpu_storage;
     if (old_area) {
-      klib::memcpy(*area, old_area, m_arch.fpu_buffer_size);
+      std::memcpy(*area, old_area, m_arch.fpu_buffer_size);
       hw::fpu::set_area_mask(*area, mask);
     } else {
       hw::fpu::init_area(*area, mask);
@@ -871,7 +871,7 @@ void Thread::set_name(std::string_view name) noexcept {
   m_name.fill('\0');
   const std::size_t copy_len = (name.size() < (MAX_NAME_LEN - 1)) ? name.size() : MAX_NAME_LEN - 1;
   if (copy_len > 0) {
-    klib::memcpy(m_name.data(), name.data(), copy_len);
+    std::memcpy(m_name.data(), name.data(), copy_len);
   }
 }
 

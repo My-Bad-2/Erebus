@@ -12,7 +12,7 @@ namespace {
 template <typename T>
 [[nodiscard]] T load_unaligned(const std::uint8_t* src) noexcept {
   T value;
-  klib::memcpy(&value, src, sizeof(T));
+  std::memcpy(&value, src, sizeof(T));
   return value;
 }
 

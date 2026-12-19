@@ -2,8 +2,8 @@
 // way, endpoints that close under waiters, notifications, and a shared ring with doorbells.
 #include <array>
 #include <atomic>
-#include <chrono.hpp>
 #include <cstdint>
+#include <time/chrono.hpp>
 
 #include "../sched/support.hpp"
 #include "core/cspace.hpp"

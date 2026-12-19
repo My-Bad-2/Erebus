@@ -1,5 +1,5 @@
 #include <expected>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <utility>
 
 #include "core/ipc/driver_caps.hpp"

@@ -1,10 +1,9 @@
 // Unit tests for NVMe register wrappers, SQE factories, Identify parsing, and PRP builders.
-#include <string.h>
-
 #include <array>
+#include <bit/endian.hpp>
 #include <cstddef>
 #include <cstdint>
-#include <endian.hpp>
+#include <cstring>
 #include <span>
 
 #include "ktest.hpp"

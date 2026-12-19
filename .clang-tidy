@@ -121,8 +121,8 @@ WarningsAsErrors: >
   misc-misleading-bidirectional,
   readability-misleading-indentation
 
-HeaderFilterRegex: '/(kernel|klib|user|tests)/'
-ExcludeHeaderFilterRegex: '/kernel/include/boot/limine\.h$|/klib/include/elf\.h$|/(third_party|build|build-[^/]+)/'
+HeaderFilterRegex: '/(kernel|common|user|tests)/'
+ExcludeHeaderFilterRegex: '/kernel/include/boot/limine\.h$|/common/libc/include/elf\.h$|/(third_party|build|build-[^/]+)/'
 SystemHeaders: false
 FormatStyle: none
 

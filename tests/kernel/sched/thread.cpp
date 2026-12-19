@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <linked_list.hpp>
+#include <containers/linked_list.hpp>
 
 #include "../hal/fpu_registers.hpp"
 #include "hal/hal.hpp"
@@ -203,8 +203,8 @@ void tile_worker(void* arg) noexcept {
     return false;
   }
 
-  return klib::memcmp(area + fpu::area_size() - sizeof(TILE_CONFIG), TILE_CONFIG.data(),
-                      sizeof(TILE_CONFIG)) == 0;
+  return std::memcmp(area + fpu::area_size() - sizeof(TILE_CONFIG), TILE_CONFIG.data(),
+                     sizeof(TILE_CONFIG)) == 0;
 }
 
 // Runs two FpuWorkers against each other on this CPU, and returns how often one of them found

@@ -1,4 +1,4 @@
-#include <bitfield.hpp>
+#include <bit/bitfield.hpp>
 
 #include "hal/smp/percpu.hpp"
 #include "hal/smp/smp.hpp"

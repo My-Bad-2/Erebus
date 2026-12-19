@@ -24,7 +24,7 @@ option(EREBUS_BUILD_TESTS "Build the test images, and the targets that boot them
 enable_testing()
 
 add_subdirectory(third_party)
-add_subdirectory(klib)
+add_subdirectory(common)
 add_subdirectory(kernel)
 add_subdirectory(user)
 if(EREBUS_BUILD_TESTS)
@@ -127,15 +127,28 @@ add_doxygen_docs(
     "${PROJECT_SOURCE_DIR}/docs"
     "${PROJECT_SOURCE_DIR}/kernel/include"
     "${PROJECT_SOURCE_DIR}/kernel/src"
-    "${PROJECT_SOURCE_DIR}/klib/include"
-    "${PROJECT_SOURCE_DIR}/klib/src"
+    "${PROJECT_SOURCE_DIR}/common/api/include"
+    "${PROJECT_SOURCE_DIR}/common/base/include"
+    "${PROJECT_SOURCE_DIR}/common/simd/include"
+    "${PROJECT_SOURCE_DIR}/common/libc/include"
+    "${PROJECT_SOURCE_DIR}/common/libc/src"
+    "${PROJECT_SOURCE_DIR}/common/containers/include"
+    "${PROJECT_SOURCE_DIR}/common/crypto/include"
+    "${PROJECT_SOURCE_DIR}/common/crypto/src"
+    "${PROJECT_SOURCE_DIR}/common/format/include"
     "${PROJECT_SOURCE_DIR}/tests/framework"
   EXCLUDE
     "${PROJECT_SOURCE_DIR}/kernel/include/boot/limine.h"
-    "${PROJECT_SOURCE_DIR}/klib/include/elf.h"
+    "${PROJECT_SOURCE_DIR}/common/libc/include/elf.h"
   INCLUDE_PATH
     "${PROJECT_SOURCE_DIR}/kernel/include"
-    "${PROJECT_SOURCE_DIR}/klib/include"
+    "${PROJECT_SOURCE_DIR}/common/api/include"
+    "${PROJECT_SOURCE_DIR}/common/base/include"
+    "${PROJECT_SOURCE_DIR}/common/simd/include"
+    "${PROJECT_SOURCE_DIR}/common/libc/include"
+    "${PROJECT_SOURCE_DIR}/common/containers/include"
+    "${PROJECT_SOURCE_DIR}/common/crypto/include"
+    "${PROJECT_SOURCE_DIR}/common/format/include"
     "${PROJECT_SOURCE_DIR}/user/libs/libsys/include"
     "${PROJECT_SOURCE_DIR}/user/libs/librt/include"
     "${PROJECT_SOURCE_DIR}/user/libs/libproc/include"

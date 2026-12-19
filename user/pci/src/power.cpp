@@ -1,9 +1,9 @@
 #include "pci/power.hpp"
 
 #include <array>
-#include <chrono.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <time/chrono.hpp>
 
 #include "sys/syscalls.hpp"
 

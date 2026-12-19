@@ -9,7 +9,7 @@
 #include "memory/quota.hpp"
 #include "memory/vmm/pagemap/flags.hpp"
 #include "memory/vmm/pagemap/tlb.hpp"
-#include "utils/bplus_tree.hpp"
+#include "utils/containers.hpp"
 #include "utils/lock.hpp"
 
 namespace kernel::memory::vmm {

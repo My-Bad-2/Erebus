@@ -1,12 +1,11 @@
 #pragma once
 
-#include <string.h>
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <maths.hpp>
+#include <cstring>
+#include <math/maths.hpp>
 #include <new>
 #include <span>
 #include <string_view>
@@ -50,7 +49,7 @@ class FsClient {
         .path_len = static_cast<std::uint16_t>(rel_path.size()),
         .mode = mode,
     };
-    ulib::memcpy(req.path.data(), rel_path.data(), rel_path.size());
+    std::memcpy(req.path.data(), rel_path.data(), rel_path.size());
 
     auto reader = rpc::call_raw(m_ep, std::to_underlying(FsOp::Open), req);
     if (!reader) [[unlikely]] {
@@ -133,7 +132,7 @@ class FsClient {
     }
 
     if (reply->bytes_read > 0) {
-      ulib::memcpy(out.data(), reply->data.data(), reply->bytes_read);
+      std::memcpy(out.data(), reply->data.data(), reply->bytes_read);
     }
 
     return static_cast<std::size_t>(reply->bytes_read);
@@ -153,7 +152,7 @@ class FsClient {
         .offset = offset,
         .flags = flags,
     };
-    ulib::memcpy(req.data.data(), in.data(), chunk);
+    std::memcpy(req.data.data(), in.data(), chunk);
 
     const auto reply = rpc::call<IoReply>(m_ep, std::to_underlying(FsOp::WriteInline), req);
     if (!reply) [[unlikely]] {
@@ -314,7 +313,7 @@ class FsClient {
         .mode = mode,
         .path_len = static_cast<std::uint16_t>(rel_path.size()),
     };
-    ulib::memcpy(req.path.data(), rel_path.data(), rel_path.size());
+    std::memcpy(req.path.data(), rel_path.data(), rel_path.size());
     return rpc::call_void(m_ep, std::to_underlying(FsOp::Mkdir), req);
   }
 
@@ -342,8 +341,8 @@ class FsClient {
         .old_len = static_cast<std::uint16_t>(old_path.size()),
         .new_len = static_cast<std::uint16_t>(new_path.size()),
     };
-    ulib::memcpy(req.old_path.data(), old_path.data(), old_path.size());
-    ulib::memcpy(req.new_path.data(), new_path.data(), new_path.size());
+    std::memcpy(req.old_path.data(), old_path.data(), old_path.size());
+    std::memcpy(req.new_path.data(), new_path.data(), new_path.size());
     return rpc::call_void(m_ep, std::to_underlying(FsOp::Rename), req);
   }
 
@@ -875,7 +874,7 @@ class File {
         cur_dir = 0;
         cur_limit = attenuate_by_mount(cur_limit, out->reparse_flags);
         const std::string_view next = out->reparse_view();
-        ulib::memcpy(rel_buf.data(), next.data(), next.size());
+        std::memcpy(rel_buf.data(), next.data(), next.size());
         cur_path = std::string_view{rel_buf.data(), next.size()};
         continue;
       }
@@ -981,7 +980,7 @@ class VfsClient {
         .flags = flags,
         .path_len = static_cast<std::uint16_t>(mount_point.size()),
     };
-    ulib::memcpy(req.path.data(), mount_point.data(), mount_point.size());
+    std::memcpy(req.path.data(), mount_point.data(), mount_point.size());
 
     // Grant Mint so VfsService can mint per-client badged FS endpoints on ResolveMount.
     const std::array<sys::CapTransfer, 1> caps{
@@ -1049,7 +1048,7 @@ class VfsClient {
         .block_size = block_size,
         .path_len = static_cast<std::uint16_t>(dev_rel_path.size()),
     };
-    ulib::memcpy(req.path.data(), dev_rel_path.data(), dev_rel_path.size());
+    std::memcpy(req.path.data(), dev_rel_path.data(), dev_rel_path.size());
 
     const std::array<sys::CapTransfer, 1> caps{
         sys::CapTransfer{
@@ -1202,7 +1201,7 @@ class Namespace {
         owns_ep = true;
         cur_limit = attenuate_by_mount(cur_limit, out->reparse_flags);
         const std::string_view next = out->reparse_view();
-        ulib::memcpy(rel_buf.data(), next.data(), next.size());
+        std::memcpy(rel_buf.data(), next.data(), next.size());
         rel = std::string_view{rel_buf.data(), next.size()};
         continue;
       }
@@ -1299,7 +1298,7 @@ class Namespace {
     }
 
     free_slot->prefix_len = static_cast<std::uint16_t>(canon.size());
-    ulib::memcpy(free_slot->prefix.data(), canon.data(), canon.size());
+    std::memcpy(free_slot->prefix.data(), canon.data(), canon.size());
     free_slot->fs_ep = fs_ep;
     free_slot->max_rights = max_rights;
     free_slot->owns_ep = take_ownership;

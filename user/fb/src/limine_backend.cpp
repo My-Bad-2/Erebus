@@ -1,8 +1,8 @@
 #include "fb/limine_backend.hpp"
 
 #include <algorithm>
-#include <maths.hpp>
-#include <simd.hpp>
+#include <math/maths.hpp>
+#include <simd/simd.hpp>
 #include <utility>
 
 #include "fb/blitter.hpp"

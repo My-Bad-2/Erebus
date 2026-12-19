@@ -1,7 +1,7 @@
 #include "pci/bar_region.hpp"
 
 #include <cstdint>
-#include <maths.hpp>
+#include <math/maths.hpp>
 
 #include "sys/syscalls.hpp"
 

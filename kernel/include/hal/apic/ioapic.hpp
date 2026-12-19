@@ -2,12 +2,12 @@
 
 #include <array>
 #include <atomic>
-#include <bitfield.hpp>
+#include <bit/bitfield.hpp>
+#include <containers/vector.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <utility>
-#include <vector.hpp>
 
 #include "apic.hpp"
 #include "core/errors.hpp"

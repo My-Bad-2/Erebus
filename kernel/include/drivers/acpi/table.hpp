@@ -1,11 +1,11 @@
 #pragma once
 
-#include <string.h>
 #include <uacpi/acpi.h>
 #include <uacpi/tables.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <iterator>
 #include <ranges>
@@ -31,7 +31,7 @@ class SubtableView : public std::ranges::view_interface<SubtableView> {
     }
 
     acpi_entry_hdr hdr{};
-    klib::memcpy(&hdr, p, sizeof(hdr));
+    std::memcpy(&hdr, p, sizeof(hdr));
     if (hdr.length < sizeof(acpi_entry_hdr) || hdr.length > remaining) [[unlikely]] {
       return end;
     }
@@ -59,7 +59,7 @@ class SubtableView : public std::ranges::view_interface<SubtableView> {
 
     Iterator& operator++() noexcept {
       acpi_entry_hdr hdr{};
-      klib::memcpy(&hdr, m_current, sizeof(hdr));
+      std::memcpy(&hdr, m_current, sizeof(hdr));
       m_current = validate(m_current + hdr.length, m_end);
       return *this;
     }
@@ -110,7 +110,7 @@ template <AcpiStruct T>
   }
 
   T out{};
-  klib::memcpy(&out, hdr, sizeof(T));
+  std::memcpy(&out, hdr, sizeof(T));
   return out;
 }
 
@@ -220,7 +220,7 @@ class Table {
 
     T out{};
     const auto copy_len = std::min(sizeof(T), static_cast<std::size_t>(m_table.hdr->length));
-    klib::memcpy(&out, m_table.hdr, copy_len);
+    std::memcpy(&out, m_table.hdr, copy_len);
     return out;
   }
 

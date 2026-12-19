@@ -1,11 +1,11 @@
 #include <algorithm>
 #include <bit>
+#include <containers/vector.hpp>
 #include <cstdint>
 #include <expected>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <span>
 #include <utility>
-#include <vector.hpp>
 
 #include "core/ipc/driver_caps.hpp"
 #include "driver_caps_internal.hpp"

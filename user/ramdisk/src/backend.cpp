@@ -1,9 +1,8 @@
 #include "ramdisk/backend.hpp"
 
-#include <string.h>
-
 #include <bit>
-#include <maths.hpp>
+#include <cstring>
+#include <math/maths.hpp>
 #include <utility>
 
 #include "sys/syscalls.hpp"
@@ -75,7 +74,7 @@ sys::Result<RamDiskBackend> RamDiskBackend::create(std::string_view name, std::u
     return std::unexpected(mapped.error());
   }
 
-  ulib::memset(*mapped, 0, *raw_bytes);
+  std::memset(*mapped, 0, *raw_bytes);
 
   rt::blk::DeviceInfo info{
       .block_size = block_size,
@@ -109,7 +108,7 @@ sys::Result<std::uint32_t> RamDiskBackend::execute(const blk_server::IoRequest& 
         return std::unexpected(sys::Error::InvalidArgument);
       }
 
-      ulib::memcpy(req.data.data(), m_data + byte_off, byte_len);
+      std::memcpy(req.data.data(), m_data + byte_off, byte_len);
       return req.block_count;
 
     case rt::blk::IoOp::Write:
@@ -117,11 +116,11 @@ sys::Result<std::uint32_t> RamDiskBackend::execute(const blk_server::IoRequest& 
         return std::unexpected(sys::Error::InvalidArgument);
       }
 
-      ulib::memcpy(m_data + byte_off, req.data.data(), byte_len);
+      std::memcpy(m_data + byte_off, req.data.data(), byte_len);
       return req.block_count;
 
     case rt::blk::IoOp::Discard:
-      ulib::memset(m_data + byte_off, 0, byte_len);
+      std::memset(m_data + byte_off, 0, byte_len);
       return req.block_count;
 
     default:

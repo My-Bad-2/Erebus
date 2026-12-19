@@ -1,4 +1,4 @@
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <optional>
 
 #include "drivers/pci.hpp"
@@ -139,8 +139,8 @@ void read_memory_definition(const std::uint8_t* block) noexcept {
   const auto aux = static_cast<std::uint16_t>(block[6] | (block[7] << 8));
   std::uint64_t start = 0;
   std::uint64_t length = 0;
-  klib::memcpy(&start, block + 16, sizeof(start));
-  klib::memcpy(&length, block + 24, sizeof(length));
+  std::memcpy(&start, block + 16, sizeof(start));
+  std::memcpy(&length, block + 24, sizeof(length));
   if (length == 0) {
     return;
   }

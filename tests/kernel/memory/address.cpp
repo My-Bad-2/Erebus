@@ -1,6 +1,6 @@
 #include "memory/address.hpp"
 
-#include <kformat.hpp>
+#include <format/kformat.hpp>
 #include <string_view>
 
 #include "ktest.hpp"

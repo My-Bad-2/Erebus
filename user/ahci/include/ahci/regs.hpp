@@ -1,15 +1,14 @@
 #pragma once
 
-#include <string.h>
-
 #include <algorithm>
 #include <array>
+#include <bit/bitfield.hpp>
 #include <bit>
-#include <bitfield.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <erebus/pci_regs.hpp>
 #include <expected>
-#include <pci_regs.hpp>
 #include <span>
 #include <string_view>
 
@@ -539,7 +538,7 @@ struct TrimFillResult {
     const std::uint32_t chunk = std::min(block_count - packed, DSM_MAX_RANGE_SECTORS);
     const std::uint64_t entry =
         (lba & 0x0000'FFFF'FFFF'FFFFull) | (static_cast<std::uint64_t>(chunk) << 48);
-    ulib::memcpy(out_buf.data() + entry_idx * sizeof(entry), &entry, sizeof(entry));
+    std::memcpy(out_buf.data() + entry_idx * sizeof(entry), &entry, sizeof(entry));
     lba += chunk;
     packed += chunk;
     ++entry_idx;
@@ -554,7 +553,7 @@ struct TrimFillResult {
   const std::size_t used_bytes = entry_idx * sizeof(std::uint64_t);
   const std::size_t total_bytes = sectors_used * DSM_SECTOR_BYTES;
   if (total_bytes > used_bytes) {
-    ulib::memset(out_buf.data() + used_bytes, 0, total_bytes - used_bytes);
+    std::memset(out_buf.data() + used_bytes, 0, total_bytes - used_bytes);
   }
 
   return TrimFillResult{

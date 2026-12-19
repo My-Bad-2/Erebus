@@ -1,7 +1,7 @@
 #pragma once
 
 #include <array>
-#include <bitfield.hpp>
+#include <bit/bitfield.hpp>
 #include <cstdint>
 
 #include "memory/address.hpp"

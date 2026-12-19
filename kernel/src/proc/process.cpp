@@ -1,8 +1,7 @@
 #include "proc/process.hpp"
 
-#include <string.h>
-
 #include <algorithm>
+#include <cstring>
 #include <memory>
 
 #include "drivers/clock.hpp"
@@ -82,7 +81,7 @@ Process* Process::allocate(std::string_view name) noexcept {
 
   auto* process = new (*memory) Process();
   const std::size_t length = std::min(name.size(), MAX_NAME_LEN - 1);
-  klib::memcpy(process->m_name.data(), name.data(), length);
+  std::memcpy(process->m_name.data(), name.data(), length);
   return process;
 }
 

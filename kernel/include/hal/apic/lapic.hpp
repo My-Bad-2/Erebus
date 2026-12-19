@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
-#include <bitfield.hpp>
+#include <bit/bitfield.hpp>
 #include <cstdint>
 #include <utility>
 

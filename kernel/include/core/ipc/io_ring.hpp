@@ -1,11 +1,11 @@
 #pragma once
 
 #include <atomic>
+#include <containers/ring_buffer.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <new>
-#include <ring_buffer.hpp>
 
 #include "core/errors.hpp"
 #include "core/ipc/notification.hpp"

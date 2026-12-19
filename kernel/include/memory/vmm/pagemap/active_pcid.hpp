@@ -3,7 +3,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <memory>
 #include <new>
 

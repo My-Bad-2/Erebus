@@ -161,7 +161,7 @@ bool initialize(Status& status) noexcept {
       const auto device_id = static_cast<std::uint16_t>(at[4] | (at[5] << 8));
       const auto segment = static_cast<std::uint16_t>(at[16] | (at[17] << 8));
       std::uint64_t base = 0;
-      klib::memcpy(&base, at + 8, sizeof(base));
+      std::memcpy(&base, at + 8, sizeof(base));
 
       detail::Unit* known = nullptr;
       for (std::size_t i = 0; i < detail::g_unit_count; ++i) {

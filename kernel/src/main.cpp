@@ -1,7 +1,7 @@
+#include <containers/vector.hpp>
 #include <expected>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <span>
-#include <vector.hpp>
 
 #include "boot/boot.hpp"
 #include "core/cap.hpp"
@@ -210,9 +210,9 @@ std::expected<core::ipc::CapRef<core::ipc::SharedVmObject>, Error> make_initrd_v
     const std::size_t offset = page * memory::PAGE_SIZE;
     const std::size_t chunk = std::min(memory::PAGE_SIZE, file.size - offset);
     auto* dest = memory::DirectMap::as<std::byte>(*phys);
-    klib::memcpy(dest, src + offset, chunk);
+    std::memcpy(dest, src + offset, chunk);
     if (chunk < memory::PAGE_SIZE) {
-      klib::memset(dest + chunk, 0, memory::PAGE_SIZE - chunk);
+      std::memset(dest + chunk, 0, memory::PAGE_SIZE - chunk);
     }
   }
 

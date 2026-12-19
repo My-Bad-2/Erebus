@@ -1,6 +1,5 @@
-#include "bmi_word.hpp"
-
 #include <atomic>
+#include <bit/bmi_word.hpp>
 #include <bit>
 #include <cstdint>
 

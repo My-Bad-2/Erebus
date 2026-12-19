@@ -4,7 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <simd.hpp>
+#include <simd/simd.hpp>
 #include <utility>
 
 namespace user::fb::blitter {

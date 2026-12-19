@@ -1,8 +1,8 @@
 #pragma once
 
 #include <atomic>
-#include <chrono.hpp>
 #include <cstddef>
+#include <time/chrono.hpp>
 
 #include "sched/wait_queue.hpp"
 #include "utils/assert.hpp"

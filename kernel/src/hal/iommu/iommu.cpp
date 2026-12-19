@@ -5,7 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <limits>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <new>
 
 #include "hal/interrupts/interrupt_manager.hpp"

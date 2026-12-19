@@ -1,6 +1,6 @@
 #include "memory/vmm/vma/vm_object.hpp"
 
-#include <string.h>
+#include <cstring>
 
 #include "memory/pmm.hpp"
 #include "memory/vmm/vma/vma.hpp"
@@ -257,9 +257,9 @@ std::expected<PhysicalAddress, Error> VMObject::resolve_cow_fault(
   void* dest = DirectMap::phys_to_virt(*new_phys).as<void>();
   const std::size_t bytes = get_page_bytes(m_page_size);
   if (source.state == Slot::State::Present) {
-    klib::memcpy(dest, DirectMap::phys_to_virt(source.page).as<void>(), bytes);
+    std::memcpy(dest, DirectMap::phys_to_virt(source.page).as<void>(), bytes);
   } else {
-    klib::memset(dest, 0, bytes);
+    std::memset(dest, 0, bytes);
   }
 
   return install(page_offset, *new_phys);

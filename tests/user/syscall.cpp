@@ -2,8 +2,8 @@
 // registers come back as they went in.
 #include <array>
 #include <cstdint>
+#include <time/chrono.hpp>
 
-#include "chrono.hpp"
 #include "ktest.hpp"
 #include "rt/thread.hpp"
 #include "support.hpp"

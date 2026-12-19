@@ -1,6 +1,6 @@
 #pragma once
 
-#include <bitmask.hpp>
+#include <bit/bitmask.hpp>
 #include <cstdint>
 #include <erebus/abi.hpp>
 

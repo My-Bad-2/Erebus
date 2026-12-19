@@ -1,15 +1,14 @@
 #pragma once
 
-#include <string.h>
-
 #include <algorithm>
 #include <array>
-#include <bitfield.hpp>
+#include <bit/bitfield.hpp>
+#include <bit/endian.hpp>
 #include <cstddef>
 #include <cstdint>
-#include <endian.hpp>
+#include <cstring>
+#include <erebus/pci_regs.hpp>
 #include <expected>
-#include <pci_regs.hpp>
 #include <span>
 #include <string_view>
 

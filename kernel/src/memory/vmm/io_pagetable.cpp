@@ -1,7 +1,7 @@
 #include "memory/vmm/io_pagetable.hpp"
 
 #include <algorithm>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <new>
 #include <utility>
 

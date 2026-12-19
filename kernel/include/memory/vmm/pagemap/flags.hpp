@@ -1,7 +1,7 @@
 #pragma once
 
-#include <bitfield.hpp>
-#include <bitmask.hpp>
+#include <bit/bitfield.hpp>
+#include <bit/bitmask.hpp>
 #include <cstdint>
 #include <erebus/abi.hpp>
 #include <utility>

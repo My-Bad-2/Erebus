@@ -1,10 +1,9 @@
 // Unit tests for AHCI register wrappers, FIS factories, IDENTIFY parsing, PRDT building, and
 // DSM TRIM range packing.
-#include <string.h>
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 
 #include "ahci/controller.hpp"
@@ -194,7 +193,7 @@ KTEST(Ahci, build_prdt_splitting_and_validation) {
 
 KTEST(Ahci, fill_dsm_trim_ranges_packs_and_pads) {
   std::array<std::byte, 1024> buf{};
-  ulib::memset(buf.data(), 0xAA, buf.size());
+  std::memset(buf.data(), 0xAA, buf.size());
 
   // 70000 blocks splits into 65535 + 4465 entries inside 1 sector (512 B).
   const auto res = ahci::fill_dsm_trim_ranges(1024ull, 70000u, buf, 2u);
@@ -204,9 +203,9 @@ KTEST(Ahci, fill_dsm_trim_ranges_packs_and_pads) {
   std::uint64_t e0 = 0;
   std::uint64_t e1 = 0;
   std::uint64_t e2 = 0;
-  ulib::memcpy(&e0, buf.data() + 0, sizeof(e0));
-  ulib::memcpy(&e1, buf.data() + 8, sizeof(e1));
-  ulib::memcpy(&e2, buf.data() + 16, sizeof(e2));
+  std::memcpy(&e0, buf.data() + 0, sizeof(e0));
+  std::memcpy(&e1, buf.data() + 8, sizeof(e1));
+  std::memcpy(&e2, buf.data() + 16, sizeof(e2));
 
   KEXPECT_EQ(e0 & 0x0000'FFFF'FFFF'FFFFull, 1024ull);
   KEXPECT_EQ(e0 >> 48, 65535ull);

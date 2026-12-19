@@ -8,7 +8,7 @@
 #include "memory/quota.hpp"
 #include "memory/vmm/pagemap/flags.hpp"
 #include "ref_counter.hpp"
-#include "utils/hashmap.hpp"
+#include "utils/containers.hpp"
 
 namespace kernel::memory::vmm {
 enum class VMAType : std::uint8_t;

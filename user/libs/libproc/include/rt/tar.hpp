@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <optional>
 #include <span>
 #include <string_view>

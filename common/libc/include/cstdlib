@@ -1,0 +1,47 @@
+#pragma once
+#pragma GCC system_header
+
+#include_next <cstdlib>
+#include <stdlib.h>
+
+namespace std {
+using ::div_t;
+using ::ldiv_t;
+using ::lldiv_t;
+
+using ::atoi;
+using ::atol;
+using ::atoll;
+using ::strtol;
+using ::strtoll;
+using ::strtoul;
+using ::strtoull;
+
+using ::bsearch;
+using ::qsort;
+
+using ::abs;
+using ::labs;
+using ::llabs;
+
+using ::div;
+using ::ldiv;
+using ::lldiv;
+
+[[nodiscard, gnu::const, gnu::always_inline]] inline long abs(long j) noexcept {
+  return ::labs(j);
+}
+
+[[nodiscard, gnu::const, gnu::always_inline]] inline long long abs(long long j) noexcept {
+  return ::llabs(j);
+}
+
+[[nodiscard, gnu::const, gnu::always_inline]] inline ldiv_t div(long numer, long denom) noexcept {
+  return ::ldiv(numer, denom);
+}
+
+[[nodiscard, gnu::const, gnu::always_inline]] inline lldiv_t div(long long numer,
+                                                                 long long denom) noexcept {
+  return ::lldiv(numer, denom);
+}
+}  // namespace std

@@ -1,7 +1,6 @@
 #include "memory/heap.hpp"
 
-#include <string.h>
-
+#include <cstring>
 #include <new>
 
 #include "ktest.hpp"
@@ -31,7 +30,7 @@ KTEST(Kmalloc, keeps_objects_apart_through_frees_and_reallocs) {
       g_sizes[i] = 1 + rng.below((round & 1) ? 40000 : 4096);
       g_ptrs[i] = memory::heap::kmalloc(g_sizes[i]);
       KREQUIRE_NE(g_ptrs[i], nullptr);
-      klib::memset(g_ptrs[i], static_cast<int>(i & 0xFF), g_sizes[i]);
+      std::memset(g_ptrs[i], static_cast<int>(i & 0xFF), g_sizes[i]);
     }
 
     for (std::size_t i = 0; i < OBJECTS; i += 2) {
@@ -65,7 +64,7 @@ KTEST(KmemCache, survives_red_zones_and_poison) {
       const auto r = (*cache)->alloc();
       KREQUIRE(r.has_value());
       object = *r;
-      klib::memset(object, 0x5A, 72);
+      std::memset(object, 0x5A, 72);
     }
 
     for (void* object : g_cache_objects) {

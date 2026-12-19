@@ -4,10 +4,12 @@ The kernel can't use the C++ standard containers: they throw on allocation failu
 has no exceptions. Some of the kernel's code also runs in interrupt handlers or with spinlocks
 held, where allocating at all is out.
 
-Kernel-independent containers (`AvlTree`, `SList`, `RingBuffer`, `Vector`) and `maths.hpp` live in
-`klib/include/` under `KLIB_NAMESPACE` (`klib::` in the kernel, `ulib::` in user space), so user
-programs and services reuse the same containers. Kernel-specific structures (`BPlusTree`,
-`HashMap`, `logger.hpp`, `assert.hpp`) stay in `kernel/include/utils/`.
+Kernel-independent containers (`AvlTree`, `SList`, `RingBuffer`, `Vector`, `BPlusTree`,
+`FastHashMap`), allocation/lock policies (`containers/allocator.hpp`, `containers/lock_policy.hpp`),
+live in `common/containers/include/` (`erebus::containers`) and `math/maths.hpp` lives in
+`common/base/include/` (`erebus::base`), both under `KLIB_NAMESPACE` (`klib::` in the kernel,
+`ulib::` in user space). Kernel bindings (`kernel/include/utils/containers.hpp`, `logger.hpp`,
+`assert.hpp`) stay in `kernel/include/utils/`.
 
 Picking one:
 
@@ -71,15 +73,22 @@ for "largest key not above X" lookups (`get_floor()`), which is how address spac
 mapping that contains an address.
 
 An insert never fails halfway. Every node a split could need is allocated before the tree is
-touched, so running out of memory leaves the tree as it was. Nodes come from a slab cache shared by
-every tree with the same layout, and an empty tree allocates nothing.
+touched, so running out of memory leaves the tree as it was. The container is parameterized by an
+`Allocator` (default `GlobalAllocator`) and an `RwLockPolicy` (default `NoLock`). If the allocator
+satisfies `FixedSizeAllocator` and optionally provides `prepare_fixed()`, node allocations use the
+fixed-size path and cache setup happens before acquiring the write lock. An empty tree allocates
+nothing.
 
-The tree has its own `RWLock` by default. `NullLock` is for trees only used under a lock the owner
-already holds.
+In the kernel, `kernel::utils::BPlusTree` (`kernel/include/utils/containers.hpp`) binds
+`klib::BPlusTree` to `SlabAllocator` (per-node-layout `KmemCache`) and `PreemptRwLock<RWLock>`
+(`klib::NoLock` for `NullLock`). In user space, `rt::heap::Allocator` and `rt::LockPolicy<rt::Mutex>`
+plug into `ulib::BPlusTree`.
 
 ## HashMap
 
-A concurrent map from 64-bit keys to pointers, split into 64 independently locked shards.
+A concurrent map from 64-bit keys to pointers, split into independently locked shards (64 by
+default). The container is parameterized by `Allocator` (default `GlobalAllocator`) and
+`RwLockPolicy` (default `NoLock`).
 
 Each shard is a Swiss-table style table: one control byte per slot holds 7 bits of the key's hash,
 and lookups scan eight control bytes at a time with plain 64-bit arithmetic. Most hits and misses
@@ -95,7 +104,8 @@ empty slot, and without that rule, heavy erasing could leave no empty slot at al
 never end.
 
 The map stores pointers and doesn't own what they point to. Keeping the object alive after
-`lookup()` returns is the caller's job.
+`lookup()` returns is the caller's job. In the kernel, `kernel::utils::FastHashMap` binds
+`klib::FastHashMap` to `KmallocAllocator` and `PreemptRwLock<RWLock>`.
 
 ## RingBuffer
 
@@ -132,7 +142,10 @@ removes an element in O(1) by moving the last one into its place, at the cost of
 
 ## Where to find it
 
-- Shared in `klib/include/` (`klib::` / `ulib::`): `avl_tree.hpp`, `linked_list.hpp`,
-  `ring_buffer.hpp`, `vector.hpp`, `maths.hpp`.
-- Kernel-only in `kernel/include/utils/`: `bplus_tree.hpp`, `hashmap.hpp`, `logger.hpp`,
+- Shared in `common/containers/include/` (`erebus::containers`, `klib::` / `ulib::`):
+  `containers/avl_tree.hpp`, `containers/linked_list.hpp`, `containers/ring_buffer.hpp`,
+  `containers/vector.hpp`, `containers/bplus_tree.hpp`, `containers/hashmap.hpp`,
+  `containers/allocator.hpp`, `containers/lock_policy.hpp`.
+- Shared math in `common/base/include/` (`erebus::base`): `math/maths.hpp`.
+- Kernel-only in `kernel/include/utils/`: `containers.hpp`, `logger.hpp`,
   `assert.hpp`. Locks and RCU are in [synchronization.md](synchronization.md).

@@ -2,8 +2,8 @@
 // stacks, and the shrinker list that leads the daemons to all of it.
 #include <array>
 #include <atomic>
-#include <chrono.hpp>
 #include <cstdint>
+#include <time/chrono.hpp>
 
 #include "../sched/support.hpp"
 #include "drivers/clock.hpp"

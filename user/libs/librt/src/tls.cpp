@@ -1,10 +1,9 @@
 #include "tls.hpp"
 
-#include <string.h>
-
 #include <bit>
 #include <cstdint>
-#include <maths.hpp>
+#include <cstring>
+#include <math/maths.hpp>
 #include <new>
 
 #include "sys/syscalls.hpp"
@@ -63,7 +62,7 @@ sys::Result<Tcb*> create() noexcept {
   }
 
   auto* base = static_cast<std::byte*>(*block);
-  ulib::memcpy(base + (layout.tp_offset - layout.tls_bytes), __tdata_start, layout.file_bytes);
+  std::memcpy(base + (layout.tp_offset - layout.tls_bytes), __tdata_start, layout.file_bytes);
 
   auto* tcb = new (base + layout.tp_offset) Tcb{
       .self = nullptr,

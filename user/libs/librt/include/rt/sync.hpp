@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <containers/lock_policy.hpp>
 #include <cstdint>
 
 namespace user::rt {
@@ -158,4 +159,17 @@ class Semaphore {
     }
   }
 };
+
+template <typename Lock = Mutex>
+struct LockPolicy {
+  Lock lock{};
+
+  struct ReadGuard : LockGuard<Lock> {
+    [[gnu::always_inline]] explicit ReadGuard(LockPolicy& p) noexcept : LockGuard<Lock>(p.lock) {}
+  };
+
+  using WriteGuard = ReadGuard;
+};
+
+static_assert(ulib::RwLockPolicy<LockPolicy<Mutex>>);
 }  // namespace user::rt

@@ -1,14 +1,13 @@
 #include "memory/vmm/rmap.hpp"
 
-#include <string.h>
-
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <containers/vector.hpp>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <utility>
-#include <vector.hpp>
 
 #include "hal/smp/percpu.hpp"
 #include "memory/pmm.hpp"
@@ -362,8 +361,8 @@ class Walker {
       }
 
       const std::uint8_t order = move.owner->page_order();
-      klib::memcpy(DirectMap::phys_to_virt(move.destination).as<void>(),
-                   DirectMap::phys_to_virt(move.frame).as<void>(), PAGE_SIZE << order);
+      std::memcpy(DirectMap::phys_to_virt(move.destination).as<void>(),
+                  DirectMap::phys_to_virt(move.frame).as<void>(), PAGE_SIZE << order);
       {
         const Guard guard{move.owner->m_lock};
         pmm::phys_to_page(move.destination)->set_object(move.owner, move.index);

@@ -3,9 +3,9 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
-#include <kformat/formatters.hpp>
+#include <format/formatters.hpp>
 #include <limits>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <optional>
 
 namespace kernel::memory {

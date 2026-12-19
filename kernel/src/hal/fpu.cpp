@@ -1,7 +1,7 @@
 #include "hal/fpu.hpp"
 
 #include <algorithm>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <memory>
 
 #include "hal/hal.hpp"

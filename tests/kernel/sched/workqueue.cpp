@@ -2,8 +2,8 @@
 #include "sched/workqueue.hpp"
 
 #include <atomic>
-#include <chrono.hpp>
 #include <cstdint>
+#include <time/chrono.hpp>
 
 #include "hal/smp/percpu.hpp"
 #include "hal/smp/smp.hpp"

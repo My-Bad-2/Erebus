@@ -1,12 +1,11 @@
 #pragma once
 
-#include <string.h>
-
 #include <algorithm>
 #include <array>
-#include <bitmask.hpp>
+#include <bit/bitmask.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -329,7 +328,7 @@ struct PathAtReq {
     }
 
     PathAtReq req{.dir_handle = dir_handle, .path_len = static_cast<std::uint16_t>(p.size())};
-    ulib::memcpy(req.path.data(), p.data(), p.size());
+    std::memcpy(req.path.data(), p.data(), p.size());
     return req;
   }
 };

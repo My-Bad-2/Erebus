@@ -14,6 +14,6 @@ target_compile_definitions(uacpi PUBLIC UACPI_BAREBONES_MODE)
 add_library(uacpi_user STATIC ${UACPI_SOURCES})
 add_library(uacpi::user ALIAS uacpi_user)
 
-target_link_libraries(uacpi_user PRIVATE erebus::user_abi erebus::third_party erebus::ulib)
+target_link_libraries(uacpi_user PRIVATE erebus::user_abi erebus::third_party erebus::ulibc)
 target_include_directories(uacpi_user SYSTEM PUBLIC "${UACPI_ROOT}/include")
 target_compile_definitions(uacpi_user PUBLIC UACPI_NATIVE_ALLOC_ZEROED)

@@ -1,11 +1,10 @@
 #include "rt/process_builder.hpp"
 
-#include <string.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <maths.hpp>
+#include <cstring>
+#include <math/maths.hpp>
 #include <utility>
 
 #include "sys/syscalls.hpp"
@@ -66,7 +65,7 @@ sys::Result<ProcessBuilder> ProcessBuilder::create(std::string_view name,
   ProcessBuilder builder{};
   builder.m_process = *proc;
   builder.m_name_len = std::min(name.size(), MAX_NAME_LEN - 1);
-  ulib::memcpy(builder.m_name.data(), name.data(), builder.m_name_len);
+  std::memcpy(builder.m_name.data(), name.data(), builder.m_name_len);
   builder.m_name[builder.m_name_len] = '\0';
 
   auto entry = elf::load_into(*proc, elf_image);
@@ -160,7 +159,7 @@ ProcessBuilder& ProcessBuilder::grant_cap(std::string_view name, sys::CapId cap,
   }
 
   StartupInfo::NamedCap entry{};
-  ulib::memcpy(entry.name, name.data(), name.size());
+  std::memcpy(entry.name, name.data(), name.size());
   entry.name[name.size()] = '\0';
   entry.cap = *granted;
   entry.flags = flags;
@@ -268,13 +267,13 @@ sys::Result<elf::Spawned> ProcessBuilder::spawn() && noexcept {
   }
 
   auto* dst = static_cast<std::byte*>(*staging);
-  ulib::memcpy(dst, &info, sizeof(info));
+  std::memcpy(dst, &info, sizeof(info));
   if (*cap_bytes > 0) {
-    ulib::memcpy(dst + cap_offset, m_caps.view().data(), *cap_bytes);
+    std::memcpy(dst + cap_offset, m_caps.view().data(), *cap_bytes);
   }
 
   if (*pci_bytes > 0) {
-    ulib::memcpy(dst + *pci_offset, m_pci.view().data(), *pci_bytes);
+    std::memcpy(dst + *pci_offset, m_pci.view().data(), *pci_bytes);
   }
 
   (void)sys::mem::unmap(*staging);

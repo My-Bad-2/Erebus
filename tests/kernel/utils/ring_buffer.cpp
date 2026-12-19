@@ -1,7 +1,7 @@
 #include <array>
 #include <atomic>
+#include <containers/ring_buffer.hpp>
 #include <new>
-#include <ring_buffer.hpp>
 
 #include "hal/hal.hpp"
 #include "ktest.hpp"

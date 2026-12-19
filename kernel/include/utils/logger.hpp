@@ -1,7 +1,7 @@
 #pragma once
 
-#include <kformat.hpp>
-#include <log_common.hpp>
+#include <format/kformat.hpp>
+#include <format/log.hpp>
 #include <utility>
 
 #include "hal/hal.hpp"

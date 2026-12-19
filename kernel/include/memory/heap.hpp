@@ -1,10 +1,9 @@
 #pragma once
 
-#include <string.h>
-
 #include <atomic>
-#include <bitmask.hpp>
+#include <bit/bitmask.hpp>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <new>
 #include <span>
@@ -207,8 +206,8 @@ class alignas(std::hardware_destructive_interference_size) KmemCache {
 
     // The first word is the free list link, so it cannot carry the pattern.
     if (m_obj_size > sizeof(void*)) {
-      klib::memset(static_cast<char*>(obj) + sizeof(void*), POISON_FREE_BYTE,
-                   m_obj_size - sizeof(void*));
+      std::memset(static_cast<char*>(obj) + sizeof(void*), POISON_FREE_BYTE,
+                  m_obj_size - sizeof(void*));
     }
   }
 
@@ -236,7 +235,7 @@ class alignas(std::hardware_destructive_interference_size) KmemCache {
     }
 
     constexpr std::uint64_t magic = REDZONE_MAGIC;
-    klib::memcpy(static_cast<char*>(obj) + m_obj_size, &magic, sizeof(magic));
+    std::memcpy(static_cast<char*>(obj) + m_obj_size, &magic, sizeof(magic));
   }
 
   void check_redzone(void* obj) const noexcept {
@@ -245,7 +244,7 @@ class alignas(std::hardware_destructive_interference_size) KmemCache {
     }
 
     std::uint64_t magic;
-    klib::memcpy(&magic, static_cast<const char*>(obj) + m_obj_size, sizeof(magic));
+    std::memcpy(&magic, static_cast<const char*>(obj) + m_obj_size, sizeof(magic));
     if (magic != REDZONE_MAGIC) [[unlikely]] {
       utils::logger::fatal("KmemCache: Buffer overflow detected (Redzone corrupted) at {}\n", obj);
     }

@@ -1,7 +1,6 @@
 #include "root/service_policy.hpp"
 
-#include <string.h>
-
+#include <cstring>
 #include <new>
 
 #include "rt/cap.hpp"
@@ -47,7 +46,7 @@ void ServiceContext::record_launched(std::string_view name) noexcept {
     return;
   }
 
-  ulib::memcpy(node->buf.data(), name.data(), name.size());
+  std::memcpy(node->buf.data(), name.data(), name.size());
   node->len = name.size();
   m_launched.insert(*node);
 }

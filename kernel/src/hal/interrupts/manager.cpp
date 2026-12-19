@@ -1,6 +1,6 @@
 #include <bit>
 #include <cstddef>
-#include <maths.hpp>
+#include <math/maths.hpp>
 
 #include "core/syscall/syscall.hpp"
 #include "hal/apic/ioapic.hpp"

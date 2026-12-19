@@ -1,8 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <containers/ring_buffer.hpp>
 #include <cstdint>
-#include <ring_buffer.hpp>
 #include <span>
 
 #include "free_area.hpp"

@@ -1,11 +1,9 @@
-#include "fixed_point.hpp"
-
-#include <string.h>
-
 #include <cstdint>
+#include <cstring>
+#include <format/fixed_point.hpp>
+#include <format/kformat.hpp>
 #include <limits>
 
-#include "kformat.hpp"
 #include "ktest.hpp"
 
 KTEST(FixedPoint, uptime_formatting) {
@@ -15,7 +13,7 @@ KTEST(FixedPoint, uptime_formatting) {
   KLIB_NAMESPACE::kprint(buf, sizeof(buf), "Uptime: {}s", KLIB_NAMESPACE::fixed<1000>(uptime_ms));
   KEXPECT_STREQ(buf, "Uptime: 12.345s");
 
-  KLIB_NAMESPACE::memset(buf, 0, sizeof(buf));
+  std::memset(buf, 0, sizeof(buf));
   KLIB_NAMESPACE::kprint(buf, sizeof(buf), "Uptime: {:.2f}s",
                          KLIB_NAMESPACE::fixed<1000>(uptime_ms));
   KEXPECT_STREQ(buf, "Uptime: 12.35s");

@@ -1,7 +1,7 @@
 // The runner in the test kernel: tests on the BSP, or on every CPU at once, the user test image
 // in between, and the verdict for QEMU.
 #include <atomic>
-#include <chrono.hpp>
+#include <time/chrono.hpp>
 
 #include "drivers/clock.hpp"
 #include "hal/fpu.hpp"

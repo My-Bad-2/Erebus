@@ -1,0 +1,10 @@
+#pragma once
+
+#include <cstdint>
+#include <inttypes.h>
+
+namespace std {
+using ::imaxabs;
+using ::imaxdiv;
+using ::imaxdiv_t;
+}  // namespace std

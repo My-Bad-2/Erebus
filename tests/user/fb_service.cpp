@@ -1,16 +1,15 @@
-#include <string.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <containers/vector.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <span>
 #include <string_view>
 #include <utility>
-#include <vector.hpp>
 
 #include "fb/backend.hpp"
 #include "fb/console/palette.hpp"
@@ -57,7 +56,7 @@ void build_test_font(Psf2Blob& out) noexcept {
       .height = 16,
       .width = 8,
   };
-  ulib::memcpy(out.bytes.data(), &hdr, sizeof(hdr));
+  std::memcpy(out.bytes.data(), &hdr, sizeof(hdr));
 
   // Populate glyph 'A' (0x41) with an asymmetric pattern and '#' (0x23) with checkerboard.
   auto* glyphs = out.bytes.data() + sizeof(fb::Psf2Header);
@@ -123,7 +122,7 @@ class MockDisplayBackend final : public fb::DisplayBackend {
         const auto* s = reinterpret_cast<const std::uint32_t*>(
             src.data + static_cast<std::size_t>(y) * src.pitch);
         std::uint32_t* d = vram.data() + static_cast<std::size_t>(y) * m_info.width;
-        ulib::memcpy(d + r.x, s + r.x, static_cast<std::size_t>(r.w) * sizeof(std::uint32_t));
+        std::memcpy(d + r.x, s + r.x, static_cast<std::size_t>(r.w) * sizeof(std::uint32_t));
       }
     }
 
@@ -151,7 +150,7 @@ struct MockConsoleState {
                   st->bytes_written < st->log.size() ? st->log.size() - st->bytes_written : 0;
               const std::size_t take = std::min(space, text.size());
               if (take > 0) {
-                ulib::memcpy(st->log.data() + st->bytes_written, text.data(), take);
+                std::memcpy(st->log.data() + st->bytes_written, text.data(), take);
               }
               st->bytes_written += text.size();
             },

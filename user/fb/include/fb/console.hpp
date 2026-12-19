@@ -2,7 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
-#include <kformat.hpp>
+#include <format/kformat.hpp>
 #include <string_view>
 
 #include "fb/backend.hpp"

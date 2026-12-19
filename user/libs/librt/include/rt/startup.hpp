@@ -1,10 +1,10 @@
 #pragma once
 
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <optional>
 #include <span>
-#include <string_util.hpp>
 #include <string_view>
+#include <text/string_util.hpp>
 
 #include "rt/runtime.hpp"
 #include "sys/abi.hpp"

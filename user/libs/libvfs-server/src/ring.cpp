@@ -1,6 +1,6 @@
 #include <array>
 #include <bit>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <span>
 #include <utility>
 

@@ -1,6 +1,5 @@
-#include "utils/hashmap.hpp"
-
 #include "ktest.hpp"
+#include "utils/containers.hpp"
 
 namespace kernel::testing {
 namespace {

@@ -1,6 +1,6 @@
 #include <algorithm>
 #include <limits>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <new>
 
 #include "hal/smp/ipi.hpp"

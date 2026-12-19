@@ -1,6 +1,6 @@
 #pragma once
 
-#include <bitfield.hpp>
+#include <bit/bitfield.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <expected>

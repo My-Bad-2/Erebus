@@ -1,7 +1,7 @@
 #pragma once
 
 #include <atomic>
-#include <chrono.hpp>
+#include <time/chrono.hpp>
 
 #include "hal/timer/timer.hpp"
 

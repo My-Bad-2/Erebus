@@ -4,7 +4,7 @@
 
 #include <array>
 #include <cstddef>
-#include <maths.hpp>
+#include <math/maths.hpp>
 #include <utility>
 
 #include "../sched/support.hpp"

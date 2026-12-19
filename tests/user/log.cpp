@@ -2,14 +2,13 @@
 // automatic fallback to sys::debug::print(), and disconnect/reconnect recovery.
 #include "rt/log.hpp"
 
-#include <string.h>
-
 #include <array>
+#include <containers/vector.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string_view>
-#include <vector.hpp>
 
 #include "ktest.hpp"
 #include "root/registry.hpp"

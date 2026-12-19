@@ -1,15 +1,14 @@
 #pragma once
 
-#include <string.h>
-
 #include <array>
-#include <bitmask.hpp>
+#include <bit/bitmask.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <span>
-#include <string_util.hpp>
 #include <string_view>
+#include <text/string_util.hpp>
 #include <utility>
 
 #include "rt/rpc.hpp"
@@ -75,7 +74,7 @@ struct NamePayload {
     }
 
     NamePayload out{};
-    ulib::memcpy(out.name, sv.data(), sv.size());
+    std::memcpy(out.name, sv.data(), sv.size());
     out.name[sv.size()] = '\0';
     return out;
   }
