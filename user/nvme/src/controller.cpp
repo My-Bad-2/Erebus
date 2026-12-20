@@ -434,7 +434,10 @@ sys::Result<void> NvmeController::execute_zero_copy(std::uint32_t nsid, std::uin
         return std::unexpected(mapping.error());
       }
 
-      return std::unexpected(mapping.error());
+      // Avoid returning AccessDenied after partial commit or execute_io would replay from block 0.
+      const sys::Error err =
+          mapping.error() == sys::Error::AccessDenied ? sys::Error::HardwareError : mapping.error();
+      return std::unexpected(err);
     }
 
     std::uint64_t prp1 = page_addrs[0] + page_off;

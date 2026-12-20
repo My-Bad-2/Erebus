@@ -1,7 +1,17 @@
 {
+  "show_completions_on_input": true,
+  "lsp": {
+    "clice": {
+      "binary": {
+        "path": "/usr/bin/clice",
+        "arguments": ["serve"]
+      }
+    }
+  },
   "languages": {
     "C": {
       "language_servers": ["clice", "!clangd", "..."],
+      "document_symbols": "on",
       "formatter": {
         "language_server": {
           "name": "clice"
@@ -11,6 +21,7 @@
     },
     "C++": {
       "language_servers": ["clice", "!clangd", "..."],
+      "document_symbols": "on",
       "formatter": {
         "language_server": {
           "name": "clice"

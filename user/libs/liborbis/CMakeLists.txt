@@ -1,5 +1,10 @@
+file(GLOB_RECURSE orbis_headers CONFIGURE_DEPENDS "include/*.hpp")
+
 add_library(orbis INTERFACE)
 add_library(erebus::orbis ALIAS orbis)
 
-target_include_directories(orbis INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_compile_features(orbis INTERFACE cxx_std_26)
+target_sources(orbis INTERFACE FILE_SET HEADERS BASE_DIRS include FILES ${orbis_headers})
+set_target_properties(orbis PROPERTIES CXX_MODULE_STD OFF)
+target_link_libraries(orbis INTERFACE erebus::base erebus::containers erebus::ucrypto)
+
+erebus_code_quality(orbis)

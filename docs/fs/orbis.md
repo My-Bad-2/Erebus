@@ -1,0 +1,366 @@
+# Orbis Filesystem Specification (v1)
+
+64-bit, general-purpose copy-on-write (CoW) filesystem with a causal write-ahead log (WAL) targeting capability-based microkernels and hybrid kernels on NVMe, ZNS, and tiered multi-device storage.
+
+## 1. Architectural Invariants
+
+No filesystem minimizes all three axes of the RUM conjecture (Read, Update, Memory/Space overhead) simultaneously. Orbis shifts irreducible costs onto NVMe multi-queue parallelism, multi-core CPUs, and shrinker-bounded RAM via six invariants:
+
+1. **Dual-Mode Core (`liborbis`)**: Strictly freestanding C++26 (`-fno-exceptions`, `-fno-rtti`) parameterized over three static concepts (`BlockTransport`, `PageCacheBackend`, `PlatformRuntime`). Compiles identically as a Ring 3 microkernel service (`IoRing` + `SharedVmObject` external pager) or a hybrid-kernel module (direct VMM cache + kernel NVMe queues) with zero vtables or `#ifdef` forks.
+2. **Causal WAL + CoW Epochs**: Per-CPU Write-Ahead Intent Logs stamped with a global monotonic `global_lsn` provide 1-write `fsync()` durability; coalesced CoW B-tree epochs provide atomic commits, zero torn trees, and O(1) snapshots.
+3. **End-to-End Decoupled Integrity & AEAD**: Parent-stored checksums (xxHash3-128 / BLAKE3) or AEAD authentication tags (AES-256-GCM-SIV / XChaCha20-Poly1305) with bound Associated Data (AAD) detect bit rot, torn writes, misdirected writes, phantom writes, and block-swap attacks.
+4. **Hardware-Aligned Multi-Temperature Allocation**: Hot/Warm/Cold Allocation Groups map onto NVMe 2.0+ Flexible Data Placement (FDP) Reclaim Unit Handles (RUHs), NVMe ZNS hardware zones, and multi-device tiers, backed by per-segment Reverse Maps (RMAP) for O(live extents) GC, shrink, and drive evacuation.
+5. **Policy-Polymorphic Storage & Cross-OS Metadata**: Inheritable per-subvolume and per-directory workload profiles (`DEFAULT_BALANCED`, `LOW_LATENCY_OLTP`, `SEQUENTIAL_BULK`, `ARCHIVE_IMMUTABLE`) coexist with a cross-OS metadata superset (4 timestamps including `btime`, NFSv4/NTFS ACLs, arbitrary xattrs/ADS, per-subvolume Unicode case policy).
+6. **Zero-Migration Evolution & Bounded RAM**: Tri-state feature flags (`compat`, `ro_compat`, `incompat`) plus per-record `record_version` tags avoid offline format migrations. A two-tier memory contract separates a pinned floor (~13-65 MiB) from an S3-FIFO shrinker-governed cache.
+
+## 2. Physical Hardware & Failure Model
+
+Orbis assumes adversarial storage hardware behavior on every I/O:
+
+- **Arbitrary Command Reordering**: NVMe controllers freely reorder in-flight commands between `Flush` / `FUA` barriers.
+- **Volatile Write Caches**: Acknowledged writes without `FUA` / `Flush` may vanish on power loss.
+- **Torn Multi-Sector Writes**: Only a single physical sector (4 KiB native, or guaranteed NVMe AWUPF) is atomic; multi-sector writes may tear arbitrarily.
+- **Silent Corruption Taxonomy**:
+  - *Bit rot*: Media decay flips bits in place.
+  - *Misdirected write*: Valid data and valid internal checksum written to the wrong LBA.
+  - *Phantom (lost) write*: Acknowledged write never reaches non-volatile media, leaving stale data with a stale valid internal checksum.
+  - **Invariant**: Checksums and expected `generation` counters are always stored in the parent pointer, never solely inside the block itself, catching all three failure modes.
+- **NAND Flash & Write Amplification (WAF)**: NAND programs at page granularity (4-16 KiB) but erases at multi-MiB erase-block granularity. Separating Hot/Warm/Cold streams prevents hot random writes from forcing the SSD FTL to repeatedly copy cold data during GC.
+
+## 3. On-Disk Binary Format & Zero-Migration Upgradability
+
+All on-disk integers are strictly little-endian, explicitly padded, 4 KiB-sector aligned, and verified with compile-time `static_assert` checks.
+
+### 3.1 Volume Layout Map
+
+| Region / Offset | Size | Purpose |
+|---|---|---|
+| `0x0000` - `0xFFFF` | 64 KiB | Reserved boot / GPT / platform firmware padding (untouched) |
+| `0x10000` (64 KiB, LBA 16) | 4 KiB | Superblock Slot 0 (Primary) |
+| LBA 17 .. `17 + wal_ring_blocks - 1` | `wal_ring_blocks` x 4 KiB | Causal WAL ring buffer |
+| Volume Midpoint (4 KiB aligned) | 4 KiB | Superblock Slot 1 (Secondary) |
+| Volume End minus 64 KiB | 4 KiB | Superblock Slot 2 (Tertiary) |
+| Remaining aligned capacity | 4 KiB blocks (grouped into segments) | Metadata CoW B-tree nodes, inline/data extents, and allocation groups |
+
+### 3.2 Superblock Structure (4096 bytes)
+
+```cpp
+struct TreePtr {            // 40 bytes
+  uint16_t device_id;       // Target device index in DeviceTable
+  uint8_t  level;           // Tree height (0 = leaf)
+  uint8_t  flags;           // Redundancy / encryption / tier flags
+  uint32_t byte_len;        // Node size in bytes (4096 in v1)
+  uint64_t lba;             // Starting 4 KiB LBA
+  uint64_t generation;      // Expected creation epoch
+  uint8_t  checksum[16];    // Truncated 128-bit BLAKE3 over full node block
+};
+
+struct SuperBlock {         // 4096 bytes (v1)
+  uint64_t magic;                 // "ORBISFS\0" (LE)
+  uint32_t version;               // 1 (evolved via tri-state flags + record_version)
+  uint32_t sector_size;           // 4096
+  uint32_t segment_size_mib;      // 4..64 (default 16)
+  uint32_t node_size_bytes;       // 4096
+  uint8_t  uuid[16];              // Volume UUID (also seeds SipHash + AAD)
+  uint64_t hash_seed[2];          // Secret per-volume SipHash-2-4 directory seed
+  uint64_t generation;            // Strictly monotonic CoW epoch counter
+  uint64_t last_global_lsn;       // Highest checkpointed WAL global_lsn
+  uint64_t compat_flags;          // Older driver may mount R/W safely
+  uint64_t ro_compat_flags;       // Older driver may mount R/O only
+  uint64_t incompat_flags;        // Older driver MUST refuse mount
+  uint64_t total_sectors;         // Total 4 KiB blocks in volume
+  uint64_t segment_sectors;       // Segment length in 4 KiB blocks
+  uint64_t total_segments;        // Total segments across all devices
+  uint64_t reserved_meta_segs;    // Hidden ENOSPC reserve (3-5% of pool)
+  uint64_t next_object_id;        // Next unallocated inode ID (>= 256)
+  uint64_t next_alloc_lba;        // Bump allocator cursor (4 KiB LBA)
+  uint64_t free_block_count;      // Free blocks recorded at last checkpoint
+  uint64_t next_extent_gen;       // Monotonic extent generation for shadow slicing
+  TreePtr  main_root;             // Unified metadata KV B-tree root
+  TreePtr  alloc_root;            // Persisted free-extent B-tree root
+  TreePtr  snap_root;             // Snapshot DAG root pointer
+  TreePtr  device_table_ptr;      // Multi-device, FDP/ZNS, and Cloud Tier table
+  uint64_t wal_head_lsn;          // Oldest uncheckpointed WAL global_lsn
+  uint64_t wal_ring_start_lba;    // WAL ring starting 4 KiB LBA (LBA 17)
+  uint32_t wal_ring_blocks;       // Number of 4 KiB blocks in WAL ring
+  uint16_t default_csum_algo;     // 1=CRC32C, 2=xxHash3-128, 3=BLAKE3
+  uint16_t default_enc_algo;      // 0=None, 1=AES-256-GCM-SIV, 2=XChaCha20-Poly1305
+  char     label[64];             // UTF-8 volume label (NUL-padded)
+  uint8_t  reserved[3656];        // Zeroed for future compat extensions
+  uint8_t  sb_checksum[32];       // BLAKE3-256 over bytes [0..4063]
+};
+```
+
+### 3.3 Unified Typed Key/Value Schema
+
+All metadata resides in a single lexicographically sorted B-tree (`object_id`, `record_type`, `offset_or_hash`, `disambiguator`, `snapshot_id`; `key_flags` is excluded from ordering so lookups match regardless of metadata flags).
+
+Reserved system object IDs (`0..255`):
+- `ROOT_INODE_ID = 1`: Root directory inode.
+- `ALLOC_FREE_OBJECT_ID = 2`: `FreeExtent` records stored in `alloc_root`.
+- `ORPHAN_OBJECT_ID = 3`: `OrphanVal` records tracking unlinked-while-open inodes.
+- `FIRST_USER_INODE_ID = 256`: First user-allocated inode ID.
+
+```cpp
+struct Key {                // 24 bytes (zero implicit padding)
+  uint64_t object_id;       // Subvolume/Inode ID (0..255 reserved for system)
+  uint64_t offset_or_hash;  // Logical byte offset (Extent) | 64-bit SipHash-2-4 (DirEnt)
+                            // | orphaned inode ID (Orphan) | chunk index (FreeExtent)
+  uint32_t snapshot_id;     // 0 = live head; >0 = immutable snapshot ID
+  uint16_t disambiguator;   // Hash-collision disambiguator (DirEnt) / extent shadow slot
+  uint8_t  record_type;     // 1=Inode, 2=DirEnt, 3=Extent, 4=InlineData,
+                            // 5=Xattr/ADS, 6=ACL, 7=Orphan, 8=Quota,
+                            // 9=Policy, 10=Refcount, 11=DirSeq, 12=DedupHint,
+                            // 13=FreeExtent
+  uint8_t  key_flags;       // Bit 0: CaseFolded, Bit 1: Whiteout, Bit 2: OpaqueDir
+};
+
+struct ValHeader {          // 8 bytes preceding payload[]
+  uint8_t  record_version;  // Per-record schema version (lazy online upgrades)
+  uint8_t  val_flags;       // Bit 0: Tombstone, Bit 1: Compressed, Bit 2: Encrypted,
+                            // Bit 3: Unwritten (fallocate), Bit 4: Offline (Cloud Tier)
+  uint16_t reserved;
+  uint32_t payload_len;     // Byte length of payload[]
+};
+
+struct OrphanVal {          // 8 bytes (keyed by ORPHAN_OBJECT_ID, ino, RecordType::Orphan)
+  uint64_t inode_id;        // Unlinked inode retained while open handles exist
+};
+
+struct FreeExtent {         // 16 bytes (packed in alloc_root under ALLOC_FREE_OBJECT_ID)
+  uint64_t lba;             // Starting 4 KiB LBA
+  uint64_t count;           // Contiguous free 4 KiB block count
+};
+```
+
+**Collision-Safe Directories & Deterministic `readdir()`**:
+- Directory entries hash filenames with keyed SipHash-2-4 (`fs_uuid` + `hash_seed`) to defeat hash-flooding DoS.
+- Collisions are separated by `disambiguator`.
+- A secondary `DirSeq` key (monotonic `dirent_seq`) lets `readdir()` resume deterministically across concurrent directory mutations without skipping or duplicating untouched entries.
+
+### 3.4 Flat 4 KiB CoW B-Tree Nodes
+
+Each B-tree node occupies a single 4 KiB block with a slotted layout: slots grow upward from `sizeof(NodeHeader)` (`free_offset`) and leaf payloads grow downward from `BLOCK_SIZE` (`data_offset`).
+
+```cpp
+struct NodeHeader {         // 64 bytes
+  uint32_t magic;           // "ORBN" (LE)
+  uint16_t level;           // 0 = leaf, >0 = internal
+  uint16_t item_count;      // Number of active slots
+  uint64_t generation;      // CoW creation epoch
+  uint64_t self_lba;        // Expected physical 4 KiB LBA (anti-misdirect check)
+  uint16_t free_offset;     // End of slot array (sizeof(NodeHeader) + item_count * slot_size)
+  uint16_t data_offset;     // Start of packed leaf payload bytes (4096 for internal nodes)
+  uint32_t flags;
+  uint8_t  reserved[32];
+};
+
+struct LeafSlot {           // 32 bytes
+  Key      key;             // 24 bytes
+  uint16_t val_offset;      // Offset into node block (>= data_offset)
+  uint16_t val_len;         // Byte length of value payload
+  uint32_t reserved;
+};
+
+struct InternalSlot {       // 64 bytes (max 63 slots per 4 KiB internal node)
+  Key     min_key;          // 24 bytes
+  TreePtr child;            // 40 bytes
+};
+```
+
+- **Integrity & Validation**: Every node read verifies the parent `TreePtr.checksum` (128-bit BLAKE3) before parsing `NodeHeader`, then validates `magic`, `self_lba`, `generation`, `level`, `free_offset`/`data_offset` bounds, slot payload bounds, and strictly ascending key order.
+- **Splits & Collapse**: Every mutation writes a new 4 KiB CoW node (never mutating live nodes in place). Leaf splits emit up to 3 nodes so a max-size value fits cleanly between halves. Deleting the last entries collapses single-child internal roots to keep tree height minimal.
+- **Bulk-Loaded `alloc_root`**: Free-space checkpoints pack sorted `FreeExtent` records directly into flat leaf and internal nodes bottom-up, avoiding intermediate CoW churn.
+- **Deferred Block Reclamation**: Replaced epoch-`G` nodes and data extents stay quarantined until Superblock `G + 1` is durably written with `FUA`.
+- **Orphan Reclamation**: Unlinking or overwriting an open file removes its directory entry, sets `nlink = 0`, and inserts an `OrphanVal` record under `ORPHAN_OBJECT_ID`. On last close (or synchronously on mount recovery after WAL replay), Orbis reclaims the inode's data extents, inode record, and orphan record.
+
+### 3.5 Extent Pointer & Shadow Extent Slicing (48 bytes)
+
+```cpp
+struct ExtentPtr {          // 48 bytes
+  uint16_t device_id;         // Target device (or Cloud Tier ID)
+  uint8_t  tier_and_profile;  // High nibble: Device Tier; Low nibble: Redundancy
+  uint8_t  codec_and_crypto;  // High nibble: Compression (64 KiB chunks); Low nibble: AEAD
+  uint32_t physical_len;      // On-disk byte length (sector-aligned)
+  uint64_t physical_lba;      // Physical starting 4 KiB LBA (or Cloud Blob ID)
+  uint64_t logical_len;       // Uncompressed logical extent length
+  uint64_t generation;        // Creation epoch (resolves shadows + AEAD nonce salt)
+  uint8_t  checksum[16];      // 128-bit xxHash3 / truncated BLAKE3 / AEAD auth tag
+};
+```
+
+- **Shadow Extent Slicing**: Overwriting 4 KiB inside a 1 MiB compressed/encrypted extent writes a new 4 KiB extent with a higher `generation` that logically shadows that slice, avoiding a rewrite of the untouched 1020 KiB. Reads resolve overlapping extents by highest `generation`. Background compaction merges an extent once more than 25% of its logical range is shadowed.
+
+## 4. Causal WAL, Atomic Multi-File Transactions & Crash Recovery
+
+### 4.1 Global Causal LSN & WAL Frame Format
+
+Per-CPU WAL shards eliminate lock contention, but independent per-shard sequence numbers risk dangling cross-core dependencies (for example, Core 0 creates a file, then Core 1 renames and calls `fsync()`).
+
+- Every WAL delta acquires a globally unique 64-bit `global_lsn` via `atomic::fetch_add(1)`.
+- Each in-memory inode/directory tracks `(last_dirty_shard, last_dirty_lsn)`.
+- When `fsync()` executes on a shard with a causal dependency on an unflushed foreign shard, Orbis either flushes that foreign shard first or piggybacks the dependency delta into its own frame (idempotent by `global_lsn`).
+
+```cpp
+struct WalFrameHeader {       // 64 bytes
+  uint8_t  magic[4];            // "ORWL"
+  uint32_t payload_bytes;       // Packed KV delta bytes
+  uint64_t global_lsn;          // Global monotonic causal sequence number
+  uint64_t epoch_gen;           // Base Superblock generation
+  uint32_t shard_id;            // CPU / AG WAL shard ID
+  uint32_t tx_flags_and_count;  // High 8 bits: TX_COMMIT/ABORT; Low 24 bits: record_count
+  uint8_t  prev_frame_hash[16]; // Hash chain link to previous frame in shard
+  uint8_t  frame_checksum[16];  // Checksum over header + payload
+};
+```
+
+### 4.2 Atomic Multi-File Transactions (`TX_BEGIN` / `TX_COMMIT`)
+
+Applications (package managers, databases, config writers) can group multiple file writes, renames, and unlinks inside an `IoRing` transaction (`TX_BEGIN ... TX_COMMIT`). Uncommitted deltas stay in session-scoped memory and flush as a single atomic WAL commit frame on `TX_COMMIT`: either all updates persist or none do. If the client crashes before `TX_COMMIT`, the microkernel peer-closed notification discards the uncommitted session transaction with zero disk impact.
+
+### 4.3 Strict Write-Ordering & Mount Recovery
+
+1. **`fsync()` Fast Path**:
+   - Flush target inode data extents.
+   - Issue `Flush` barrier (or write data with `FUA`).
+   - Ensure all causal dependency LSNs are durable.
+   - Append checksummed WAL frame with `FUA`.
+2. **CoW Epoch Checkpoint**:
+   - Freeze dirty deltas for `G + 1`.
+   - Write CoW B-tree nodes bottom-up and flush remaining data extents.
+   - Issue global device `Flush`.
+   - Write Superblock Ring slot `(G + 1) % 3` with `FUA`.
+   - Release freed epoch `G` segments for reuse / `TRIM`.
+3. **Deterministic Mount Recovery**:
+   - Select the highest valid Superblock generation `G`.
+   - Verify `incompat_flags` and `ro_compat_flags`.
+   - Verify root pointers.
+   - Scan all WAL shards from `wal_head_lsn`, stopping cleanly at any torn tail.
+   - Merge and sort valid frames strictly by `global_lsn`.
+   - Replay idempotently.
+   - Run one clean epoch checkpoint.
+   - Reclaim `Orphan` inodes asynchronously.
+
+## 5. Allocator, Segment RMAP, NVMe FDP/ZNS & Tiering
+
+### 5.1 Multi-Temperature Segments, FDP & ZNS
+
+- **Hot / Warm / Cold Streams**: Each AG maintains append-only write-head segments per temperature.
+- **Small-File Slab Coalescing**:
+  - Files `<= 2 KiB` live inline in B-tree leaves.
+  - Files `2-16 KiB` coalesce into directory-grouped 64 KiB read-ahead slabs so build trees and `git status` read dozens of small files per NVMe command.
+- **NVMe 2.0+ FDP & ZNS Native**: Hot/Warm/Cold streams map directly onto NVMe FDP Reclaim Unit Handles (RUHs) on conventional SSDs (~1.05x WAF) and 1:1 onto hardware zones via `Zone Append` / `Zone Reset` on ZNS NVMe drives.
+- **Hard ENOSPC Reserve**: 3-5% of segments (`reserved_meta_segs`) are permanently hidden from user-visible `statvfs` capacity and reserved exclusively for `unlink`, `truncate`, `rmdir`, and snapshot deletion, preventing full-disk CoW deadlocks.
+
+### 5.2 Segment Reverse Map (RMAP) & Unified Evacuation Engine
+
+Each segment stores a compact trailing Reverse Map listing `(extent_lba -> object_id, logical_offset, snapshot_id)`.
+
+- Moving a segment for GC, online defrag, online volume shrink, tier migration, or failing-drive evacuation runs in O(live extents in that segment) and never scans the full volume even with thousands of snapshots.
+- Background evacuation, scrub, and rebalance work execute under a strict token-bucket I/O QoS budget to keep foreground p99 latency flat.
+
+### 5.3 Multi-Device Tiers, CoW-Atomic Redundancy & Cloud Tiering
+
+- **Device Tiers**:
+  - `TIER_NVME_FAST`: WAL, hot metadata, OLTP.
+  - `TIER_ZNS_ZONE`: hardware-zoned NVMe storage.
+  - `TIER_CAPACITY_HDD`: bulk cold capacity.
+  - `TIER_OBJECT_S3` (async): immutable AEAD-encrypted, compressed, BLAKE3-verified cold segments uploaded to S3/GCS/MinIO; evicted extents retain `OFFLINE` stub flags.
+- **Zero RAID-5/6 Write Hole**: `DUP_META` (single-disk metadata self-healing), `MIRROR_2`, `MIRROR_3`, and Reed-Solomon `EC_RS` operate per extent on fresh CoW segments before flipping parent pointers atomically.
+
+## 6. Encryption, Compression & Core Transformation Pipeline
+
+Strict per-extent transformation ordering:
+
+- **Write**: `Plaintext -> (Optional 64 KiB Chunk Compress) -> 4 KiB Sector Pad -> AEAD Encrypt (with AAD) -> Store Tag in Parent ExtentPtr -> Zero-Copy NVMe DMA`
+- **Read**: `NVMe DMA -> Verify AEAD Tag / Parent Checksum FIRST -> Decrypt -> Decompress -> Deliver to SharedVmObject`
+
+Verifying integrity before decompression eliminates untrusted-input parser exploits.
+
+### 6.1 AEAD Encryption & Key Hierarchy
+
+- **Ciphers**: `AES-256-GCM-SIV` (hardware AES-NI, nonce-misuse resistant) or `XChaCha20-Poly1305` (SIMD, 192-bit nonce).
+- **Anti-Swap AAD & Zero Double-Hashing**: The 128-bit AEAD tag serves directly as `ExtentPtr.checksum[16]`. AAD binds `(fs_uuid, subvol_id, object_id, logical_offset, generation)` to block cross-file and cross-offset ciphertext swaps.
+- **3-Tier Keys & Crypto-Shred**: External Wrapping Key (KEK: TPM2 / Argon2id / keystore cap) -> Wrapped Subvolume Master Key (SMK) -> Per-Inode Derived Key (`HKDF-BLAKE3(SMK, object_id || key_epoch)`). Deleting a subvolume wipes its SMK, crypto-shredding its data immediately.
+- **Zero-Knowledge Maintenance**: Locked subvolumes still support online scrub, GC, ZNS migration, and raw encrypted `send`/`receive` without decryption keys in RAM.
+
+### 6.2 Chunked Compression & Side-Channel Control
+
+- **64 KiB Sub-Extent Chunks**: Large extents compress in independent 64 KiB chunks (LZ4 or Zstd) with a compact chunk-offset table so random 4 KiB reads decode only 64 KiB and worker threads compress in parallel.
+- **Sub-2 us Incompressibility Gate**: Sample the first 4 KiB; if savings are under one full 4 KiB sector (`< 12.5%`), skip compression immediately.
+- **CRIME / Length-Oracle Mitigation**: 4 KiB sector padding masks minor length leaks by default. High-security multi-tenant subvolumes can set `POLICY_STRICT_CONFIDENTIAL` to disable compression while keeping AEAD active.
+
+### 6.3 Modern Primitives & Operations
+
+- **O(1) Key-Embedded Snapshots & Delayed Refcounts**: Snapshots add an edge in the Snapshot DAG in O(1). Refcount updates batch in RAM and flush once per CoW epoch; quotas bill `exclusive_bytes` and `shared_bytes` separately.
+- **Native `fs-verity` Binary Attestation**: Sealing an immutable file records a BLAKE3 Merkle root hash in the inode for executable/container verification on every page fault.
+- **Zero-Pinned-RAM Background Deduplication (Opt-In)**: Indexes BLAKE3 hashes into a pageable, shrinker-bounded `DedupHint` B-tree scanned only during idle compaction (0 MiB pinned RAM).
+- **`fallocate` & `reflink`**: Preallocation sets `UNWRITTEN` (zero-I/O zero reads); hole punching trims extents and queues batched `TRIM`; `reflink` clones `ExtentPtr`s in O(1), falling back to async worker re-encryption when cloning across differently keyed AEAD subvolumes.
+
+## 7. Runtime Architecture
+
+### 7.1 Dual-Mode Concept Abstraction (`liborbis`)
+
+`liborbis` depends solely on three static C++26 concepts:
+
+1. `BlockTransport`: Async `submit()` / `poll()` over a shared-memory `IoRing` to a userspace `blk`/`nvme` server, or direct kernel NVMe/`blk-mq` queues.
+2. `PageCacheBackend`: Userspace external-pager `SharedVmObject` with kernel `vmo_unmap_range()` PTE shootdown, or hybrid-kernel unified VMM page cache.
+3. `PlatformRuntime`: Async memory-pressure notifications, off-reactor SIMD crypto/compression worker pools, and capability/badge verification.
+
+### 7.2 Split Control Plane vs. Zero-Copy Data Plane
+
+- **Control Plane (Badge-Authenticated RPC, `<= 504 B`)**: Handles `OpenAt`, `Create`, `Rename`, `Unlink`, `Stat`, `Snapshot`, `Fsync`, `TxCommit`, and `SetupIoRing`. Unforgeable kernel-stamped badges scope each client to its directory/subvolume capability, eliminating `..` escapes.
+- **Data Plane (Shared-Memory `IoRing` + `SharedVmObject`)**:
+  - Batched compound ops (`openat + fstat + read + close`, `readdir_plus`, `TX_BEGIN..TX_COMMIT`) fire on a single doorbell.
+  - Zero-copy block pass-through translates `(object_id, offset) -> (device_id, physical_lba)` and passes pinned `SharedVmObject` slice descriptors straight to `blk`/`nvme` for direct NVMe DMA with zero `memcpy` in the FS server.
+
+### 7.3 Edge Cases
+
+| Edge Case | Root Cause | Orbis v1 Solution |
+|---|---|---|
+| Re-entrant pager deadlock | FS server faults on its own memory or touches an unpinned client `SharedVmObject` inside a pager handler | Pin FS code, stacks, and mandatory RAM floor (`mlock` / non-pageable VMO); validate and pre-pin all DMA `SharedVmObject` slots before dispatch |
+| `mmap` + `O_DIRECT` + `truncate()` race | Mapped client reads/writes freed pages after `truncate()` or concurrent `O_DIRECT` | **Versioned Pager Leases**: Flush dirty pages and invoke synchronous kernel `vmo_unmap_range()` PTE shootdown before freeing extents; delay segment reuse until the RCU/TLB epoch closes |
+| Priority inversion & ring starvation | Bulk client `IoRing` flood starves high-priority executable demand-paging faults | **Isolated Priority Lanes**: Dedicated high-priority Pager/Fault Lane with reserved worker threads and `blk` queue slots, plus priority inheritance on byte-range locks |
+| Bootstrap chicken-and-egg | Root FS binary lives on the Orbis volume it needs to mount | Early boot via `initrd` (minimal `blk` + `orbis`) or the `< 800 LOC` bootloader read-only subset, followed by direct root-capability handoff |
+| Client crash mid-transaction / lock | Client dies (`SIGKILL`) after `TX_BEGIN` or while holding byte-range locks | Bind transactions, handles, and leases to endpoint lifetime; kernel peer-closed notification triggers instant zero-disk rollback and lock release |
+
+### 7.4 Two-Tier Bounded Memory & S3-FIFO Cache
+
+- **Hard Pinned Floor**: Segment Descriptor Table (24 B/seg) + Per-CPU WAL (1 MiB/core) + 8 MiB dirty epoch floor + 0.5 MiB Snapshot DAG:
+  - ~12.9 MiB on a 0.25 TiB, 4-core VM
+  - ~18.0 MiB on a 1 TiB, 8-core workstation
+  - ~64.5 MiB on a 16 TiB, 32-core server
+- **Shrinker-Governed S3-FIFO Cache**: Replaces scan-vulnerable LRU with S3-FIFO (Small / Main / Ghost queues) plus a Stride-Aware Async Prefetcher for sequential and AI-dataloader reads.
+- **Async Memory Pressure Bell & Backpressure**: Kernel/supervisor signals `LOW` / `MEDIUM` / `CRITICAL`. `MEDIUM` evicts clean B-tree/cache pages; `CRITICAL` forces an immediate epoch flush and releases clean `SharedVmObject` pages to the kernel PMM. A token-bucket throttler slows buffered writes at 60%-85% dirty-epoch watermark.
+- **Live Server Restartability (Pure Microkernel)**: If the Orbis server faults or hot-upgrades, the supervisor respawns it, reattaches to `blk`, replays the WAL in milliseconds, and signals session reset (`EAGAIN`) without rebooting the OS.
+
+## 8. Cross-Filesystem, Cross-OS & Network Interoperability
+
+### 8.1 Lossless Metadata Superset
+
+- 4 timestamps (`atime`, `mtime`, `ctime`, `btime`).
+- NFSv4/NTFS structured ACLs (losslessly degrading to POSIX `rwx`).
+- Arbitrary-sized xattrs/ADS (macOS resource forks, Windows ADS, SELinux).
+- Per-subvolume Unicode case-folding.
+- DOS/BSD/Linux/Cloud flags (`HIDDEN`, `SYSTEM`, `ARCHIVE`, `IMMUTABLE`, `OFFLINE`).
+
+### 8.2 Cross-OS Portability & Bootloader Support
+
+- `liborbis` wraps into thin (~500 LOC) adapters: Native Microkernel/Hybrid Service, Linux FUSE3 (`io_uring` / passthrough), macOS FSKit, Windows WinFsp, and static recovery CLIs (`orbis-fsck`, `orbis-extract`).
+- A dedicated GPT Partition Type GUID (`8B88EDE5-601E-5085-B29E-428CB6B5917F`, mixed-endian on disk) and `< 800 LOC` read-only subset support direct UEFI, Limine, and GRUB booting.
+
+### 8.3 Microkernel VFS Coexistence, Network & Virtualization
+
+- **Uniform VFS Protocol**: `orbis`, `fatfs`, `exfatfs`, `ext4fs`, `smbfs`, and `virtiofs` share the same Control RPC + `SharedVmObject` / `IoRing` protocol, supporting zero-copy cross-FS `copy_file_range` and Union/Overlay upper-layer mounting over foreign read-only filesystems via `KEY_FLAG_WHITEOUT` / `DIR_FLAG_OPAQUE`.
+- **NFSv4.2 & SMB3.1.1**: Stable 128-bit export handles `(fs_uuid, subvol_id, object_id, inode_gen)`, exact `change_attr` (`generation`), O(1) reflink server-side copy (`COPY_OFFLOAD`), and pager-backed oplocks/delegations.
+- **Virtualization & Containers**: `virtio-fs` + DAX backed by `SharedVmObject` (zero host/guest double caching) and O(1) ephemeral container overlays (`subvol_clone` + `fs-verity` BLAKE3 layer verification).
+
+## 9. Verification & Correctness Invariants
+
+Every release gate requires passing five automated verification pillars:
+
+1. **Deterministic Crash-Monkey Matrix (M1/M3)**: Intercept all block writes/barriers, materialize 1,000+ reordered, dropped, and torn-sector crash images across multi-core workloads (testing cross-shard `global_lsn` causality and `TX_COMMIT` atomicity), and assert clean mount, zero `fsck` errors, and 100% survival of `fsync`-acknowledged state.
+2. **Microkernel/Hybrid Fault & Security Isolation (M1/M4/M7)**: Verify zero-copy `SharedVmObject` pass-through, hostile `FsIoSqe` fuzzing, `vmo_unmap_range` coherency under `truncate()`/`O_DIRECT`, `CRITICAL` memory-pressure survival under hard quotas, pager-lane starvation resistance, and mid-workload `SIGKILL` live server restart.
+3. **End-to-End Integrity & Bit-Rot Injection (M5/M6)**: Inject random sector bit-flips and block swaps; assert 100% detection before decompression, transparent self-healing on `DUP_META`/`MIRROR_2`/`EC_RS`, and strict AEAD nonce uniqueness across CoW/snapshots.
+4. **24/7 Untrusted On-Disk Fuzzing (M7)**: libFuzzer/AFL++ under ASan/UBSan across superblock, WAL, B-tree node, RMAP, and decompressor parsers with zero panics or OOB accesses.
+5. **Golden Cross-Version & Cross-OS Conformance (M7)**: Frozen format images in CI proving backward compatibility, `ro_compat` degradation, `incompat` rejection, `pjdfstest`/`xfstests`, and workload benchmarks (`fio`, SQLite/Postgres `pgbench`, kernel compile, AI strided dataloaders).

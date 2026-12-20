@@ -222,6 +222,13 @@ struct Simd : detail::ArchOps<N> {
 
   template <int Shift>
     requires(N == 16)
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec rotr_u32(Vec v) noexcept {
+    static_assert(Shift > 0 && Shift < 32, "Rotation count must be in [1, 31]");
+    return Ops::template rotl_u32<32 - Shift>(v);
+  }
+
+  template <int Shift>
+    requires(N == 16)
   [[nodiscard, gnu::const, gnu::always_inline]] static Vec rotate_lanes_u32(Vec v) noexcept {
     constexpr int s = ((Shift % 4) + 4) % 4;
     return Ops::template shuffle_u32<(0 + s) & 3, (1 + s) & 3, (2 + s) & 3, (3 + s) & 3>(v);

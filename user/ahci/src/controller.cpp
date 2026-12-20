@@ -857,6 +857,11 @@ sys::Result<std::uint32_t> AhciController::execute_io(std::uint32_t port_index,
   }
 
   const bool is_write = (req.op == rt::blk::IoOp::Write);
+  const bool fua = is_write && rt::blk::has_flag(req.flags, rt::blk::IoFlags::Fua);
+  if (fua && !port->supports_flush && !port->supports_flush_ext) [[unlikely]] {
+    return std::unexpected(sys::Error::NotImplemented);
+  }
+
   std::uint32_t done_blocks = 0;
   while (done_blocks < req.block_count) {
     const std::uint32_t chunk_blocks = std::min(max_blocks_per_cmd, req.block_count - done_blocks);
@@ -883,8 +888,7 @@ sys::Result<std::uint32_t> AhciController::execute_io(std::uint32_t port_index,
     done_blocks += chunk_blocks;
   }
 
-  if (is_write && rt::blk::has_flag(req.flags, rt::blk::IoFlags::Fua) &&
-      (port->supports_flush || port->supports_flush_ext)) {
+  if (fua) {
     auto flushed =
         issue_slot0(*port, FisRegH2D::flush(port->supports_flush_ext), false, {}, 0, use_irq);
     if (!flushed) [[unlikely]] {

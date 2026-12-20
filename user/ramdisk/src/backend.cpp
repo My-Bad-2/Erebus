@@ -79,7 +79,8 @@ sys::Result<RamDiskBackend> RamDiskBackend::create(std::string_view name, std::u
   rt::blk::DeviceInfo info{
       .block_size = block_size,
       .block_count = block_count,
-      .flags = rt::blk::DeviceFlags::SupportsFlush | rt::blk::DeviceFlags::SupportsDiscard,
+      .flags = rt::blk::DeviceFlags::SupportsFlush | rt::blk::DeviceFlags::SupportsDiscard |
+               rt::blk::DeviceFlags::SupportsFua,
   };
   info.set_name(name);
 

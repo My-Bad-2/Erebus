@@ -95,6 +95,7 @@ target_link_libraries(
     erebus::blk_server
     erebus::vfs_server
     erebus::dma
+    erebus::orbis
     erebus::ucrypto
 )
 target_compile_definitions(user_test PRIVATE EREBUS_USER_TESTS)

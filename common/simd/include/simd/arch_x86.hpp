@@ -68,6 +68,17 @@ struct ArchOps<16> {
     return _mm_xor_si128(a, b);
   }
 
+  [[gnu::always_inline]] static void transpose4x4_u32(Vec& r0, Vec& r1, Vec& r2, Vec& r3) noexcept {
+    const Vec t0 = _mm_unpacklo_epi32(r0, r1);
+    const Vec t1 = _mm_unpackhi_epi32(r0, r1);
+    const Vec t2 = _mm_unpacklo_epi32(r2, r3);
+    const Vec t3 = _mm_unpackhi_epi32(r2, r3);
+    r0 = _mm_unpacklo_epi64(t0, t2);
+    r1 = _mm_unpackhi_epi64(t0, t2);
+    r2 = _mm_unpacklo_epi64(t1, t3);
+    r3 = _mm_unpackhi_epi64(t1, t3);
+  }
+
   template <int N>
   [[nodiscard, gnu::const, gnu::always_inline]] static Vec rotl_u32(Vec v) noexcept {
     static_assert(N > 0 && N < 32, "Rotation count must be in [1, 31]");
@@ -79,6 +90,9 @@ struct ArchOps<16> {
       return _mm_shuffle_epi8(v, shuf);
     } else if constexpr (N == 8) {
       const Vec shuf = _mm_setr_epi8(3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
+      return _mm_shuffle_epi8(v, shuf);
+    } else if constexpr (N == 24) {
+      const Vec shuf = _mm_setr_epi8(1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
       return _mm_shuffle_epi8(v, shuf);
     } else {
       return _mm_or_si128(_mm_slli_epi32(v, N), _mm_srli_epi32(v, 32 - N));

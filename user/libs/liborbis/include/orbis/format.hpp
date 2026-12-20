@@ -1,0 +1,554 @@
+#pragma once
+
+#include <array>
+#include <compare>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include <string_view>
+#include <type_traits>
+
+#include "bit/bitmask.hpp"
+#include "bit/endian.hpp"
+#include "crypto/blake3.hpp"
+#include "crypto/siphash.hpp"
+#include "internal/compiler.h"
+#include "math/maths.hpp"
+
+namespace orbis {
+consteval std::uint32_t make_magic4(const char (&s)[5]) noexcept {
+  return static_cast<std::uint32_t>(static_cast<std::uint8_t>(s[0])) |
+         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(s[1])) << 8) |
+         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(s[2])) << 16) |
+         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(s[3])) << 24);
+}
+
+consteval std::uint64_t make_magic8(const char (&s)[9]) noexcept {
+  std::uint64_t v = 0;
+  for (std::size_t i = 0; i < 8; ++i) {
+    v |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(s[i])) << (8 * i);
+  }
+
+  return v;
+}
+
+inline constexpr std::uint64_t SUPERBLOCK_MAGIC = make_magic8("ORBISFS\0");
+inline constexpr std::uint32_t NODE_MAGIC = make_magic4("ORBN");
+inline constexpr std::uint32_t WAL_MAGIC = make_magic4("ORWL");
+inline constexpr std::uint32_t FORMAT_VERSION = 1;
+inline constexpr std::uint8_t RECORD_VERSION = 1;
+
+inline constexpr std::uint32_t BLOCK_SIZE = 4096;
+inline constexpr std::uint64_t RESERVED_HEADER_BYTES = 64 * 1024;
+inline constexpr std::uint64_t SB_SLOT0_LBA = RESERVED_HEADER_BYTES / BLOCK_SIZE;  // LBA 16
+inline constexpr std::uint64_t MIN_VOLUME_BLOCKS = 128;
+inline constexpr std::uint64_t DEFAULT_SEGMENT_BYTES = 16 * 1024 * 1024;
+inline constexpr std::uint64_t MIN_SEGMENT_BYTES = 4 * 1024 * 1024;
+inline constexpr std::uint64_t MAX_SEGMENT_BYTES = 64 * 1024 * 1024;
+inline constexpr std::uint32_t MAX_EXTENT_BLOCKS = 16;  // 64 KiB max multi-block extent
+inline constexpr std::uint64_t MAX_EXTENT_BYTES = MAX_EXTENT_BLOCKS * BLOCK_SIZE;
+inline constexpr std::size_t MAX_INLINE_DATA_BYTES = 2048;
+inline constexpr std::size_t MAX_NAME_LEN = 255;
+
+// Object IDs 0..255 are reserved for system objects (Spec 3.3).
+inline constexpr std::uint64_t ROOT_INODE_ID = 1;
+inline constexpr std::uint64_t ALLOC_FREE_OBJECT_ID = 2;
+inline constexpr std::uint64_t ORPHAN_OBJECT_ID = 3;
+inline constexpr std::uint64_t FIRST_USER_INODE_ID = 256;
+
+using Checksum128 = std::array<std::byte, 16>;
+using Checksum256 = std::array<std::byte, 32>;
+using Uuid = std::array<std::byte, 16>;
+
+// Orbis GPT Partition Type GUID (mixed-endian on disk): 8B88EDE5-601E-5085-B29E-428CB6B5917F
+inline constexpr std::array<std::uint8_t, 16> ORBIS_GPT_TYPE_GUID = {
+    0xE5, 0xED, 0x88, 0x8B,             // 8B88EDE5 (LE)
+    0x1E, 0x60,                         // 601E     (LE)
+    0x85, 0x50,                         // 5085     (LE)
+    0xB2, 0x9E,                         // B29E     (BE)
+    0x42, 0x8C, 0xB6, 0xB5, 0x91, 0x7F  // 428CB6B5917F (BE)
+};
+
+enum class CompatFlags : std::uint64_t {
+  None = 0,
+  DirSeqIndex = 1ull << 0,
+  WalV1 = 1ull << 1,
+};
+
+enum class RoCompatFlags : std::uint64_t {
+  None = 0,
+  Quotas = 1ull << 0,
+  DedupHints = 1ull << 1,
+};
+
+enum class IncompatFlags : std::uint64_t {
+  None = 0,
+  Blake3Checksums = 1ull << 0,
+  InlineData = 1ull << 1,
+  ExtentRefcounts = 1ull << 2,
+  ShadowExtents = 1ull << 3,
+};
+
+enum class CsumAlgo : std::uint16_t {
+  Crc32c = 1,
+  XxHash3_128 = 2,
+  Blake3 = 3,
+};
+
+enum class EncAlgo : std::uint16_t {
+  None = 0,
+  Aes256GcmSiv = 1,
+  XChaCha20Poly1305 = 2,
+};
+
+enum class KeyFlags : std::uint8_t {
+  None = 0,
+  CaseFolded = 1u << 0,
+  Whiteout = 1u << 1,
+  OpaqueDir = 1u << 2,
+};
+
+enum class ValFlags : std::uint8_t {
+  None = 0,
+  Tombstone = 1u << 0,
+  Compressed = 1u << 1,
+  Encrypted = 1u << 2,
+  Unwritten = 1u << 3,
+  Offline = 1u << 4,
+};
+
+enum class InodeFlags : std::uint32_t {
+  None = 0,
+  Hidden = 1u << 0,
+  System = 1u << 1,
+  Archive = 1u << 2,
+  Immutable = 1u << 3,
+  Offline = 1u << 4,
+  FsVerity = 1u << 5,
+};
+
+enum class WalFlags : std::uint8_t {
+  None = 0,
+  Commit = 1u << 0,
+  Abort = 1u << 1,
+  Checkpoint = 1u << 2,
+};
+
+enum class WalRecordOp : std::uint8_t {
+  Put = 1,
+  Erase = 2,
+};
+
+enum class RecordType : std::uint8_t {
+  Inode = 1,
+  DirEnt = 2,
+  Extent = 3,
+  InlineData = 4,
+  Xattr = 5,
+  Acl = 6,
+  Orphan = 7,
+  Quota = 8,
+  Policy = 9,
+  Refcount = 10,
+  DirSeq = 11,
+  DedupHint = 12,
+  FreeExtent = 13,
+};
+
+enum class FileType : std::uint8_t {
+  Unknown = 0,
+  Regular = 1,
+  Directory = 2,
+  Symlink = 3,
+};
+}  // namespace orbis
+
+namespace erebus {
+template <>
+struct enable_bitmask_ops<orbis::CompatFlags> : std::true_type {};
+
+template <>
+struct enable_bitmask_ops<orbis::RoCompatFlags> : std::true_type {};
+
+template <>
+struct enable_bitmask_ops<orbis::IncompatFlags> : std::true_type {};
+
+template <>
+struct enable_bitmask_ops<orbis::KeyFlags> : std::true_type {};
+
+template <>
+struct enable_bitmask_ops<orbis::ValFlags> : std::true_type {};
+
+template <>
+struct enable_bitmask_ops<orbis::InodeFlags> : std::true_type {};
+
+template <>
+struct enable_bitmask_ops<orbis::WalFlags> : std::true_type {};
+}  // namespace erebus
+
+namespace orbis {
+inline constexpr CompatFlags SUPPORTED_COMPAT_FLAGS = CompatFlags::DirSeqIndex | CompatFlags::WalV1;
+inline constexpr RoCompatFlags SUPPORTED_RO_COMPAT_FLAGS = RoCompatFlags::None;
+inline constexpr IncompatFlags SUPPORTED_INCOMPAT_FLAGS =
+    IncompatFlags::Blake3Checksums | IncompatFlags::InlineData | IncompatFlags::ShadowExtents;
+
+inline constexpr std::uint32_t MODE_TYPE_MASK = 0170000;
+inline constexpr std::uint32_t MODE_IFREG = 0100000;
+inline constexpr std::uint32_t MODE_IFDIR = 0040000;
+inline constexpr std::uint32_t MODE_IFLNK = 0120000;
+inline constexpr std::uint32_t MODE_PERM_MASK = 0007777;
+
+// On-disk structures: strictly little-endian, explicitly padded, zero implicit padding.
+static_assert(std::endian::native == std::endian::little);
+
+struct TreePtr {
+  std::uint16_t device_id{0};
+  std::uint8_t level{0};
+  std::uint8_t flags{0};
+  std::uint32_t byte_len{BLOCK_SIZE};
+  std::uint64_t lba{0};
+  std::uint64_t generation{0};
+  Checksum128 checksum{};
+
+  [[nodiscard]] constexpr bool empty() const noexcept { return lba == 0; }
+};
+static_assert(sizeof(TreePtr) == 40);
+static_assert(std::is_trivially_copyable_v<TreePtr>);
+static_assert(std::has_unique_object_representations_v<TreePtr>);
+
+struct SuperBlock {
+  std::uint64_t magic{SUPERBLOCK_MAGIC};
+  std::uint32_t version{FORMAT_VERSION};
+  std::uint32_t sector_size{BLOCK_SIZE};
+  std::uint32_t segment_size_mib{static_cast<std::uint32_t>(DEFAULT_SEGMENT_BYTES / (1024 * 1024))};
+  std::uint32_t node_size_bytes{BLOCK_SIZE};
+
+  Uuid uuid{};
+  std::array<std::uint64_t, 2> hash_seed{};
+  std::uint64_t generation{0};
+  std::uint64_t last_global_lsn{0};
+
+  std::uint64_t compat_flags{0};
+  std::uint64_t ro_compat_flags{0};
+  std::uint64_t incompat_flags{0};
+
+  std::uint64_t total_sectors{0};
+  std::uint64_t segment_sectors{0};
+  std::uint64_t total_segments{0};
+  std::uint64_t reserved_meta_segs{0};
+
+  std::uint64_t next_object_id{FIRST_USER_INODE_ID};
+  std::uint64_t next_alloc_lba{0};
+  std::uint64_t free_block_count{0};
+  std::uint64_t next_extent_gen{1};
+
+  TreePtr main_root{};
+  TreePtr alloc_root{};
+  TreePtr snap_root{};
+  TreePtr device_table_ptr{};
+
+  std::uint64_t wal_head_lsn{0};
+  std::uint64_t wal_ring_start_lba{0};
+  std::uint32_t wal_ring_blocks{0};
+  CsumAlgo default_csum_algo{CsumAlgo::Blake3};
+  EncAlgo default_enc_algo{EncAlgo::None};
+
+  std::array<char, 64> label{};
+  std::array<std::uint8_t, 3656> reserved{};
+  Checksum256 sb_checksum{};
+};
+static_assert(sizeof(SuperBlock) == 4096);
+static_assert(offsetof(SuperBlock, sb_checksum) == 4064);
+static_assert(std::is_trivially_copyable_v<SuperBlock>);
+static_assert(std::has_unique_object_representations_v<SuperBlock>);
+
+struct Key {
+  std::uint64_t object_id{0};
+  std::uint64_t offset_or_hash{0};
+  std::uint32_t snapshot_id{0};
+  std::uint16_t disambiguator{0};
+  RecordType record_type{RecordType::Inode};
+  KeyFlags key_flags{KeyFlags::None};
+
+  // key_flags is excluded so lookups match regardless of metadata flags (e.g. CaseFolded).
+  [[nodiscard]] constexpr std::strong_ordering operator<=>(const Key& rhs) const noexcept {
+    auto c = object_id <=> rhs.object_id;
+    if (c != 0) {
+      return c;
+    }
+
+    c = static_cast<std::uint8_t>(record_type) <=> static_cast<std::uint8_t>(rhs.record_type);
+    if (c != 0) {
+      return c;
+    }
+
+    c = offset_or_hash <=> rhs.offset_or_hash;
+    if (c != 0) {
+      return c;
+    }
+
+    c = disambiguator <=> rhs.disambiguator;
+    if (c != 0) {
+      return c;
+    }
+
+    return snapshot_id <=> rhs.snapshot_id;
+  }
+
+  [[nodiscard]] constexpr bool operator==(const Key& rhs) const noexcept {
+    return (*this <=> rhs) == 0;
+  }
+};
+static_assert(sizeof(Key) == 24);
+static_assert(std::is_trivially_copyable_v<Key>);
+static_assert(std::has_unique_object_representations_v<Key>);
+
+struct ValHeader {
+  std::uint8_t record_version{RECORD_VERSION};
+  ValFlags val_flags{ValFlags::None};
+  std::uint16_t reserved{0};
+  std::uint32_t payload_len{0};
+};
+static_assert(sizeof(ValHeader) == 8);
+static_assert(std::is_trivially_copyable_v<ValHeader>);
+static_assert(std::has_unique_object_representations_v<ValHeader>);
+
+struct NodeHeader {
+  std::uint32_t magic{NODE_MAGIC};
+  std::uint16_t level{0};
+  std::uint16_t item_count{0};
+  std::uint64_t generation{0};
+  std::uint64_t self_lba{0};
+  std::uint16_t free_offset{sizeof(NodeHeader)};
+  std::uint16_t data_offset{BLOCK_SIZE};
+  std::uint32_t flags{0};
+  std::array<std::uint8_t, 32> reserved{};
+};
+static_assert(sizeof(NodeHeader) == 64);
+static_assert(std::is_trivially_copyable_v<NodeHeader>);
+static_assert(std::has_unique_object_representations_v<NodeHeader>);
+
+struct LeafSlot {
+  Key key{};
+  std::uint16_t val_offset{0};
+  std::uint16_t val_len{0};
+  std::uint32_t reserved{0};
+};
+static_assert(sizeof(LeafSlot) == 32);
+static_assert(std::is_trivially_copyable_v<LeafSlot>);
+static_assert(std::has_unique_object_representations_v<LeafSlot>);
+
+struct InternalSlot {
+  Key min_key{};
+  TreePtr child{};
+};
+static_assert(sizeof(InternalSlot) == 64);
+static_assert(std::is_trivially_copyable_v<InternalSlot>);
+static_assert(std::has_unique_object_representations_v<InternalSlot>);
+
+struct InodeVal {
+  std::uint64_t object_id{0};
+  std::uint64_t size{0};
+  std::uint64_t blocks{0};
+  std::uint64_t atime_ns{0};
+  std::uint64_t mtime_ns{0};
+  std::uint64_t ctime_ns{0};
+  std::uint64_t crtime_ns{0};
+  std::uint64_t next_dir_seq{1};
+  std::uint32_t mode{0};
+  std::uint32_t nlink{0};
+  std::uint32_t uid{0};
+  std::uint32_t gid{0};
+  InodeFlags flags{InodeFlags::None};
+  std::uint32_t reserved{0};
+
+  [[nodiscard]] constexpr bool is_dir() const noexcept {
+    return (mode & MODE_TYPE_MASK) == MODE_IFDIR;
+  }
+
+  [[nodiscard]] constexpr bool is_reg() const noexcept {
+    return (mode & MODE_TYPE_MASK) == MODE_IFREG;
+  }
+
+  [[nodiscard]] constexpr bool is_symlink() const noexcept {
+    return (mode & MODE_TYPE_MASK) == MODE_IFLNK;
+  }
+
+  [[nodiscard]] constexpr bool is_immutable() const noexcept {
+    return erebus::has_flag(flags, InodeFlags::Immutable);
+  }
+};
+static_assert(sizeof(InodeVal) == 88);
+static_assert(std::is_trivially_copyable_v<InodeVal>);
+static_assert(std::has_unique_object_representations_v<InodeVal>);
+
+struct DirEntValHeader {
+  std::uint64_t target_ino{0};
+  std::uint64_t dir_seq{0};
+  std::uint16_t name_len{0};
+  FileType file_type{FileType::Unknown};
+  std::array<std::uint8_t, 5> reserved{};
+};
+static_assert(sizeof(DirEntValHeader) == 24);
+static_assert(std::is_trivially_copyable_v<DirEntValHeader>);
+static_assert(std::has_unique_object_representations_v<DirEntValHeader>);
+
+struct DirSeqVal {
+  std::uint64_t name_hash{0};
+  std::uint16_t disambiguator{0};
+  std::uint16_t reserved0{0};
+  std::uint32_t reserved1{0};
+};
+static_assert(sizeof(DirSeqVal) == 16);
+static_assert(std::is_trivially_copyable_v<DirSeqVal>);
+static_assert(std::has_unique_object_representations_v<DirSeqVal>);
+
+// Spec 3.5: 48-byte extent descriptor supporting shadow slicing and multi-block extents.
+struct ExtentPtr {
+  std::uint16_t device_id{0};
+  std::uint8_t tier_and_profile{0};
+  std::uint8_t codec_and_crypto{0};
+  std::uint32_t physical_len{0};
+  std::uint64_t physical_lba{0};
+  std::uint64_t logical_len{0};
+  std::uint64_t generation{0};
+  Checksum128 checksum{};
+};
+static_assert(sizeof(ExtentPtr) == 48);
+static_assert(std::is_trivially_copyable_v<ExtentPtr>);
+static_assert(std::has_unique_object_representations_v<ExtentPtr>);
+
+struct FreeExtent {
+  std::uint64_t lba{0};
+  std::uint64_t count{0};
+};
+static_assert(sizeof(FreeExtent) == 16);
+static_assert(std::is_trivially_copyable_v<FreeExtent>);
+static_assert(std::has_unique_object_representations_v<FreeExtent>);
+
+struct OrphanVal {
+  std::uint64_t inode_id{0};
+};
+static_assert(sizeof(OrphanVal) == 8);
+static_assert(std::is_trivially_copyable_v<OrphanVal>);
+static_assert(std::has_unique_object_representations_v<OrphanVal>);
+
+// Spec 4.1: 64-byte causal WAL frame header; frame_checksum covers [0..48) + payload.
+struct WalFrameHeader {
+  std::uint32_t magic{WAL_MAGIC};
+  std::uint32_t payload_bytes{0};
+  std::uint64_t global_lsn{0};
+  std::uint64_t epoch_gen{0};
+  std::uint32_t shard_id{0};
+  std::uint32_t tx_flags_and_count{0};
+  Checksum128 prev_frame_hash{};
+  Checksum128 frame_checksum{};
+
+  [[nodiscard]] constexpr WalFlags tx_flags() const noexcept {
+    return static_cast<WalFlags>((tx_flags_and_count >> 24) & 0xFF);
+  }
+
+  [[nodiscard]] constexpr std::uint32_t record_count() const noexcept {
+    return tx_flags_and_count & 0x00FFFFFF;
+  }
+
+  [[nodiscard]] static constexpr std::uint32_t pack_flags_and_count(WalFlags flags,
+                                                                    std::uint32_t count) noexcept {
+    return (static_cast<std::uint32_t>(flags) << 24) | (count & 0x00FFFFFF);
+  }
+};
+static_assert(sizeof(WalFrameHeader) == 64);
+static_assert(offsetof(WalFrameHeader, frame_checksum) == 48);
+static_assert(std::is_trivially_copyable_v<WalFrameHeader>);
+static_assert(std::has_unique_object_representations_v<WalFrameHeader>);
+
+struct WalRecordHeader {
+  Key key{};
+  WalRecordOp op{WalRecordOp::Put};
+  std::uint8_t flags{0};
+  std::uint16_t val_len{0};
+  std::uint32_t reserved{0};
+};
+static_assert(sizeof(WalRecordHeader) == 32);
+static_assert(std::is_trivially_copyable_v<WalRecordHeader>);
+static_assert(std::has_unique_object_representations_v<WalRecordHeader>);
+
+[[nodiscard]] constexpr std::array<std::uint64_t, 3> superblock_slot_lbas(
+    std::uint64_t total_blocks) noexcept {
+  const std::uint64_t slot0 = SB_SLOT0_LBA;
+  if (total_blocks < MIN_VOLUME_BLOCKS) {
+    return {slot0, slot0, slot0};
+  }
+
+  const std::uint64_t slot1 = total_blocks / 2;
+  const std::uint64_t slot2 = total_blocks - SB_SLOT0_LBA;
+  return {slot0, slot1, slot2};
+}
+
+[[nodiscard]] constexpr bool is_superblock_lba(std::uint64_t lba,
+                                               std::uint64_t total_blocks) noexcept {
+  const auto slots = superblock_slot_lbas(total_blocks);
+  return lba == slots[0] || lba == slots[1] || lba == slots[2];
+}
+
+[[nodiscard]] constexpr std::uint32_t default_wal_ring_blocks(std::uint64_t total_blocks) noexcept {
+  const std::uint64_t scaled = total_blocks / 64;
+  if (scaled < 8) {
+    return 8;
+  }
+
+  if (scaled > 256) {
+    return 256;
+  }
+
+  return static_cast<std::uint32_t>(scaled);
+}
+
+[[nodiscard]] constexpr std::uint64_t first_data_lba(std::uint64_t wal_ring_start_lba,
+                                                     std::uint32_t wal_ring_blocks) noexcept {
+  return wal_ring_start_lba + wal_ring_blocks;
+}
+
+[[nodiscard]] inline std::uint64_t dir_name_hash(const std::array<std::uint64_t, 2>& seed,
+                                                 std::string_view name) noexcept {
+  const auto bytes = std::as_bytes(std::span{name.data(), name.size()});
+  return KLIB_NAMESPACE::crypto::SipHash24::hash64(seed[0], seed[1], bytes);
+}
+
+[[nodiscard]] inline Checksum256 compute_superblock_checksum(const SuperBlock& sb) noexcept {
+  const auto bytes = std::as_bytes(std::span{&sb, 1}).first(offsetof(SuperBlock, sb_checksum));
+  return KLIB_NAMESPACE::crypto::Blake3::hash<32>(bytes);
+}
+
+[[nodiscard]] inline bool verify_superblock_checksum(const SuperBlock& sb) noexcept {
+  if (sb.magic != SUPERBLOCK_MAGIC || sb.version != FORMAT_VERSION ||
+      sb.sector_size != BLOCK_SIZE || sb.node_size_bytes != BLOCK_SIZE ||
+      sb.default_csum_algo != CsumAlgo::Blake3) {
+    return false;
+  }
+
+  return compute_superblock_checksum(sb) == sb.sb_checksum;
+}
+
+[[nodiscard]] inline Checksum128 compute_wal_epoch_seed(const Uuid& uuid,
+                                                        std::uint64_t generation) noexcept {
+  std::array<std::byte, sizeof(Uuid) + sizeof(std::uint64_t)> buf{};
+  std::memcpy(buf.data(), uuid.data(), uuid.size());
+  KLIB_NAMESPACE::endian::store_le64(std::span{buf}.subspan(uuid.size()).first<8>(), generation);
+  return KLIB_NAMESPACE::crypto::Blake3::hash<16>(buf);
+}
+
+[[nodiscard]] inline Checksum128 compute_wal_frame_checksum(
+    const WalFrameHeader& hdr, std::span<const std::byte> payload) noexcept {
+  KLIB_NAMESPACE::crypto::Blake3 h{};
+  h.update(std::as_bytes(std::span{&hdr, 1}).first(offsetof(WalFrameHeader, frame_checksum)));
+  if (!payload.empty()) {
+    h.update(payload);
+  }
+
+  Checksum128 out{};
+  h.finalize(out);
+  return out;
+}
+}  // namespace orbis
