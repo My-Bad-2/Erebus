@@ -1,6 +1,6 @@
 #pragma once
 
-#include <array>
+#include <containers/avl_tree.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -20,12 +20,7 @@ struct ConsoleHooks {
 };
 
 class FbService {
- public:
-  static constexpr std::size_t MAX_SURFACES = 32;
-  static constexpr std::size_t MAX_PER_OWNER = 4;
-
- private:
-  struct SurfaceSlot {
+  struct SurfaceSlot : ulib::AvlNode {
     std::uint32_t id{0};
     std::uint64_t owner_badge{0};
     sys::CapId vmo{sys::NULL_CAP};
@@ -35,9 +30,16 @@ class FbService {
     std::uint32_t pitch{0};
     std::uint32_t active_presents{0};
     bool pending_destroy{false};
-
-    [[nodiscard]] bool occupied() const noexcept { return id != 0; }
+    SurfaceSlot* cleanup_next{nullptr};
   };
+
+  struct SurfaceTraits {
+    [[nodiscard]] static bool less(const SurfaceSlot& a, const SurfaceSlot& b) noexcept {
+      return a.id < b.id;
+    }
+  };
+
+  using SurfaceTree = ulib::AvlTree<SurfaceSlot, SurfaceTraits>;
 
   struct UnmapWork {
     const std::uint8_t* mapping{nullptr};
@@ -49,17 +51,13 @@ class FbService {
   // Lock order: m_present_lock -> m_table_lock (and m_present_lock -> Console::m_lock).
   rt::Mutex m_table_lock{};
   rt::Mutex& m_present_lock;
-  std::array<SurfaceSlot, MAX_SURFACES> m_slots{};
+  SurfaceTree m_surfaces{};
+  std::size_t m_live_surfaces{0};
   std::uint32_t m_next_id{1};
   bool m_console_suppressed{false};  // Guarded by m_present_lock.
 
-  struct SlotScan {
-    std::size_t free_idx{MAX_SURFACES};
-    std::size_t owner_count{0};
-  };
-
   static void finish_unmap(const UnmapWork& work) noexcept;
-  [[nodiscard]] SlotScan scan_slots_locked(std::uint64_t owner_badge) const noexcept;
+  [[nodiscard]] SurfaceSlot* find_surface_locked(std::uint32_t id) noexcept;
   [[nodiscard]] std::uint32_t alloc_surface_id_locked() noexcept;
   void maybe_resume_console() noexcept;
 
@@ -71,15 +69,7 @@ class FbService {
   [[nodiscard]] rt::rpc::Reply handle_console_clear() const noexcept;
   [[nodiscard]] rt::rpc::Reply handle_release_owner(const rt::rpc::Reader& req) noexcept;
 
-  [[nodiscard]] bool has_live_surfaces_locked() const noexcept {
-    for (const auto& s : m_slots) {
-      if (s.occupied() && !s.pending_destroy) {
-        return true;
-      }
-    }
-
-    return false;
-  }
+  [[nodiscard]] bool has_live_surfaces_locked() const noexcept { return m_live_surfaces > 0; }
 
  public:
   explicit FbService(DisplayBackend& backend, rt::Mutex& present_lock,

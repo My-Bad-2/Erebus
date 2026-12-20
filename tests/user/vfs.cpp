@@ -3,9 +3,11 @@
 #include "rt/vfs.hpp"
 
 #include <array>
+#include <containers/vector.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <format/kformat.hpp>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -755,5 +757,121 @@ KTEST(VfsService, mount_reparse_namespace_and_dead_server_release_owner) {
   KREQUIRE_OK(after);
   KEXPECT_NE(after->mount_id, *ro_mount);  // Falls back to "/" mount.
   (void)sys::cap::remove(sys::NULL_CAP, after->fs_endpoint);
+}
+
+KTEST(VfsScalability, handles_multiplexed_rings_mounts_and_nodes) {
+  vfs::TmpFs tmpfs{};
+  KREQUIRE(tmpfs.valid());
+
+  // >1024 nodes in DevTmpFs (past old MAX_NODES = 1024).
+  vfs::DevTmpFs devfs{};
+  KREQUIRE(devfs.valid());
+  for (std::uint32_t i = 0; i < 1050; ++i) {
+    char path[32]{};
+    ulib::StringBuffer sb{path, sizeof(path)};
+    ulib::format_to(sb, "/d{}", i);
+    KREQUIRE_OK(devfs.mkdir(0, sb.view(), 0755));
+  }
+
+  // >2048 nodes in TmpFs (past old MAX_NODES = 2048).
+  for (std::uint32_t i = 0; i < 2060; ++i) {
+    char path[32]{};
+    ulib::StringBuffer sb{path, sizeof(path)};
+    ulib::format_to(sb, "/n{}", i);
+    auto opened =
+        tmpfs.open(0, sb.view(), rt::vfs::Rights::All, rt::vfs::OpenDisposition::CreateNew, 0644);
+    KREQUIRE_OK(opened);
+    tmpfs.close(opened->node_id);
+  }
+
+  // Create a seed file for handle + ring I/O tests.
+  {
+    auto f =
+        tmpfs.open(0, "/seed", rt::vfs::Rights::All, rt::vfs::OpenDisposition::CreateNew, 0644);
+    KREQUIRE_OK(f);
+    const std::array<std::byte, 4> payload{std::byte{'o'}, std::byte{'r'}, std::byte{'b'},
+                                           std::byte{'s'}};
+    KREQUIRE_OK(tmpfs.write(f->node_id, 0, payload, rt::vfs::IoFlags::None));
+    tmpfs.close(f->node_id);
+  }
+
+  auto fs_h = FsHarness::start(tmpfs, "vfs-scale-fs", true);
+  KREQUIRE_OK(fs_h);
+  struct FsGuard {
+    FsHarness* h;
+    ~FsGuard() noexcept { delete h; }
+  } fs_guard{*fs_h};
+
+  const auto client_ep = sys::cap::mint(sys::NULL_CAP, (*fs_h)->ep, sys::NULL_CAP,
+                                        sys::CapRights::ClientCall | sys::CapRights::Grant, 42);
+  KREQUIRE_OK(client_ep);
+  const rt::vfs::FsClient cli{*client_ep};
+
+  // >64 handles for a single owner (past old MAX_HANDLES_PER_OWNER = 64).
+  ulib::Vector<std::uint32_t> handles{};
+  KREQUIRE(handles.reserve(80));
+  for (std::size_t i = 0; i < 80; ++i) {
+    auto opened = cli.open("/seed", rt::vfs::Rights::Read | rt::vfs::Rights::Stat,
+                           rt::vfs::OpenDisposition::OpenExisting, rt::vfs::ShareMode::All, 0);
+    KREQUIRE_OK(opened);
+    KREQUIRE(handles.push_back(opened->handle_id));
+  }
+
+  // >63 IoRings for a single owner (past old MAX_RINGS_PER_OWNER=8, MAX_RINGS=32, and
+  // DOORBELL_BUCKETS=63).
+  const auto vmo = sys::cap::create_vmo(4096);
+  KREQUIRE_OK(vmo);
+  const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, 1);
+  KREQUIRE_OK(mapped);
+  const auto buf_id = cli.register_buffer(*vmo, 4096, true);
+  KREQUIRE_OK(buf_id);
+
+  ulib::Vector<rt::vfs::RingSession> rings{};
+  KREQUIRE(rings.reserve(66));
+  for (std::size_t i = 0; i < 66; ++i) {
+    auto rs = rt::vfs::RingSession::open(*client_ep);
+    KREQUIRE_OK(rs);
+    KREQUIRE(rings.push_back(std::move(*rs)));
+  }
+
+  for (const std::size_t ri : std::array<std::size_t, 3>{0, 63, 65}) {
+    std::memset(*mapped, 0, 4);
+    const auto cqe = rings[ri].submit_sync({
+        .user_data = ri + 1,
+        .file_offset = 0,
+        .buf_offset = 0,
+        .len = 4,
+        .handle_id = handles[0],
+        .buf_id = *buf_id,
+        .op = rt::vfs::RingOp::Read,
+    });
+    KREQUIRE_OK(cqe);
+    KEXPECT_EQ(cqe->status, sys::Error::Success);
+    KEXPECT_EQ(cqe->bytes_transferred, 4u);
+    KEXPECT_EQ(std::memcmp(*mapped, "orbs", 4), 0);
+  }
+
+  rings.clear();
+  (void)cli.unregister_buffer(*buf_id);
+  (void)sys::mem::unmap(*mapped);
+  (void)sys::cap::remove(sys::NULL_CAP, *vmo);
+  for (const std::uint32_t hid : handles) {
+    KEXPECT_OK(cli.close(hid));
+  }
+  (void)sys::cap::remove(sys::NULL_CAP, *client_ep);
+
+  // >64 mounts in VfsService (past old MAX_MOUNTS = 64).
+  vfs::VfsService vfs_srv{};
+  for (std::uint32_t i = 0; i < 70; ++i) {
+    const auto dup =
+        sys::cap::copy(sys::NULL_CAP, (*fs_h)->ep, sys::NULL_CAP,
+                       sys::CapRights::ClientCall | sys::CapRights::Grant | sys::CapRights::Mint);
+    KREQUIRE_OK(dup);
+    char mp[32]{};
+    ulib::StringBuffer sb{mp, sizeof(mp)};
+    ulib::format_to(sb, "/m{}", i);
+    KREQUIRE_OK(vfs_srv.mount_internal(sb.view(), *dup));
+  }
+  vfs_srv.unmount_all();
 }
 }  // namespace user::testing

@@ -1,6 +1,6 @@
 # Orbis Filesystem Specification (v1)
 
-64-bit, general-purpose copy-on-write (CoW) filesystem with a causal write-ahead log (WAL) targeting capability-based microkernels and hybrid kernels on NVMe, ZNS, and tiered multi-device storage.
+64-bit, general-purpose copy-on-write (CoW) filesystem with a causal write-ahead log (WAL).
 
 ## 1. Architectural Invariants
 
@@ -363,4 +363,4 @@ Every release gate requires passing five automated verification pillars:
 2. **Microkernel/Hybrid Fault & Security Isolation (M1/M4/M7)**: Verify zero-copy `SharedVmObject` pass-through, hostile `FsIoSqe` fuzzing, `vmo_unmap_range` coherency under `truncate()`/`O_DIRECT`, `CRITICAL` memory-pressure survival under hard quotas, pager-lane starvation resistance, and mid-workload `SIGKILL` live server restart.
 3. **End-to-End Integrity & Bit-Rot Injection (M5/M6)**: Inject random sector bit-flips and block swaps; assert 100% detection before decompression, transparent self-healing on `DUP_META`/`MIRROR_2`/`EC_RS`, and strict AEAD nonce uniqueness across CoW/snapshots.
 4. **24/7 Untrusted On-Disk Fuzzing (M7)**: libFuzzer/AFL++ under ASan/UBSan across superblock, WAL, B-tree node, RMAP, and decompressor parsers with zero panics or OOB accesses.
-5. **Golden Cross-Version & Cross-OS Conformance (M7)**: Frozen format images in CI proving backward compatibility, `ro_compat` degradation, `incompat` rejection, `pjdfstest`/`xfstests`, and workload benchmarks (`fio`, SQLite/Postgres `pgbench`, kernel compile, AI strided dataloaders).
+5. **Golden Cross-Version & Cross-OS Conformance (M7)**: Frozen format images in CI proving backward compatibility, `ro_compat` degradation, `incompat` rejection, `pjdfstest`/`xfstests`, and workload benchmarks.

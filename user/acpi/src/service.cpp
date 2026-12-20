@@ -981,7 +981,7 @@ rt::rpc::Reply AcpiService::handle_subscribe(const rt::rpc::Reader& req) noexcep
   (void)sys::cap::remove(sys::NULL_CAP, notif);
 
   rt::LockGuard guard{m_sub_lock};
-  if (m_subscribers.size() >= MAX_SUBSCRIBERS || !m_subscribers.push_back(sub)) {
+  if (!m_subscribers.push_back(sub)) {
     destroy_subscriber(sub);
     return rt::rpc::Reply::error(sys::Error::OutOfMemory);
   }

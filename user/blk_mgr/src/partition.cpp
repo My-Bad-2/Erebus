@@ -48,7 +48,6 @@ struct [[gnu::packed]] GptEntry {
 static_assert(sizeof(GptEntry) == 128);
 
 constexpr std::uint64_t GPT_SIGNATURE = 0x5452415020494645;  // "EFI PART"
-constexpr std::uint32_t MAX_GPT_ENTRIES = 128;
 
 consteval std::array<std::uint32_t, 256> make_crc32_table() noexcept {
   std::array<std::uint32_t, 256> table{};
@@ -111,47 +110,89 @@ constexpr std::array<std::uint32_t, 256> CRC32_TABLE = make_crc32_table();
     return false;
   }
 
+  const auto hdr_sector = buf.subspan(static_cast<std::size_t>(*hdr_off), block_size);
+  const auto info = inspect_gpt_header(hdr_sector, expected_hdr_lba, block_size, total_blocks);
+  if (!info || info->partition_entry_lba < buf_start_lba) {
+    return false;
+  }
+
+  const auto entry_off = ulib::maths::checked_mul<std::uint64_t>(
+      info->partition_entry_lba - buf_start_lba, block_size);
+  if (!entry_off || *entry_off > buf.size() || info->entry_array_bytes > buf.size() - *entry_off) {
+    return false;
+  }
+
+  const auto entry_span = buf.subspan(static_cast<std::size_t>(*entry_off),
+                                      static_cast<std::size_t>(info->entry_array_bytes));
+  return parse_gpt_entries(hdr_sector, expected_hdr_lba, entry_span, block_size, total_blocks, out);
+}
+}  // namespace
+
+std::optional<GptHeaderInfo> inspect_gpt_header(std::span<const std::byte> hdr_sector,
+                                                std::uint64_t expected_hdr_lba,
+                                                std::uint32_t block_size,
+                                                std::uint64_t total_blocks) noexcept {
+  if (block_size < 512 || !std::has_single_bit(block_size) || hdr_sector.size() < block_size) {
+    return std::nullopt;
+  }
+
   GptHeader hdr{};
-  std::memcpy(&hdr, buf.data() + *hdr_off, sizeof(hdr));
+  std::memcpy(&hdr, hdr_sector.data(), sizeof(hdr));
 
   const bool usable_valid =
       hdr.first_usable_lba <= hdr.last_usable_lba && hdr.last_usable_lba < total_blocks;
   if (hdr.signature != GPT_SIGNATURE || hdr.my_lba != expected_hdr_lba || !usable_valid ||
       hdr.header_size < sizeof(GptHeader) || hdr.header_size > block_size ||
-      hdr.size_of_partition_entry < sizeof(GptEntry) || hdr.num_partition_entries == 0 ||
-      hdr.num_partition_entries > MAX_GPT_ENTRIES) {
+      hdr.size_of_partition_entry < sizeof(GptEntry) || hdr.num_partition_entries == 0) {
+    return std::nullopt;
+  }
+
+  if (gpt_header_crc32(hdr_sector.subspan(0, hdr.header_size)) != hdr.header_crc32) {
+    return std::nullopt;
+  }
+
+  const auto entry_array_bytes = ulib::maths::checked_mul<std::uint64_t>(
+      hdr.num_partition_entries, hdr.size_of_partition_entry);
+  if (!entry_array_bytes || *entry_array_bytes == 0) {
+    return std::nullopt;
+  }
+
+  const std::uint64_t entry_array_sectors =
+      ulib::maths::div_round_up<std::uint64_t>(*entry_array_bytes, block_size);
+  if (hdr.partition_entry_lba >= total_blocks ||
+      entry_array_sectors > total_blocks - hdr.partition_entry_lba) {
+    return std::nullopt;
+  }
+
+  return GptHeaderInfo{
+      .partition_entry_lba = hdr.partition_entry_lba,
+      .num_partition_entries = hdr.num_partition_entries,
+      .size_of_partition_entry = hdr.size_of_partition_entry,
+      .entry_array_bytes = *entry_array_bytes,
+      .entry_array_sectors = entry_array_sectors,
+  };
+}
+
+bool parse_gpt_entries(std::span<const std::byte> hdr_sector, std::uint64_t expected_hdr_lba,
+                       std::span<const std::byte> entry_bytes, std::uint32_t block_size,
+                       std::uint64_t total_blocks, ulib::Vector<PartitionDesc>& out) noexcept {
+  const auto info = inspect_gpt_header(hdr_sector, expected_hdr_lba, block_size, total_blocks);
+  if (!info || entry_bytes.size() < info->entry_array_bytes) {
     return false;
   }
 
-  const std::uint32_t computed_hdr_crc =
-      gpt_header_crc32(buf.subspan(static_cast<std::size_t>(*hdr_off), hdr.header_size));
-  if (computed_hdr_crc != hdr.header_crc32) {
-    return false;
-  }
+  GptHeader hdr{};
+  std::memcpy(&hdr, hdr_sector.data(), sizeof(hdr));
 
-  if (hdr.partition_entry_lba < buf_start_lba) {
-    return false;
-  }
-
-  const auto entry_off =
-      ulib::maths::checked_mul<std::uint64_t>(hdr.partition_entry_lba - buf_start_lba, block_size);
-  const auto entry_bytes = ulib::maths::checked_mul<std::uint64_t>(hdr.num_partition_entries,
-                                                                   hdr.size_of_partition_entry);
-  if (!entry_off || !entry_bytes || *entry_off > buf.size() ||
-      *entry_bytes > buf.size() - *entry_off) {
-    return false;
-  }
-
-  const auto entry_span =
-      buf.subspan(static_cast<std::size_t>(*entry_off), static_cast<std::size_t>(*entry_bytes));
+  const auto entry_span = entry_bytes.subspan(0, static_cast<std::size_t>(info->entry_array_bytes));
   if (crc32_ieee(entry_span) != hdr.partition_entry_array_crc32) {
     return false;
   }
 
-  for (std::uint32_t i = 0; i < hdr.num_partition_entries; ++i) {
+  for (std::uint32_t i = 0; i < info->num_partition_entries; ++i) {
     GptEntry entry{};
     const std::byte* src =
-        entry_span.data() + static_cast<std::size_t>(i) * hdr.size_of_partition_entry;
+        entry_span.data() + static_cast<std::size_t>(i) * info->size_of_partition_entry;
     std::memcpy(&entry, src, sizeof(entry));
 
     if (is_zero_guid(entry.type_guid) || entry.last_lba < entry.first_lba ||
@@ -173,7 +214,6 @@ constexpr std::array<std::uint32_t, 256> CRC32_TABLE = make_crc32_table();
 
   return true;
 }
-}  // namespace
 
 std::uint32_t crc32_ieee(std::span<const std::byte> data) noexcept {
   return ~crc32_ieee_update(0xFFFFFFFF, data);

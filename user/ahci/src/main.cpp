@@ -46,7 +46,7 @@ int main() noexcept {
 
   std::uint32_t disk_counter = 0;
 
-  for (std::uint32_t i = 0; i < *count && backends.size() < rt::blk::MAX_DRIVER_DEVICES; ++i) {
+  for (std::uint32_t i = 0; i < *count; ++i) {
     const auto info = pci->get(i);
     if (!info || info->claimed != 0 || info->class_code != ahci::PCI_CLASS_STORAGE ||
         info->subclass != ahci::PCI_SUBCLASS_SATA || info->prog_if != ahci::PCI_PROGIF_AHCI) {
@@ -74,10 +74,6 @@ int main() noexcept {
     }
 
     for (const ahci::PortInfo& p : ctrl_ptr->ports()) {
-      if (backends.size() >= rt::blk::MAX_DRIVER_DEVICES) {
-        break;
-      }
-
       auto* port_backend = new (std::nothrow_t{}) ahci::AhciPortBackend{ctrl_ptr, p};
       if (port_backend == nullptr || !backends.push_back(port_backend)) {
         delete port_backend;

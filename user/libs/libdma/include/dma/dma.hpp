@@ -3,6 +3,7 @@
 #include <containers/vector.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <type_traits>
 
@@ -88,8 +89,10 @@ class DmaContext {
 
   void release() noexcept;
 
-  [[nodiscard]] static sys::Result<DmaContext> create(const rt::pci::DeviceHandle& dev,
-                                                      std::size_t pool_quota_bytes) noexcept;
+  static constexpr std::size_t UNLIMITED_QUOTA = std::numeric_limits<std::size_t>::max();
+
+  [[nodiscard]] static sys::Result<DmaContext> create(
+      const rt::pci::DeviceHandle& dev, std::size_t pool_quota_bytes = UNLIMITED_QUOTA) noexcept;
 
   [[nodiscard]] bool has_iommu() const noexcept;
   [[nodiscard]] sys::CapId domain() const noexcept;

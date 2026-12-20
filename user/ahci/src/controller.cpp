@@ -689,7 +689,7 @@ sys::Result<AhciController> AhciController::create(rt::pci::DeviceHandle dev,
   out.write_hba_raw(hba_reg::IS, 0xFFFF'FFFFu);
 
   // Allocate DMA pool (up to 32 ports * 4 KiB + 256 KiB bounce buffer + headroom).
-  auto dma_ctx = dma::DmaContext::create(out.m_dev, DMA_POOL_QUOTA);
+  auto dma_ctx = dma::DmaContext::create(out.m_dev);
   if (!dma_ctx) [[unlikely]] {
     return std::unexpected(dma_ctx.error());
   }

@@ -16,13 +16,8 @@
 
 namespace user::blk_server {
 class BlockDriverServer {
- public:
-  static constexpr std::size_t MAX_QUEUES = 64;
-  static constexpr std::size_t MAX_BUFFERS = 256;
-  static constexpr std::size_t MAX_DEVICES = 128;
-  static constexpr std::uint64_t MAX_BUFFER_BYTES = 256ul * 1024 * 1024;
+  static constexpr std::size_t DOORBELL_BUCKETS = 64;
 
- private:
   struct DeviceSlot : ulib::AvlNode {
     std::uint32_t id{0};
     std::uint32_t parent_id{0};
@@ -38,7 +33,7 @@ class BlockDriverServer {
     }
   };
 
-  struct QueueSlot {
+  struct QueueSlot : ulib::AvlNode {
     std::uint32_t id{0};
     std::uint32_t device_id{0};
     std::uint64_t owner_badge{0};
@@ -50,10 +45,19 @@ class BlockDriverServer {
     rt::blk::RingLayout* layout{nullptr};
     rt::IoRingDriver<rt::blk::SqEntry, rt::blk::CqEntry, rt::blk::RING_CAPACITY> ring{
         nullptr, sys::NULL_CAP, sys::NULL_CAP};
-    bool active{false};
+    QueueSlot* bucket_prev{nullptr};
+    QueueSlot* bucket_next{nullptr};
+    std::uint8_t bucket{0};
+  };
+
+  struct QueueTraits {
+    [[nodiscard]] static bool less(const QueueSlot& a, const QueueSlot& b) noexcept {
+      return a.id < b.id;
+    }
   };
 
   using DeviceTree = ulib::AvlTree<DeviceSlot, DeviceTraits>;
+  using QueueTree = ulib::AvlTree<QueueSlot, QueueTraits>;
 
   sys::CapId m_doorbell_notif{sys::NULL_CAP};
   std::uint32_t m_next_device_id{1};
@@ -61,17 +65,23 @@ class BlockDriverServer {
 
   DeviceTree m_devices{};
   rt::SharedBufferTable m_buffers{};
-  std::size_t m_device_count{0};
-  std::array<QueueSlot, MAX_QUEUES> m_queues{};
+  QueueTree m_queues{};
+  std::array<QueueSlot*, DOORBELL_BUCKETS> m_doorbell_buckets{};
+  std::array<std::size_t, DOORBELL_BUCKETS> m_bucket_counts{};
 
   [[nodiscard]] DeviceSlot* find_device(std::uint32_t id) noexcept;
+  [[nodiscard]] QueueSlot* find_queue(std::uint32_t id) noexcept;
   [[nodiscard]] std::uint32_t alloc_device_id() noexcept;
   [[nodiscard]] std::uint32_t alloc_queue_id() noexcept;
+  [[nodiscard]] std::uint8_t pick_doorbell_bucket() const noexcept;
 
+  void link_bucket(QueueSlot& slot, std::uint8_t bucket) noexcept;
+  void unlink_bucket(QueueSlot& slot) noexcept;
   void clear_last_buf(const rt::SharedBufferSlot* buf) noexcept;
   void release_buffer(rt::SharedBufferSlot* buf) noexcept;
-  static void close_queue(QueueSlot& slot) noexcept;
-  void drain_queue(std::size_t idx) noexcept;
+  void close_queue(QueueSlot* slot) noexcept;
+  // Returns false if `slot` was closed and deleted while draining.
+  [[nodiscard]] bool drain_queue(QueueSlot* slot) noexcept;
   [[nodiscard]] rt::blk::CqEntry process_sqe(QueueSlot& q, const rt::blk::SqEntry& sqe) noexcept;
 
  public:
@@ -88,7 +98,7 @@ class BlockDriverServer {
   void handle_doorbell(std::uint64_t bits) noexcept;
 };
 
-// Creates IPC capabilities, registers up to MAX_DRIVER_DEVICES backends with `blk_mgr`, and runs
-// the RPC/doorbell server loop until exit.
+// Creates IPC capabilities, registers all backends with `blk_mgr`, and runs the RPC/doorbell
+// server loop until exit.
 [[nodiscard]] int serve_driver(std::span<BlockBackend*> backends) noexcept;
 }  // namespace user::blk_server

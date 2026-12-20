@@ -17,6 +17,8 @@
 
 namespace user::pci {
 inline constexpr std::uint64_t DEVICE_BADGE_BIT = 1ul << 63;
+inline constexpr unsigned DEVICE_INDEX_BITS = 31;
+inline constexpr std::uint64_t DEVICE_INDEX_MASK = (1ul << DEVICE_INDEX_BITS) - 1;
 
 class PciService {
   struct Slot {
@@ -44,7 +46,8 @@ class PciService {
 
   [[nodiscard]] static constexpr std::uint64_t make_badge(std::size_t idx,
                                                           std::uint32_t gen) noexcept {
-    return (std::uint64_t{gen} << 16) | (idx + 1) | DEVICE_BADGE_BIT;
+    return (std::uint64_t{gen} << DEVICE_INDEX_BITS) | ((idx + 1) & DEVICE_INDEX_MASK) |
+           DEVICE_BADGE_BIT;
   }
 
   [[nodiscard]] rt::pci::DeviceInfo describe(std::size_t idx) const noexcept;

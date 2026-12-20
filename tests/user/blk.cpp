@@ -4,6 +4,7 @@
 
 #include <array>
 #include <bit/endian.hpp>
+#include <containers/vector.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -428,6 +429,201 @@ KTEST(BlkManager, probes_gpt_disk_creates_slices_and_enforces_bounds) {
 
   (void)sys::cap::remove(sys::NULL_CAP, *drv_mgr_cap);
   (void)sys::cap::remove(sys::NULL_CAP, *client_mgr_cap);
+  (void)sys::cap::revoke(sys::NULL_CAP, *mgr_ep);
+  (void)sys::cap::remove(sys::NULL_CAP, *mgr_ep);
+  (void)sys::cap::revoke(sys::NULL_CAP, *drv_ep);
+  (void)sys::cap::remove(sys::NULL_CAP, *drv_ep);
+  (void)sys::cap::revoke(sys::NULL_CAP, *drv_bell);
+  (void)sys::cap::remove(sys::NULL_CAP, *drv_bell);
+  (void)sys::cap::remove(sys::NULL_CAP, *probe_notif);
+  KEXPECT_OK(mgr_thread->join());
+  KEXPECT_OK(drv_thread->join());
+}
+
+KTEST(BlkManager, scalability_batches_slices_multiplexed_queues_and_large_gpt) {
+  constexpr std::uint64_t TOTAL_BLOCKS = 2048;
+  constexpr std::uint32_t GPT_ENTRIES = 256;
+  constexpr std::uint32_t GPT_ENTRY_SECTORS = (GPT_ENTRIES * 128) / SECTOR_SIZE;  // 64 sectors
+  constexpr std::uint64_t FIRST_USABLE = 2 + GPT_ENTRY_SECTORS;
+
+  auto disk = ramdisk::RamDiskBackend::create("widegpt", SECTOR_SIZE, TOTAL_BLOCKS);
+  KREQUIRE_OK(disk);
+
+  // Build a 256-entry GPT image with a partition at entry #200 (past old MAX_GPT_ENTRIES = 128).
+  ulib::Vector<std::byte> img{};
+  KREQUIRE(img.resize((FIRST_USABLE)*SECTOR_SIZE));
+  std::memset(img.data(), 0, img.size());
+  img[446 + 4] = std::byte{0xEE};
+  write_u32_le(&img[446 + 8], 1);
+  write_u32_le(&img[446 + 12], static_cast<std::uint32_t>(TOTAL_BLOCKS - 1));
+  img[510] = std::byte{0x55};
+  img[511] = std::byte{0xAA};
+
+  const std::size_t entries_off = 2 * SECTOR_SIZE;
+  std::byte* e199 = &img[entries_off + 199 * 128];
+  e199[0] = std::byte{0x42};
+  write_u64_le(&e199[32], 128);
+  write_u64_le(&e199[40], 255);
+
+  const std::uint32_t entries_crc =
+      blk_mgr::crc32_ieee(std::span{img.data() + entries_off, GPT_ENTRIES * 128});
+  std::byte* hdr = &img[SECTOR_SIZE];
+  write_u64_le(&hdr[0], GPT_SIG);
+  write_u32_le(&hdr[8], 0x00010000);
+  write_u32_le(&hdr[12], 92);
+  write_u64_le(&hdr[24], 1);
+  write_u64_le(&hdr[32], TOTAL_BLOCKS - 1);
+  write_u64_le(&hdr[40], FIRST_USABLE);
+  write_u64_le(&hdr[48], TOTAL_BLOCKS - 34);
+  hdr[56] = std::byte{0x07};
+  write_u64_le(&hdr[72], 2);
+  write_u32_le(&hdr[80], GPT_ENTRIES);
+  write_u32_le(&hdr[84], 128);
+  write_u32_le(&hdr[88], entries_crc);
+  write_u32_le(&hdr[16], blk_mgr::crc32_ieee(std::span{hdr, 92}));
+
+  // Direct parser check.
+  const auto parsed = blk_mgr::parse_partitions(img.view(), SECTOR_SIZE, TOTAL_BLOCKS);
+  KREQUIRE_EQ(parsed.size(), 1u);
+  KEXPECT_EQ(parsed[0].index, 200u);
+  KEXPECT_EQ(parsed[0].start_lba, 128u);
+  KEXPECT_EQ(parsed[0].block_count, 128u);
+
+  KREQUIRE_OK(disk->execute({
+      .op = rt::blk::IoOp::Write,
+      .lba = 0,
+      .block_count = static_cast<std::uint32_t>(FIRST_USABLE),
+      .data = img.view(),
+  }));
+
+  // Marker byte at physical LBA 128 for multiplexed queue I/O verification.
+  std::array<std::byte, SECTOR_SIZE> marker{};
+  marker[0] = std::byte{0xAB};
+  KREQUIRE_OK(disk->execute({
+      .op = rt::blk::IoOp::Write,
+      .lba = 128,
+      .block_count = 1,
+      .data = marker,
+  }));
+
+  const auto drv_ep = sys::cap::create_endpoint();
+  const auto drv_bell = sys::cap::create_notification();
+  const auto mgr_ep = sys::cap::create_endpoint();
+  const auto probe_notif = sys::cap::create_notification();
+  KREQUIRE_OK(drv_ep);
+  KREQUIRE_OK(drv_bell);
+  KREQUIRE_OK(mgr_ep);
+  KREQUIRE_OK(probe_notif);
+
+  blk_server::BlockDriverServer drv_srv{*drv_bell};
+  ulib::Vector<std::uint32_t> local_ids{};
+  KREQUIRE(local_ids.reserve(70));
+  const auto primary_id = drv_srv.add_backend(*disk);
+  KREQUIRE_OK(primary_id);
+  KREQUIRE(local_ids.push_back(*primary_id));
+  for (std::size_t i = 1; i < 70; ++i) {
+    const auto id = drv_srv.add_backend(*disk);
+    KREQUIRE_OK(id);
+    KREQUIRE(local_ids.push_back(*id));
+  }
+
+  blk_mgr::BlockManagerService mgr_srv{*probe_notif};
+  struct DrvCtx {
+    sys::CapId ep;
+    sys::CapId bell;
+    blk_server::BlockDriverServer* srv;
+  } drv_ctx{*drv_ep, *drv_bell, &drv_srv};
+
+  struct MgrCtx {
+    sys::CapId ep;
+    blk_mgr::BlockManagerService* srv;
+  } mgr_ctx{*mgr_ep, &mgr_srv};
+
+  auto drv_thread = rt::Thread::spawn(
+      "blk-scale-drv",
+      [](void* raw) noexcept {
+        auto* ctx = static_cast<DrvCtx*>(raw);
+        rt::rpc::Server srv{ctx->ep, ctx->bell};
+        (void)srv.run(
+            [ctx](const rt::rpc::Request& req) noexcept { return ctx->srv->handle_rpc(req); },
+            [ctx](std::uint64_t bits) noexcept { ctx->srv->handle_doorbell(bits); });
+      },
+      &drv_ctx);
+  auto mgr_thread = rt::Thread::spawn(
+      "blk-scale-mgr",
+      [](void* raw) noexcept {
+        auto* ctx = static_cast<MgrCtx*>(raw);
+        rt::rpc::Server srv{ctx->ep};
+        (void)srv.run(
+            [ctx](const rt::rpc::Request& req) noexcept { return ctx->srv->handle(req); });
+      },
+      &mgr_ctx);
+  KREQUIRE_OK(drv_thread);
+  KREQUIRE_OK(mgr_thread);
+
+  const rt::blk::DriverClient sup_drv{*drv_ep};
+  // >128 slices total (past old MAX_DEVICES = 128).
+  for (std::uint32_t i = 0; i < 70; ++i) {
+    const rt::blk::CreateSliceReq sreq{
+        .parent_id = *primary_id,
+        .start_lba = 0,
+        .block_count = 16,
+        .partition_index = i + 1,
+    };
+    const auto sid = sup_drv.create_slice(sreq);
+    KREQUIRE_OK(sid);
+  }
+
+  // Register >64 devices in a single driver (exercises AddDriverDevices chunking).
+  const auto drv_mgr_cap = sys::cap::mint(sys::NULL_CAP, *mgr_ep, sys::NULL_CAP,
+                                          sys::CapRights::ClientCall | sys::CapRights::Grant, 77);
+  KREQUIRE_OK(drv_mgr_cap);
+  const rt::blk::ManagerClient drv_mgr{*drv_mgr_cap};
+  KREQUIRE_OK(drv_mgr.register_driver(*drv_ep, local_ids.view()));
+
+  mgr_srv.probe_pending_disks();
+  const auto first_info = drv_mgr.list_devices(0);
+  KREQUIRE_OK(first_info);
+  // 70 whole disks + 70 wide-GPT partitions (each backend sees entry #200).
+  KEXPECT_EQ(first_info->total, 140u);
+
+  // Open >64 concurrent QueueSessions (past old MAX_QUEUES = 64, exercises doorbell multiplexing).
+  const auto vmo = sys::cap::create_vmo(4096);
+  KREQUIRE_OK(vmo);
+  const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, 1);
+  KREQUIRE_OK(mapped);
+  const auto buf_id = sup_drv.register_buffer(*vmo, 4096, true);
+  KREQUIRE_OK(buf_id);
+
+  ulib::Vector<rt::blk::QueueSession> queues{};
+  KREQUIRE(queues.reserve(70));
+  for (std::size_t i = 0; i < 70; ++i) {
+    auto qs = rt::blk::QueueSession::open(*drv_ep, *primary_id);
+    KREQUIRE_OK(qs);
+    KREQUIRE(queues.push_back(std::move(*qs)));
+  }
+
+  // Verify I/O on queue 0 and multiplexed queues 64..69.
+  for (const std::size_t qi : std::array<std::size_t, 3>{0, 64, 69}) {
+    std::memset(*mapped, 0, SECTOR_SIZE);
+    const auto cqe = queues[qi].submit_sync({
+        .user_data = qi + 1,
+        .lba = 128,
+        .count = 1,
+        .buf_id = *buf_id,
+        .buf_offset = 0,
+        .op = rt::blk::IoOp::Read,
+    });
+    KREQUIRE_OK(cqe);
+    KEXPECT_EQ(cqe->status, sys::Error::Success);
+    KEXPECT_EQ(static_cast<const std::byte*>(*mapped)[0], std::byte{0xAB});
+  }
+
+  queues.clear();
+  (void)sup_drv.unregister_buffer(*buf_id);
+  (void)sys::mem::unmap(*mapped);
+  (void)sys::cap::remove(sys::NULL_CAP, *vmo);
+  (void)sys::cap::remove(sys::NULL_CAP, *drv_mgr_cap);
   (void)sys::cap::revoke(sys::NULL_CAP, *mgr_ep);
   (void)sys::cap::remove(sys::NULL_CAP, *mgr_ep);
   (void)sys::cap::revoke(sys::NULL_CAP, *drv_ep);

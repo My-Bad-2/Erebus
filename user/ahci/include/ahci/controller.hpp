@@ -37,7 +37,6 @@ class AhciController {
   static constexpr std::size_t MAX_PORTS = 32;
   static constexpr std::size_t BOUNCE_BYTES = 256 * 1024;  // 64 pages max per command
   static constexpr std::size_t MAX_PRDT = 64;
-  static constexpr std::size_t DMA_POOL_QUOTA = 1024 * 1024;
 
   struct ActivePort {
     std::uint32_t index{0};

@@ -19,7 +19,6 @@ namespace user::vfs {
 // OpenStatus::Service with a minted client capability on Open, and auto-reclaim on owner exit.
 class DevTmpFs final : public vfs_server::FsBackend {
  public:
-  static constexpr std::size_t MAX_NODES = 1024;
   static constexpr std::uint64_t ROOT_NODE_ID = 1;
 
  private:

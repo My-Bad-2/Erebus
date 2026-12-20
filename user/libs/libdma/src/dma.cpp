@@ -250,9 +250,14 @@ sys::Result<DmaContext> DmaContext::create(const rt::pci::DeviceHandle& dev,
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const auto aligned_quota = ulib::maths::align_up_checked(pool_quota_bytes, PAGE_SIZE);
-  if (!aligned_quota) [[unlikely]] {
-    return std::unexpected(sys::Error::OutOfBounds);
+  std::size_t quota = UNLIMITED_QUOTA;
+  if (pool_quota_bytes != UNLIMITED_QUOTA) {
+    const auto aligned_quota = ulib::maths::align_up_checked(pool_quota_bytes, PAGE_SIZE);
+    if (!aligned_quota) [[unlikely]] {
+      return std::unexpected(sys::Error::OutOfBounds);
+    }
+
+    quota = *aligned_quota;
   }
 
   sys::CapId domain = sys::NULL_CAP;
@@ -263,7 +268,7 @@ sys::Result<DmaContext> DmaContext::create(const rt::pci::DeviceHandle& dev,
     return std::unexpected(dom_res.error());
   }
 
-  auto* state = new detail::DmaState{domain, *aligned_quota};
+  auto* state = new (std::nothrow_t{}) detail::DmaState{domain, quota};
   if (state == nullptr) [[unlikely]] {
     if (!domain.is_null()) {
       (void)sys::cap::remove(sys::NULL_CAP, domain);
@@ -292,7 +297,8 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
   {
     rt::LockGuard guard{m_state->lock};
     const auto new_total = ulib::maths::checked_add(m_state->allocated_bytes, *aligned);
-    if (!new_total || *new_total > m_state->quota_bytes) [[unlikely]] {
+    if (!new_total || (m_state->quota_bytes != UNLIMITED_QUOTA &&
+                       *new_total > m_state->quota_bytes)) [[unlikely]] {
       return std::unexpected(sys::Error::OutOfMemory);
     }
 

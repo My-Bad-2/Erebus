@@ -1,6 +1,6 @@
 #pragma once
 
-#include <containers/vector.hpp>
+#include <containers/avl_tree.hpp>
 #include <cstdint>
 
 #include "rt/acpi.hpp"
@@ -13,8 +13,6 @@ namespace user::pci {
 // Never blocks on ServiceRegistry during PCI startup (uses non-blocking lookup on demand).
 class AcpiIrqRouter {
  public:
-  static constexpr std::size_t MAX_CACHED_ROUTES = 128;
-
   AcpiIrqRouter() noexcept = default;
   ~AcpiIrqRouter() noexcept;
 
@@ -28,18 +26,31 @@ class AcpiIrqRouter {
                                                            std::uint8_t pin_1based) noexcept;
 
  private:
-  struct CachedRoute {
-    std::uint16_t segment{0};
-    std::uint8_t bus{0};
-    std::uint8_t device{0};
-    std::uint8_t pin{0};  // 0-based (0..3)
+  struct CachedRoute : ulib::AvlNode {
+    std::uint64_t key{0};
     rt::acpi::RouteIrqReply reply{};
   };
 
+  struct RouteTraits {
+    [[nodiscard]] static bool less(const CachedRoute& a, const CachedRoute& b) noexcept {
+      return a.key < b.key;
+    }
+  };
+
+  using RouteTree = ulib::AvlTree<CachedRoute, RouteTraits>;
+
+  [[nodiscard]] static constexpr std::uint64_t make_key(std::uint16_t segment, std::uint8_t bus,
+                                                        std::uint8_t device,
+                                                        std::uint8_t pin0) noexcept {
+    return (std::uint64_t{segment} << 16) | (std::uint64_t{bus} << 8) |
+           (std::uint64_t{device} << 2) | pin0;
+  }
+
+  [[nodiscard]] CachedRoute* find_route_locked(std::uint64_t key) noexcept;
   [[nodiscard]] sys::Result<sys::CapId> ensure_endpoint() noexcept;
 
   rt::Mutex m_lock{};
   sys::CapId m_acpi_ep{sys::NULL_CAP};
-  ulib::Vector<CachedRoute> m_cache{};
+  RouteTree m_cache{};
 };
 }  // namespace user::pci

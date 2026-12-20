@@ -41,8 +41,7 @@ class CowBTree {
 
   [[nodiscard]] Result<std::uint32_t> sectors_per_block() const noexcept {
     const std::uint32_t sec_sz = m_dev.sector_size();
-    if (sec_sz == 0 || sec_sz > BLOCK_SIZE || !KLIB_NAMESPACE::maths::is_pow2(sec_sz))
-        [[unlikely]] {
+    if (sec_sz == 0 || sec_sz > BLOCK_SIZE || !ulib::maths::is_pow2(sec_sz)) [[unlikely]] {
       return std::unexpected(FsError::InvalidArgument);
     }
 
@@ -101,7 +100,7 @@ class CowBTree {
     }
 
     const auto blk = node_span.first(BLOCK_SIZE);
-    if (KLIB_NAMESPACE::crypto::Blake3::hash<16>(blk) != ptr.checksum) [[unlikely]] {
+    if (ulib::crypto::Blake3::hash<16>(blk) != ptr.checksum) [[unlikely]] {
       return std::unexpected(FsError::ChecksumMismatch);
     }
 
@@ -194,10 +193,9 @@ class CowBTree {
       return std::unexpected(spb.error());
     }
 
-    auto sector_lba = KLIB_NAMESPACE::maths::checked_mul(ptr.lba, std::uint64_t{*spb});
-    auto sector_end = sector_lba
-                          ? KLIB_NAMESPACE::maths::checked_add(*sector_lba, std::uint64_t{*spb})
-                          : std::nullopt;
+    auto sector_lba = ulib::maths::checked_mul(ptr.lba, std::uint64_t{*spb});
+    auto sector_end =
+        sector_lba ? ulib::maths::checked_add(*sector_lba, std::uint64_t{*spb}) : std::nullopt;
     if (!sector_end || *sector_end > m_dev.total_sectors()) [[unlikely]] {
       return std::unexpected(FsError::OutOfBounds);
     }
@@ -228,10 +226,9 @@ class CowBTree {
         return std::unexpected(spb.error());
       }
 
-      const auto sector_lba = KLIB_NAMESPACE::maths::checked_mul(lba, std::uint64_t{*spb});
-      auto sector_end = sector_lba
-                            ? KLIB_NAMESPACE::maths::checked_add(*sector_lba, std::uint64_t{*spb})
-                            : std::nullopt;
+      const auto sector_lba = ulib::maths::checked_mul(lba, std::uint64_t{*spb});
+      auto sector_end =
+          sector_lba ? ulib::maths::checked_add(*sector_lba, std::uint64_t{*spb}) : std::nullopt;
       if (!sector_end || *sector_end > m_dev.total_sectors()) [[unlikely]] {
         return std::unexpected(FsError::OutOfBounds);
       }
@@ -248,7 +245,7 @@ class CowBTree {
     ptr.byte_len = BLOCK_SIZE;
     ptr.lba = lba;
     ptr.generation = generation;
-    ptr.checksum = KLIB_NAMESPACE::crypto::Blake3::hash<16>(node_span);
+    ptr.checksum = ulib::crypto::Blake3::hash<16>(node_span);
     return ptr;
   }
 
@@ -1043,8 +1040,8 @@ class CowBTree {
   template <BlockAllocator Alloc, typename EmitFn>
   [[nodiscard]] Result<TreePtr> bulk_load_sorted(EmitFn&& emit, std::uint64_t generation,
                                                  Alloc& alloc) noexcept {
-    using SlotMap = KLIB_NAMESPACE::BPlusTree<std::uint64_t, InternalSlot, 1024,
-                                              PageCacheAllocator<Cache>, KLIB_NAMESPACE::NoLock>;
+    using SlotMap =
+        ulib::BPlusTree<std::uint64_t, InternalSlot, 1024, PageCacheAllocator<Cache>, ulib::NoLock>;
 
     AlignedPage<Cache> leaf{m_cache};
     if (!leaf.valid()) {

@@ -92,10 +92,11 @@ target_link_libraries(
     ahci_objects
     nvme_objects
     vfs_objects
+    orbis_srv_objects
     erebus::blk_server
     erebus::vfs_server
     erebus::dma
-    erebus::orbis
+    erebus::liborbis
     erebus::ucrypto
 )
 target_compile_definitions(user_test PRIVATE EREBUS_USER_TESTS)

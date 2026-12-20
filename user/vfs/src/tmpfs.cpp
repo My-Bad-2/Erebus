@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <math/maths.hpp>
 #include <new>
 
@@ -77,11 +78,7 @@ sys::Result<std::pair<TmpFs::Node*, std::string_view>> TmpFs::resolve_parent(
 }
 
 sys::Result<TmpFs::Node*> TmpFs::create_node(NodeKind kind, std::uint32_t mode) noexcept {
-  if (m_node_count >= MAX_NODES) [[unlikely]] {
-    return std::unexpected(sys::Error::QuotaExceeded);
-  }
-
-  auto* n = new Node{};
+  auto* n = new (std::nothrow_t{}) Node{};
   if (n == nullptr) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfMemory);
   }
@@ -175,17 +172,21 @@ sys::Result<void> TmpFs::ensure_vmo_capacity(Node& node, std::uint64_t min_bytes
     return {};
   }
 
-  if (min_bytes > MAX_FILE_BYTES) [[unlikely]] {
-    return std::unexpected(sys::Error::QuotaExceeded);
+  const auto aligned = ulib::maths::align_up_checked<std::uint64_t>(min_bytes, PAGE_SIZE);
+  if (!aligned) [[unlikely]] {
+    return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const std::size_t need_pages =
-      static_cast<std::size_t>(ulib::maths::align_up(min_bytes, PAGE_SIZE) / PAGE_SIZE);
+  const std::uint64_t need_pages_u64 = *aligned / PAGE_SIZE;
+  if (need_pages_u64 > std::numeric_limits<std::size_t>::max()) [[unlikely]] {
+    return std::unexpected(sys::Error::OutOfBounds);
+  }
+
+  const auto need_pages = static_cast<std::size_t>(need_pages_u64);
   if (need_pages <= node.mapped_pages && node.mapped != nullptr) {
     return {};
   }
 
-  const std::size_t max_file_pages = static_cast<std::size_t>(MAX_FILE_BYTES / PAGE_SIZE);
   const std::size_t remaining_budget =
       m_max_total_pages > m_total_pages ? (m_max_total_pages - m_total_pages) : 0;
 
@@ -222,10 +223,17 @@ sys::Result<void> TmpFs::ensure_vmo_capacity(Node& node, std::uint64_t min_bytes
 
     std::size_t target_pages = need_pages;
     if (allow_spare) {
-      const std::size_t doubled = std::min(node.vmo_pages * 2, node.vmo_pages + 64);
-      const std::size_t max_affordable =
-          std::min(max_file_pages, node.vmo_pages + remaining_budget);
-      target_pages = std::clamp(doubled, need_pages, max_affordable);
+      const std::size_t growth = std::min<std::size_t>(node.vmo_pages, 64);
+      const std::size_t spare_pages =
+          remaining_budget > needed_delta ? std::min(growth, remaining_budget - needed_delta) : 0;
+      const std::size_t target_with_spare =
+          node.vmo_pages <= std::numeric_limits<std::size_t>::max() - growth
+              ? node.vmo_pages + growth
+              : std::numeric_limits<std::size_t>::max();
+      if (target_with_spare > need_pages && spare_pages > 0) {
+        const std::size_t max_affordable = need_pages + spare_pages;
+        target_pages = std::min(target_with_spare, max_affordable);
+      }
     }
 
     if (const auto resized = sys::mem::resize_object(node.vmo, target_pages); !resized)
@@ -451,8 +459,8 @@ sys::Result<std::size_t> TmpFs::write(std::uint64_t node_id, std::uint64_t offse
   }
 
   const auto end = ulib::maths::checked_add(offset, static_cast<std::uint64_t>(in.size()));
-  if (!end || *end > MAX_FILE_BYTES) [[unlikely]] {
-    return std::unexpected(sys::Error::QuotaExceeded);
+  if (!end) [[unlikely]] {
+    return std::unexpected(sys::Error::OutOfBounds);
   }
 
   const auto cap = ensure_vmo_capacity(*n, *end, true);
@@ -482,10 +490,6 @@ sys::Result<void> TmpFs::truncate(std::uint64_t node_id, std::uint64_t new_size)
 
   if (n->kind != NodeKind::Regular) {
     return std::unexpected(sys::Error::InvalidArgument);
-  }
-
-  if (new_size > MAX_FILE_BYTES) [[unlikely]] {
-    return std::unexpected(sys::Error::QuotaExceeded);
   }
 
   if (new_size == 0) {

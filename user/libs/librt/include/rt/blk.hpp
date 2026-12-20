@@ -27,7 +27,7 @@ inline constexpr registry::ProtocolId MGR_PROTOCOL_ID = registry::protocol_id("e
 inline constexpr std::size_t RING_CAPACITY = 64;
 inline constexpr std::size_t MAX_NAME_LEN = 32;
 inline constexpr std::size_t MAX_LIST_ENTRIES = 5;
-inline constexpr std::size_t MAX_DRIVER_DEVICES = 8;
+inline constexpr std::size_t MAX_REGISTER_BATCH = 64;
 
 enum class DeviceFlags : std::uint32_t {
   None = 0,
@@ -171,19 +171,27 @@ static_assert(rpc::Payload<SliceReply>);
 
 //  Block Manager Control RPC
 enum class MgrOp : std::uint32_t {
-  RegisterDriver = 1,  // RegisterDriverReq + 1 Driver Endpoint (ClientCall|Grant|Mint)
-                       //           -> DriverHandleReply
-  ListDevices = 2,     // ListReq -> ListReply
-  GetDeviceInfo = 3,   // GlobalIdReq -> DeviceInfo
-  OpenDevice = 4,      // GlobalIdReq -> OpenDeviceReply + 1 badged Driver Endpoint
-  ReleaseOwner = 5,    // rpc::OwnerReq -> ok() (supervisor badge == 0 only)
+  RegisterDriver = 1,    // RegisterDriverReq + 1 Driver Endpoint (ClientCall|Grant|Mint)
+                         //           -> DriverHandleReply
+  ListDevices = 2,       // ListReq -> ListReply
+  GetDeviceInfo = 3,     // GlobalIdReq -> DeviceInfo
+  OpenDevice = 4,        // GlobalIdReq -> OpenDeviceReply + 1 badged Driver Endpoint
+  ReleaseOwner = 5,      // rpc::OwnerReq -> ok() (supervisor badge == 0 only)
+  AddDriverDevices = 6,  // AddDriverDevicesReq -> ok() (owner badge must match driver)
 };
 
 struct RegisterDriverReq {
   std::uint32_t count{0};
-  std::array<std::uint32_t, MAX_DRIVER_DEVICES> local_device_ids{};
+  std::array<std::uint32_t, MAX_REGISTER_BATCH> local_device_ids{};
 };
 static_assert(rpc::Payload<RegisterDriverReq>);
+
+struct AddDriverDevicesReq {
+  std::uint32_t driver_id{0};
+  std::uint32_t count{0};
+  std::array<std::uint32_t, MAX_REGISTER_BATCH> local_device_ids{};
+};
+static_assert(rpc::Payload<AddDriverDevicesReq>);
 
 struct DriverHandleReply {
   std::uint32_t driver_id{0};
@@ -472,14 +480,40 @@ class ManagerClient {
     });
   }
 
-  [[nodiscard]] sys::Result<std::uint32_t> register_driver(
-      sys::CapId driver_ep, std::span<const std::uint32_t> local_device_ids) const noexcept {
-    if (local_device_ids.empty() || local_device_ids.size() > MAX_DRIVER_DEVICES) [[unlikely]] {
+  [[nodiscard]] sys::Result<void> add_driver_devices(
+      std::uint32_t driver_id, std::span<const std::uint32_t> local_device_ids) const noexcept {
+    if (driver_id == 0) [[unlikely]] {
       return std::unexpected(sys::Error::InvalidArgument);
     }
 
-    RegisterDriverReq req{.count = static_cast<std::uint32_t>(local_device_ids.size())};
-    std::ranges::copy(local_device_ids, req.local_device_ids.begin());
+    while (!local_device_ids.empty()) {
+      const std::size_t batch = std::min(local_device_ids.size(), MAX_REGISTER_BATCH);
+      AddDriverDevicesReq req{
+          .driver_id = driver_id,
+          .count = static_cast<std::uint32_t>(batch),
+      };
+      std::ranges::copy(local_device_ids.first(batch), req.local_device_ids.begin());
+
+      if (const auto res = rpc::call_void(m_ep, std::to_underlying(MgrOp::AddDriverDevices), req);
+          !res) [[unlikely]] {
+        return res;
+      }
+
+      local_device_ids = local_device_ids.subspan(batch);
+    }
+
+    return {};
+  }
+
+  [[nodiscard]] sys::Result<std::uint32_t> register_driver(
+      sys::CapId driver_ep, std::span<const std::uint32_t> local_device_ids) const noexcept {
+    if (local_device_ids.empty()) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    const std::size_t first_batch = std::min(local_device_ids.size(), MAX_REGISTER_BATCH);
+    RegisterDriverReq req{.count = static_cast<std::uint32_t>(first_batch)};
+    std::ranges::copy(local_device_ids.first(first_batch), req.local_device_ids.begin());
 
     // Grant Mint so blk_mgr can mint per-client badged endpoints on OpenDevice.
     const sys::CapTransfer cap{
@@ -487,9 +521,21 @@ class ManagerClient {
         .rights_mask = sys::CapRights::ClientCall | sys::CapRights::Grant | sys::CapRights::Mint,
     };
 
-    return rpc::call<DriverHandleReply>(m_ep, std::to_underlying(MgrOp::RegisterDriver), req,
-                                        std::span{&cap, 1})
-        .transform([](const DriverHandleReply& r) { return r.driver_id; });
+    const auto driver_id = rpc::call<DriverHandleReply>(
+        m_ep, std::to_underlying(MgrOp::RegisterDriver), req, std::span{&cap, 1});
+    if (!driver_id) [[unlikely]] {
+      return std::unexpected(driver_id.error());
+    }
+
+    if (local_device_ids.size() > first_batch) {
+      if (const auto more =
+              add_driver_devices(driver_id->driver_id, local_device_ids.subspan(first_batch));
+          !more) [[unlikely]] {
+        return std::unexpected(more.error());
+      }
+    }
+
+    return driver_id->driver_id;
   }
 
   [[nodiscard]] sys::Result<ListReply> list_devices(std::uint32_t start_index = 0) const noexcept {

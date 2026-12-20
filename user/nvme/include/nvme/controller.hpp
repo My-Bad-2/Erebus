@@ -37,8 +37,6 @@ class NvmeController {
   static constexpr std::uint16_t IO_Q_DEPTH = 64;
   static constexpr std::size_t BOUNCE_BYTES = 256 * 1024;  // 64 pages max per command
   static constexpr std::size_t BOUNCE_PAGES = BOUNCE_BYTES / sys::PAGE_SIZE;
-  static constexpr std::size_t DMA_POOL_QUOTA = 1024 * 1024;
-  static constexpr std::size_t MAX_NAMESPACES = 16;
   static constexpr std::size_t ZC_MAX_BYTES = MAX_PRP_PAGES * sys::PAGE_SIZE;  // 2 MiB (512 PRPs)
 
   static_assert(ADMIN_Q_DEPTH * sizeof(SqEntry) <= sys::PAGE_SIZE);

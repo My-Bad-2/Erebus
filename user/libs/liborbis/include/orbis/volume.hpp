@@ -60,13 +60,13 @@ class Volume {
     Reclaim = 1,
   };
 
-  using OpenRefMap = KLIB_NAMESPACE::BPlusTree<std::uint64_t, std::uint32_t, 256,
-                                               PageCacheAllocator<Cache>, KLIB_NAMESPACE::NoLock>;
+  using OpenRefMap =
+      ulib::BPlusTree<std::uint64_t, std::uint32_t, 256, PageCacheAllocator<Cache>, ulib::NoLock>;
 
-  // Coalescing, unbounded free-extent map backed by KLIB_NAMESPACE::BPlusTree (start_lba -> count).
+  // Coalescing, unbounded free-extent map backed by ulib::BPlusTree (start_lba -> count).
   class ExtentMap {
-    using Tree = KLIB_NAMESPACE::BPlusTree<std::uint64_t, std::uint64_t, 512,
-                                           PageCacheAllocator<Cache>, KLIB_NAMESPACE::NoLock>;
+    using Tree =
+        ulib::BPlusTree<std::uint64_t, std::uint64_t, 512, PageCacheAllocator<Cache>, ulib::NoLock>;
 
     Tree m_tree;
     std::uint64_t m_total_blocks{0};
@@ -98,7 +98,7 @@ class Volume {
         return {};
       }
 
-      const auto end = KLIB_NAMESPACE::maths::checked_add(lba, len);
+      const auto end = ulib::maths::checked_add(lba, len);
       if (!end) [[unlikely]] {
         return std::unexpected(FsError::OutOfBounds);
       }
@@ -213,7 +213,7 @@ class Volume {
         return {};
       }
 
-      const auto end = KLIB_NAMESPACE::maths::checked_add(lba, len);
+      const auto end = ulib::maths::checked_add(lba, len);
       if (!end) [[unlikely]] {
         return std::unexpected(FsError::OutOfBounds);
       }
@@ -289,7 +289,7 @@ class Volume {
         return false;
       }
 
-      const auto end = KLIB_NAMESPACE::maths::checked_add(lba, len);
+      const auto end = ulib::maths::checked_add(lba, len);
       if (!end) {
         return false;
       }
@@ -546,8 +546,7 @@ class Volume {
 
   [[nodiscard]] Result<std::uint32_t> sectors_per_block() const noexcept {
     const std::uint32_t sec_sz = m_dev.sector_size();
-    if (sec_sz == 0 || sec_sz > BLOCK_SIZE || !KLIB_NAMESPACE::maths::is_pow2(sec_sz))
-        [[unlikely]] {
+    if (sec_sz == 0 || sec_sz > BLOCK_SIZE || !ulib::maths::is_pow2(sec_sz)) [[unlikely]] {
       return std::unexpected(FsError::InvalidArgument);
     }
 
@@ -561,12 +560,12 @@ class Volume {
       return std::unexpected(spb.error());
     }
 
-    const auto end_blk = KLIB_NAMESPACE::maths::checked_add(block_lba, std::uint64_t{block_count});
+    const auto end_blk = ulib::maths::checked_add(block_lba, std::uint64_t{block_count});
     const auto byte_len =
-        KLIB_NAMESPACE::maths::checked_mul(std::uint64_t{block_count}, std::uint64_t{BLOCK_SIZE});
-    const auto sector_lba = KLIB_NAMESPACE::maths::checked_mul(block_lba, std::uint64_t{*spb});
+        ulib::maths::checked_mul(std::uint64_t{block_count}, std::uint64_t{BLOCK_SIZE});
+    const auto sector_lba = ulib::maths::checked_mul(block_lba, std::uint64_t{*spb});
     const auto sector_count =
-        KLIB_NAMESPACE::maths::checked_mul(std::uint64_t{block_count}, std::uint64_t{*spb});
+        ulib::maths::checked_mul(std::uint64_t{block_count}, std::uint64_t{*spb});
     if (!end_blk || *end_blk > m_total_blocks || !byte_len || *byte_len > out.size() ||
         !sector_lba || !sector_count || *sector_count > std::numeric_limits<std::uint32_t>::max())
         [[unlikely]] {
@@ -585,12 +584,12 @@ class Volume {
       return std::unexpected(spb.error());
     }
 
-    const auto end_blk = KLIB_NAMESPACE::maths::checked_add(block_lba, std::uint64_t{block_count});
+    const auto end_blk = ulib::maths::checked_add(block_lba, std::uint64_t{block_count});
     const auto byte_len =
-        KLIB_NAMESPACE::maths::checked_mul(std::uint64_t{block_count}, std::uint64_t{BLOCK_SIZE});
-    const auto sector_lba = KLIB_NAMESPACE::maths::checked_mul(block_lba, std::uint64_t{*spb});
+        ulib::maths::checked_mul(std::uint64_t{block_count}, std::uint64_t{BLOCK_SIZE});
+    const auto sector_lba = ulib::maths::checked_mul(block_lba, std::uint64_t{*spb});
     const auto sector_count =
-        KLIB_NAMESPACE::maths::checked_mul(std::uint64_t{block_count}, std::uint64_t{*spb});
+        ulib::maths::checked_mul(std::uint64_t{block_count}, std::uint64_t{*spb});
     if (!end_blk || *end_blk > m_total_blocks || !byte_len || *byte_len > in.size() ||
         !sector_lba || !sector_count || *sector_count > std::numeric_limits<std::uint32_t>::max())
         [[unlikely]] {
@@ -650,8 +649,8 @@ class Volume {
       return;
     }
 
-    const auto sec_lba = KLIB_NAMESPACE::maths::checked_mul(block_lba, std::uint64_t{*spb});
-    const auto sec_cnt = KLIB_NAMESPACE::maths::checked_mul(block_count, std::uint64_t{*spb});
+    const auto sec_lba = ulib::maths::checked_mul(block_lba, std::uint64_t{*spb});
+    const auto sec_cnt = ulib::maths::checked_mul(block_count, std::uint64_t{*spb});
     if (!sec_lba || !sec_cnt || *sec_cnt > std::numeric_limits<std::uint32_t>::max()) {
       return;
     }
@@ -723,7 +722,7 @@ class Volume {
     std::uint64_t cursor = m_sb.next_alloc_lba;
 
     while (true) {
-      const auto end = KLIB_NAMESPACE::maths::checked_add(cursor, count);
+      const auto end = ulib::maths::checked_add(cursor, count);
       if (!end || *end > end_limit) {
         return std::unexpected(FsError::NoSpace);
       }
@@ -1228,7 +1227,7 @@ class Volume {
           }
 
           const std::uint64_t ext_start = k.offset_or_hash;
-          const auto ext_end = KLIB_NAMESPACE::maths::checked_add(ext_start, ext.logical_len);
+          const auto ext_end = ulib::maths::checked_add(ext_start, ext.logical_len);
           if (!ext_end) {
             corrupt = true;
             return false;
@@ -1302,7 +1301,7 @@ class Volume {
         return std::unexpected(pinned.error());
       }
 
-      if (KLIB_NAMESPACE::crypto::Blake3::hash<16>(pinned->span()) != ext.checksum) [[unlikely]] {
+      if (ulib::crypto::Blake3::hash<16>(pinned->span()) != ext.checksum) [[unlikely]] {
         return std::unexpected(FsError::ChecksumMismatch);
       }
 
@@ -1310,7 +1309,7 @@ class Volume {
       return {};
     }
 
-    KLIB_NAMESPACE::crypto::Blake3 hasher{};
+    ulib::crypto::Blake3 hasher{};
     for (std::uint32_t b = 0; b < blocks; ++b) {
       auto pinned = m_block_cache.get_or_read(ext.physical_lba + b);
       if (!pinned) {
@@ -1370,8 +1369,7 @@ class Volume {
               return false;
             }
 
-            const auto ext_end =
-                KLIB_NAMESPACE::maths::checked_add(k.offset_or_hash, ext.logical_len);
+            const auto ext_end = ulib::maths::checked_add(k.offset_or_hash, ext.logical_len);
             if (!ext_end) {
               corrupt = true;
               return false;
@@ -1532,7 +1530,7 @@ class Volume {
     ext.physical_lba = *new_lba;
     ext.logical_len = range_bytes;
     ext.generation = m_sb.next_extent_gen++;
-    ext.checksum = KLIB_NAMESPACE::crypto::Blake3::hash<16>(buf.span());
+    ext.checksum = ulib::crypto::Blake3::hash<16>(buf.span());
 
     if (auto r = put_main_record(extent_key(ino, range_start, *disambig),
                                  std::as_bytes(std::span{&ext, 1}), gen, cls);
@@ -1869,6 +1867,23 @@ class Volume {
     return reclaim_inode_data_and_record(target, gen, cls);
   }
 
+  [[nodiscard]] Result<void> release_unlinked_dir(InodeVal& target, std::uint64_t gen,
+                                                  AllocClass cls) noexcept {
+    if (open_refcount(target.object_id) > 0) {
+      target.nlink = 0;
+      target.ctime_ns = m_rt.now_ns();
+      if (auto r = write_inode(target, gen, cls); !r) {
+        return r;
+      }
+
+      const OrphanVal ov{target.object_id};
+      return put_main_record(orphan_key(target.object_id), std::as_bytes(std::span{&ov, 1}), gen,
+                             cls);
+    }
+
+    return erase_main_record(inode_key(target.object_id), gen, cls);
+  }
+
   [[nodiscard]] Result<std::size_t> reclaim_orphans() noexcept {
     std::size_t reclaimed = 0;
     const Key lo = orphan_key(0);
@@ -1941,8 +1956,8 @@ class Volume {
     }
 
     const auto slots = superblock_slot_lbas(m_total_blocks);
-    const auto wal_end = KLIB_NAMESPACE::maths::checked_add(sb.wal_ring_start_lba,
-                                                            std::uint64_t{sb.wal_ring_blocks});
+    const auto wal_end =
+        ulib::maths::checked_add(sb.wal_ring_start_lba, std::uint64_t{sb.wal_ring_blocks});
     if (sb.wal_ring_start_lba != SB_SLOT0_LBA + 1 || !wal_end || *wal_end >= slots[1] ||
         sb.next_alloc_lba < *wal_end || sb.next_alloc_lba > slots[2]) {
       return false;
@@ -1968,9 +1983,7 @@ class Volume {
   [[nodiscard]] bool is_mounted() const noexcept { return m_mounted; }
   [[nodiscard]] bool is_read_only() const noexcept { return m_read_only; }
   [[nodiscard]] const SuperBlock& superblock() const noexcept { return m_sb; }
-  [[nodiscard]] std::string_view label() const noexcept {
-    return KLIB_NAMESPACE::bounded_cstr(m_sb.label);
-  }
+  [[nodiscard]] std::string_view label() const noexcept { return ulib::bounded_cstr(m_sb.label); }
 
   [[nodiscard]] BlockCacheStats cache_stats() const noexcept { return m_block_cache.stats(); }
   void drop_caches() noexcept { m_block_cache.drop_caches(); }
@@ -2087,6 +2100,10 @@ class Volume {
       return std::unexpected(FsError::IsDirectory);
     }
 
+    if (!inode->is_reg()) {
+      return std::unexpected(FsError::InvalidArgument);
+    }
+
     if (inode->is_immutable()) {
       return std::unexpected(FsError::Immutable);
     }
@@ -2127,8 +2144,7 @@ class Volume {
               return false;
             }
 
-            const auto ext_end =
-                KLIB_NAMESPACE::maths::checked_add(k.offset_or_hash, ext.logical_len);
+            const auto ext_end = ulib::maths::checked_add(k.offset_or_hash, ext.logical_len);
             if (!ext_end) {
               corrupt = true;
               return false;
@@ -2206,8 +2222,7 @@ class Volume {
               return false;
             }
 
-            const auto ext_end =
-                KLIB_NAMESPACE::maths::checked_add(k.offset_or_hash, ext.logical_len);
+            const auto ext_end = ulib::maths::checked_add(k.offset_or_hash, ext.logical_len);
             if (!ext_end) {
               corrupt = true;
               return false;
@@ -2654,7 +2669,7 @@ class Volume {
     ext.physical_lba = *blk_lba;
     ext.logical_len = BLOCK_SIZE;
     ext.generation = m_sb.next_extent_gen++;
-    ext.checksum = KLIB_NAMESPACE::crypto::Blake3::hash<16>(page.span());
+    ext.checksum = ulib::crypto::Blake3::hash<16>(page.span());
 
     r = put_main_record(extent_key(ino, 0, 0), std::as_bytes(std::span{&ext, 1}), gen, cls);
     if (!r) {
@@ -2907,6 +2922,10 @@ class Volume {
       return std::unexpected(FsError::NotDirectory);
     }
 
+    if (dir->nlink == 0) {
+      return std::unexpected(FsError::NotFound);
+    }
+
     if (dir->is_immutable()) {
       return std::unexpected(FsError::Immutable);
     }
@@ -2967,6 +2986,10 @@ class Volume {
 
     if (!dir->is_dir()) {
       return std::unexpected(FsError::NotDirectory);
+    }
+
+    if (dir->nlink == 0) {
+      return std::unexpected(FsError::NotFound);
     }
 
     if (dir->is_immutable()) {
@@ -3039,6 +3062,10 @@ class Volume {
 
     if (!dir->is_dir()) {
       return std::unexpected(FsError::NotDirectory);
+    }
+
+    if (dir->nlink == 0) {
+      return std::unexpected(FsError::NotFound);
     }
 
     if (dir->is_immutable()) {
@@ -3206,6 +3233,10 @@ class Volume {
       return std::unexpected(FsError::IsDirectory);
     }
 
+    if (!inode->is_reg()) {
+      return std::unexpected(FsError::InvalidArgument);
+    }
+
     if (offset >= inode->size || out.empty()) {
       return 0;
     }
@@ -3245,7 +3276,7 @@ class Volume {
     std::size_t done = 0;
     while (done < to_read) {
       const std::uint64_t cur_off = offset + done;
-      const std::uint64_t blk_off = KLIB_NAMESPACE::maths::align_down(cur_off, BLOCK_SIZE);
+      const std::uint64_t blk_off = ulib::maths::align_down(cur_off, BLOCK_SIZE);
       const std::size_t in_blk = static_cast<std::size_t>(cur_off - blk_off);
       const std::size_t chunk = std::min<std::size_t>(to_read - done, BLOCK_SIZE - in_blk);
 
@@ -3288,6 +3319,10 @@ class Volume {
       return std::unexpected(FsError::IsDirectory);
     }
 
+    if (!inode->is_reg()) {
+      return std::unexpected(FsError::InvalidArgument);
+    }
+
     if (inode->is_immutable()) {
       return std::unexpected(FsError::Immutable);
     }
@@ -3296,7 +3331,7 @@ class Volume {
       return 0;
     }
 
-    const auto end_off = KLIB_NAMESPACE::maths::checked_add(offset, std::uint64_t{data.size()});
+    const auto end_off = ulib::maths::checked_add(offset, std::uint64_t{data.size()});
     if (!end_off) {
       return std::unexpected(FsError::OutOfBounds);
     }
@@ -3367,7 +3402,7 @@ class Volume {
     std::size_t done = 0;
     while (done < data.size()) {
       const std::uint64_t cur_off = offset + done;
-      const std::uint64_t blk_off = KLIB_NAMESPACE::maths::align_down(cur_off, BLOCK_SIZE);
+      const std::uint64_t blk_off = ulib::maths::align_down(cur_off, BLOCK_SIZE);
       const std::size_t in_blk = static_cast<std::size_t>(cur_off - blk_off);
       const std::size_t remaining = data.size() - done;
 
@@ -3403,8 +3438,7 @@ class Volume {
                   return false;
                 }
 
-                const auto ext_end =
-                    KLIB_NAMESPACE::maths::checked_add(k.offset_or_hash, ext.logical_len);
+                const auto ext_end = ulib::maths::checked_add(k.offset_or_hash, ext.logical_len);
                 if (!ext_end) {
                   corrupt = true;
                   return false;
@@ -3449,7 +3483,7 @@ class Volume {
         ext.physical_lba = *new_lba;
         ext.logical_len = write_bytes;
         ext.generation = m_sb.next_extent_gen++;
-        ext.checksum = KLIB_NAMESPACE::crypto::Blake3::hash<16>(chunk_span);
+        ext.checksum = ulib::crypto::Blake3::hash<16>(chunk_span);
 
         if (write_blks > 1) {
           std::uint64_t newly_mapped = write_blks;
@@ -3558,7 +3592,7 @@ class Volume {
       ext.physical_lba = *new_lba;
       ext.logical_len = BLOCK_SIZE;
       ext.generation = m_sb.next_extent_gen++;
-      ext.checksum = KLIB_NAMESPACE::crypto::Blake3::hash<16>(page.span());
+      ext.checksum = ulib::crypto::Blake3::hash<16>(page.span());
 
       if (*cov && (*cov)->start_off == blk_off && (*cov)->ptr.logical_len == BLOCK_SIZE) {
         if (auto r = put_main_record((*cov)->key, std::as_bytes(std::span{&ext, 1}), gen,
@@ -3625,7 +3659,7 @@ class Volume {
       return {};
     }
 
-    const auto end_off = KLIB_NAMESPACE::maths::checked_add(offset, len);
+    const auto end_off = ulib::maths::checked_add(offset, len);
     if (!end_off) {
       return std::unexpected(FsError::OutOfBounds);
     }
@@ -3639,11 +3673,15 @@ class Volume {
       return std::unexpected(FsError::IsDirectory);
     }
 
+    if (!inode->is_reg()) {
+      return std::unexpected(FsError::InvalidArgument);
+    }
+
     if (inode->is_immutable()) {
       return std::unexpected(FsError::Immutable);
     }
 
-    const auto aligned_end = KLIB_NAMESPACE::maths::align_up_checked(*end_off, BLOCK_SIZE);
+    const auto aligned_end = ulib::maths::align_up_checked(*end_off, BLOCK_SIZE);
     if (!aligned_end) {
       return std::unexpected(FsError::OutOfBounds);
     }
@@ -3660,7 +3698,7 @@ class Volume {
       }
     }
 
-    std::uint64_t cur = KLIB_NAMESPACE::maths::align_down(offset, BLOCK_SIZE);
+    std::uint64_t cur = ulib::maths::align_down(offset, BLOCK_SIZE);
     while (cur < *aligned_end) {
       auto cov = find_covering_extent(ino, cur);
       if (!cov) {
@@ -3719,6 +3757,10 @@ class Volume {
       return std::unexpected(FsError::IsDirectory);
     }
 
+    if (!inode->is_reg()) {
+      return std::unexpected(FsError::InvalidArgument);
+    }
+
     if (inode->is_immutable()) {
       return std::unexpected(FsError::Immutable);
     }
@@ -3764,7 +3806,7 @@ class Volume {
           }
         }
       } else {
-        const auto keep_end = KLIB_NAMESPACE::maths::align_up_checked(new_size, BLOCK_SIZE);
+        const auto keep_end = ulib::maths::align_up_checked(new_size, BLOCK_SIZE);
         if (!keep_end) {
           return std::unexpected(FsError::OutOfBounds);
         }
@@ -3799,8 +3841,7 @@ class Volume {
                     return false;
                   }
 
-                  const auto ext_end =
-                      KLIB_NAMESPACE::maths::checked_add(k.offset_or_hash, ext.logical_len);
+                  const auto ext_end = ulib::maths::checked_add(k.offset_or_hash, ext.logical_len);
                   if (!ext_end) {
                     corrupt = true;
                     return false;
@@ -3856,7 +3897,7 @@ class Volume {
                 return r;
               }
 
-              if (KLIB_NAMESPACE::crypto::Blake3::hash<16>(ext_buf.span()) != straddle_ext.checksum)
+              if (ulib::crypto::Blake3::hash<16>(ext_buf.span()) != straddle_ext.checksum)
                   [[unlikely]] {
                 return std::unexpected(FsError::ChecksumMismatch);
               }
@@ -3885,7 +3926,7 @@ class Volume {
               trimmed.physical_lba = *new_lba;
               trimmed.logical_len = kept_bytes;
               trimmed.generation = m_sb.next_extent_gen++;
-              trimmed.checksum = KLIB_NAMESPACE::crypto::Blake3::hash<16>(kept_span);
+              trimmed.checksum = ulib::crypto::Blake3::hash<16>(kept_span);
 
               if (auto r = put_main_record(*straddle_key, std::as_bytes(std::span{&trimmed, 1}),
                                            gen, AllocClass::Reclaim);
@@ -3906,7 +3947,7 @@ class Volume {
         }
 
         if (tail_off != 0) {
-          const std::uint64_t tail_blk = KLIB_NAMESPACE::maths::align_down(new_size, BLOCK_SIZE);
+          const std::uint64_t tail_blk = ulib::maths::align_down(new_size, BLOCK_SIZE);
           auto cov = find_covering_extent(ino, tail_blk);
           if (!cov) {
             return std::unexpected(cov.error());
@@ -3941,7 +3982,7 @@ class Volume {
             ext.physical_lba = *new_lba;
             ext.logical_len = BLOCK_SIZE;
             ext.generation = m_sb.next_extent_gen++;
-            ext.checksum = KLIB_NAMESPACE::crypto::Blake3::hash<16>(page.span());
+            ext.checksum = ulib::crypto::Blake3::hash<16>(page.span());
 
             if ((*cov)->start_off == tail_blk && (*cov)->ptr.logical_len == BLOCK_SIZE) {
               if (auto r = put_main_record((*cov)->key, std::as_bytes(std::span{&ext, 1}), gen,
@@ -4052,6 +4093,10 @@ class Volume {
       return std::unexpected(FsError::NotDirectory);
     }
 
+    if (dir->nlink == 0) {
+      return std::unexpected(FsError::NotFound);
+    }
+
     if (dir->is_immutable()) {
       return std::unexpected(FsError::Immutable);
     }
@@ -4105,6 +4150,10 @@ class Volume {
       return std::unexpected(FsError::NotDirectory);
     }
 
+    if (dir->nlink == 0) {
+      return std::unexpected(FsError::NotFound);
+    }
+
     if (dir->is_immutable()) {
       return std::unexpected(FsError::Immutable);
     }
@@ -4154,7 +4203,7 @@ class Volume {
       return r;
     }
 
-    if (auto r = erase_main_record(inode_key(target->object_id), gen, AllocClass::Reclaim); !r) {
+    if (auto r = release_unlinked_dir(*target, gen, AllocClass::Reclaim); !r) {
       return r;
     }
 
@@ -4184,6 +4233,10 @@ class Volume {
       return std::unexpected(FsError::NotDirectory);
     }
 
+    if (old_dir->nlink == 0) {
+      return std::unexpected(FsError::NotFound);
+    }
+
     if (old_dir->is_immutable()) {
       return std::unexpected(FsError::Immutable);
     }
@@ -4198,6 +4251,10 @@ class Volume {
 
       if (!nd->is_dir()) {
         return std::unexpected(FsError::NotDirectory);
+      }
+
+      if (nd->nlink == 0) {
+        return std::unexpected(FsError::NotFound);
       }
 
       if (nd->is_immutable()) {
@@ -4296,8 +4353,7 @@ class Volume {
 
       if (dst_ino->object_id != src_ino->object_id) {
         if (dst_ino->is_dir()) {
-          if (auto r = erase_main_record(inode_key(dst_ino->object_id), gen, AllocClass::Reclaim);
-              !r) {
+          if (auto r = release_unlinked_dir(*dst_ino, gen, AllocClass::Reclaim); !r) {
             return r;
           }
         } else if (auto r = release_unlinked_inode(*dst_ino, gen, AllocClass::Reclaim); !r) {

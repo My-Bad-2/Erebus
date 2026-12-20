@@ -912,8 +912,9 @@ rt::rpc::Reply PciService::handle(const rt::rpc::Request& req) noexcept {
     return handle_discovery(req);
   }
 
-  const std::size_t raw_idx = req.badge() & 0xFFFF;
-  const auto gen = static_cast<std::uint32_t>(req.badge() >> 16);
+  const std::size_t raw_idx = req.badge() & DEVICE_INDEX_MASK;
+  const auto gen =
+      static_cast<std::uint32_t>((req.badge() & ~DEVICE_BADGE_BIT) >> DEVICE_INDEX_BITS);
   if (raw_idx == 0 || raw_idx > m_slots.size()) {
     req.release_caps(0);
     return rt::rpc::Reply::error(sys::Error::AccessDenied);

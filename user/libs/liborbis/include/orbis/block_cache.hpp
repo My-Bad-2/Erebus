@@ -7,6 +7,7 @@
 #include <expected>
 #include <limits>
 #include <memory>
+#include <new>
 #include <span>
 #include <utility>
 
@@ -95,7 +96,9 @@ class PageCacheAllocator {
   constexpr explicit PageCacheAllocator(Cache& cache) noexcept : m_cache{&cache} {}
 
   [[nodiscard]] void* allocate(std::size_t bytes, std::size_t alignment) noexcept {
-    if (m_cache == nullptr || bytes == 0 || alignment > BLOCK_SIZE) [[unlikely]] {
+    const std::size_t max_align =
+        (bytes >= BLOCK_SIZE) ? BLOCK_SIZE : std::hardware_destructive_interference_size;
+    if (m_cache == nullptr || bytes == 0 || alignment > max_align) [[unlikely]] {
       return nullptr;
     }
 
@@ -137,8 +140,8 @@ class BlockCache {
     std::int32_t free_next{-1};
   };
 
-  using IndexMap = KLIB_NAMESPACE::FastHashMap<std::uint64_t, Slot, 1, PageCacheAllocator<Cache>,
-                                               KLIB_NAMESPACE::NoLock>;
+  using IndexMap =
+      ulib::FastHashMap<std::uint64_t, Slot, 1, PageCacheAllocator<Cache>, ulib::NoLock>;
 
   Dev& m_dev;
   Cache& m_cache;
@@ -160,8 +163,7 @@ class BlockCache {
 
   [[nodiscard]] Result<std::uint32_t> sectors_per_block() const noexcept {
     const std::uint32_t sec_sz = m_dev.sector_size();
-    if (sec_sz == 0 || sec_sz > BLOCK_SIZE || !KLIB_NAMESPACE::maths::is_pow2(sec_sz))
-        [[unlikely]] {
+    if (sec_sz == 0 || sec_sz > BLOCK_SIZE || !ulib::maths::is_pow2(sec_sz)) [[unlikely]] {
       return std::unexpected(FsError::InvalidArgument);
     }
 
@@ -170,9 +172,9 @@ class BlockCache {
 
   [[nodiscard]] Result<std::uint64_t> block_to_sector(std::uint64_t lba,
                                                       std::uint32_t spb) const noexcept {
-    const auto sec_lba = KLIB_NAMESPACE::maths::checked_mul(lba, std::uint64_t{spb});
+    const auto sec_lba = ulib::maths::checked_mul(lba, std::uint64_t{spb});
     const auto sec_end =
-        sec_lba ? KLIB_NAMESPACE::maths::checked_add(*sec_lba, std::uint64_t{spb}) : std::nullopt;
+        sec_lba ? ulib::maths::checked_add(*sec_lba, std::uint64_t{spb}) : std::nullopt;
     if (!sec_end || *sec_end > m_dev.total_sectors()) [[unlikely]] {
       return std::unexpected(FsError::OutOfBounds);
     }

@@ -1,7 +1,9 @@
 #include "fb/service.hpp"
 
+#include <array>
 #include <cstddef>
 #include <math/maths.hpp>
+#include <new>
 
 #include "fb/dirty.hpp"
 #include "sys/syscalls.hpp"
@@ -30,18 +32,10 @@ void FbService::finish_unmap(const UnmapWork& work) noexcept {
   }
 }
 
-FbService::SlotScan FbService::scan_slots_locked(std::uint64_t owner_badge) const noexcept {
-  SlotScan scan{};
-  for (std::size_t i = 0; i < MAX_SURFACES; ++i) {
-    const SurfaceSlot& s = m_slots[i];
-    if (s.occupied() && !s.pending_destroy && s.owner_badge == owner_badge) {
-      ++scan.owner_count;
-    } else if (!s.occupied() && scan.free_idx == MAX_SURFACES) {
-      scan.free_idx = i;
-    }
-  }
-
-  return scan;
+FbService::SurfaceSlot* FbService::find_surface_locked(std::uint32_t id) noexcept {
+  SurfaceSlot* s = m_surfaces.lower_bound(
+      id, [](const SurfaceSlot& item, std::uint32_t key) noexcept { return item.id < key; });
+  return (s != nullptr && s->id == id) ? s : nullptr;
 }
 
 std::uint32_t FbService::alloc_surface_id_locked() noexcept {
@@ -51,15 +45,7 @@ std::uint32_t FbService::alloc_surface_id_locked() noexcept {
       m_next_id = 1;
     }
 
-    bool in_use = false;
-    for (const SurfaceSlot& s : m_slots) {
-      if (s.id == id) {
-        in_use = true;
-        break;
-      }
-    }
-
-    if (!in_use) {
+    if (find_surface_locked(id) == nullptr) {
       return id;
     }
   }
@@ -87,12 +73,13 @@ void FbService::maybe_resume_console() noexcept {
 }
 
 FbService::~FbService() noexcept {
-  for (SurfaceSlot& s : m_slots) {
-    if (s.occupied()) {
-      finish_unmap({.mapping = s.mapping, .vmo = s.vmo});
-      s = {};
-    }
+  while (SurfaceSlot* s = m_surfaces.first()) {
+    m_surfaces.erase(*s);
+    finish_unmap({.mapping = s->mapping, .vmo = s->vmo});
+    delete s;
   }
+
+  m_live_surfaces = 0;
 }
 
 Reply FbService::handle(const Reader& req) noexcept {
@@ -164,14 +151,10 @@ Reply FbService::handle_attach(const Reader& req) noexcept {
     return Reply::error(sys::Error::InvalidArgument);
   }
 
-  // Reserve a slot before mapping so we fail fast on quota exhaustion.
-  {
-    rt::LockGuard guard{m_table_lock};
-    const SlotScan scan = scan_slots_locked(req.badge());
-    if (scan.owner_count >= MAX_PER_OWNER || scan.free_idx == MAX_SURFACES) [[unlikely]] {
-      (void)sys::cap::remove(sys::NULL_CAP, vmo);
-      return Reply::error(sys::Error::OutOfMemory);
-    }
+  auto* slot = new (std::nothrow_t{}) SurfaceSlot{};
+  if (slot == nullptr) [[unlikely]] {
+    (void)sys::cap::remove(sys::NULL_CAP, vmo);
+    return Reply::error(sys::Error::OutOfMemory);
   }
 
   // Map read-only. Even if the client passed extra rights, fb never writes to a client surface.
@@ -179,6 +162,7 @@ Reply FbService::handle_attach(const Reader& req) noexcept {
   const auto mapped = sys::mem::map_object(vmo, sys::AccessFlags::Read, 0, needed_pages);
 
   if (!mapped) [[unlikely]] {
+    delete slot;
     (void)sys::cap::remove(sys::NULL_CAP, vmo);
     return Reply::error(mapped.error());
   }
@@ -186,24 +170,19 @@ Reply FbService::handle_attach(const Reader& req) noexcept {
   std::uint32_t assigned_id;
   {
     rt::LockGuard guard{m_table_lock};
-    const SlotScan scan = scan_slots_locked(req.badge());
-    if (scan.owner_count >= MAX_PER_OWNER || scan.free_idx == MAX_SURFACES) [[unlikely]] {
-      finish_unmap({static_cast<const std::uint8_t*>(*mapped), vmo});
-      return Reply::error(sys::Error::OutOfMemory);
-    }
-
     assigned_id = alloc_surface_id_locked();
-    m_slots[scan.free_idx] = SurfaceSlot{
-        .id = assigned_id,
-        .owner_badge = req.badge(),
-        .vmo = vmo,
-        .mapping = static_cast<const std::uint8_t*>(*mapped),
-        .width = body->width,
-        .height = body->height,
-        .pitch = body->pitch,
-        .active_presents = 0,
-        .pending_destroy = false,
-    };
+    slot->id = assigned_id;
+    slot->owner_badge = req.badge();
+    slot->vmo = vmo;
+    slot->mapping = static_cast<const std::uint8_t*>(*mapped);
+    slot->width = body->width;
+    slot->height = body->height;
+    slot->pitch = body->pitch;
+    slot->active_presents = 0;
+    slot->pending_destroy = false;
+    slot->cleanup_next = nullptr;
+    m_surfaces.insert(*slot);
+    ++m_live_surfaces;
   }
 
   return Reply::ok(SurfaceReply{.surface_id = assigned_id});
@@ -219,28 +198,22 @@ Reply FbService::handle_detach(const Reader& req) noexcept {
   bool check_resume;
   {
     rt::LockGuard guard{m_table_lock};
-    std::size_t found = MAX_SURFACES;
-    for (std::size_t i = 0; i < MAX_SURFACES; ++i) {
-      if (m_slots[i].id == body->surface_id && !m_slots[i].pending_destroy) {
-        found = i;
-        break;
-      }
-    }
-
-    if (found == MAX_SURFACES) [[unlikely]] {
+    SurfaceSlot* s = find_surface_locked(body->surface_id);
+    if (s == nullptr || s->pending_destroy) [[unlikely]] {
       return Reply::error(sys::Error::NotFound);
     }
 
-    SurfaceSlot& s = m_slots[found];
-    if (req.badge() != 0 && s.owner_badge != req.badge()) [[unlikely]] {
+    if (req.badge() != 0 && s->owner_badge != req.badge()) [[unlikely]] {
       return Reply::error(sys::Error::AccessDenied);
     }
 
-    if (s.active_presents == 0) {
-      work = {.mapping = s.mapping, .vmo = s.vmo};
-      s = {};
+    --m_live_surfaces;
+    if (s->active_presents == 0) {
+      work = {.mapping = s->mapping, .vmo = s->vmo};
+      m_surfaces.erase(*s);
+      delete s;
     } else {
-      s.pending_destroy = true;
+      s->pending_destroy = true;
     }
 
     check_resume = !has_live_surfaces_locked();
@@ -276,28 +249,21 @@ Reply FbService::handle_present(const Reader& req) noexcept {
   }
 
   SurfaceView view{};
-  std::size_t slot_idx = MAX_SURFACES;
+  SurfaceSlot* slot = nullptr;
   {
     rt::LockGuard guard{m_table_lock};
-    for (std::size_t i = 0; i < MAX_SURFACES; ++i) {
-      SurfaceSlot& s = m_slots[i];
-      if (s.id != hdr->surface_id || s.pending_destroy) {
-        continue;
-      }
-
-      if (req.badge() != 0 && s.owner_badge != req.badge()) [[unlikely]] {
-        return Reply::error(sys::Error::AccessDenied);
-      }
-
-      ++s.active_presents;
-      slot_idx = i;
-      view = {.data = s.mapping, .width = s.width, .height = s.height, .pitch = s.pitch};
-      break;
+    SurfaceSlot* s = find_surface_locked(hdr->surface_id);
+    if (s == nullptr || s->pending_destroy) [[unlikely]] {
+      return Reply::error(sys::Error::NotFound);
     }
-  }
 
-  if (slot_idx == MAX_SURFACES) [[unlikely]] {
-    return Reply::error(sys::Error::NotFound);
+    if (req.badge() != 0 && s->owner_badge != req.badge()) [[unlikely]] {
+      return Reply::error(sys::Error::AccessDenied);
+    }
+
+    ++s->active_presents;
+    slot = s;
+    view = {.data = s->mapping, .width = s->width, .height = s->height, .pitch = s->pitch};
   }
 
   sys::Result<void> res{};
@@ -336,10 +302,10 @@ Reply FbService::handle_present(const Reader& req) noexcept {
   bool check_resume = false;
   {
     rt::LockGuard guard{m_table_lock};
-    SurfaceSlot& s = m_slots[slot_idx];
-    if (--s.active_presents == 0 && s.pending_destroy) {
-      work = {.mapping = s.mapping, .vmo = s.vmo};
-      s = {};
+    if (--slot->active_presents == 0 && slot->pending_destroy) {
+      work = {.mapping = slot->mapping, .vmo = slot->vmo};
+      m_surfaces.erase(*slot);
+      delete slot;
       check_resume = !has_live_surfaces_locked();
     }
   }
@@ -394,29 +360,37 @@ Reply FbService::handle_release_owner(const Reader& req) noexcept {
     return Reply::error(sys::Error::InvalidArgument);
   }
 
-  std::array<UnmapWork, MAX_SURFACES> to_unmap{};
-  std::size_t count = 0;
+  SurfaceSlot* to_free = nullptr;
   bool check_resume;
   {
     rt::LockGuard guard{m_table_lock};
-    for (SurfaceSlot& s : m_slots) {
-      if (!s.occupied() || s.owner_badge != body->owner_badge) {
-        continue;
+    for (SurfaceSlot* s = m_surfaces.first(); s != nullptr;) {
+      SurfaceSlot* next = SurfaceTree::next(*s);
+      if (s->owner_badge == body->owner_badge) {
+        if (!s->pending_destroy) {
+          --m_live_surfaces;
+        }
+
+        if (s->active_presents == 0) {
+          m_surfaces.erase(*s);
+          s->cleanup_next = to_free;
+          to_free = s;
+        } else {
+          s->pending_destroy = true;
+        }
       }
 
-      if (s.active_presents == 0) {
-        to_unmap[count++] = {.mapping = s.mapping, .vmo = s.vmo};
-        s = {};
-      } else {
-        s.pending_destroy = true;
-      }
+      s = next;
     }
 
     check_resume = !has_live_surfaces_locked();
   }
 
-  for (std::size_t i = 0; i < count; ++i) {
-    finish_unmap(to_unmap[i]);
+  while (to_free != nullptr) {
+    SurfaceSlot* next = to_free->cleanup_next;
+    finish_unmap({.mapping = to_free->mapping, .vmo = to_free->vmo});
+    delete to_free;
+    to_free = next;
   }
 
   if (check_resume) {

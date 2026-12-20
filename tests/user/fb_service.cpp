@@ -599,19 +599,27 @@ KTEST(FbService, mock_backend_surface_clipping_bounds_and_owner_isolation) {
     KEXPECT_EQ(srv.console.bytes_written, 0u);
   }
 
-  // Quota enforcement: MAX_PER_OWNER = 4.
-  auto s1 = rt::fb::Surface::create(cli_a, 16, 16);
-  auto s2 = rt::fb::Surface::create(cli_a, 16, 16);
-  auto s3 = rt::fb::Surface::create(cli_a, 16, 16);
-  KREQUIRE_OK(s1);
-  KREQUIRE_OK(s2);
-  KREQUIRE_OK(s3);
-  KEXPECT_ERROR(rt::fb::Surface::create(cli_a, 16, 16), sys::Error::OutOfMemory);
+  // Scalability: attach 36 surfaces on one owner (past old MAX_PER_OWNER=4 and MAX_SURFACES=32).
+  ulib::Vector<rt::fb::Surface> many_surfaces{};
+  KREQUIRE(many_surfaces.reserve(35));
+  for (std::size_t i = 0; i < 35; ++i) {
+    auto s = rt::fb::Surface::create(cli_a, 16, 16);
+    KREQUIRE_OK(s);
+    KREQUIRE(many_surfaces.push_back(std::move(*s)));
+  }
 
-  // ReleaseOwner(10) drops all 4 of owner_a's surfaces and resumes the console.
+  many_surfaces.back().pixels()[0] = 0x00C0FFEEu;
+  KEXPECT_OK(many_surfaces.back().present());
+  KEXPECT_EQ(srv.backend.vram[0], 0x00C0FFEEu);
+  // Release surface handles without RPC detach so ReleaseOwner(10) drops all 36 live surfaces.
+  const std::uint32_t last_id = many_surfaces.back().id();
+  many_surfaces.clear();
+
+  // ReleaseOwner(10) drops all 36 of owner_a's surfaces and resumes the console.
   KEXPECT_OK(sup_cli.release_owner(10));
   KEXPECT(srv.console.active.load(std::memory_order_acquire));
   KEXPECT_ERROR(cli_a.present(moved_surf.id()), sys::Error::NotFound);
+  KEXPECT_ERROR(cli_a.present(last_id), sys::Error::NotFound);
 
   // Bounds, alignment, rights, and invalid opcode checks.
   const auto vmo = sys::cap::create_vmo(4096);

@@ -194,10 +194,11 @@ struct alignas(64) SqEntry {
     };
   }
 
-  [[nodiscard]] static constexpr SqEntry identify_active_ns_list(std::uint64_t prp1) noexcept {
+  [[nodiscard]] static constexpr SqEntry identify_active_ns_list(
+      std::uint64_t prp1, std::uint32_t start_nsid = 0) noexcept {
     return SqEntry{
         .opcode = ADMIN_IDENTIFY,
-        .nsid = 0,
+        .nsid = start_nsid,
         .prp1 = prp1,
         .cdw10 = CNS_ACTIVE_NS_LIST,
     };

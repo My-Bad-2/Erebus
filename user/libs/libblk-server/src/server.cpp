@@ -1,6 +1,8 @@
 #include "blk_server/server.hpp"
 
 #include <bit>
+#include <containers/vector.hpp>
+#include <limits>
 #include <math/maths.hpp>
 #include <new>
 #include <utility>
@@ -14,10 +16,8 @@ BlockDriverServer::BlockDriverServer(sys::CapId doorbell_notif) noexcept
     : m_doorbell_notif(doorbell_notif) {}
 
 BlockDriverServer::~BlockDriverServer() noexcept {
-  for (QueueSlot& q : m_queues) {
-    if (q.active) {
-      close_queue(q);
-    }
+  while (QueueSlot* q = m_queues.first()) {
+    close_queue(q);
   }
 
   m_buffers.clear();
@@ -26,8 +26,6 @@ BlockDriverServer::~BlockDriverServer() noexcept {
     m_devices.erase(*d);
     delete d;
   }
-
-  m_device_count = 0;
 }
 
 std::uint32_t BlockDriverServer::alloc_device_id() noexcept {
@@ -39,32 +37,67 @@ std::uint32_t BlockDriverServer::alloc_device_id() noexcept {
   }
 }
 
+BlockDriverServer::QueueSlot* BlockDriverServer::find_queue(std::uint32_t id) noexcept {
+  QueueSlot* candidate = m_queues.lower_bound(
+      id, [](const QueueSlot& item, std::uint32_t key) noexcept { return item.id < key; });
+  return (candidate != nullptr && candidate->id == id) ? candidate : nullptr;
+}
+
 std::uint32_t BlockDriverServer::alloc_queue_id() noexcept {
   while (true) {
     const std::uint32_t id = m_next_queue_id++;
-    if (id == 0) {
-      continue;
-    }
-
-    bool busy = false;
-    for (const QueueSlot& q : m_queues) {
-      if (q.active && q.id == id) {
-        busy = true;
-        break;
-      }
-    }
-
-    if (!busy) {
+    if (id != 0 && find_queue(id) == nullptr) {
       return id;
     }
   }
 }
 
-sys::Result<std::uint32_t> BlockDriverServer::add_backend(BlockBackend& backend) noexcept {
-  if (m_device_count >= MAX_DEVICES) [[unlikely]] {
-    return std::unexpected(sys::Error::OutOfMemory);
+std::uint8_t BlockDriverServer::pick_doorbell_bucket() const noexcept {
+  std::size_t best = 0;
+  std::size_t best_count = m_bucket_counts[0];
+  for (std::size_t i = 0; i < DOORBELL_BUCKETS; ++i) {
+    if (m_bucket_counts[i] == 0) {
+      return static_cast<std::uint8_t>(i);
+    }
+
+    if (m_bucket_counts[i] < best_count) {
+      best = i;
+      best_count = m_bucket_counts[i];
+    }
   }
 
+  return static_cast<std::uint8_t>(best);
+}
+
+void BlockDriverServer::link_bucket(QueueSlot& slot, std::uint8_t bucket) noexcept {
+  slot.bucket = bucket;
+  slot.bucket_prev = nullptr;
+  slot.bucket_next = m_doorbell_buckets[bucket];
+  if (slot.bucket_next != nullptr) {
+    slot.bucket_next->bucket_prev = &slot;
+  }
+
+  m_doorbell_buckets[bucket] = &slot;
+  ++m_bucket_counts[bucket];
+}
+
+void BlockDriverServer::unlink_bucket(QueueSlot& slot) noexcept {
+  if (slot.bucket_prev != nullptr) {
+    slot.bucket_prev->bucket_next = slot.bucket_next;
+  } else {
+    m_doorbell_buckets[slot.bucket] = slot.bucket_next;
+  }
+
+  if (slot.bucket_next != nullptr) {
+    slot.bucket_next->bucket_prev = slot.bucket_prev;
+  }
+
+  slot.bucket_prev = nullptr;
+  slot.bucket_next = nullptr;
+  --m_bucket_counts[slot.bucket];
+}
+
+sys::Result<std::uint32_t> BlockDriverServer::add_backend(BlockBackend& backend) noexcept {
   rt::blk::DeviceInfo info = backend.info();
   if (info.block_size == 0 || !std::has_single_bit(info.block_size)) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
@@ -87,7 +120,6 @@ sys::Result<std::uint32_t> BlockDriverServer::add_backend(BlockBackend& backend)
   dev->info = info;
 
   m_devices.insert(*dev);
-  ++m_device_count;
   return id;
 }
 
@@ -102,10 +134,10 @@ BlockDriverServer::DeviceSlot* BlockDriverServer::find_device(std::uint32_t id) 
 }
 
 void BlockDriverServer::clear_last_buf(const rt::SharedBufferSlot* buf) noexcept {
-  for (QueueSlot& q : m_queues) {
-    if (q.active && q.last_buf == buf) {
-      q.last_buf = nullptr;
-      q.last_buf_id = 0;
+  for (QueueSlot* q = m_queues.first(); q != nullptr; q = QueueTree::next(*q)) {
+    if (q->last_buf == buf) {
+      q->last_buf = nullptr;
+      q->last_buf_id = 0;
     }
   }
 }
@@ -115,29 +147,32 @@ void BlockDriverServer::release_buffer(rt::SharedBufferSlot* buf) noexcept {
   m_buffers.erase(buf);
 }
 
-void BlockDriverServer::close_queue(QueueSlot& slot) noexcept {
-  slot.ring = rt::IoRingDriver<rt::blk::SqEntry, rt::blk::CqEntry, rt::blk::RING_CAPACITY>{
+void BlockDriverServer::close_queue(QueueSlot* slot) noexcept {
+  unlink_bucket(*slot);
+  m_queues.erase(*slot);
+
+  slot->ring = rt::IoRingDriver<rt::blk::SqEntry, rt::blk::CqEntry, rt::blk::RING_CAPACITY>{
       nullptr, sys::NULL_CAP, sys::NULL_CAP};
-  slot.device = nullptr;
-  slot.last_buf_id = 0;
-  slot.last_buf = nullptr;
+  slot->device = nullptr;
+  slot->last_buf_id = 0;
+  slot->last_buf = nullptr;
 
-  if (slot.layout != nullptr) {
-    (void)sys::mem::unmap(slot.layout);
-    slot.layout = nullptr;
+  if (slot->layout != nullptr) {
+    (void)sys::mem::unmap(slot->layout);
+    slot->layout = nullptr;
   }
 
-  if (!slot.client_bell.is_null()) {
-    (void)sys::cap::remove(sys::NULL_CAP, slot.client_bell);
-    slot.client_bell = sys::NULL_CAP;
+  if (!slot->client_bell.is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, slot->client_bell);
+    slot->client_bell = sys::NULL_CAP;
   }
 
-  if (!slot.ring_vmo.is_null()) {
-    (void)sys::cap::remove(sys::NULL_CAP, slot.ring_vmo);
-    slot.ring_vmo = sys::NULL_CAP;
+  if (!slot->ring_vmo.is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, slot->ring_vmo);
+    slot->ring_vmo = sys::NULL_CAP;
   }
 
-  slot.active = false;
+  delete slot;
 }
 
 rt::blk::CqEntry BlockDriverServer::process_sqe(QueueSlot& q,
@@ -261,58 +296,53 @@ rt::blk::CqEntry BlockDriverServer::process_sqe(QueueSlot& q,
   return cqe;
 }
 
-void BlockDriverServer::drain_queue(std::size_t idx) noexcept {
-  QueueSlot& q = m_queues[idx];
-  if (!q.active) {
-    return;
-  }
-
+bool BlockDriverServer::drain_queue(QueueSlot* slot) noexcept {
   rt::blk::SqEntry sqe{};
   bool pushed_any = false;
 
   while (true) {
     while (true) {
-      const auto got = q.ring.try_next_request(sqe);
+      const auto got = slot->ring.try_next_request(sqe);
       if (!got) [[unlikely]] {
         // Peer corrupted shared ring indices. Isolate by closing this queue.
-        close_queue(q);
-        return;
+        close_queue(slot);
+        return false;
       }
 
       if (!*got) {
         break;
       }
 
-      const rt::blk::CqEntry cqe = process_sqe(q, sqe);
-      const auto done = q.ring.complete(cqe, false);
+      const rt::blk::CqEntry cqe = process_sqe(*slot, sqe);
+      const auto done = slot->ring.complete(cqe, false);
       if (!done || !*done) [[unlikely]] {
-        close_queue(q);
-        return;
+        close_queue(slot);
+        return false;
       }
 
       pushed_any = true;
     }
 
     if (pushed_any) {
-      q.ring.flush();
+      slot->ring.flush();
       pushed_any = false;
     }
 
-    const auto armed = q.ring.arm_wakeup(sqe);
+    const auto armed = slot->ring.arm_wakeup(sqe);
     if (!armed) [[unlikely]] {
-      close_queue(q);
-      return;
+      close_queue(slot);
+      return false;
     }
 
     if (!*armed) {
-      return;
+      return true;
     }
 
-    const rt::blk::CqEntry cqe = process_sqe(q, sqe);
-    const auto done = q.ring.complete(cqe, false);
+    const rt::blk::CqEntry cqe = process_sqe(*slot, sqe);
+    const auto done = slot->ring.complete(cqe, false);
     if (!done || !*done) [[unlikely]] {
-      close_queue(q);
-      return;
+      close_queue(slot);
+      return false;
     }
 
     pushed_any = true;
@@ -321,10 +351,16 @@ void BlockDriverServer::drain_queue(std::size_t idx) noexcept {
 
 void BlockDriverServer::handle_doorbell(std::uint64_t bits) noexcept {
   while (bits != 0) {
-    const auto idx = static_cast<std::size_t>(std::countr_zero(bits));
+    const auto bucket = static_cast<std::size_t>(std::countr_zero(bits));
     bits &= (bits - 1);
-    if (idx < MAX_QUEUES) {
-      drain_queue(idx);
+    if (bucket >= DOORBELL_BUCKETS) {
+      continue;
+    }
+
+    for (QueueSlot* q = m_doorbell_buckets[bucket]; q != nullptr;) {
+      QueueSlot* next = q->bucket_next;
+      (void)drain_queue(q);
+      q = next;
     }
   }
 }
@@ -353,18 +389,13 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
       const auto body = req.read<rt::RegisterBufferReq>();
       const sys::CapId vmo = req.cap(0);
       if (!body || vmo.is_null() || body->size_bytes == 0 ||
-          (body->size_bytes % sys::PAGE_SIZE) != 0 || body->size_bytes > MAX_BUFFER_BYTES)
-          [[unlikely]] {
+          (body->size_bytes % sys::PAGE_SIZE) != 0 ||
+          body->size_bytes > std::numeric_limits<std::size_t>::max()) [[unlikely]] {
         req.release_caps(0);
         return Reply::error(sys::Error::InvalidArgument);
       }
 
       req.release_caps(1);
-
-      if (m_buffers.size() >= MAX_BUFFERS) [[unlikely]] {
-        (void)sys::cap::remove(sys::NULL_CAP, vmo);
-        return Reply::error(sys::Error::OutOfMemory);
-      }
 
       const auto inserted =
           m_buffers.insert(req.badge(), vmo, body->size_bytes, body->writable != 0);
@@ -410,23 +441,17 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
 
       req.release_caps(2);
 
-      std::size_t slot_idx = MAX_QUEUES;
-      for (std::size_t i = 0; i < MAX_QUEUES; ++i) {
-        if (!m_queues[i].active) {
-          slot_idx = i;
-          break;
-        }
-      }
-
-      if (slot_idx == MAX_QUEUES) [[unlikely]] {
+      auto* q = new (std::nothrow_t{}) QueueSlot{};
+      if (q == nullptr) [[unlikely]] {
         (void)sys::cap::remove(sys::NULL_CAP, ring_vmo);
         (void)sys::cap::remove(sys::NULL_CAP, client_bell);
-        return Reply::error(sys::Error::QuotaExceeded);
+        return Reply::error(sys::Error::OutOfMemory);
       }
 
       const auto mapped =
           sys::mem::map_object(ring_vmo, sys::AccessFlags::ReadWrite, 0, ring_pages);
       if (!mapped) [[unlikely]] {
+        delete q;
         (void)sys::cap::remove(sys::NULL_CAP, ring_vmo);
         (void)sys::cap::remove(sys::NULL_CAP, client_bell);
         return Reply::error(mapped.error());
@@ -434,37 +459,37 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
 
       auto* layout = static_cast<rt::blk::RingLayout*>(*mapped);
       const std::uint32_t qid = alloc_queue_id();
+      const std::uint8_t bucket = pick_doorbell_bucket();
 
-      QueueSlot& q = m_queues[slot_idx];
-      q = QueueSlot{
-          .id = qid,
-          .device_id = body->device_id,
-          .owner_badge = req.badge(),
-          .device = dev,
-          .ring_vmo = ring_vmo,
-          .client_bell = client_bell,
-          .layout = layout,
-          .ring = {layout, m_doorbell_notif, client_bell},
-          .active = true,
-      };
+      q->id = qid;
+      q->device_id = body->device_id;
+      q->owner_badge = req.badge();
+      q->device = dev;
+      q->ring_vmo = ring_vmo;
+      q->client_bell = client_bell;
+      q->layout = layout;
+      q->ring = rt::IoRingDriver<rt::blk::SqEntry, rt::blk::CqEntry, rt::blk::RING_CAPACITY>{
+          layout, m_doorbell_notif, client_bell};
+      m_queues.insert(*q);
+      link_bucket(*q, bucket);
 
       rt::blk::SqEntry pre_queued{};
-      const auto armed = q.ring.arm_wakeup(pre_queued);
+      const auto armed = q->ring.arm_wakeup(pre_queued);
       if (!armed) [[unlikely]] {
         close_queue(q);
         return Reply::error(armed.error());
       }
 
       if (*armed) {
-        const rt::blk::CqEntry cqe = process_sqe(q, pre_queued);
-        const auto done = q.ring.complete(cqe, false);
+        const rt::blk::CqEntry cqe = process_sqe(*q, pre_queued);
+        const auto done = q->ring.complete(cqe, false);
         if (!done || !*done) [[unlikely]] {
           close_queue(q);
           return Reply::error(done ? sys::Error::InvalidState : done.error());
         }
 
-        drain_queue(slot_idx);
-        if (!q.active) [[unlikely]] {
+        q->ring.flush();
+        if (!drain_queue(q)) [[unlikely]] {
           return Reply::error(sys::Error::InvalidState);
         }
       }
@@ -472,7 +497,7 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
       const sys::CapTransfer doorbell_cap{
           .src_cap = m_doorbell_notif,
           .rights_mask = sys::CapRights::Write,
-          .new_badge = std::uint64_t{1} << slot_idx,
+          .new_badge = std::uint64_t{1} << bucket,
       };
       return Reply::ok(rt::blk::OpenQueueReply{.queue_id = qid}, std::span{&doorbell_cap, 1});
     }
@@ -484,14 +509,13 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
         return Reply::error(body.error());
       }
 
-      for (QueueSlot& q : m_queues) {
-        if (q.active && q.id == body->queue_id && q.owner_badge == req.badge()) {
-          close_queue(q);
-          return Reply::ok();
-        }
+      QueueSlot* q = find_queue(body->queue_id);
+      if (q == nullptr || q->owner_badge != req.badge()) {
+        return Reply::error(sys::Error::NotFound);
       }
 
-      return Reply::error(sys::Error::NotFound);
+      close_queue(q);
+      return Reply::ok();
     }
 
     case DriverOp::CreateSlice: {
@@ -513,10 +537,6 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
       if (body->block_count == 0 || body->start_lba > parent->block_count ||
           body->block_count > parent->block_count - body->start_lba) [[unlikely]] {
         return Reply::error(sys::Error::OutOfBounds);
-      }
-
-      if (m_device_count >= MAX_DEVICES) [[unlikely]] {
-        return Reply::error(sys::Error::OutOfMemory);
       }
 
       auto* slice = new (std::nothrow_t{}) DeviceSlot{};
@@ -549,7 +569,6 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
       slice->info = info;
 
       m_devices.insert(*slice);
-      ++m_device_count;
       return Reply::ok(rt::blk::SliceReply{.slice_id = slice_id});
     }
 
@@ -569,14 +588,16 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
         return Reply::error(sys::Error::NotFound);
       }
 
-      for (QueueSlot& q : m_queues) {
-        if (q.active && q.device_id == slice->id) {
+      for (QueueSlot* q = m_queues.first(); q != nullptr;) {
+        QueueSlot* next = QueueTree::next(*q);
+        if (q->device_id == slice->id) {
           close_queue(q);
         }
+
+        q = next;
       }
 
       m_devices.erase(*slice);
-      --m_device_count;
       delete slice;
       return Reply::ok();
     }
@@ -592,10 +613,13 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
         return Reply::error(sys::Error::InvalidArgument);
       }
 
-      for (QueueSlot& q : m_queues) {
-        if (q.active && q.owner_badge == body->owner_badge) {
+      for (QueueSlot* q = m_queues.first(); q != nullptr;) {
+        QueueSlot* next = QueueTree::next(*q);
+        if (q->owner_badge == body->owner_badge) {
           close_queue(q);
         }
+
+        q = next;
       }
 
       m_buffers.release_owner(
@@ -621,20 +645,22 @@ int serve_driver(std::span<BlockBackend*> backends) noexcept {
   }
 
   BlockDriverServer drv{doorbell.get()};
-  std::array<std::uint32_t, rt::blk::MAX_DRIVER_DEVICES> local_ids{};
-  std::uint32_t id_count = 0;
+  ulib::Vector<std::uint32_t> local_ids{};
 
   for (BlockBackend* b : backends) {
-    if (b == nullptr || id_count >= rt::blk::MAX_DRIVER_DEVICES) {
-      break;
+    if (b == nullptr) {
+      continue;
     }
 
     if (const auto id = drv.add_backend(*b)) {
-      local_ids[id_count++] = *id;
+      if (!local_ids.push_back(*id)) {
+        rt::log::error("out of memory while collecting backend IDs");
+        return 1;
+      }
     }
   }
 
-  if (id_count == 0) {
+  if (local_ids.empty()) {
     rt::log::error("failed to register any backend slots");
     return 1;
   }
@@ -645,7 +671,7 @@ int serve_driver(std::span<BlockBackend*> backends) noexcept {
     return 1;
   }
 
-  if (const auto reg = mgr->register_driver(ep.get(), {local_ids.data(), id_count}); !reg) {
+  if (const auto reg = mgr->register_driver(ep.get(), local_ids.view()); !reg) {
     rt::log::error("register_driver failed: {}", sys::to_string(reg.error()));
     return 1;
   }

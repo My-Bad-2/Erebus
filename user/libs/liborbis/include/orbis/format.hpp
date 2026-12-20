@@ -513,12 +513,12 @@ static_assert(std::has_unique_object_representations_v<WalRecordHeader>);
 [[nodiscard]] inline std::uint64_t dir_name_hash(const std::array<std::uint64_t, 2>& seed,
                                                  std::string_view name) noexcept {
   const auto bytes = std::as_bytes(std::span{name.data(), name.size()});
-  return KLIB_NAMESPACE::crypto::SipHash24::hash64(seed[0], seed[1], bytes);
+  return ulib::crypto::SipHash24::hash64(seed[0], seed[1], bytes);
 }
 
 [[nodiscard]] inline Checksum256 compute_superblock_checksum(const SuperBlock& sb) noexcept {
   const auto bytes = std::as_bytes(std::span{&sb, 1}).first(offsetof(SuperBlock, sb_checksum));
-  return KLIB_NAMESPACE::crypto::Blake3::hash<32>(bytes);
+  return ulib::crypto::Blake3::hash<32>(bytes);
 }
 
 [[nodiscard]] inline bool verify_superblock_checksum(const SuperBlock& sb) noexcept {
@@ -535,13 +535,13 @@ static_assert(std::has_unique_object_representations_v<WalRecordHeader>);
                                                         std::uint64_t generation) noexcept {
   std::array<std::byte, sizeof(Uuid) + sizeof(std::uint64_t)> buf{};
   std::memcpy(buf.data(), uuid.data(), uuid.size());
-  KLIB_NAMESPACE::endian::store_le64(std::span{buf}.subspan(uuid.size()).first<8>(), generation);
-  return KLIB_NAMESPACE::crypto::Blake3::hash<16>(buf);
+  ulib::endian::store_le64(std::span{buf}.subspan(uuid.size()).first<8>(), generation);
+  return ulib::crypto::Blake3::hash<16>(buf);
 }
 
 [[nodiscard]] inline Checksum128 compute_wal_frame_checksum(
     const WalFrameHeader& hdr, std::span<const std::byte> payload) noexcept {
-  KLIB_NAMESPACE::crypto::Blake3 h{};
+  ulib::crypto::Blake3 h{};
   h.update(std::as_bytes(std::span{&hdr, 1}).first(offsetof(WalFrameHeader, frame_checksum)));
   if (!payload.empty()) {
     h.update(payload);

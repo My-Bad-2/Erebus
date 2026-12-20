@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <math/maths.hpp>
 #include <new>
 #include <span>
@@ -61,25 +62,10 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  if (m_handle_count >= MAX_HANDLES_TOTAL) [[unlikely]] {
-    return Reply::error(sys::Error::QuotaExceeded);
-  }
-
-  OwnerQuota* quota = find_or_create_quota(owner);
-  if (quota == nullptr) [[unlikely]] {
-    return Reply::error(sys::Error::OutOfMemory);
-  }
-
-  if (quota->handle_count >= MAX_HANDLES_PER_OWNER) [[unlikely]] {
-    maybe_prune_quota(quota);
-    return Reply::error(sys::Error::QuotaExceeded);
-  }
-
   // Pre-check share mode on existing nodes before mutating backend state (e.g. Truncate).
   bool need_spare_node = true;
   if (const auto existing = m_backend.lookup_node(dir_node_id, *path)) {
     if (!check_share_compat(*existing, body->rights, body->share)) [[unlikely]] {
-      maybe_prune_quota(quota);
       return Reply::error(sys::Error::WouldBlock);
     }
     need_spare_node = (find_node(*existing) == nullptr);
@@ -92,7 +78,6 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
   if (slot == nullptr || (need_spare_node && spare_node == nullptr)) [[unlikely]] {
     delete slot;
     delete spare_node;
-    maybe_prune_quota(quota);
     return Reply::error(sys::Error::OutOfMemory);
   }
 
@@ -100,14 +85,12 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
   if (!opened) [[unlikely]] {
     delete slot;
     delete spare_node;
-    maybe_prune_quota(quota);
     return Reply::error(opened.error());
   }
 
   if (opened->status == OpenStatus::Reparse || opened->status == OpenStatus::Service) {
     delete slot;
     delete spare_node;
-    maybe_prune_quota(quota);
 
     if (opened->cap.is_null() ||
         (opened->status == OpenStatus::Reparse &&
@@ -138,7 +121,6 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
     m_backend.close(opened->node_id);
     delete slot;
     delete spare_node;
-    maybe_prune_quota(quota);
     return Reply::error(sys::Error::WouldBlock);
   }
 
@@ -147,7 +129,6 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
     if (spare_node == nullptr) {
       m_backend.close(opened->node_id);
       delete slot;
-      maybe_prune_quota(quota);
       return Reply::error(sys::Error::OutOfMemory);
     }
   }
@@ -164,8 +145,6 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
   slot->kind = opened->stat.kind;
 
   m_handles.insert(*slot);
-  ++m_handle_count;
-  ++quota->handle_count;
 
   return Reply::ok(rt::vfs::OpenReply{
       .status = OpenStatus::Opened,
@@ -298,7 +277,8 @@ Reply FsServer::handle_write_inline(const rt::rpc::Request& req, std::uint64_t o
 Reply FsServer::handle_register_buffer(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
   const auto body = req.read<rt::RegisterBufferReq>();
   const sys::CapId vmo = req.cap(0);
-  if (!body || vmo.is_null() || body->size_bytes == 0 || body->size_bytes > MAX_BUFFER_BYTES ||
+  if (!body || vmo.is_null() || body->size_bytes == 0 ||
+      body->size_bytes > std::numeric_limits<std::size_t>::max() ||
       (body->size_bytes % sys::PAGE_SIZE) != 0) [[unlikely]] {
     req.release_caps(0);
     return Reply::error(sys::Error::InvalidArgument);
@@ -306,30 +286,11 @@ Reply FsServer::handle_register_buffer(const rt::rpc::Request& req, std::uint64_
 
   req.release_caps(1);
 
-  if (m_buffers.size() >= MAX_BUFFERS_TOTAL) [[unlikely]] {
-    (void)sys::cap::remove(sys::NULL_CAP, vmo);
-    return Reply::error(sys::Error::QuotaExceeded);
-  }
-
-  OwnerQuota* quota = find_or_create_quota(owner);
-  if (quota == nullptr) [[unlikely]] {
-    (void)sys::cap::remove(sys::NULL_CAP, vmo);
-    return Reply::error(sys::Error::OutOfMemory);
-  }
-
-  if (quota->buffer_count >= MAX_BUFFERS_PER_OWNER) [[unlikely]] {
-    maybe_prune_quota(quota);
-    (void)sys::cap::remove(sys::NULL_CAP, vmo);
-    return Reply::error(sys::Error::QuotaExceeded);
-  }
-
   const auto inserted = m_buffers.insert(owner, vmo, body->size_bytes, body->writable != 0);
   if (!inserted) [[unlikely]] {
-    maybe_prune_quota(quota);
     return Reply::error(inserted.error());
   }
 
-  ++quota->buffer_count;
   return Reply::ok(rt::BufferReply{.buf_id = (*inserted)->id});
 }
 

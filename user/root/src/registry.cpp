@@ -111,20 +111,6 @@ ServiceRegistry::Entry* ServiceRegistry::find_by_protocol(rt::registry::Protocol
   return nullptr;
 }
 
-std::size_t ServiceRegistry::count_owner_entries(std::uint64_t owner_badge) const noexcept {
-  const Entry* e = m_by_owner.lower_bound(
-      owner_badge,
-      [](const Entry& item, std::uint64_t key) noexcept { return item.owner_badge < key; });
-
-  std::size_t count = 0;
-  while (e != nullptr && e->owner_badge == owner_badge) {
-    ++count;
-    e = OwnerTree::next(*e);
-  }
-
-  return count;
-}
-
 void ServiceRegistry::erase_entry(Entry* entry) noexcept {
   m_by_name.erase(*entry);
   if (entry->protocol_id != rt::registry::PROTOCOL_NONE) {
@@ -264,12 +250,6 @@ rt::rpc::Reply ServiceRegistry::register_entry(
     return rt::rpc::Reply::error(sys::Error::InvalidState);
   }
 
-  if (m_entry_count >= MAX_ENTRIES || count_owner_entries(req.badge()) >= MAX_ENTRIES_PER_OWNER)
-      [[unlikely]] {
-    (void)sys::cap::remove(sys::NULL_CAP, ep);
-    return rt::rpc::Reply::error(sys::Error::OutOfMemory);
-  }
-
   auto* entry = new (std::nothrow_t{}) Entry{};
   if (entry == nullptr) [[unlikely]] {
     (void)sys::cap::remove(sys::NULL_CAP, ep);
@@ -351,10 +331,6 @@ rt::rpc::Reply ServiceRegistry::handle_lookup_protocol(const rt::rpc::Request& r
 
   if (!req.reply_required()) {
     return rt::rpc::Reply::none();
-  }
-
-  if (m_waiter_count >= MAX_WAITERS) [[unlikely]] {
-    return rt::rpc::Reply::error(sys::Error::OutOfMemory);
   }
 
   auto* waiter = new (std::nothrow_t{}) Waiter{};
@@ -534,10 +510,6 @@ rt::rpc::Reply ServiceRegistry::handle(const rt::rpc::Request& req) noexcept {
         auto xfer =
             make_client_cap(req.badge(), entry->endpoint, entry->client_rights, entry->flags);
         return rt::rpc::Reply::ok_cap(xfer.src_cap, xfer.rights_mask, xfer.new_badge);
-      }
-
-      if (m_waiter_count >= MAX_WAITERS) [[unlikely]] {
-        return rt::rpc::Reply::error(sys::Error::OutOfMemory);
       }
 
       // Allocate node before consuming the implicit reply capability so OOM cannot orphan caller.

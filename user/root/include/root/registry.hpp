@@ -13,10 +13,6 @@
 namespace user::root {
 class ServiceRegistry {
  public:
-  static constexpr std::size_t MAX_ENTRIES = 4096;
-  static constexpr std::size_t MAX_WAITERS = 4096;
-  static constexpr std::size_t MAX_ENTRIES_PER_OWNER = 64;
-
   explicit ServiceRegistry(sys::CapId endpoint) noexcept : m_endpoint(endpoint) {}
   ServiceRegistry(const ServiceRegistry&) = delete;
   ServiceRegistry& operator=(const ServiceRegistry&) = delete;
@@ -137,7 +133,6 @@ class ServiceRegistry {
   [[nodiscard]] Entry* find_by_protocol(rt::registry::ProtocolId protocol_id,
                                         std::uint32_t min_version,
                                         std::uint32_t instance_index) noexcept;
-  [[nodiscard]] std::size_t count_owner_entries(std::uint64_t owner_badge) const noexcept;
   void erase_entry(Entry* entry) noexcept;
   void erase_waiter(Waiter* waiter, bool send_abort) noexcept;
   void wake_waiters_for(const Entry& entry) noexcept;

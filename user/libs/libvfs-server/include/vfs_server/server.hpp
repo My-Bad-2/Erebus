@@ -17,16 +17,12 @@
 namespace user::vfs_server {
 class FsServer {
  public:
-  static constexpr std::size_t MAX_HANDLES_TOTAL = 1024;
-  static constexpr std::size_t MAX_HANDLES_PER_OWNER = 64;
-  static constexpr std::size_t MAX_BUFFERS_TOTAL = 256;
-  static constexpr std::size_t MAX_BUFFERS_PER_OWNER = 32;
-  static constexpr std::size_t MAX_RINGS = 32;
-  static constexpr std::size_t MAX_RINGS_PER_OWNER = 8;
   static constexpr std::size_t MAX_DRAIN_BATCH = rt::vfs::RING_CAPACITY;
-  static constexpr std::uint64_t MAX_BUFFER_BYTES = 64ul * 1024 * 1024;
 
  private:
+  // Bits 0..62 multiplex rings; bit 63 is reserved for SELF_BELL_BADGE.
+  static constexpr std::size_t DOORBELL_BUCKETS = 63;
+
   struct HandleSlot : ulib::AvlNode {
     std::uint64_t owner_badge{0};
     std::uint32_t handle_id{0};
@@ -60,20 +56,7 @@ class FsServer {
     }
   };
 
-  struct OwnerQuota : ulib::AvlNode {
-    std::uint64_t owner_badge{0};
-    std::size_t handle_count{0};
-    std::size_t buffer_count{0};
-    std::size_t ring_count{0};
-  };
-
-  struct OwnerQuotaTraits {
-    [[nodiscard]] static bool less(const OwnerQuota& a, const OwnerQuota& b) noexcept {
-      return a.owner_badge < b.owner_badge;
-    }
-  };
-
-  struct RingSlot {
+  struct RingSlot : ulib::AvlNode {
     std::uint32_t ring_id{0};
     std::uint64_t owner_badge{0};
     rt::vfs::MountFlags badge_flags{rt::vfs::MountFlags::None};
@@ -86,17 +69,25 @@ class FsServer {
     rt::vfs::RingLayout* layout{nullptr};
     rt::IoRingDriver<rt::vfs::FsSqe, rt::vfs::FsCqe, rt::vfs::RING_CAPACITY> ring{
         nullptr, sys::NULL_CAP, sys::NULL_CAP};
-    bool active{false};
+    RingSlot* bucket_prev{nullptr};
+    RingSlot* bucket_next{nullptr};
+    std::uint8_t bucket{0};
+  };
+
+  struct RingTraits {
+    [[nodiscard]] static bool less(const RingSlot& a, const RingSlot& b) noexcept {
+      return a.ring_id < b.ring_id;
+    }
   };
 
   using HandleTree = ulib::AvlTree<HandleSlot, HandleTraits>;
   using NodeTree = ulib::AvlTree<NodeState, NodeStateTraits>;
-  using QuotaTree = ulib::AvlTree<OwnerQuota, OwnerQuotaTraits>;
+  using RingTree = ulib::AvlTree<RingSlot, RingTraits>;
 
   FsBackend& m_backend;
   sys::CapId m_doorbell_notif{sys::NULL_CAP};
   sys::CapId m_self_bell{sys::NULL_CAP};
-  std::uint32_t m_requeue_mask{0};
+  std::uint64_t m_requeue_buckets{0};
   rt::vfs::MountFlags m_mount_flags{rt::vfs::MountFlags::None};
   std::uint32_t m_next_handle_id{1};
   std::uint32_t m_next_ring_id{1};
@@ -104,18 +95,19 @@ class FsServer {
   HandleTree m_handles{};
   NodeTree m_nodes{};
   rt::SharedBufferTable m_buffers{};
-  QuotaTree m_quotas{};
-  std::size_t m_handle_count{0};
-  std::array<RingSlot, MAX_RINGS> m_rings{};
+  RingTree m_rings{};
+  std::array<RingSlot*, DOORBELL_BUCKETS> m_doorbell_buckets{};
+  std::array<std::size_t, DOORBELL_BUCKETS> m_bucket_counts{};
 
   [[nodiscard]] rt::vfs::Rights root_rights(
       rt::vfs::MountFlags badge_flags = rt::vfs::MountFlags::None) const noexcept;
 
   [[nodiscard]] HandleSlot* find_handle(std::uint64_t owner, std::uint32_t handle_id) noexcept;
   [[nodiscard]] NodeState* find_node(std::uint64_t node_id) noexcept;
-  [[nodiscard]] OwnerQuota* find_or_create_quota(std::uint64_t owner) noexcept;
-  [[nodiscard]] OwnerQuota* find_quota(std::uint64_t owner) noexcept;
-  void maybe_prune_quota(OwnerQuota* quota) noexcept;
+  [[nodiscard]] RingSlot* find_ring(std::uint32_t ring_id) noexcept;
+  [[nodiscard]] std::uint8_t pick_doorbell_bucket() const noexcept;
+  void link_bucket(RingSlot& slot, std::uint8_t bucket) noexcept;
+  void unlink_bucket(RingSlot& slot) noexcept;
 
   [[nodiscard]] sys::Result<std::pair<std::uint64_t, rt::vfs::Rights>> resolve_dir_cap(
       std::uint64_t owner, rt::vfs::MountFlags badge_flags, std::uint32_t dir_handle) noexcept;
@@ -134,10 +126,11 @@ class FsServer {
   void release_handle(HandleSlot* slot) noexcept;
   void clear_last_buf(const rt::SharedBufferSlot* slot) noexcept;
   void release_buffer(rt::SharedBufferSlot* slot) noexcept;
-  void close_ring_slot(std::size_t idx) noexcept;
+  void close_ring(RingSlot* slot) noexcept;
   void release_owner(std::uint64_t owner) noexcept;
 
-  void drain_ring(std::size_t idx) noexcept;
+  // Returns false if `slot` was closed and deleted while draining.
+  [[nodiscard]] bool drain_ring(RingSlot* slot) noexcept;
   [[nodiscard]] rt::vfs::FsCqe process_sqe(RingSlot& r, const rt::vfs::FsSqe& sqe) noexcept;
 
   [[nodiscard]] rt::rpc::Reply handle_open(const rt::rpc::Request& req, std::uint64_t owner,

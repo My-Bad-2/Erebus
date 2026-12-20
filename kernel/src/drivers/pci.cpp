@@ -23,11 +23,10 @@ EcamWindow* g_windows = nullptr;
 hw::MmioResource* g_registers = nullptr;
 std::size_t g_window_count = 0;
 
-// The functions reserve() keeps for the kernel, which are the IOMMU units it drives (amd_vi.cpp
-// has 8 at most). Also written by the BSP at boot only.
-constexpr std::size_t MAX_RESERVED = 16;
-std::array<Address, MAX_RESERVED> g_reserved{};
+// The functions reserve() keeps for the kernel (e.g. IOMMU units). Written by the BSP at boot.
+Address* g_reserved = nullptr;
 std::size_t g_reserved_count = 0;
+std::size_t g_reserved_capacity = 0;
 
 [[nodiscard]] constexpr std::size_t window_bytes(const EcamWindow& window) noexcept {
   return static_cast<std::size_t>(window.end_bus - window.start_bus + 1) << 20;
@@ -241,8 +240,28 @@ std::expected<void, Error> reserve(Address function) noexcept {
     }
   }
 
-  if (g_reserved_count == MAX_RESERVED) [[unlikely]] {
-    return std::unexpected(Error::OutOfMemory);
+  if (g_reserved_count == g_reserved_capacity) [[unlikely]] {
+    const std::size_t new_cap = g_reserved_capacity == 0 ? 16 : g_reserved_capacity * 2;
+    const auto alloc_bytes = klib::maths::checked_mul<std::size_t>(new_cap, sizeof(Address));
+    if (!alloc_bytes) [[unlikely]] {
+      return std::unexpected(Error::OutOfMemory);
+    }
+
+    auto* grown = static_cast<Address*>(memory::heap::kmalloc(*alloc_bytes, alignof(Address)));
+    if (grown == nullptr) [[unlikely]] {
+      return std::unexpected(Error::OutOfMemory);
+    }
+
+    for (std::size_t i = 0; i < g_reserved_count; ++i) {
+      grown[i] = g_reserved[i];
+    }
+
+    if (g_reserved != nullptr) {
+      memory::heap::kfree(g_reserved);
+    }
+
+    g_reserved = grown;
+    g_reserved_capacity = new_cap;
   }
 
   g_reserved[g_reserved_count++] = function;
@@ -301,8 +320,8 @@ std::size_t cut_config(std::span<const EcamWindow> windows, std::span<const Addr
 }
 
 std::size_t user_config(std::span<ConfigPiece> out) noexcept {
-  return cut_config(std::span{g_windows, g_window_count},
-                    std::span{g_reserved.data(), g_reserved_count}, out);
+  return cut_config(std::span{g_windows, g_window_count}, std::span{g_reserved, g_reserved_count},
+                    out);
 }
 
 template std::expected<std::uint8_t, Error> read(Address, std::uint16_t) noexcept;

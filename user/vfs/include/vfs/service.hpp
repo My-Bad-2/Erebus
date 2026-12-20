@@ -16,9 +16,6 @@ namespace user::vfs {
 class DevTmpFs;
 
 class VfsService {
- public:
-  static constexpr std::size_t MAX_MOUNTS = 64;
-
  private:
   struct MountEntry : ulib::AvlNode {
     std::uint32_t mount_id{0};

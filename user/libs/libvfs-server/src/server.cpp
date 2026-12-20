@@ -28,10 +28,8 @@ FsServer::FsServer(FsBackend& backend, sys::CapId doorbell_notif, MountFlags mou
 }
 
 FsServer::~FsServer() noexcept {
-  for (std::size_t i = 0; i < MAX_RINGS; ++i) {
-    if (m_rings[i].active) {
-      close_ring_slot(i);
-    }
+  while (RingSlot* r = m_rings.first()) {
+    close_ring(r);
   }
 
   if (!m_self_bell.is_null()) {
@@ -48,11 +46,6 @@ FsServer::~FsServer() noexcept {
   while (NodeState* n = m_nodes.first()) {
     m_nodes.erase(*n);
     delete n;
-  }
-
-  while (OwnerQuota* q = m_quotas.first()) {
-    m_quotas.erase(*q);
-    delete q;
   }
 }
 
@@ -82,35 +75,57 @@ FsServer::NodeState* FsServer::find_node(std::uint64_t node_id) noexcept {
   return (st != nullptr && st->node_id == node_id) ? st : nullptr;
 }
 
-FsServer::OwnerQuota* FsServer::find_quota(std::uint64_t owner) noexcept {
-  OwnerQuota* q =
-      m_quotas.lower_bound(owner, [](const OwnerQuota& item, std::uint64_t badge) noexcept {
-        return item.owner_badge < badge;
-      });
-
-  return (q != nullptr && q->owner_badge == owner) ? q : nullptr;
+FsServer::RingSlot* FsServer::find_ring(std::uint32_t ring_id) noexcept {
+  RingSlot* r = m_rings.lower_bound(
+      ring_id, [](const RingSlot& item, std::uint32_t id) noexcept { return item.ring_id < id; });
+  return (r != nullptr && r->ring_id == ring_id) ? r : nullptr;
 }
 
-FsServer::OwnerQuota* FsServer::find_or_create_quota(std::uint64_t owner) noexcept {
-  if (OwnerQuota* existing = find_quota(owner)) {
-    return existing;
+std::uint8_t FsServer::pick_doorbell_bucket() const noexcept {
+  std::size_t best = 0;
+  std::size_t best_count = m_bucket_counts[0];
+  for (std::size_t i = 0; i < DOORBELL_BUCKETS; ++i) {
+    if (m_bucket_counts[i] == 0) {
+      return static_cast<std::uint8_t>(i);
+    }
+
+    if (m_bucket_counts[i] < best_count) {
+      best = i;
+      best_count = m_bucket_counts[i];
+    }
   }
 
-  auto* q = new (std::nothrow_t{}) OwnerQuota{};
-  if (q == nullptr) [[unlikely]] {
-    return nullptr;
-  }
-
-  q->owner_badge = owner;
-  m_quotas.insert(*q);
-  return q;
+  return static_cast<std::uint8_t>(best);
 }
 
-void FsServer::maybe_prune_quota(OwnerQuota* quota) noexcept {
-  if (quota != nullptr && quota->handle_count == 0 && quota->buffer_count == 0 &&
-      quota->ring_count == 0) {
-    m_quotas.erase(*quota);
-    delete quota;
+void FsServer::link_bucket(RingSlot& slot, std::uint8_t bucket) noexcept {
+  slot.bucket = bucket;
+  slot.bucket_prev = nullptr;
+  slot.bucket_next = m_doorbell_buckets[bucket];
+  if (slot.bucket_next != nullptr) {
+    slot.bucket_next->bucket_prev = &slot;
+  }
+
+  m_doorbell_buckets[bucket] = &slot;
+  ++m_bucket_counts[bucket];
+}
+
+void FsServer::unlink_bucket(RingSlot& slot) noexcept {
+  if (slot.bucket_prev != nullptr) {
+    slot.bucket_prev->bucket_next = slot.bucket_next;
+  } else {
+    m_doorbell_buckets[slot.bucket] = slot.bucket_next;
+  }
+
+  if (slot.bucket_next != nullptr) {
+    slot.bucket_next->bucket_prev = slot.bucket_prev;
+  }
+
+  slot.bucket_prev = nullptr;
+  slot.bucket_next = nullptr;
+  --m_bucket_counts[slot.bucket];
+  if (m_doorbell_buckets[slot.bucket] == nullptr) {
+    m_requeue_buckets &= ~(std::uint64_t{1} << slot.bucket);
   }
 }
 
@@ -218,120 +233,82 @@ std::uint32_t FsServer::alloc_ring_id() noexcept {
       id = m_next_ring_id++;
     }
 
-    bool collision = false;
-    for (const auto& r : m_rings) {
-      if (r.active && r.ring_id == id) {
-        collision = true;
-        break;
-      }
-    }
-
-    if (!collision) {
+    if (find_ring(id) == nullptr) {
       return id;
     }
   }
 }
 
 void FsServer::release_handle(HandleSlot* slot) noexcept {
-  for (auto& r : m_rings) {
-    if (r.active && r.last_handle == slot) {
-      r.last_handle = nullptr;
-      r.last_handle_id = 0;
+  for (RingSlot* r = m_rings.first(); r != nullptr; r = RingTree::next(*r)) {
+    if (r->last_handle == slot) {
+      r->last_handle = nullptr;
+      r->last_handle_id = 0;
     }
   }
 
-  const std::uint64_t owner = slot->owner_badge;
   const std::uint64_t node_id = slot->node_id;
   const Rights rights = slot->rights;
   const ShareMode share = slot->share;
 
   m_handles.erase(*slot);
-  --m_handle_count;
   delete slot;
 
   track_node_close(node_id, rights, share);
   m_backend.close(node_id);
-
-  if (OwnerQuota* q = find_quota(owner)) {
-    if (q->handle_count > 0) {
-      --q->handle_count;
-    }
-
-    maybe_prune_quota(q);
-  }
 }
 
 void FsServer::clear_last_buf(const rt::SharedBufferSlot* slot) noexcept {
-  for (auto& r : m_rings) {
-    if (r.active && r.last_buf == slot) {
-      r.last_buf = nullptr;
-      r.last_buf_id = 0;
+  for (RingSlot* r = m_rings.first(); r != nullptr; r = RingTree::next(*r)) {
+    if (r->last_buf == slot) {
+      r->last_buf = nullptr;
+      r->last_buf_id = 0;
     }
   }
 }
 
 void FsServer::release_buffer(rt::SharedBufferSlot* slot) noexcept {
   clear_last_buf(slot);
-  const std::uint64_t owner = slot->owner_badge;
   m_buffers.erase(slot);
-
-  if (OwnerQuota* q = find_quota(owner)) {
-    if (q->buffer_count > 0) {
-      --q->buffer_count;
-    }
-    maybe_prune_quota(q);
-  }
 }
 
-void FsServer::close_ring_slot(std::size_t idx) noexcept {
-  RingSlot& slot = m_rings[idx];
-  const std::uint64_t owner = slot.owner_badge;
-  const bool was_active = slot.active;
+void FsServer::close_ring(RingSlot* slot) noexcept {
+  unlink_bucket(*slot);
+  m_rings.erase(*slot);
 
-  slot.ring = rt::IoRingDriver<rt::vfs::FsSqe, rt::vfs::FsCqe, rt::vfs::RING_CAPACITY>{
+  slot->ring = rt::IoRingDriver<rt::vfs::FsSqe, rt::vfs::FsCqe, rt::vfs::RING_CAPACITY>{
       nullptr, sys::NULL_CAP, sys::NULL_CAP};
-  slot.last_handle = nullptr;
-  slot.last_handle_id = 0;
-  slot.last_buf = nullptr;
-  slot.last_buf_id = 0;
+  slot->last_handle = nullptr;
+  slot->last_handle_id = 0;
+  slot->last_buf = nullptr;
+  slot->last_buf_id = 0;
 
-  if (slot.layout != nullptr) {
-    (void)sys::mem::unmap(slot.layout);
-    slot.layout = nullptr;
+  if (slot->layout != nullptr) {
+    (void)sys::mem::unmap(slot->layout);
+    slot->layout = nullptr;
   }
 
-  if (!slot.client_bell.is_null()) {
-    (void)sys::cap::remove(sys::NULL_CAP, slot.client_bell);
-    slot.client_bell = sys::NULL_CAP;
+  if (!slot->client_bell.is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, slot->client_bell);
+    slot->client_bell = sys::NULL_CAP;
   }
 
-  if (!slot.ring_vmo.is_null()) {
-    (void)sys::cap::remove(sys::NULL_CAP, slot.ring_vmo);
-    slot.ring_vmo = sys::NULL_CAP;
+  if (!slot->ring_vmo.is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, slot->ring_vmo);
+    slot->ring_vmo = sys::NULL_CAP;
   }
 
-  slot.ring_id = 0;
-  slot.owner_badge = 0;
-  slot.badge_flags = MountFlags::None;
-  slot.active = false;
-  m_requeue_mask &= ~(std::uint32_t{1} << idx);
-
-  if (was_active) {
-    if (OwnerQuota* q = find_quota(owner)) {
-      if (q->ring_count > 0) {
-        --q->ring_count;
-      }
-
-      maybe_prune_quota(q);
-    }
-  }
+  delete slot;
 }
 
 void FsServer::release_owner(std::uint64_t owner) noexcept {
-  for (std::size_t i = 0; i < MAX_RINGS; ++i) {
-    if (m_rings[i].active && m_rings[i].owner_badge == owner) {
-      close_ring_slot(i);
+  for (RingSlot* r = m_rings.first(); r != nullptr;) {
+    RingSlot* next = RingTree::next(*r);
+    if (r->owner_badge == owner) {
+      close_ring(r);
     }
+
+    r = next;
   }
 
   while (true) {
@@ -344,16 +321,8 @@ void FsServer::release_owner(std::uint64_t owner) noexcept {
     release_handle(slot);
   }
 
-  m_buffers.release_owner(owner, [this](const rt::SharedBufferSlot* slot) noexcept {
-    clear_last_buf(slot);
-    if (OwnerQuota* q = find_quota(slot->owner_badge)) {
-      if (q->buffer_count > 0) {
-        --q->buffer_count;
-      }
-
-      maybe_prune_quota(q);
-    }
-  });
+  m_buffers.release_owner(
+      owner, [this](const rt::SharedBufferSlot* slot) noexcept { clear_last_buf(slot); });
 }
 
 Reply FsServer::handle_rpc(const rt::rpc::Request& req) noexcept {

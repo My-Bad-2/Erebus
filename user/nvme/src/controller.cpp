@@ -322,42 +322,17 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
                                 ? std::min(ZC_MAX_BYTES, ctrl_info.max_transfer_bytes)
                                 : ZC_MAX_BYTES;
 
-  // Active Namespace ID List (CNS = 0x02); fall back to 1..min(NN, MAX_NAMESPACES) if rejected.
-  ulib::Vector<std::uint32_t> nsids{};
-  std::memset(m_bounce_buf.virt(), 0, sys::PAGE_SIZE);
-  SqEntry ns_list = SqEntry::identify_active_ns_list(m_bounce_prp1);
-
-  if (submit_sync(m_admin, ns_list, false)) {
-    const auto* ids = reinterpret_cast<const std::uint32_t*>(m_bounce_buf.virt());
-    for (std::size_t i = 0; i < 1024 && nsids.size() < MAX_NAMESPACES; ++i) {
-      if (ids[i] == 0) {
-        break;
-      }
-
-      if (!nsids.push_back(ids[i])) [[unlikely]] {
-        return std::unexpected(sys::Error::OutOfMemory);
-      }
-    }
-  } else {
-    const std::uint32_t count = std::min<std::uint32_t>(ctrl_info.nn, MAX_NAMESPACES);
-    for (std::uint32_t nsid = 1; nsid <= count; ++nsid) {
-      if (!nsids.push_back(nsid)) [[unlikely]] {
-        return std::unexpected(sys::Error::OutOfMemory);
-      }
-    }
-  }
-
-  for (const std::uint32_t nsid : nsids) {
+  auto probe_one_namespace = [&](std::uint32_t nsid) noexcept -> sys::Result<void> {
     std::memset(m_bounce_buf.virt(), 0, sys::PAGE_SIZE);
     SqEntry id_ns = SqEntry::identify_namespace(nsid, m_bounce_prp1);
     if (!submit_sync(m_admin, id_ns, false)) {
-      continue;
+      return {};
     }
 
     const std::span<const std::byte, 4096> ns_raw{m_bounce_buf.virt(), sys::PAGE_SIZE};
     const auto ns_info = parse_identify_namespace(ns_raw);
     if (!ns_info || ns_info->block_size > m_max_transfer_bytes) {
-      continue;
+      return {};
     }
 
     rt::blk::DeviceFlags flags = rt::blk::DeviceFlags::None;
@@ -386,6 +361,63 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
     };
     if (!m_namespaces.push_back(namespace_info)) [[unlikely]] {
       return std::unexpected(sys::Error::OutOfMemory);
+    }
+
+    return {};
+  };
+
+  // Active Namespace ID List (CNS = 0x02), paginated via starting NSID cursor.
+  ulib::Vector<std::uint32_t> nsids{};
+  std::uint32_t cursor = 0;
+  bool used_list = false;
+  while (true) {
+    std::memset(m_bounce_buf.virt(), 0, sys::PAGE_SIZE);
+    SqEntry ns_list = SqEntry::identify_active_ns_list(m_bounce_prp1, cursor);
+    if (!submit_sync(m_admin, ns_list, false)) {
+      break;
+    }
+
+    used_list = true;
+    const auto* ids = reinterpret_cast<const std::uint32_t*>(m_bounce_buf.virt());
+    std::size_t page_count = 0;
+    std::uint32_t last_nsid = cursor;
+    bool monotonic = true;
+    for (std::size_t i = 0; i < 1024; ++i) {
+      if (ids[i] == 0) {
+        break;
+      }
+
+      if (ids[i] <= last_nsid) {
+        monotonic = false;
+        break;
+      }
+
+      last_nsid = ids[i];
+      if (!nsids.push_back(ids[i])) [[unlikely]] {
+        return std::unexpected(sys::Error::OutOfMemory);
+      }
+
+      ++page_count;
+    }
+
+    if (!monotonic || page_count < 1024 || last_nsid >= 0xFFFF'FFFEu) {
+      break;
+    }
+
+    cursor = last_nsid;
+  }
+
+  if (used_list) {
+    for (const std::uint32_t nsid : nsids) {
+      if (const auto r = probe_one_namespace(nsid); !r) [[unlikely]] {
+        return r;
+      }
+    }
+  } else {
+    for (std::uint32_t nsid = 1; nsid <= ctrl_info.nn; ++nsid) {
+      if (const auto r = probe_one_namespace(nsid); !r) [[unlikely]] {
+        return r;
+      }
     }
   }
 
@@ -515,7 +547,7 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
   }
 
   // Allocate DMA pool and attach IOMMU domain before enabling PCI Bus Mastering.
-  auto dma_ctx = dma::DmaContext::create(out.m_dev, DMA_POOL_QUOTA);
+  auto dma_ctx = dma::DmaContext::create(out.m_dev);
   if (!dma_ctx) [[unlikely]] {
     return std::unexpected(dma_ctx.error());
   }

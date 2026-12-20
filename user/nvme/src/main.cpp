@@ -48,7 +48,7 @@ int main() noexcept {
     return 1;
   }
 
-  for (std::uint32_t i = 0; i < *count && backends.size() < rt::blk::MAX_DRIVER_DEVICES; ++i) {
+  for (std::uint32_t i = 0; i < *count; ++i) {
     const auto info = pci->get(i);
     if (!info || info->claimed != 0 || info->class_code != nvme::PCI_CLASS_STORAGE ||
         info->subclass != nvme::PCI_SUBCLASS_NVME || info->prog_if != nvme::PCI_PROGIF_NVME) {
@@ -73,10 +73,6 @@ int main() noexcept {
     }
 
     for (const nvme::NamespaceInfo& ns : ctrl_ptr->namespaces()) {
-      if (backends.size() >= rt::blk::MAX_DRIVER_DEVICES) {
-        break;
-      }
-
       auto* ns_backend = new (std::nothrow_t{}) nvme::NvmeNamespaceBackend{ctrl_ptr, ns};
       if (ns_backend == nullptr || !backends.push_back(ns_backend)) {
         delete ns_backend;

@@ -3,6 +3,7 @@
 #include <containers/avl_tree.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string_view>
 
@@ -15,9 +16,7 @@
 namespace user::vfs {
 class TmpFs final : public vfs_server::FsBackend {
  public:
-  static constexpr std::size_t MAX_NODES = 2048;
-  static constexpr std::uint64_t MAX_FILE_BYTES = 64ul * 1024 * 1024;
-  static constexpr std::size_t DEFAULT_MAX_TOTAL_PAGES = MAX_FILE_BYTES / sys::PAGE_SIZE;
+  static constexpr std::size_t DEFAULT_MAX_TOTAL_PAGES = std::numeric_limits<std::size_t>::max();
   static constexpr std::uint64_t ROOT_NODE_ID = 1;
 
  private:

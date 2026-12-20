@@ -120,6 +120,7 @@ class AcpiHarness {
   }
 
   [[nodiscard]] rt::acpi::Client client() const noexcept { return rt::acpi::Client{m_acpi_ep}; }
+  [[nodiscard]] sys::CapId registry_endpoint() const noexcept { return m_reg_ep; }
 
   void shutdown() noexcept {
     if (!m_acpi_ep.is_null()) {
@@ -217,5 +218,31 @@ KTEST(AcpiService, queries_tables_devices_routes_and_enforces_privilege_boundari
   KEXPECT_OK(acpi.subscribe_events(*notif));
   KEXPECT_OK(acpi.unsubscribe_events());
   (void)sys::cap::remove(sys::NULL_CAP, *notif);
+
+  // Scalability: subscribe >16 distinct badged clients (past old MAX_SUBSCRIBERS = 16).
+  ulib::Vector<sys::CapId> badged_clients{};
+  ulib::Vector<sys::CapId> notifs{};
+  KREQUIRE(badged_clients.reserve(20));
+  KREQUIRE(notifs.reserve(20));
+  for (std::uint64_t i = 1; i <= 20; ++i) {
+    const auto reg_cap =
+        sys::cap::mint(sys::NULL_CAP, harness.registry_endpoint(), sys::NULL_CAP,
+                       sys::CapRights::ClientCall | sys::CapRights::Grant, 1000 + i);
+    KREQUIRE_OK(reg_cap);
+    const auto cli_cap = rt::registry::wait_for(rt::acpi::SERVICE_NAME, *reg_cap);
+    (void)sys::cap::remove(sys::NULL_CAP, *reg_cap);
+    const auto n = sys::cap::create_notification();
+    KREQUIRE_OK(cli_cap);
+    KREQUIRE_OK(n);
+    KREQUIRE(badged_clients.push_back(*cli_cap));
+    KREQUIRE(notifs.push_back(*n));
+    KEXPECT_OK(rt::acpi::Client{*cli_cap}.subscribe_events(*n));
+  }
+
+  for (std::size_t i = 0; i < badged_clients.size(); ++i) {
+    KEXPECT_OK(rt::acpi::Client{badged_clients[i]}.unsubscribe_events());
+    (void)sys::cap::remove(sys::NULL_CAP, notifs[i]);
+    (void)sys::cap::remove(sys::NULL_CAP, badged_clients[i]);
+  }
 }
 }  // namespace user::testing

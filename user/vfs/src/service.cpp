@@ -100,10 +100,6 @@ std::uint32_t VfsService::alloc_mount_id_locked() noexcept {
 sys::Result<std::uint32_t> VfsService::mount_locked(std::string_view canonical_path,
                                                     sys::CapId fs_ep, std::uint64_t owner_badge,
                                                     MountFlags flags) noexcept {
-  if (m_mount_count >= MAX_MOUNTS) [[unlikely]] {
-    return std::unexpected(sys::Error::QuotaExceeded);
-  }
-
   if (find_exact_mount_locked(canonical_path) != nullptr) {
     return std::unexpected(sys::Error::InvalidState);
   }

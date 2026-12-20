@@ -1,6 +1,8 @@
 #include <array>
 #include <bit>
+#include <limits>
 #include <math/maths.hpp>
+#include <new>
 #include <span>
 #include <utility>
 
@@ -123,33 +125,28 @@ rt::vfs::FsCqe FsServer::process_sqe(RingSlot& r, const rt::vfs::FsSqe& sqe) noe
   return cqe;
 }
 
-void FsServer::drain_ring(std::size_t idx) noexcept {
-  RingSlot& slot = m_rings[idx];
-  if (!slot.active) {
-    return;
-  }
-
+bool FsServer::drain_ring(RingSlot* slot) noexcept {
   rt::vfs::FsSqe sqe{};
   bool pushed_any = false;
   std::size_t processed = 0;
 
   while (true) {
     while (processed < MAX_DRAIN_BATCH) {
-      const auto got = slot.ring.try_next_request(sqe);
+      const auto got = slot->ring.try_next_request(sqe);
       if (!got) [[unlikely]] {
-        close_ring_slot(idx);
-        return;
+        close_ring(slot);
+        return false;
       }
 
       if (!*got) {
         break;
       }
 
-      const rt::vfs::FsCqe cqe = process_sqe(slot, sqe);
-      const auto done = slot.ring.complete(cqe, false);
+      const rt::vfs::FsCqe cqe = process_sqe(*slot, sqe);
+      const auto done = slot->ring.complete(cqe, false);
       if (!done || !*done) [[unlikely]] {
-        close_ring_slot(idx);
-        return;
+        close_ring(slot);
+        return false;
       }
 
       pushed_any = true;
@@ -157,31 +154,31 @@ void FsServer::drain_ring(std::size_t idx) noexcept {
     }
 
     if (pushed_any) {
-      slot.ring.flush();
+      slot->ring.flush();
       pushed_any = false;
     }
 
     if (processed >= MAX_DRAIN_BATCH && !m_self_bell.is_null()) {
-      m_requeue_mask |= std::uint32_t{1} << idx;
+      m_requeue_buckets |= std::uint64_t{1} << slot->bucket;
       (void)sys::ipc::signal(m_self_bell);
-      return;
+      return true;
     }
 
-    const auto armed = slot.ring.arm_wakeup(sqe);
+    const auto armed = slot->ring.arm_wakeup(sqe);
     if (!armed) [[unlikely]] {
-      close_ring_slot(idx);
-      return;
+      close_ring(slot);
+      return false;
     }
 
     if (!*armed) {
-      return;
+      return true;
     }
 
-    const rt::vfs::FsCqe cqe = process_sqe(slot, sqe);
-    const auto done = slot.ring.complete(cqe, false);
+    const rt::vfs::FsCqe cqe = process_sqe(*slot, sqe);
+    const auto done = slot->ring.complete(cqe, false);
     if (!done || !*done) [[unlikely]] {
-      close_ring_slot(idx);
-      return;
+      close_ring(slot);
+      return false;
     }
 
     pushed_any = true;
@@ -190,13 +187,19 @@ void FsServer::drain_ring(std::size_t idx) noexcept {
 }
 
 void FsServer::handle_doorbell(std::uint64_t bits) noexcept {
-  constexpr std::uint64_t RING_MASK = (std::uint64_t{1} << MAX_RINGS) - 1;
-  std::uint64_t pending = (bits & RING_MASK) | std::exchange(m_requeue_mask, 0);
+  constexpr std::uint64_t BUCKET_MASK = (std::uint64_t{1} << DOORBELL_BUCKETS) - 1;
+  std::uint64_t pending = (bits & BUCKET_MASK) | std::exchange(m_requeue_buckets, 0);
   while (pending != 0) {
-    const auto idx = static_cast<std::size_t>(std::countr_zero(pending));
+    const auto bucket = static_cast<std::size_t>(std::countr_zero(pending));
     pending &= (pending - 1);
-    if (idx < MAX_RINGS) {
-      drain_ring(idx);
+    if (bucket >= DOORBELL_BUCKETS) {
+      continue;
+    }
+
+    for (RingSlot* r = m_doorbell_buckets[bucket]; r != nullptr;) {
+      RingSlot* next = r->bucket_next;
+      (void)drain_ring(r);
+      r = next;
     }
   }
 }
@@ -216,84 +219,59 @@ Reply FsServer::handle_open_ring(const rt::rpc::Request& req, std::uint64_t owne
   }
 
   if (!body || ring_vmo.is_null() || client_bell.is_null() || body->ring_bytes < min_bytes ||
-      body->ring_bytes > MAX_BUFFER_BYTES || (body->ring_bytes % sys::PAGE_SIZE) != 0)
-      [[unlikely]] {
+      body->ring_bytes > std::numeric_limits<std::size_t>::max() ||
+      (body->ring_bytes % sys::PAGE_SIZE) != 0) [[unlikely]] {
     req.release_caps(0);
     return Reply::error(sys::Error::InvalidArgument);
   }
 
   req.release_caps(2);
 
-  OwnerQuota* quota = find_or_create_quota(owner);
-  if (quota == nullptr) [[unlikely]] {
+  auto* slot = new (std::nothrow_t{}) RingSlot{};
+  if (slot == nullptr) [[unlikely]] {
     (void)sys::cap::remove(sys::NULL_CAP, ring_vmo);
     (void)sys::cap::remove(sys::NULL_CAP, client_bell);
     return Reply::error(sys::Error::OutOfMemory);
   }
 
-  if (quota->ring_count >= MAX_RINGS_PER_OWNER) [[unlikely]] {
-    maybe_prune_quota(quota);
-    (void)sys::cap::remove(sys::NULL_CAP, ring_vmo);
-    (void)sys::cap::remove(sys::NULL_CAP, client_bell);
-    return Reply::error(sys::Error::QuotaExceeded);
-  }
-
-  std::size_t slot_idx = MAX_RINGS;
-  for (std::size_t i = 0; i < MAX_RINGS; ++i) {
-    if (!m_rings[i].active) {
-      slot_idx = i;
-      break;
-    }
-  }
-
-  if (slot_idx == MAX_RINGS) [[unlikely]] {
-    maybe_prune_quota(quota);
-    (void)sys::cap::remove(sys::NULL_CAP, ring_vmo);
-    (void)sys::cap::remove(sys::NULL_CAP, client_bell);
-    return Reply::error(sys::Error::QuotaExceeded);
-  }
-
   const auto mapped = sys::mem::map_object(ring_vmo, sys::AccessFlags::ReadWrite, 0, ring_pages);
   if (!mapped) [[unlikely]] {
-    maybe_prune_quota(quota);
+    delete slot;
     (void)sys::cap::remove(sys::NULL_CAP, ring_vmo);
     (void)sys::cap::remove(sys::NULL_CAP, client_bell);
     return Reply::error(mapped.error());
   }
 
-  RingSlot& slot = m_rings[slot_idx];
-  slot.ring_id = alloc_ring_id();
-  slot.owner_badge = owner;
-  slot.badge_flags = badge_flags;
-  slot.last_handle_id = 0;
-  slot.last_handle = nullptr;
-  slot.last_buf_id = 0;
-  slot.last_buf = nullptr;
-  slot.ring_vmo = ring_vmo;
-  slot.client_bell = client_bell;
-  slot.layout = static_cast<rt::vfs::RingLayout*>(*mapped);
-  slot.ring = rt::IoRingDriver<rt::vfs::FsSqe, rt::vfs::FsCqe, rt::vfs::RING_CAPACITY>{
-      slot.layout, m_doorbell_notif, client_bell};
-  slot.active = true;
-  ++quota->ring_count;
+  const std::uint32_t ring_id = alloc_ring_id();
+  const std::uint8_t bucket = pick_doorbell_bucket();
+
+  slot->ring_id = ring_id;
+  slot->owner_badge = owner;
+  slot->badge_flags = badge_flags;
+  slot->ring_vmo = ring_vmo;
+  slot->client_bell = client_bell;
+  slot->layout = static_cast<rt::vfs::RingLayout*>(*mapped);
+  slot->ring = rt::IoRingDriver<rt::vfs::FsSqe, rt::vfs::FsCqe, rt::vfs::RING_CAPACITY>{
+      slot->layout, m_doorbell_notif, client_bell};
+  m_rings.insert(*slot);
+  link_bucket(*slot, bucket);
 
   rt::vfs::FsSqe pre_queued{};
-  const auto armed = slot.ring.arm_wakeup(pre_queued);
+  const auto armed = slot->ring.arm_wakeup(pre_queued);
   if (!armed) [[unlikely]] {
-    close_ring_slot(slot_idx);
+    close_ring(slot);
     return Reply::error(armed.error());
   }
 
   if (*armed) {
-    const rt::vfs::FsCqe cqe = process_sqe(slot, pre_queued);
-    const auto done = slot.ring.complete(cqe, false);
+    const rt::vfs::FsCqe cqe = process_sqe(*slot, pre_queued);
+    const auto done = slot->ring.complete(cqe, false);
     if (!done || !*done) [[unlikely]] {
-      close_ring_slot(slot_idx);
+      close_ring(slot);
       return Reply::error(done ? sys::Error::InvalidState : done.error());
     }
-    slot.ring.flush();
-    drain_ring(slot_idx);
-    if (!slot.active) [[unlikely]] {
+    slot->ring.flush();
+    if (!drain_ring(slot)) [[unlikely]] {
       return Reply::error(sys::Error::InvalidState);
     }
   }
@@ -302,10 +280,10 @@ Reply FsServer::handle_open_ring(const rt::rpc::Request& req, std::uint64_t owne
       sys::CapTransfer{
           .src_cap = m_doorbell_notif,
           .rights_mask = sys::CapRights::Write,
-          .new_badge = std::uint64_t{1} << slot_idx,
+          .new_badge = std::uint64_t{1} << bucket,
       },
   };
-  return Reply::ok(rt::vfs::OpenRingReply{.ring_id = slot.ring_id}, caps);
+  return Reply::ok(rt::vfs::OpenRingReply{.ring_id = ring_id}, caps);
 }
 
 Reply FsServer::handle_close_ring(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
@@ -315,14 +293,12 @@ Reply FsServer::handle_close_ring(const rt::rpc::Request& req, std::uint64_t own
     return Reply::error(body.error());
   }
 
-  for (std::size_t i = 0; i < MAX_RINGS; ++i) {
-    if (m_rings[i].active && m_rings[i].owner_badge == owner &&
-        m_rings[i].ring_id == body->ring_id) {
-      close_ring_slot(i);
-      return Reply::ok();
-    }
+  RingSlot* r = find_ring(body->ring_id);
+  if (r == nullptr || r->owner_badge != owner) {
+    return Reply::error(sys::Error::NotFound);
   }
 
-  return Reply::error(sys::Error::NotFound);
+  close_ring(r);
+  return Reply::ok();
 }
 }  // namespace user::vfs_server

@@ -1,13 +1,26 @@
 #include "pci/acpi_irq.hpp"
 
+#include <new>
+
 #include "sys/syscalls.hpp"
 
 namespace user::pci {
 AcpiIrqRouter::~AcpiIrqRouter() noexcept {
+  while (CachedRoute* r = m_cache.first()) {
+    m_cache.erase(*r);
+    delete r;
+  }
+
   if (!m_acpi_ep.is_null()) {
     (void)sys::cap::remove(sys::NULL_CAP, m_acpi_ep);
     m_acpi_ep = sys::NULL_CAP;
   }
+}
+
+AcpiIrqRouter::CachedRoute* AcpiIrqRouter::find_route_locked(std::uint64_t key) noexcept {
+  CachedRoute* entry = m_cache.lower_bound(
+      key, [](const CachedRoute& item, std::uint64_t k) noexcept { return item.key < k; });
+  return (entry != nullptr && entry->key == key) ? entry : nullptr;
 }
 
 sys::Result<sys::CapId> AcpiIrqRouter::ensure_endpoint() noexcept {
@@ -43,14 +56,12 @@ sys::Result<rt::acpi::RouteIrqReply> AcpiIrqRouter::route(std::uint16_t segment,
   }
 
   const auto pin0 = static_cast<std::uint8_t>(pin_1based - 1);
+  const std::uint64_t key = make_key(segment, root_bus, root_device, pin0);
 
   {
     rt::LockGuard guard{m_lock};
-    for (const CachedRoute& entry : m_cache.view()) {
-      if (entry.segment == segment && entry.bus == root_bus && entry.device == root_device &&
-          entry.pin == pin0) {
-        return entry.reply;
-      }
+    if (const CachedRoute* entry = find_route_locked(key); entry != nullptr) {
+      return entry->reply;
     }
   }
 
@@ -75,26 +86,11 @@ sys::Result<rt::acpi::RouteIrqReply> AcpiIrqRouter::route(std::uint16_t segment,
 
   {
     rt::LockGuard guard{m_lock};
-    if (m_cache.size() < MAX_CACHED_ROUTES) {
-      bool exists = false;
-      for (const CachedRoute& entry : m_cache.view()) {
-        if (entry.segment == segment && entry.bus == root_bus && entry.device == root_device &&
-            entry.pin == pin0) {
-          exists = true;
-          break;
-        }
-      }
-
-      if (!exists) {
-        const CachedRoute route{
-            .segment = segment,
-            .bus = root_bus,
-            .device = root_device,
-            .pin = pin0,
-            .reply = *routed,
-        };
-
-        (void)m_cache.push_back(route);
+    if (find_route_locked(key) == nullptr) {
+      if (auto* entry = new (std::nothrow_t{}) CachedRoute{}; entry != nullptr) {
+        entry->key = key;
+        entry->reply = *routed;
+        m_cache.insert(*entry);
       }
     }
   }

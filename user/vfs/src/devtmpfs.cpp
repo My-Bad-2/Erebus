@@ -199,10 +199,6 @@ void DevTmpFs::prune_empty_dirs_locked(Node* leaf, Node* stop_at) noexcept {
 
 sys::Result<DevTmpFs::Node*> DevTmpFs::create_node_locked(NodeKind kind,
                                                           std::uint32_t mode) noexcept {
-  if (m_node_count >= MAX_NODES) [[unlikely]] {
-    return std::unexpected(sys::Error::QuotaExceeded);
-  }
-
   auto* n = new (std::nothrow_t{}) Node{};
   if (n == nullptr) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfMemory);

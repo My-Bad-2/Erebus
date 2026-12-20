@@ -14,8 +14,6 @@
 namespace user::acpi {
 class AcpiService {
  public:
-  static constexpr std::size_t MAX_SUBSCRIBERS = 16;
-
   AcpiService() noexcept = default;
   ~AcpiService() noexcept;
 
