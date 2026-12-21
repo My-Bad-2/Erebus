@@ -55,7 +55,18 @@ inline constexpr std::size_t MAX_NAME_LEN = 255;
 inline constexpr std::uint64_t ROOT_INODE_ID = 1;
 inline constexpr std::uint64_t ALLOC_FREE_OBJECT_ID = 2;
 inline constexpr std::uint64_t ORPHAN_OBJECT_ID = 3;
+inline constexpr std::uint64_t SNAP_OBJECT_ID = 4;
+inline constexpr std::uint64_t REFCOUNT_OBJECT_ID = 5;
 inline constexpr std::uint64_t FIRST_USER_INODE_ID = 256;
+
+// Limits and Sentinels
+inline constexpr std::uint32_t WAL_SHARD_COUNT = 4;
+inline constexpr std::size_t MAX_XATTR_NAME_LEN = MAX_NAME_LEN;
+inline constexpr std::size_t MAX_XATTR_VALUE_BYTES = 1536;
+inline constexpr std::size_t MAX_ACL_ENTRIES = 64;
+inline constexpr std::size_t MAX_SNAPSHOT_NAME_LEN = 64;
+inline constexpr std::uint64_t UTIME_OMIT = std::numeric_limits<std::uint64_t>::max();
+inline constexpr std::uint64_t UTIME_NOW = UTIME_OMIT - 1;
 
 using Checksum128 = std::array<std::byte, 16>;
 using Checksum256 = std::array<std::byte, 32>;
@@ -162,6 +173,33 @@ enum class FileType : std::uint8_t {
   Directory = 2,
   Symlink = 3,
 };
+
+enum class AclTag : std::uint8_t {
+  Owner = 1,
+  Group = 2,
+  Everyone = 3,
+  User = 4,
+  GroupId = 5,
+};
+
+enum class AclType : std::uint8_t {
+  Allow = 0,
+  Deny = 1,
+};
+
+enum class AclPerm : std::uint32_t {
+  None = 0,
+  Read = 1u << 0,
+  Write = 1u << 1,
+  Execute = 1u << 2,
+  Append = 1u << 3,
+  Delete = 1u << 4,
+  ReadAttr = 1u << 5,
+  WriteAttr = 1u << 6,
+  ReadAcl = 1u << 7,
+  WriteAcl = 1u << 8,
+  All = 0x1FF,
+};
 }  // namespace orbis
 
 namespace erebus {
@@ -185,13 +223,17 @@ struct enable_bitmask_ops<orbis::InodeFlags> : std::true_type {};
 
 template <>
 struct enable_bitmask_ops<orbis::WalFlags> : std::true_type {};
+
+template <>
+struct enable_bitmask_ops<orbis::AclPerm> : std::true_type {};
 }  // namespace erebus
 
 namespace orbis {
-inline constexpr CompatFlags SUPPORTED_COMPAT_FLAGS = CompatFlags::DirSeqIndex | CompatFlags::WalV1;
-inline constexpr RoCompatFlags SUPPORTED_RO_COMPAT_FLAGS = RoCompatFlags::None;
-inline constexpr IncompatFlags SUPPORTED_INCOMPAT_FLAGS =
-    IncompatFlags::Blake3Checksums | IncompatFlags::InlineData | IncompatFlags::ShadowExtents;
+inline constexpr auto SUPPORTED_COMPAT_FLAGS = CompatFlags::DirSeqIndex | CompatFlags::WalV1;
+inline constexpr auto SUPPORTED_RO_COMPAT_FLAGS = RoCompatFlags::None;
+inline constexpr auto SUPPORTED_INCOMPAT_FLAGS =
+    IncompatFlags::Blake3Checksums | IncompatFlags::InlineData | IncompatFlags::ExtentRefcounts |
+    IncompatFlags::ShadowExtents;
 
 inline constexpr std::uint32_t MODE_TYPE_MASK = 0170000;
 inline constexpr std::uint32_t MODE_IFREG = 0100000;
@@ -474,6 +516,66 @@ static_assert(sizeof(WalRecordHeader) == 32);
 static_assert(std::is_trivially_copyable_v<WalRecordHeader>);
 static_assert(std::has_unique_object_representations_v<WalRecordHeader>);
 
+struct XattrValHeader {
+  std::uint16_t name_len{0};
+  std::uint16_t value_len{0};
+  std::uint32_t flags{0};
+  std::uint64_t reserved{0};
+};
+static_assert(sizeof(XattrValHeader) == 16);
+static_assert(std::is_trivially_copyable_v<XattrValHeader>);
+static_assert(std::has_unique_object_representations_v<XattrValHeader>);
+
+struct AclEntry {
+  AclTag tag{AclTag::Everyone};
+  AclType type{AclType::Allow};
+  std::uint16_t flags{0};
+  std::uint32_t perms{0};
+  std::uint32_t principal_id{0};
+  std::uint32_t reserved{0};
+};
+static_assert(sizeof(AclEntry) == 16);
+static_assert(std::is_trivially_copyable_v<AclEntry>);
+static_assert(std::has_unique_object_representations_v<AclEntry>);
+
+struct AclValHeader {
+  std::uint16_t entry_count{0};
+  std::uint16_t version{1};
+  std::uint32_t reserved{0};
+};
+static_assert(sizeof(AclValHeader) == 8);
+static_assert(std::is_trivially_copyable_v<AclValHeader>);
+static_assert(std::has_unique_object_representations_v<AclValHeader>);
+
+struct RefcountVal {
+  std::uint64_t physical_lba{0};
+  std::uint32_t block_count{0};
+  std::uint32_t refcount{1};
+};
+static_assert(sizeof(RefcountVal) == 16);
+static_assert(std::is_trivially_copyable_v<RefcountVal>);
+static_assert(std::has_unique_object_representations_v<RefcountVal>);
+
+struct SnapshotVal {
+  std::uint32_t snap_id{0};
+  std::uint32_t parent_snap_id{0};
+  std::uint64_t created_gen{0};
+  std::uint64_t created_extent_gen{0};
+  std::uint64_t created_ns{0};
+  std::uint32_t flags{0};
+  std::uint32_t name_len{0};
+  TreePtr main_root{};
+  std::array<char, MAX_SNAPSHOT_NAME_LEN> name{};
+
+  [[nodiscard]] constexpr std::string_view name_view() const noexcept {
+    const std::size_t n = name_len < MAX_SNAPSHOT_NAME_LEN ? name_len : MAX_SNAPSHOT_NAME_LEN;
+    return {name.data(), n};
+  }
+};
+static_assert(sizeof(SnapshotVal) == 144);
+static_assert(std::is_trivially_copyable_v<SnapshotVal>);
+static_assert(std::has_unique_object_representations_v<SnapshotVal>);
+
 [[nodiscard]] constexpr std::array<std::uint64_t, 3> superblock_slot_lbas(
     std::uint64_t total_blocks) noexcept {
   const std::uint64_t slot0 = SB_SLOT0_LBA;
@@ -550,5 +652,20 @@ static_assert(std::has_unique_object_representations_v<WalRecordHeader>);
   Checksum128 out{};
   h.finalize(out);
   return out;
+}
+
+[[nodiscard]] inline Checksum128 compute_wal_shard_seed(const Uuid& uuid, std::uint64_t generation,
+                                                        std::uint32_t shard_id) noexcept {
+  if (shard_id == 0) {
+    return compute_wal_epoch_seed(uuid, generation);
+  }
+
+  std::array<std::byte, sizeof(Uuid) + sizeof(std::uint64_t) + sizeof(uint32_t)> buf{};
+  std::memcpy(buf.data(), uuid.data(), uuid.size());
+
+  std::span buf_view{buf};
+  ulib::endian::store_le64(buf_view.subspan(uuid.size()).first<8>(), generation);
+  ulib::endian::store_le32(buf_view.subspan(uuid.size() + 8).first<4>(), shard_id);
+  return ulib::crypto::Blake3::hash<16>(buf);
 }
 }  // namespace orbis

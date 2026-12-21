@@ -99,15 +99,18 @@ Reserved system object IDs (`0..255`):
 - `ROOT_INODE_ID = 1`: Root directory inode.
 - `ALLOC_FREE_OBJECT_ID = 2`: `FreeExtent` records stored in `alloc_root`.
 - `ORPHAN_OBJECT_ID = 3`: `OrphanVal` records tracking unlinked-while-open inodes.
+- `SNAP_OBJECT_ID = 4`: `SnapshotVal` records stored in `snap_root`.
+- `REFCOUNT_OBJECT_ID = 5`: `RefcountVal` records tracking shared data extents (`refcount > 1`).
 - `FIRST_USER_INODE_ID = 256`: First user-allocated inode ID.
 
 ```cpp
 struct Key {                // 24 bytes (zero implicit padding)
   uint64_t object_id;       // Subvolume/Inode ID (0..255 reserved for system)
-  uint64_t offset_or_hash;  // Logical byte offset (Extent) | 64-bit SipHash-2-4 (DirEnt)
+  uint64_t offset_or_hash;  // Logical byte offset (Extent) | 64-bit SipHash-2-4 (DirEnt/Xattr)
                             // | orphaned inode ID (Orphan) | chunk index (FreeExtent)
+                            // | physical LBA (Refcount) | snapshot ID (Snapshot)
   uint32_t snapshot_id;     // 0 = live head; >0 = immutable snapshot ID
-  uint16_t disambiguator;   // Hash-collision disambiguator (DirEnt) / extent shadow slot
+  uint16_t disambiguator;   // Hash-collision disambiguator (DirEnt/Xattr) / extent shadow slot
   uint8_t  record_type;     // 1=Inode, 2=DirEnt, 3=Extent, 4=InlineData,
                             // 5=Xattr/ADS, 6=ACL, 7=Orphan, 8=Quota,
                             // 9=Policy, 10=Refcount, 11=DirSeq, 12=DedupHint,
@@ -130,6 +133,46 @@ struct OrphanVal {          // 8 bytes (keyed by ORPHAN_OBJECT_ID, ino, RecordTy
 struct FreeExtent {         // 16 bytes (packed in alloc_root under ALLOC_FREE_OBJECT_ID)
   uint64_t lba;             // Starting 4 KiB LBA
   uint64_t count;           // Contiguous free 4 KiB block count
+};
+
+struct XattrValHeader {     // 16 bytes (followed by name[name_len] + value[value_len])
+  uint16_t name_len;        // 1..255 bytes
+  uint16_t value_len;       // 0..1536 bytes
+  uint32_t flags;
+  uint64_t reserved;
+};
+
+struct AclEntry {           // 16 bytes (up to MAX_ACL_ENTRIES = 64 per inode)
+  uint8_t  tag;             // 1=Owner, 2=Group, 3=Everyone, 4=User, 5=GroupId
+  uint8_t  type;            // 0=Allow, 1=Deny
+  uint16_t flags;
+  uint32_t perms;           // AclPerm bitmask (Read..WriteAcl)
+  uint32_t principal_id;
+  uint32_t reserved;
+};
+
+struct AclValHeader {       // 8 bytes (followed by AclEntry[entry_count])
+  uint16_t entry_count;
+  uint16_t version;         // 1
+  uint32_t reserved;
+};
+
+struct RefcountVal {        // 16 bytes (keyed by REFCOUNT_OBJECT_ID, physical_lba, Refcount)
+  uint64_t physical_lba;    // Starting 4 KiB LBA of shared extent
+  uint32_t block_count;     // Contiguous 4 KiB block count
+  uint32_t refcount;        // Explicit count stored only when > 1 (implicit 1 otherwise)
+};
+
+struct SnapshotVal {        // 144 bytes (stored in snap_root under SNAP_OBJECT_ID)
+  uint32_t snap_id;         // Non-zero unique snapshot ID
+  uint32_t parent_snap_id;  // 0 or existing parent snapshot ID
+  uint64_t created_gen;     // Superblock generation sealing this snapshot
+  uint64_t created_extent_gen; // next_extent_gen at capture; extents < this are snapshot-pinned
+  uint64_t created_ns;      // Capture timestamp
+  uint32_t flags;
+  uint32_t name_len;        // 1..64 bytes
+  TreePtr  main_root;       // Captured immutable main_root B-tree pointer
+  char     name[64];        // UTF-8 name (no '/' or '\0')
 };
 ```
 
@@ -172,7 +215,8 @@ struct InternalSlot {       // 64 bytes (max 63 slots per 4 KiB internal node)
 - **Splits & Collapse**: Every mutation writes a new 4 KiB CoW node (never mutating live nodes in place). Leaf splits emit up to 3 nodes so a max-size value fits cleanly between halves. Deleting the last entries collapses single-child internal roots to keep tree height minimal.
 - **Bulk-Loaded `alloc_root`**: Free-space checkpoints pack sorted `FreeExtent` records directly into flat leaf and internal nodes bottom-up, avoiding intermediate CoW churn.
 - **Deferred Block Reclamation**: Replaced epoch-`G` nodes and data extents stay quarantined until Superblock `G + 1` is durably written with `FUA`.
-- **Orphan Reclamation**: Unlinking or overwriting an open file removes its directory entry, sets `nlink = 0`, and inserts an `OrphanVal` record under `ORPHAN_OBJECT_ID`. On last close (or synchronously on mount recovery after WAL replay), Orbis reclaims the inode's data extents, inode record, and orphan record.
+- **Orphan & Metadata Reclamation**: Unlinking or overwriting an open file or directory removes its directory entry, sets `nlink = 0`, and inserts an `OrphanVal` record under `ORPHAN_OBJECT_ID`. On last close (or synchronously on mount recovery after WAL replay), Orbis reclaims the inode's inline data or extents, all `RecordType::Xattr` and `RecordType::Acl` records belonging to `object_id`, the inode record, and the orphan record. All erases are CoW and preserve active snapshot trees.
+- **`fsck` Coverage**: Verifies `main_root`, `alloc_root`, `snap_root`, every `SnapshotVal` record (and its captured `sv.main_root`), the root directory inode, and all `OrphanVal` records with `bypass_cache = true`.
 
 ### 3.5 Extent Pointer & Shadow Extent Slicing (48 bytes)
 
@@ -216,7 +260,7 @@ struct WalFrameHeader {       // 64 bytes
 
 ### 4.2 Atomic Multi-File Transactions (`TX_BEGIN` / `TX_COMMIT`)
 
-Applications (package managers, databases, config writers) can group multiple file writes, renames, and unlinks inside an `IoRing` transaction (`TX_BEGIN ... TX_COMMIT`). Uncommitted deltas stay in session-scoped memory and flush as a single atomic WAL commit frame on `TX_COMMIT`: either all updates persist or none do. If the client crashes before `TX_COMMIT`, the microkernel peer-closed notification discards the uncommitted session transaction with zero disk impact.
+Applications (package managers, databases, config writers) can group multiple file writes, renames, and unlinks inside a session-scoped transaction (`tx_begin` / `tx_stage_*` / `tx_commit`). Active session transactions are stored in an unbounded `ulib::BPlusTree` with dynamically growing stage buffers backed by `PageCacheBackend` (no fixed transaction-count or 16 KiB staging cap). On `tx_commit`, staged operations apply atomically inside an outer `TxGuard` (rolling back all prior ops on any error) and flush via `fsync()`. If the client crashes or disconnects before `tx_commit`, `FsBackend::release_owner()` invokes `tx_rollback_owner()` to discard uncommitted session transactions with zero disk impact.
 
 ### 4.3 Strict Write-Ordering & Mount Recovery
 
@@ -292,7 +336,13 @@ Verifying integrity before decompression eliminates untrusted-input parser explo
 
 ### 6.3 Modern Primitives & Operations
 
-- **O(1) Key-Embedded Snapshots & Delayed Refcounts**: Snapshots add an edge in the Snapshot DAG in O(1). Refcount updates batch in RAM and flush once per CoW epoch; quotas bill `exclusive_bytes` and `shared_bytes` separately.
+- **O(1) Snapshots & Delayed Refcounts**:
+  - `create_snapshot(name, parent_snap_id)` flushes dirty refcount deltas into `main_root` (`stage_wal = false`), records `SnapshotVal` with `created_gen = next_gen`, `created_extent_gen = m_sb.next_extent_gen`, and the captured `main_root` in `snap_root`, and seals the epoch atomically via `checkpoint_epoch_locked(next_gen)`. `snap_root` and `alloc_root` nodes are non-snapshot-shared (`snapshot_aware = false`) so CoW-replaced auxiliary nodes recycle after superblock FUA.
+  - While snapshots are active, `main_root` B-tree nodes with `gen <= m_max_snap_gen` and data extents with `ext.generation < m_max_snap_extent_gen` are retained rather than freed into `m_deferred_frees`. This separation avoids confusing superblock epochs with per-extent generation counters.
+  - `delete_snapshot(snap_id)` erases the snapshot record from `snap_root` (using `AllocClass::Reclaim` so deletion works under user ENOSPC), builds `live_blocks` from `m_sb.main_root` and all surviving snapshots using `CowBTree::walk_tree` with subtree pruning, walks the deleted snapshot's `main_root` to collect exclusive nodes and non-`Unwritten` extents, subtracts `live_blocks`, merges the remainder into `m_deferred_frees`, recomputes snapshot watermarks, and checkpoints atomically. All scan/walk errors propagate and roll back via `TxGuard`.
+  - Read-only snapshot queries (`read_in_snapshot`, `stat_in_snapshot`, `lookup_in_snapshot`, `readdir_in_snapshot`, `readlink_in_snapshot`, `getxattr_in_snapshot`, `listxattr_in_snapshot`, `get_acl_in_snapshot`) use `ScopedRootGuard`, which temporarily swaps `m_sb.main_root` and forces `m_read_only = true`.
+  - Delayed extent refcounts track modified keys in `m_dirty_refcounts` and flush only dirty `REFCOUNT_OBJECT_ID` keys into `main_root` once per CoW epoch (`stage_wal = false`). All extent-freeing paths (`erase_all_extents`, `erase_extents_in_range`, `write`, `truncate`) route through `free_extent_blocks()`.
+- **Immutability Enforcement (`check_mutable`)**: Every mutating path verifies `check_mutable()` before opening a `TxGuard` or modifying state: `write`, `truncate`, `fallocate`, `compact_file`, `unlink` (parent and target), `rmdir` (parent and target), `rename` (old parent, new parent, source, and destination), `create_file`, `mkdir`, `symlink`, `link` (parent and target), `chmod`, `chown`, `utimens`, `setxattr`, `removexattr`, `set_acl`, `remove_acl`, and `reflink` (destination). `set_flags` remains allowed so `Immutable` can be set and cleared.
 - **Native `fs-verity` Binary Attestation**: Sealing an immutable file records a BLAKE3 Merkle root hash in the inode for executable/container verification on every page fault.
 - **Zero-Pinned-RAM Background Deduplication (Opt-In)**: Indexes BLAKE3 hashes into a pageable, shrinker-bounded `DedupHint` B-tree scanned only during idle compaction (0 MiB pinned RAM).
 - **`fallocate` & `reflink`**: Preallocation sets `UNWRITTEN` (zero-I/O zero reads); hole punching trims extents and queues batched `TRIM`; `reflink` clones `ExtentPtr`s in O(1), falling back to async worker re-encryption when cloning across differently keyed AEAD subvolumes.
@@ -300,6 +350,11 @@ Verifying integrity before decompression eliminates untrusted-input parser explo
 ## 7. Runtime Architecture
 
 ### 7.1 Dual-Mode Concept Abstraction (`liborbis`)
+
+`liborbis` is split into focused header-only modules under `user/libs/liborbis/include/orbis/`:
+- `format.hpp`, `concepts.hpp`, `block_cache.hpp`, `bplus_tree.hpp`: on-disk structures, concept contracts, bounded LRU block cache, and 4 KiB CoW B-tree (including subtree-pruning `walk_tree()`).
+- `extent_map.hpp`, `volume_types.hpp`, `volume.hpp`: coalescing `ExtentMap`, WAL/session-tx types, and `Volume` class declaration (`TxGuard`, `ScopedRootGuard`).
+- `detail/volume_wal.hpp`, `detail/volume_extents.hpp`, `detail/volume_meta.hpp`, `detail/volume_snapshots.hpp`: lifecycle/WAL/checkpoint/fsck, extent and file I/O, namespace/xattr/ACL/reclamation, and snapshot/reflink/session-tx implementations.
 
 `liborbis` depends solely on three static C++26 concepts:
 

@@ -1008,4 +1008,440 @@ KTEST(Orbis, orphan_inode_lifecycle_and_crash_recovery) {
   KEXPECT_EQ(cache.live_allocs, 0u);
   KEXPECT_EQ(cache.live_bytes, 0u);
 }
+
+KTEST(Orbis, snapshots_isolation_remount_reclamation_and_crash_atomicity) {
+  TestDisk disk{2048};
+  TrackingCache cache{};
+  TestRuntime rt{};
+
+  std::array<std::byte, 4 * BLOCK_SIZE> v1_data{};
+  std::array<std::byte, 4 * BLOCK_SIZE> v2_data{};
+  std::array<std::byte, 4 * BLOCK_SIZE> out{};
+  fill_pattern(v1_data, 17);
+  fill_pattern(v2_data, 93);
+
+  std::uint64_t f_ino = 0;
+  std::uint64_t d_ino = 0;
+  std::uint64_t sym_ino = 0;
+  std::uint32_t s1 = 0;
+  std::uint32_t s2 = 0;
+  std::uint64_t free_before_s1_data = 0;
+  std::uint64_t free_after_s1_live_del = 0;
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.format().has_value());
+    KREQUIRE(vol.sync().has_value());
+    free_before_s1_data = vol.statfs()->free_blocks;
+
+    auto f = vol.create_file(ROOT_INODE_ID, "data.bin");
+    auto d = vol.mkdir(ROOT_INODE_ID, "sub");
+    auto sym = vol.symlink(ROOT_INODE_ID, "link", "/data.bin");
+    KREQUIRE(f.has_value() && d.has_value() && sym.has_value());
+    f_ino = *f;
+    d_ino = *d;
+    sym_ino = *sym;
+
+    KREQUIRE_EQ(*vol.write(f_ino, 0, v1_data), v1_data.size());
+    const std::array<std::byte, 3> xv{std::byte{'o'}, std::byte{'r'}, std::byte{'b'}};
+    KREQUIRE(vol.setxattr(f_ino, "user.tag", xv).has_value());
+    const std::array<AclEntry, 1> acl{{
+        {.tag = AclTag::Owner,
+         .type = AclType::Allow,
+         .perms = static_cast<std::uint32_t>(AclPerm::Read | AclPerm::Write)},
+    }};
+    KREQUIRE(vol.set_acl(f_ino, acl).has_value());
+
+    // 64-byte snapshot name (full MAX_SNAPSHOT_NAME_LEN) must succeed; bogus parent fails.
+    std::array<char, MAX_SNAPSHOT_NAME_LEN> long_name{};
+    long_name.fill('s');
+    auto bad_parent = vol.create_snapshot("bad", 999);
+    KEXPECT_EQ(bad_parent.error(), FsError::NotFound);
+
+    auto snap1 = vol.create_snapshot({long_name.data(), long_name.size()});
+    KREQUIRE(snap1.has_value());
+    s1 = *snap1;
+    KEXPECT(vol.fsck().has_value());
+
+    // Drive next_extent_gen well past s1.created_gen to prove extent-gen pinning works.
+    for (int iter = 0; iter < 8; ++iter) {
+      std::array<std::byte, BLOCK_SIZE> churn{};
+      fill_pattern(churn, static_cast<std::uint8_t>(200 + iter));
+      KREQUIRE_EQ(*vol.write(f_ino, 0, churn), churn.size());
+    }
+    KREQUIRE_EQ(*vol.write(f_ino, 0, v2_data), v2_data.size());
+    KREQUIRE(vol.removexattr(f_ino, "user.tag").has_value());
+    KREQUIRE(vol.remove_acl(f_ino).has_value());
+    KREQUIRE(vol.unlink(ROOT_INODE_ID, "link").has_value());
+    KREQUIRE(vol.rmdir(ROOT_INODE_ID, "sub").has_value());
+    KREQUIRE(vol.sync().has_value());
+    disk.simulate_power_loss();
+  }
+
+  // Remount after simulated power loss: s1 must remain 100% intact across remount.
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KEXPECT(vol.fsck().has_value());
+
+    KREQUIRE_EQ(*vol.read_in_snapshot(s1, f_ino, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(out.data(), v1_data.data(), v1_data.size()), 0);
+    KEXPECT_EQ(*vol.lookup_in_snapshot(s1, ROOT_INODE_ID, "sub"), d_ino);
+    KEXPECT_EQ(vol.stat_in_snapshot(s1, f_ino)->size, v1_data.size());
+
+    std::array<char, 64> lbuf{};
+    auto ll = vol.readlink_in_snapshot(s1, sym_ino, lbuf);
+    KREQUIRE(ll.has_value());
+    KEXPECT_EQ(std::string_view(lbuf.data(), *ll), "/data.bin");
+
+    std::size_t dir_entries = 0;
+    KREQUIRE(vol.readdir_in_snapshot(s1, ROOT_INODE_ID, 0,
+                                     [&](const DirEntryView&) noexcept {
+                                       ++dir_entries;
+                                       return true;
+                                     })
+                 .has_value());
+    KEXPECT_EQ(dir_entries, 3u);
+
+    std::array<std::byte, 16> xbuf{};
+    auto xl = vol.getxattr_in_snapshot(s1, f_ino, "user.tag", xbuf);
+    KREQUIRE(xl.has_value());
+    KEXPECT_EQ(*xl, 3u);
+    std::size_t xcount = 0;
+    KREQUIRE(vol.listxattr_in_snapshot(s1, f_ino,
+                                       [&](std::string_view) noexcept {
+                                         ++xcount;
+                                         return true;
+                                       })
+                 .has_value());
+    KEXPECT_EQ(xcount, 1u);
+
+    std::array<AclEntry, 4> abuf{};
+    auto al = vol.get_acl_in_snapshot(s1, f_ino, abuf);
+    KREQUIRE(al.has_value());
+    KEXPECT_EQ(*al, 1u);
+
+    // Fault during create_snapshot must roll back cleanly without publishing a partial snapshot.
+    disk.io_fail_after = disk.write_ops;
+    KEXPECT(!vol.create_snapshot("fault_snap", s1).has_value());
+    disk.clear_fault();
+    std::size_t snap_count = 0;
+    KREQUIRE(vol.list_snapshots([&](const SnapshotView&) noexcept {
+                  ++snap_count;
+                  return true;
+                })
+                 .has_value());
+    KEXPECT_EQ(snap_count, 1u);
+
+    // Take s2 on live v2_data, unlink live data.bin, delete s1 while s2 survives.
+    auto snap2 = vol.create_snapshot("s2", s1);
+    KREQUIRE(snap2.has_value());
+    s2 = *snap2;
+    KREQUIRE(vol.unlink(ROOT_INODE_ID, "data.bin").has_value());
+    KREQUIRE(vol.sync().has_value());
+    free_after_s1_live_del = vol.statfs()->free_blocks;
+
+    // Fault during delete_snapshot must leave s1 intact.
+    disk.io_fail_after = disk.write_ops;
+    KEXPECT(!vol.delete_snapshot(s1).has_value());
+    disk.clear_fault();
+    KEXPECT(vol.stat_snapshot(s1).has_value());
+
+    KREQUIRE(vol.delete_snapshot(s1).has_value());
+    KEXPECT_EQ(vol.stat_snapshot(s1).error(), FsError::NotFound);
+    KEXPECT(vol.fsck().has_value());
+
+    // s2 must still read v2_data intact after s1 deletion.
+    KREQUIRE_EQ(*vol.read_in_snapshot(s2, f_ino, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(out.data(), v2_data.data(), v2_data.size()), 0);
+    KEXPECT(vol.statfs()->free_blocks > free_after_s1_live_del);
+    disk.simulate_power_loss();
+  }
+
+  // Remount, delete s2, and confirm pinned blocks are reclaimed cleanly.
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KREQUIRE(vol.delete_snapshot(s2).has_value());
+    KEXPECT(vol.fsck().has_value());
+    KEXPECT(vol.statfs()->free_blocks + 16 >= free_before_s1_data);
+  }
+
+  KEXPECT_EQ(cache.live_allocs, 0u);
+  KEXPECT_EQ(cache.live_bytes, 0u);
+}
+
+KTEST(Orbis, reflink_with_snapshots_and_rollback) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.format().has_value());
+
+    std::array<std::byte, 4 * BLOCK_SIZE> data{};
+    std::array<std::byte, 4 * BLOCK_SIZE> patch{};
+    std::array<std::byte, 4 * BLOCK_SIZE> out{};
+    fill_pattern(data, 41);
+    fill_pattern(patch, 155);
+
+    auto src = vol.create_file(ROOT_INODE_ID, "src.bin");
+    auto dst = vol.create_file(ROOT_INODE_ID, "dst.bin");
+    KREQUIRE(src.has_value() && dst.has_value());
+    KREQUIRE_EQ(*vol.write(*src, 0, data), data.size());
+    KREQUIRE(vol.reflink(*src, *dst).has_value());
+    KREQUIRE(vol.sync().has_value());
+
+    auto snap = vol.create_snapshot("refsnap");
+    KREQUIRE(snap.has_value());
+
+    // Overwriting and truncating src must not corrupt dst or the snapshot.
+    KREQUIRE_EQ(*vol.write(*src, 0, patch), patch.size());
+    KREQUIRE(vol.truncate(*src, BLOCK_SIZE).has_value());
+    KREQUIRE(vol.unlink(ROOT_INODE_ID, "src.bin").has_value());
+    KREQUIRE(vol.sync().has_value());
+
+    KREQUIRE_EQ(*vol.read(*dst, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(out.data(), data.data(), data.size()), 0);
+    KREQUIRE_EQ(*vol.read_in_snapshot(*snap, *src, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(out.data(), data.data(), data.size()), 0);
+
+    // Unlinking dst while snap is active must still preserve snapshot data.
+    KREQUIRE(vol.unlink(ROOT_INODE_ID, "dst.bin").has_value());
+    KREQUIRE(vol.sync().has_value());
+    KREQUIRE_EQ(*vol.read_in_snapshot(*snap, *dst, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(out.data(), data.data(), data.size()), 0);
+
+    KREQUIRE(vol.delete_snapshot(*snap).has_value());
+    KEXPECT(vol.fsck().has_value());
+  }
+
+  KEXPECT_EQ(cache.live_allocs, 0u);
+  KEXPECT_EQ(cache.live_bytes, 0u);
+}
+
+KTEST(Orbis, immutable_check_mutable_blocks_all_mutations) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.format().has_value());
+
+    auto d_mut = vol.mkdir(ROOT_INODE_ID, "mut_dir");
+    auto d_imm = vol.mkdir(ROOT_INODE_ID, "imm_dir");
+    KREQUIRE(d_mut.has_value() && d_imm.has_value());
+
+    auto f_imm = vol.create_file(*d_mut, "imm_file");
+    auto f_mut = vol.create_file(*d_mut, "mut_file");
+    KREQUIRE(f_imm.has_value() && f_mut.has_value());
+
+    std::array<std::byte, BLOCK_SIZE> blk{};
+    fill_pattern(blk, 77);
+    KREQUIRE_EQ(*vol.write(*f_imm, 0, blk), blk.size());
+    KREQUIRE_EQ(*vol.write(*f_mut, 0, blk), blk.size());
+
+    const std::array<std::byte, 2> xv{std::byte{'a'}, std::byte{'b'}};
+    KREQUIRE(vol.setxattr(*f_imm, "user.k", xv).has_value());
+
+    KREQUIRE(vol.set_flags(*f_imm, InodeFlags::Immutable).has_value());
+    KREQUIRE(vol.set_flags(*d_imm, InodeFlags::Immutable).has_value());
+
+    // File mutations on immutable file.
+    KEXPECT_EQ(vol.write(*f_imm, 0, blk).error(), FsError::Immutable);
+    KEXPECT_EQ(vol.truncate(*f_imm, 0).error(), FsError::Immutable);
+    KEXPECT_EQ(vol.fallocate(*f_imm, 0, BLOCK_SIZE * 2).error(), FsError::Immutable);
+    KEXPECT_EQ(vol.compact_file(*f_imm).error(), FsError::Immutable);
+    KEXPECT_EQ(vol.chmod(*f_imm, 0600).error(), FsError::Immutable);
+    KEXPECT_EQ(vol.chown(*f_imm, 1, 2).error(), FsError::Immutable);
+    KEXPECT_EQ(vol.utimens(*f_imm, 123, 456).error(), FsError::Immutable);
+    KEXPECT_EQ(vol.setxattr(*f_imm, "user.k2", xv).error(), FsError::Immutable);
+    KEXPECT_EQ(vol.removexattr(*f_imm, "user.k").error(), FsError::Immutable);
+    KEXPECT_EQ(vol.set_acl(*f_imm, {}).error(), FsError::Immutable);
+    KEXPECT_EQ(vol.remove_acl(*f_imm).error(), FsError::Immutable);
+    KEXPECT_EQ(vol.reflink(*f_mut, *f_imm).error(), FsError::Immutable);
+
+    // Directory & link mutations (parent + target).
+    KEXPECT_EQ(vol.create_file(*d_imm, "x").error(), FsError::Immutable);
+    KEXPECT_EQ(vol.mkdir(*d_imm, "xd").error(), FsError::Immutable);
+    KEXPECT_EQ(vol.symlink(*d_imm, "xs", "/a").error(), FsError::Immutable);
+    KEXPECT_EQ(vol.link(*d_imm, "xl", *f_mut).error(), FsError::Immutable);
+    KEXPECT_EQ(vol.link(*d_mut, "xl2", *f_imm).error(), FsError::Immutable);
+    KEXPECT_EQ(vol.unlink(*d_mut, "imm_file").error(), FsError::Immutable);
+    KEXPECT_EQ(vol.rmdir(ROOT_INODE_ID, "imm_dir").error(), FsError::Immutable);
+
+    // Rename checks: old_parent, new_parent, src, dst.
+    KEXPECT_EQ(vol.rename(*d_mut, "imm_file", *d_mut, "moved").error(), FsError::Immutable);
+    KEXPECT_EQ(vol.rename(*d_mut, "mut_file", *d_mut, "imm_file").error(), FsError::Immutable);
+    KEXPECT_EQ(vol.rename(*d_mut, "mut_file", *d_imm, "moved").error(), FsError::Immutable);
+    KEXPECT_EQ(vol.rename(ROOT_INODE_ID, "imm_dir", ROOT_INODE_ID, "moved_dir").error(),
+               FsError::Immutable);
+
+    // Immutable parent on unlink/rmdir.
+    KREQUIRE(vol.set_flags(*d_mut, InodeFlags::Immutable).has_value());
+    KEXPECT_EQ(vol.unlink(*d_mut, "mut_file").error(), FsError::Immutable);
+    KEXPECT_EQ(vol.rename(*d_mut, "mut_file", ROOT_INODE_ID, "escaped").error(),
+               FsError::Immutable);
+
+    // Clearing Immutable re-enables mutations.
+    KREQUIRE(vol.set_flags(*d_mut, InodeFlags::None).has_value());
+    KREQUIRE(vol.set_flags(*f_imm, InodeFlags::None).has_value());
+    KREQUIRE(vol.unlink(*d_mut, "imm_file").has_value());
+    KEXPECT(vol.fsck().has_value());
+  }
+
+  KEXPECT_EQ(cache.live_allocs, 0u);
+  KEXPECT_EQ(cache.live_bytes, 0u);
+}
+
+KTEST(Orbis, reclaim_erases_xattr_and_acl_records) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+
+  std::uint64_t f_ino = 0;
+  std::uint64_t d_ino = 0;
+  std::uint32_t snap = 0;
+
+  const std::array<std::byte, 4> xv{std::byte{'1'}, std::byte{'2'}, std::byte{'3'}, std::byte{'4'}};
+  const std::array<AclEntry, 1> acl{{
+      {.tag = AclTag::Everyone,
+       .type = AclType::Allow,
+       .perms = static_cast<std::uint32_t>(AclPerm::Read)},
+  }};
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.format().has_value());
+
+    auto f = vol.create_file(ROOT_INODE_ID, "meta_file");
+    auto d = vol.mkdir(ROOT_INODE_ID, "meta_dir");
+    KREQUIRE(f.has_value() && d.has_value());
+    f_ino = *f;
+    d_ino = *d;
+
+    KREQUIRE(vol.setxattr(f_ino, "user.a", xv).has_value());
+    KREQUIRE(vol.setxattr(f_ino, "user.b", xv).has_value());
+    KREQUIRE(vol.set_acl(f_ino, acl).has_value());
+    KREQUIRE(vol.setxattr(d_ino, "user.dir", xv).has_value());
+    KREQUIRE(vol.set_acl(d_ino, acl).has_value());
+
+    // Remove and re-set xattr to ensure no duplicate entry bug.
+    KREQUIRE(vol.removexattr(f_ino, "user.a").has_value());
+    KREQUIRE(vol.setxattr(f_ino, "user.b", xv).has_value());
+    std::size_t xcnt = 0;
+    KREQUIRE(vol.listxattr(f_ino,
+                           [&](std::string_view) noexcept {
+                             ++xcnt;
+                             return true;
+                           })
+                 .has_value());
+    KEXPECT_EQ(xcnt, 1u);
+
+    auto s = vol.create_snapshot("meta_snap");
+    KREQUIRE(s.has_value());
+    snap = *s;
+
+    // Unlink file and rmdir directory: live Xattr/Acl records must disappear.
+    KREQUIRE(vol.unlink(ROOT_INODE_ID, "meta_file").has_value());
+    KREQUIRE(vol.rmdir(ROOT_INODE_ID, "meta_dir").has_value());
+    KREQUIRE(vol.sync().has_value());
+
+    // Verify no leftover Xattr/Acl keys exist in live main_root for f_ino or d_ino.
+    KEXPECT_EQ(vol.listxattr(f_ino, [](std::string_view) noexcept { return true; }).error(),
+               FsError::NotFound);
+    KEXPECT_EQ(vol.get_acl(d_ino, {}).error(), FsError::NotFound);
+
+    // Snapshot must still contain all Xattr/Acl records for both inodes.
+    std::array<std::byte, 8> buf{};
+    KREQUIRE_EQ(*vol.getxattr_in_snapshot(snap, f_ino, "user.b", buf), 4u);
+    KREQUIRE_EQ(*vol.getxattr_in_snapshot(snap, d_ino, "user.dir", buf), 4u);
+    KREQUIRE_EQ(*vol.get_acl_in_snapshot(snap, f_ino, {}), 1u);
+    KREQUIRE_EQ(*vol.get_acl_in_snapshot(snap, d_ino, {}), 1u);
+
+    KREQUIRE(vol.delete_snapshot(snap).has_value());
+    KEXPECT(vol.fsck().has_value());
+  }
+
+  KEXPECT_EQ(cache.live_allocs, 0u);
+  KEXPECT_EQ(cache.live_bytes, 0u);
+}
+
+KTEST(Orbis, scalability_session_tx_deep_rename_and_wal_shards) {
+  TestDisk disk{2048};
+  TrackingCache cache{};
+  TestRuntime rt{};
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.format().has_value());
+
+    // >32 concurrent session transactions (past old MAX_ACTIVE_SESSION_TX = 32).
+    std::array<std::uint64_t, 40> txs{};
+    for (std::size_t i = 0; i < txs.size(); ++i) {
+      auto tid = vol.tx_begin(500);
+      KREQUIRE(tid.has_value());
+      txs[i] = *tid;
+    }
+
+    // >16 KiB staged write inside one session tx (past old SESSION_TX_STAGE_BYTES = 16 KiB).
+    auto big_f = vol.create_file(ROOT_INODE_ID, "bigtx.bin");
+    KREQUIRE(big_f.has_value());
+    constexpr std::size_t BIG_BYTES = 24 * 1024;
+    auto* payload = new (std::nothrow_t{}) std::byte[BIG_BYTES];
+    auto* actual = new (std::nothrow_t{}) std::byte[BIG_BYTES];
+    KREQUIRE(payload != nullptr && actual != nullptr);
+    fill_pattern({payload, BIG_BYTES}, 88);
+
+    KREQUIRE(vol.tx_stage_write(500, txs[0], *big_f, 0, {payload, BIG_BYTES}).has_value());
+    KREQUIRE(vol.tx_commit(500, txs[0]).has_value());
+    KREQUIRE_EQ(*vol.read(*big_f, 0, {actual, BIG_BYTES}), BIG_BYTES);
+    KEXPECT_EQ(std::memcmp(payload, actual, BIG_BYTES), 0);
+    delete[] payload;
+    delete[] actual;
+
+    // Owner rollback discards all remaining 39 uncommitted transactions cleanly.
+    KEXPECT_EQ(vol.tx_rollback_owner(500), 39u);
+
+    // >64-level directory rename (past old MAX_STACK = 64 in is_descendant).
+    std::uint64_t top_dir = 0;
+    std::uint64_t cur_dir = ROOT_INODE_ID;
+    for (int depth = 0; depth < 72; ++depth) {
+      auto next = vol.mkdir(cur_dir, "d");
+      KREQUIRE(next.has_value());
+      if (depth == 0) {
+        top_dir = *next;
+      }
+      cur_dir = *next;
+    }
+
+    KEXPECT_EQ(vol.rename(ROOT_INODE_ID, "d", cur_dir, "cycle").error(), FsError::InvalidArgument);
+    KEXPECT_NE(top_dir, 0u);
+
+    // Multi-shard WAL causal fsync_inode + power-loss replay.
+    vol.set_active_wal_shard(0);
+    auto wf = vol.create_file(ROOT_INODE_ID, "wal_shard.bin");
+    KREQUIRE(wf.has_value());
+    vol.set_active_wal_shard(2);
+    const std::array<std::byte, 4> wb{std::byte{'W'}, std::byte{'A'}, std::byte{'L'},
+                                      std::byte{'2'}};
+    KREQUIRE_EQ(*vol.write(*wf, 0, wb), wb.size());
+    KREQUIRE(vol.fsync_inode(*wf, 2).has_value());
+    disk.simulate_power_loss();
+  }
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    auto wf = vol.lookup(ROOT_INODE_ID, "wal_shard.bin");
+    KREQUIRE(wf.has_value());
+    std::array<std::byte, 4> wb{};
+    KREQUIRE_EQ(*vol.read(*wf, 0, wb), 4u);
+    KEXPECT_EQ(std::memcmp(wb.data(), "WAL2", 4), 0);
+    KEXPECT(vol.fsck().has_value());
+  }
+
+  KEXPECT_EQ(cache.live_allocs, 0u);
+  KEXPECT_EQ(cache.live_bytes, 0u);
+}
 }  // namespace user::testing

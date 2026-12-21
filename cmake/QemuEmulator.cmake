@@ -136,38 +136,25 @@ function(_erebus_unavailable target message)
 endfunction()
 
 function(_erebus_add_disk_image target output_file size)
-  if(QEMU_IMG_PROGRAM)
-    set(
-      cmd
-      "${QEMU_IMG_PROGRAM}"
-      create
-      -f
-      raw
-      "${output_file}"
-      "${size}"
-    )
-  elseif(Python3_Interpreter_FOUND)
-    set(
-      py_script
-      "import pathlib,sys; s=sys.argv[2].upper(); m={'K':1024,'M':1024**2,'G':1024**3}; n=int(s[:-1])*m[s[-1]] if s[-1:] in m else int(s); p=pathlib.Path(sys.argv[1]); p.parent.mkdir(parents=True,exist_ok=True); f=p.open('wb'); f.truncate(n)"
-    )
+  if(Python3_Interpreter_FOUND)
     set(
       cmd
       "${Python3_EXECUTABLE}"
-      -c
-      "${py_script}"
+      "${CMAKE_SOURCE_DIR}/cmake/scripts/make_orbis_image.py"
       "${output_file}"
+      "--size"
       "${size}"
     )
   else()
-    _erebus_unavailable(${target} "Cannot create ${output_file}: install qemu-img or Python 3.")
+    _erebus_unavailable(${target} "Cannot create ${output_file}: install Python 3.")
     return()
   endif()
 
   add_custom_command(
     OUTPUT "${output_file}"
     COMMAND ${cmd}
-    COMMENT "Creating ${size} raw disk image ${output_file}"
+    DEPENDS "${CMAKE_SOURCE_DIR}/cmake/scripts/make_orbis_image.py"
+    COMMENT "Creating ${size} Orbis GPT disk image ${output_file}"
     VERBATIM
   )
   add_custom_target(${target} DEPENDS "${output_file}")

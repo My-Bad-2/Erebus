@@ -323,6 +323,7 @@ void FsServer::release_owner(std::uint64_t owner) noexcept {
 
   m_buffers.release_owner(
       owner, [this](const rt::SharedBufferSlot* slot) noexcept { clear_last_buf(slot); });
+  m_backend.release_owner(owner);
 }
 
 Reply FsServer::handle_rpc(const rt::rpc::Request& req) noexcept {

@@ -118,7 +118,7 @@ class DevTmpFs final : public vfs_server::FsBackend {
                                                    std::uint32_t dev_id) noexcept;
 
   // Automatically hot-unplugs all device nodes published by a dead/exited driver.
-  void release_owner(std::uint64_t owner_badge) noexcept;
+  void release_owner(std::uint64_t owner_badge) noexcept override;
 
   // FsBackend implementation (thread-safe).
   [[nodiscard]] rt::vfs::FsInfoReply info() const noexcept override;

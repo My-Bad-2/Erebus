@@ -40,6 +40,9 @@ class Backend final : public vfs_server::FsBackend {
 
   // vfs_server::FsBackend
   [[nodiscard]] rt::vfs::FsInfoReply info() const noexcept override;
+  void release_owner(std::uint64_t owner_badge) noexcept override {
+    m_vol.tx_rollback_owner(owner_badge);
+  }
 
   [[nodiscard]] sys::Result<vfs_server::BackendOpenResult> open(
       std::uint64_t dir_node_id, std::string_view rel_path, rt::vfs::Rights rights,

@@ -36,6 +36,7 @@ class FsBackend {
   virtual ~FsBackend() noexcept = default;
 
   [[nodiscard]] virtual rt::vfs::FsInfoReply info() const noexcept = 0;
+  virtual void release_owner(std::uint64_t owner_badge) noexcept { (void)owner_badge; }
 
   // Resolves `rel_path` relative to `dir_node_id` (0 = root).
   // For OpenStatus::Opened, increments any backend open refcount on node_id.

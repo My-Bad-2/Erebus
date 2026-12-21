@@ -935,6 +935,100 @@ class CowBTree {
     return visitor(node_ptr.lba, node_ptr.generation);
   }
 
+  template <typename OnNode, typename OnLeafItem>
+  [[nodiscard]] Result<bool> walk_tree_recursive(const TreePtr& node_ptr,
+                                                 std::uint8_t expected_level, OnNode&& on_node,
+                                                 OnLeafItem&& on_leaf_item) noexcept {
+    auto visit = on_node(node_ptr);
+    if (!visit) {
+      return std::unexpected(visit.error());
+    }
+
+    if (!*visit) {
+      return true;
+    }
+
+    if (expected_level == 0) {
+      if (m_block_cache != nullptr) {
+        auto pinned = m_block_cache->get_or_read(node_ptr.lba);
+        if (!pinned) {
+          return std::unexpected(pinned.error());
+        }
+
+        auto hdr = validate_node_page(node_ptr, pinned->span(), expected_level);
+        if (!hdr) {
+          return std::unexpected(hdr.error());
+        }
+
+        for (std::uint16_t i = 0; i < hdr->item_count; ++i) {
+          const LeafSlot s = load_leaf_slot(pinned->span(), i);
+          const auto val = pinned->span().subspan(s.val_offset, s.val_len);
+          auto cont = on_leaf_item(s.key, val);
+          if (!cont) {
+            return std::unexpected(cont.error());
+          }
+
+          if (!*cont) {
+            return false;
+          }
+        }
+
+        return true;
+      }
+
+      AlignedPage<Cache> page{m_cache};
+      if (!page.valid()) {
+        return std::unexpected(FsError::OutOfMemory);
+      }
+
+      auto hdr = read_node(node_ptr, page.span(), expected_level);
+      if (!hdr) {
+        return std::unexpected(hdr.error());
+      }
+
+      for (std::uint16_t i = 0; i < hdr->item_count; ++i) {
+        const LeafSlot s = load_leaf_slot(page.span(), i);
+        const auto val = page.span().subspan(s.val_offset, s.val_len);
+        auto cont = on_leaf_item(s.key, val);
+        if (!cont) {
+          return std::unexpected(cont.error());
+        }
+
+        if (!*cont) {
+          return false;
+        }
+      }
+
+      return true;
+    }
+
+    // Copy internal node out of cache so no PinnedPage stays held across recursion.
+    AlignedPage<Cache> page{m_cache};
+    if (!page.valid()) {
+      return std::unexpected(FsError::OutOfMemory);
+    }
+
+    auto hdr = read_node(node_ptr, page.span(), expected_level);
+    if (!hdr) {
+      return std::unexpected(hdr.error());
+    }
+
+    for (std::uint16_t i = 0; i < hdr->item_count; ++i) {
+      const InternalSlot s = load_internal_slot(page.span(), i);
+      auto cont = walk_tree_recursive(s.child, static_cast<std::uint8_t>(hdr->level - 1), on_node,
+                                      on_leaf_item);
+      if (!cont) {
+        return cont;
+      }
+
+      if (!*cont) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
   [[nodiscard]] Result<void> verify_recursive(const TreePtr& node_ptr, std::uint8_t expected_level,
                                               const Key* lower_bound, const Key* upper_bound,
                                               bool bypass_cache) noexcept {
@@ -1190,6 +1284,23 @@ class CowBTree {
     }
 
     return for_each_node_recursive(root, root.level, visitor);
+  }
+
+  // Subtree-pruning tree walk: `on_node(ptr)` runs before reading each node; returning false skips
+  // reading and descending into that subtree.
+  template <typename OnNode, typename OnLeafItem>
+  [[nodiscard]] Result<void> walk_tree(const TreePtr& root, OnNode&& on_node,
+                                       OnLeafItem&& on_leaf_item) noexcept {
+    if (root.empty()) {
+      return {};
+    }
+
+    auto r = walk_tree_recursive(root, root.level, on_node, on_leaf_item);
+    if (!r) {
+      return std::unexpected(r.error());
+    }
+
+    return {};
   }
 
   [[nodiscard]] Result<std::size_t> get(const TreePtr& root, const Key& key,

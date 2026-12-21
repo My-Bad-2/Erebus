@@ -1,0 +1,222 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <expected>
+#include <limits>
+#include <span>
+#include <string_view>
+
+#include "math/maths.hpp"
+#include "orbis/bplus_tree.hpp"
+#include "orbis/concepts.hpp"
+#include "orbis/format.hpp"
+
+namespace orbis {
+struct FormatOptions {
+  std::string_view label{"orbis"};
+  std::uint64_t segment_bytes{DEFAULT_SEGMENT_BYTES};
+  std::uint32_t reserved_meta_percent{4};
+};
+
+struct DirEntryView {
+  std::uint64_t ino{0};
+  std::uint64_t dir_seq{0};
+  FileType file_type{FileType::Unknown};
+  std::string_view name{};
+};
+
+struct VolumeStats {
+  std::uint64_t total_blocks{0};
+  std::uint64_t free_blocks{0};
+  std::uint64_t user_free_blocks{0};
+  std::uint64_t reserved_blocks{0};
+  std::uint64_t generation{0};
+  bool read_only{false};
+};
+
+struct SnapshotView {
+  std::uint32_t snap_id{0};
+  std::uint32_t parent_snap_id{0};
+  std::uint64_t created_gen{0};
+  std::uint64_t created_extent_gen{0};
+  std::uint64_t created_ns{0};
+  std::string_view name{};
+};
+
+inline constexpr std::size_t WAL_STAGE_BYTES = BLOCK_SIZE;
+
+template <PageCacheBackend Cache>
+struct WalStaging {
+  AlignedPage<Cache> buf{};
+  std::size_t bytes{0};
+  std::uint32_t count{0};
+  bool overflowed{false};
+
+  [[nodiscard]] bool init(Cache& cache) noexcept {
+    if (!buf.valid()) {
+      buf = AlignedPage<Cache>{cache, WAL_STAGE_BYTES};
+    }
+
+    reset();
+    return buf.valid();
+  }
+
+  void reset() noexcept {
+    bytes = 0;
+    count = 0;
+    overflowed = false;
+  }
+
+  void record_put(const Key& key, std::span<const std::byte> val) noexcept {
+    if (overflowed || !buf.valid()) {
+      overflowed = true;
+      return;
+    }
+
+    const std::size_t need = sizeof(WalRecordHeader) + val.size();
+    if (val.size() > std::numeric_limits<std::uint16_t>::max() ||
+        bytes > WAL_STAGE_BYTES - sizeof(WalFrameHeader) ||
+        need > (WAL_STAGE_BYTES - sizeof(WalFrameHeader)) - bytes) {
+      overflowed = true;
+      return;
+    }
+
+    WalRecordHeader rh{};
+    rh.key = key;
+    rh.op = WalRecordOp::Put;
+    rh.val_len = static_cast<std::uint16_t>(val.size());
+    std::memcpy(buf.data() + bytes, &rh, sizeof(rh));
+    if (!val.empty()) {
+      std::memcpy(buf.data() + bytes + sizeof(rh), val.data(), val.size());
+    }
+
+    bytes += need;
+    ++count;
+  }
+
+  void record_erase(const Key& key) noexcept {
+    if (overflowed || !buf.valid()) {
+      overflowed = true;
+      return;
+    }
+
+    constexpr std::size_t need = sizeof(WalRecordHeader);
+    if (bytes > WAL_STAGE_BYTES - sizeof(WalFrameHeader) ||
+        need > (WAL_STAGE_BYTES - sizeof(WalFrameHeader)) - bytes) {
+      overflowed = true;
+      return;
+    }
+
+    WalRecordHeader rh{};
+    rh.key = key;
+    rh.op = WalRecordOp::Erase;
+    std::memcpy(buf.data() + bytes, &rh, sizeof(rh));
+    bytes += need;
+    ++count;
+  }
+};
+
+template <PageCacheBackend Cache>
+struct WalShard {
+  WalStaging<Cache> stage{};
+  std::uint32_t start_slot{0};
+  std::uint32_t slot_count{0};
+  std::uint32_t write_cursor{0};
+  Checksum128 last_hash{};
+  std::uint64_t last_lsn{0};
+
+  void reset_for_epoch(const Uuid& uuid, std::uint64_t gen, std::uint32_t shard_id) noexcept {
+    write_cursor = 0;
+    last_hash = compute_wal_shard_seed(uuid, gen, shard_id);
+    last_lsn = 0;
+    stage.reset();
+  }
+};
+
+enum class SessionOpKind : std::uint8_t {
+  CreateFile = 1,
+  Mkdir = 2,
+  Write = 3,
+  Truncate = 4,
+  Unlink = 5,
+  Rmdir = 6,
+  Rename = 7,
+  Link = 8,
+  SetXattr = 9,
+  RemoveXattr = 10,
+  Chmod = 11,
+  Chown = 12,
+  Utimens = 13,
+};
+
+struct SessionOpHeader {
+  SessionOpKind kind{SessionOpKind::Write};
+  std::uint8_t reserved0{0};
+  std::uint16_t name1_len{0};
+  std::uint16_t name2_len{0};
+  std::uint16_t reserved1{0};
+  std::uint32_t payload_len{0};
+  std::uint32_t mode_or_uid{0};
+  std::uint32_t gid{0};
+  std::uint32_t reserved2{0};
+  std::uint64_t arg0{0};
+  std::uint64_t arg1{0};
+  std::uint64_t arg2{0};
+};
+
+// Dynamically growing session transaction stage buffer backed by PageCacheBackend.
+template <PageCacheBackend Cache>
+struct SessionTxSlot {
+  std::uint64_t owner_id{0};
+  std::uint64_t tx_id{0};
+  std::size_t capacity{0};
+  std::size_t used_bytes{0};
+  std::uint32_t op_count{0};
+  AlignedPage<Cache> stage{};
+
+  void reset() noexcept {
+    owner_id = 0;
+    tx_id = 0;
+    capacity = 0;
+    used_bytes = 0;
+    op_count = 0;
+    stage.reset();
+  }
+
+  [[nodiscard]] Result<void> ensure_capacity(Cache& cache, std::size_t need_total) noexcept {
+    if (need_total <= capacity && stage.valid()) {
+      return {};
+    }
+
+    std::size_t target = capacity == 0 ? BLOCK_SIZE : capacity;
+    while (target < need_total) {
+      if (target > std::numeric_limits<std::size_t>::max() / 2) {
+        target = need_total;
+        break;
+      }
+
+      target *= 2;
+    }
+
+    const auto aligned = ulib::maths::align_up_checked<std::size_t>(target, BLOCK_SIZE);
+    if (!aligned || *aligned == 0) [[unlikely]] {
+      return std::unexpected(FsError::OutOfBounds);
+    }
+
+    AlignedPage<Cache> grown{cache, *aligned};
+    if (!grown.valid()) [[unlikely]] {
+      return std::unexpected(FsError::OutOfMemory);
+    }
+
+    if (used_bytes > 0 && stage.valid()) {
+      std::memcpy(grown.data(), stage.data(), used_bytes);
+    }
+
+    stage = std::move(grown);
+    capacity = *aligned;
+    return {};
+  }
+};
+}  // namespace orbis
