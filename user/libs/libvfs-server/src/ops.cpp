@@ -4,6 +4,7 @@ import std;
 import erebus.base;
 import erebus.rt;
 import erebus.sys;
+import erebus.libc;
 
 namespace user::vfs_server {
 using rt::rpc::Reply;
@@ -606,5 +607,711 @@ Reply FsServer::handle_release_owner(const rt::rpc::Request& req) noexcept {
 
   release_owner(rt::vfs::unpack_badge_owner(body->owner_badge));
   return Reply::ok();
+}
+
+sys::Result<const FsServer::HandleSlot*> FsServer::require_handle(std::uint64_t owner,
+                                                                  std::uint32_t handle_id,
+                                                                  Rights required) noexcept {
+  const HandleSlot* slot = find_handle(owner, handle_id);
+  if (slot == nullptr) {
+    return std::unexpected(sys::Error::NotFound);
+  }
+
+  if (!rt::vfs::has_right(slot->rights, required)) [[unlikely]] {
+    return std::unexpected(sys::Error::AccessDenied);
+  }
+
+  return slot;
+}
+
+sys::Result<std::span<std::byte>> FsServer::resolve_vmo_slice(std::uint64_t owner,
+                                                              std::uint32_t buf_id,
+                                                              std::uint64_t offset,
+                                                              std::uint64_t len,
+                                                              bool require_writable) noexcept {
+  const rt::SharedBufferSlot* buf = m_buffers.find(owner, buf_id);
+  if (buf == nullptr) {
+    return std::unexpected(sys::Error::NotFound);
+  }
+
+  if (require_writable && !buf->writable) [[unlikely]] {
+    return std::unexpected(sys::Error::AccessDenied);
+  }
+
+  auto end = ulib::maths::checked_add(offset, len);
+  if (!end || *end > buf->size) [[unlikely]] {
+    return std::unexpected(sys::Error::OutOfBounds);
+  }
+
+  return std::span{buf->ptr + offset, len};
+}
+
+Reply FsServer::handle_set_attr(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::SetAttrReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  constexpr auto ALLOWED = std::to_underlying(rt::vfs::SetAttrMask::All);
+  if ((std::to_underlying(body->mask) & ~ALLOWED) != 0) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidFlags);
+  }
+
+  auto slot = require_handle(owner, body->handle_id, Rights::Write);
+  if (!slot) {
+    return Reply::error(slot.error());
+  }
+
+  auto res = m_backend.set_attr((*slot)->node_id, *body);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_link(const rt::rpc::Request& req, std::uint64_t owner,
+                            MountFlags badge_flags) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::RenameReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  auto old_path = body->checked_old();
+  auto new_path = body->checked_new();
+  if (!old_path || !new_path || !rt::vfs::is_canonical_path(*old_path) ||
+      !rt::vfs::is_canonical_path(*new_path) || *old_path == "/" || *new_path == "/") [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto old_dir = resolve_dir_cap(owner, badge_flags, body->old_dir_handle);
+  auto new_dir = resolve_dir_cap(owner, badge_flags, body->new_dir_handle);
+  if (!old_dir) {
+    return Reply::error(old_dir.error());
+  }
+
+  if (!new_dir) {
+    return Reply::error(new_dir.error());
+  }
+
+  if (!rt::vfs::has_right(old_dir->second, Rights::Traverse) ||
+      !rt::vfs::has_right(new_dir->second, Rights::ModifyDir)) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  auto res = m_backend.link(old_dir->first, *old_path, new_dir->first, *new_path);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_symlink(const rt::rpc::Request& req, std::uint64_t owner,
+                               MountFlags badge_flags) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::SymlinkReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  auto path = body->checked_path();
+  auto target = body->checked_target();
+  if (!path || !target || !rt::vfs::is_canonical_path(*path) || *path == "/") [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto dir = resolve_dir_cap(owner, badge_flags, body->dir_handle);
+  if (!dir) {
+    return Reply::error(dir.error());
+  }
+
+  if (!rt::vfs::has_right(dir->second, Rights::ModifyDir)) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  auto res = m_backend.symlink(dir->first, *path, *target);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_readlink(const rt::rpc::Request& req, std::uint64_t owner,
+                                MountFlags badge_flags) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::PathAtReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  auto path = body->checked_path();
+  if (!path || !rt::vfs::is_canonical_path(*path) || *path == "/") [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto dir = resolve_dir_cap(owner, badge_flags, body->dir_handle);
+  if (!dir) {
+    return Reply::error(dir.error());
+  }
+
+  if (!rt::vfs::has_right(dir->second, Rights::Stat)) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  rt::vfs::ReadlinkReply reply{};
+  auto n = m_backend.readlink(dir->first, *path, reply.target);
+  if (!n) {
+    return Reply::error(n.error());
+  }
+
+  reply.target_len = static_cast<std::uint16_t>(*n);
+  return Reply::ok(reply);
+}
+
+Reply FsServer::handle_fallocate(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::FallocateReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  auto slot = require_handle(owner, body->handle_id, Rights::Write);
+  if (!slot) {
+    return Reply::error(slot.error());
+  }
+
+  if ((*slot)->kind == NodeKind::Directory) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto res = m_backend.fallocate((*slot)->node_id, body->offset, body->len, body->mode);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_reflink(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::ReflinkReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  auto src = require_handle(owner, body->src_handle, Rights::Read);
+  if (!src) {
+    return Reply::error(src.error());
+  }
+
+  auto dst = require_handle(owner, body->dst_handle, Rights::Write);
+  if (!dst) {
+    return Reply::error(dst.error());
+  }
+
+  if ((*src)->kind != NodeKind::Regular || (*dst)->kind != NodeKind::Regular) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto res = m_backend.reflink((*src)->node_id, (*dst)->node_id);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_set_xattr(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::SetXattrReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  auto name = body->checked_name();
+  if (!name) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto slot = require_handle(owner, body->handle_id, Rights::Write);
+  if (!slot) {
+    return Reply::error(slot.error());
+  }
+
+  std::span<const std::byte> val{};
+  if (body->buf_id == 0) {
+    auto inl = body->checked_inline_val();
+    if (!inl) [[unlikely]] {
+      return Reply::error(sys::Error::InvalidArgument);
+    }
+
+    val = *inl;
+  } else {
+    auto slice = resolve_vmo_slice(owner, body->buf_id, body->buf_offset, body->val_len, false);
+    if (!slice) {
+      return Reply::error(slice.error());
+    }
+
+    val = *slice;
+  }
+
+  auto res = m_backend.set_xattr((*slot)->node_id, *name, val, body->flags);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_get_xattr(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::GetXattrReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  auto name = body->checked_name();
+  if (!name) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto slot = require_handle(owner, body->handle_id, Rights::Stat);
+  if (!slot) {
+    return Reply::error(slot.error());
+  }
+
+  rt::vfs::GetXattrReply reply{};
+  if (body->buf_id == 0) {
+    std::size_t cap =
+        static_cast<std::size_t>(std::min<std::uint64_t>(body->max_len, rt::vfs::MAX_INLINE_IO));
+    auto n = m_backend.get_xattr((*slot)->node_id, *name,
+                                 std::span<std::byte>{reply.inline_val.data(), cap});
+    if (!n) {
+      return Reply::error(n.error());
+    }
+
+    reply.val_len = *n;
+    reply.inline_len = static_cast<std::uint32_t>(std::min<std::size_t>(*n, cap));
+    return Reply::ok(reply);
+  }
+
+  auto slice = resolve_vmo_slice(owner, body->buf_id, body->buf_offset, body->max_len, true);
+  if (!slice) {
+    return Reply::error(slice.error());
+  }
+
+  auto n = m_backend.get_xattr((*slot)->node_id, *name, *slice);
+  if (!n) {
+    return Reply::error(n.error());
+  }
+
+  reply.val_len = *n;
+  reply.inline_len = 0;
+  return Reply::ok(reply);
+}
+
+Reply FsServer::handle_remove_xattr(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::RemoveXattrReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  auto name = body->checked_name();
+  if (!name) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto slot = require_handle(owner, body->handle_id, Rights::Write);
+  if (!slot) {
+    return Reply::error(slot.error());
+  }
+
+  auto res = m_backend.remove_xattr((*slot)->node_id, *name);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_list_xattr(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::ListXattrReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  auto slot = require_handle(owner, body->handle_id, Rights::Stat);
+  if (!slot) {
+    return Reply::error(slot.error());
+  }
+
+  rt::vfs::ListXattrReply reply{};
+  auto batch = m_backend.list_xattr((*slot)->node_id, body->cursor, reply.names);
+  if (!batch) {
+    return Reply::error(batch.error());
+  }
+
+  reply.next_cursor = batch->next_cursor;
+  reply.bytes_len = batch->bytes_len;
+  reply.count = batch->count;
+  reply.eof = batch->eof ? 1u : 0u;
+  return Reply::ok(reply);
+}
+
+Reply FsServer::handle_set_acl(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::SetAclReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  auto slot = require_handle(owner, body->handle_id, Rights::Write);
+  if (!slot) {
+    return Reply::error(slot.error());
+  }
+
+  if (body->buf_id == 0) {
+    if (body->entry_count > rt::vfs::MAX_INLINE_ACL_ENTRIES) [[unlikely]] {
+      return Reply::error(sys::Error::InvalidArgument);
+    }
+
+    auto res = m_backend.set_acl((*slot)->node_id, std::span<const rt::vfs::AclEntry>{
+                                                       body->entries.data(), body->entry_count});
+    return res ? Reply::ok() : Reply::error(res.error());
+  }
+
+  auto bytes =
+      ulib::maths::checked_mul<std::uint64_t>(body->entry_count, sizeof(rt::vfs::AclEntry));
+  if (!bytes) [[unlikely]] {
+    return Reply::error(sys::Error::OutOfBounds);
+  }
+
+  auto slice = resolve_vmo_slice(owner, body->buf_id, body->buf_offset, *bytes, false);
+  if (!slice) {
+    return Reply::error(slice.error());
+  }
+
+  // Copy out of client-shared VMO to prevent TOCTOU and alignment UB.
+  std::unique_ptr<rt::vfs::AclEntry[]> tmp{};
+  std::span<const rt::vfs::AclEntry> entries{};
+  if (body->entry_count > 0) {
+    tmp.reset(new (std::nothrow) rt::vfs::AclEntry[body->entry_count]);
+    if (!tmp) [[unlikely]] {
+      return Reply::error(sys::Error::OutOfMemory);
+    }
+
+    std::memcpy(tmp.get(), slice->data(), slice->size());
+    entries = std::span<const rt::vfs::AclEntry>{tmp.get(), body->entry_count};
+  }
+
+  auto res = m_backend.set_acl((*slot)->node_id, entries);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_get_acl(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::GetAclReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  auto slot = require_handle(owner, body->handle_id, Rights::Stat);
+  if (!slot) {
+    return Reply::error(slot.error());
+  }
+
+  rt::vfs::GetAclReply reply{};
+  if (body->buf_id == 0) {
+    std::size_t cap = std::min<std::size_t>(body->max_entries, rt::vfs::MAX_INLINE_ACL_ENTRIES);
+    auto n = m_backend.get_acl((*slot)->node_id,
+                               std::span<rt::vfs::AclEntry>{reply.entries.data(), cap});
+    if (!n) {
+      return Reply::error(n.error());
+    }
+
+    reply.entry_count = static_cast<std::uint32_t>(*n);
+    reply.inline_count = static_cast<std::uint32_t>(std::min<std::size_t>(*n, cap));
+    return Reply::ok(reply);
+  }
+
+  auto bytes =
+      ulib::maths::checked_mul<std::uint64_t>(body->max_entries, sizeof(rt::vfs::AclEntry));
+  if (!bytes) [[unlikely]] {
+    return Reply::error(sys::Error::OutOfBounds);
+  }
+
+  auto slice = resolve_vmo_slice(owner, body->buf_id, body->buf_offset, *bytes, true);
+  if (!slice) {
+    return Reply::error(slice.error());
+  }
+
+  std::unique_ptr<rt::vfs::AclEntry[]> tmp{};
+  std::span<rt::vfs::AclEntry> dst{};
+  if (body->max_entries > 0) {
+    tmp.reset(new (std::nothrow) rt::vfs::AclEntry[body->max_entries]);
+    if (!tmp) [[unlikely]] {
+      return Reply::error(sys::Error::OutOfMemory);
+    }
+
+    dst = std::span<rt::vfs::AclEntry>{tmp.get(), body->max_entries};
+  }
+
+  auto n = m_backend.get_acl((*slot)->node_id, dst);
+  if (!n) {
+    return Reply::error(n.error());
+  }
+
+  std::size_t copied = std::min<std::size_t>(*n, body->max_entries);
+  if (copied > 0) {
+    std::memcpy(slice->data(), tmp.get(), copied * sizeof(rt::vfs::AclEntry));
+  }
+
+  reply.entry_count = static_cast<std::uint32_t>(*n);
+  reply.inline_count = 0;
+  return Reply::ok(reply);
+}
+
+Reply FsServer::handle_remove_acl(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::HandleReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  auto slot = require_handle(owner, body->handle_id, Rights::Write);
+  if (!slot) {
+    return Reply::error(slot.error());
+  }
+
+  auto res = m_backend.remove_acl((*slot)->node_id);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_snapshot_create(const rt::rpc::Request& req,
+                                       MountFlags badge_flags) noexcept {
+  req.release_caps(0);
+  if (!rt::vfs::has_right(root_rights(badge_flags), Rights::Admin)) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  auto body = req.read<rt::vfs::SnapshotCreateReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  auto name = body->checked_name();
+  if (!name) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto id = m_backend.create_snapshot(*name, body->parent_snap_id);
+  return id ? Reply::ok(rt::vfs::SnapshotIdReply{.snap_id = *id}) : Reply::error(id.error());
+}
+
+Reply FsServer::handle_snapshot_delete(const rt::rpc::Request& req,
+                                       MountFlags badge_flags) noexcept {
+  req.release_caps(0);
+  if (!rt::vfs::has_right(root_rights(badge_flags), Rights::Admin)) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  auto body = req.read<rt::vfs::SnapshotIdReq>();
+  if (!body || body->snap_id == 0) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto res = m_backend.delete_snapshot(body->snap_id);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_snapshot_stat(const rt::rpc::Request& req, MountFlags badge_flags) noexcept {
+  req.release_caps(0);
+  if (!rt::vfs::has_right(root_rights(badge_flags), Rights::Stat)) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  auto body = req.read<rt::vfs::SnapshotIdReq>();
+  if (!body || body->snap_id == 0) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto info = m_backend.stat_snapshot(body->snap_id);
+  return info ? Reply::ok(*info) : Reply::error(info.error());
+}
+
+Reply FsServer::handle_snapshot_list(const rt::rpc::Request& req, MountFlags badge_flags) noexcept {
+  req.release_caps(0);
+  if (!rt::vfs::has_right(root_rights(badge_flags), Rights::Stat)) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  auto body = req.read<rt::vfs::SnapshotListReq>();
+  if (!body) [[unlikely]] {
+    return Reply::error(body.error());
+  }
+
+  std::size_t cap = std::min<std::size_t>(body->max_entries, rt::vfs::MAX_SNAPSHOT_LIST_BATCH);
+  rt::vfs::SnapshotListReply reply{};
+  auto batch = m_backend.list_snapshots(
+      body->start_snap_id, std::span<rt::vfs::SnapshotInfo>{reply.entries.data(), cap});
+  if (!batch) {
+    return Reply::error(batch.error());
+  }
+
+  reply.next_snap_id = batch->next_snap_id;
+  reply.count = batch->count;
+  reply.eof = batch->eof ? 1u : 0u;
+  return Reply::ok(reply);
+}
+
+Reply FsServer::handle_snapshot_stat_path(const rt::rpc::Request& req,
+                                          MountFlags badge_flags) noexcept {
+  req.release_caps(0);
+  if (!rt::vfs::has_right(root_rights(badge_flags), Rights::Stat)) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  auto body = req.read<rt::vfs::SnapshotStatPathReq>();
+  if (!body || body->snap_id == 0) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto path = body->checked_path();
+  if (!path || !rt::vfs::is_canonical_path(*path)) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto st = m_backend.stat_in_snapshot(body->snap_id, *path);
+  return st ? Reply::ok(*st) : Reply::error(st.error());
+}
+
+Reply FsServer::handle_snapshot_read(const rt::rpc::Request& req, std::uint64_t owner,
+                                     MountFlags badge_flags) noexcept {
+  req.release_caps(0);
+  if (!rt::vfs::has_right(root_rights(badge_flags), Rights::Read)) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  auto body = req.read<rt::vfs::SnapshotReadReq>();
+  if (!body || body->snap_id == 0) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto slice = resolve_vmo_slice(owner, body->buf_id, body->buf_offset, body->len, true);
+  if (!slice) {
+    return Reply::error(slice.error());
+  }
+
+  auto n = m_backend.read_in_snapshot(body->snap_id, body->node_id, body->file_offset, *slice);
+  return n ? Reply::ok(rt::vfs::IoReply{.bytes_transferred = *n}) : Reply::error(n.error());
+}
+
+Reply FsServer::handle_tx_begin(const rt::rpc::Request& req, std::uint64_t owner,
+                                MountFlags badge_flags) noexcept {
+  req.release_caps(0);
+  if (!rt::vfs::has_right(root_rights(badge_flags), Rights::Write)) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  auto tx = m_backend.tx_begin(owner);
+  return tx ? Reply::ok(rt::vfs::TxIdReply{.tx_id = *tx}) : Reply::error(tx.error());
+}
+
+Reply FsServer::handle_tx_stage_write(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::TxStageWriteReq>();
+  if (!body || body->tx_id == 0) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto slot = require_handle(owner, body->handle_id, Rights::Write);
+  if (!slot) {
+    return Reply::error(slot.error());
+  }
+
+  if ((*slot)->kind != NodeKind::Regular) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  std::span<const std::byte> data{};
+  if (body->buf_id == 0) {
+    if (body->inline_len > rt::vfs::MAX_INLINE_IO) [[unlikely]] {
+      return Reply::error(sys::Error::InvalidArgument);
+    }
+
+    data = std::span<const std::byte>{body->inline_data.data(), body->inline_len};
+  } else {
+    auto slice = resolve_vmo_slice(owner, body->buf_id, body->buf_offset, body->len, false);
+    if (!slice) {
+      return Reply::error(slice.error());
+    }
+
+    data = *slice;
+  }
+
+  auto res =
+      m_backend.tx_stage_write(owner, body->tx_id, (*slot)->node_id, body->file_offset, data);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_tx_stage_rename(const rt::rpc::Request& req, std::uint64_t owner,
+                                       MountFlags badge_flags) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::TxStageRenameReq>();
+  if (!body || body->tx_id == 0) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto old_path = body->checked_old();
+  auto new_path = body->checked_new();
+  if (!old_path || !new_path || !rt::vfs::is_canonical_path(*old_path) ||
+      !rt::vfs::is_canonical_path(*new_path) || *old_path == "/" || *new_path == "/") [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto old_dir = resolve_dir_cap(owner, badge_flags, body->old_dir_handle);
+  auto new_dir = resolve_dir_cap(owner, badge_flags, body->new_dir_handle);
+  if (!old_dir) {
+    return Reply::error(old_dir.error());
+  }
+
+  if (!new_dir) {
+    return Reply::error(new_dir.error());
+  }
+
+  if (!rt::vfs::has_right(old_dir->second, Rights::ModifyDir) ||
+      !rt::vfs::has_right(new_dir->second, Rights::ModifyDir)) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  auto res = m_backend.tx_stage_rename(owner, body->tx_id, old_dir->first, *old_path,
+                                       new_dir->first, *new_path);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_tx_stage_unlink(const rt::rpc::Request& req, std::uint64_t owner,
+                                       MountFlags badge_flags) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::TxStageUnlinkReq>();
+  if (!body || body->tx_id == 0) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto path = body->checked_path();
+  if (!path || !rt::vfs::is_canonical_path(*path) || *path == "/") [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto dir = resolve_dir_cap(owner, badge_flags, body->dir_handle);
+  if (!dir) {
+    return Reply::error(dir.error());
+  }
+
+  if (!rt::vfs::has_right(dir->second, Rights::ModifyDir)) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  auto res = m_backend.tx_stage_unlink(owner, body->tx_id, dir->first, *path);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_tx_commit(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::TxIdReq>();
+  if (!body || body->tx_id == 0) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto res = m_backend.tx_commit(owner, body->tx_id);
+  return res ? Reply::ok() : Reply::error(res.error());
+}
+
+Reply FsServer::handle_tx_abort(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::TxIdReq>();
+  if (!body || body->tx_id == 0) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  auto res = m_backend.tx_abort(owner, body->tx_id);
+  return res ? Reply::ok() : Reply::error(res.error());
 }
 }  // namespace user::vfs_server

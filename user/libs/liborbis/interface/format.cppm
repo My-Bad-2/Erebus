@@ -524,7 +524,7 @@ struct AclEntry {
   AclTag tag{AclTag::Everyone};
   AclType type{AclType::Allow};
   std::uint16_t flags{0};
-  std::uint32_t perms{0};
+  AclPerm perms{0};
   std::uint32_t principal_id{0};
   std::uint32_t reserved{0};
 };

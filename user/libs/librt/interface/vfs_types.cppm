@@ -22,6 +22,14 @@ inline constexpr std::size_t RING_CAPACITY = 64;
 inline constexpr std::size_t MAX_REPARSE_HOPS = 8;
 inline constexpr std::size_t MAX_NAMESPACE_ENTRIES = 16;
 
+inline constexpr std::size_t MAX_INLINE_XATTR_PAYLOAD = 472;
+inline constexpr std::size_t MAX_XATTR_LIST_BYTES = 480;
+inline constexpr std::size_t MAX_INLINE_ACL_ENTRIES = 30;
+inline constexpr std::size_t MAX_SNAPSHOT_NAME = 64;
+inline constexpr std::size_t MAX_SNAPSHOT_LIST_BATCH = 5;
+inline constexpr std::uint64_t UTIME_OMIT = std::numeric_limits<std::uint64_t>::max();
+inline constexpr std::uint64_t UTIME_NOW = std::numeric_limits<std::uint64_t>::max() - 1;
+
 // High bits of a minted FS endpoint badge encode kernel-enforced per-mount restrictions.
 inline constexpr std::uint64_t BADGE_OWNER_MASK = (std::uint64_t{1} << 60) - 1;
 inline constexpr std::uint64_t BADGE_FLAG_READ_ONLY = std::uint64_t{1} << 62;
@@ -97,6 +105,25 @@ enum class FsCaps : std::uint32_t {
   IoRing = 1u << 2,
   Sync = 1u << 3,
   Rename = 1u << 4,
+  Symlink = 1u << 5,
+  HardLink = 1u << 6,
+  Xattr = 1u << 7,
+  Acl = 1u << 8,
+  Fallocate = 1u << 9,
+  Reflink = 1u << 10,
+  Snapshot = 1u << 11,
+  Transaction = 1u << 12,
+};
+
+enum class SetAttrMask : std::uint32_t {
+  None = 0,
+  Mode = 1u << 0,
+  Uid = 1u << 1,
+  Gid = 1u << 2,
+  Atime = 1u << 3,
+  Mtime = 1u << 4,
+  Flags = 1u << 5,
+  All = Mode | Uid | Gid | Atime | Mtime | Flags,
 };
 }  // namespace user::rt::vfs
 
@@ -114,6 +141,9 @@ struct erebus::enable_bitmask_ops<user::rt::vfs::IoFlags> : std::true_type {};
 
 export template <>
 struct erebus::enable_bitmask_ops<user::rt::vfs::FsCaps> : std::true_type {};
+
+export template <>
+struct erebus::enable_bitmask_ops<user::rt::vfs::SetAttrMask> : std::true_type {};
 
 export namespace user::rt::vfs {
 using ulib::has_flag;
@@ -203,27 +233,52 @@ enum class VfsOp : std::uint32_t {
 
 // Filesystem Data Plane Opcodes (erebus.vfs.fs.v1)
 enum class FsOp : std::uint32_t {
-  Open = 1,              // OpenReq -> OpenReply (+ optional cap(0) on Reparse/Service)
-  Close = 2,             // HandleReq -> empty
-  StatHandle = 3,        // HandleReq -> Stat
-  StatPath = 4,          // PathAtReq -> Stat
-  ReadInline = 5,        // ReadInlineReq -> ReadInlineReply
-  WriteInline = 6,       // WriteInlineReq -> IoReply
-  RegisterBuffer = 7,    // RegisterBufferReq + 1 VMO cap -> BufferReply
-  UnregisterBuffer = 8,  // BufferIdReq -> empty
-  ReadVmo = 9,           // VmoIoReq -> IoReply
-  WriteVmo = 10,         // VmoIoReq -> IoReply
-  OpenRing = 11,         // OpenRingReq + ring_vmo + client_bell -> OpenRingReply + server_bell
-  CloseRing = 12,        // RingIdReq -> empty
-  Truncate = 13,         // TruncateReq -> empty
-  ReadDir = 14,          // ReadDirReq -> ReadDirReply
-  Mkdir = 15,            // MkdirReq -> empty
-  Unlink = 16,           // PathAtReq -> empty
-  Rename = 17,           // RenameReq -> empty
-  Sync = 18,             // HandleReq (handle_id == 0 syncs entire FS) -> empty
-  GetBackingVmo = 19,    // GetBackingVmoReq -> GetBackingVmoReply + 1 VMO cap
-  FsInfo = 20,           // empty -> FsInfoReply
-  ReleaseOwner = 21,     // rpc::OwnerReq (badge == 0) -> empty
+  Open = 1,               // OpenReq -> OpenReply (+ optional cap(0) on Reparse/Service)
+  Close = 2,              // HandleReq -> empty
+  StatHandle = 3,         // HandleReq -> Stat
+  StatPath = 4,           // PathAtReq -> Stat
+  ReadInline = 5,         // ReadInlineReq -> ReadInlineReply
+  WriteInline = 6,        // WriteInlineReq -> IoReply
+  RegisterBuffer = 7,     // RegisterBufferReq + 1 VMO cap -> BufferReply
+  UnregisterBuffer = 8,   // BufferIdReq -> empty
+  ReadVmo = 9,            // VmoIoReq -> IoReply
+  WriteVmo = 10,          // VmoIoReq -> IoReply
+  OpenRing = 11,          // OpenRingReq + ring_vmo + client_bell -> OpenRingReply + server_bell
+  CloseRing = 12,         // RingIdReq -> empty
+  Truncate = 13,          // TruncateReq -> empty
+  ReadDir = 14,           // ReadDirReq -> ReadDirReply
+  Mkdir = 15,             // MkdirReq -> empty
+  Unlink = 16,            // PathAtReq -> empty
+  Rename = 17,            // RenameReq -> empty
+  Sync = 18,              // HandleReq (handle_id == 0 syncs entire FS) -> empty
+  GetBackingVmo = 19,     // GetBackingVmoReq -> GetBackingVmoReply + 1 VMO cap
+  FsInfo = 20,            // empty -> FsInfoReply
+  ReleaseOwner = 21,      // rpc::OwnerReq (badge == 0) -> empty
+  SetAttr = 22,           // SetAttrReq -> empty
+  Link = 23,              // RenameReq (old_dir/old_path -> new_dir/new_path) -> empty
+  Symlink = 24,           // SymlinkReq -> empty
+  Readlink = 25,          // PathAtReq -> ReadlinkReply
+  Fallocate = 26,         // FallocateReq -> empty
+  Reflink = 27,           // ReflinkReq -> empty
+  SetXattr = 28,          // SetXattrReq -> empty
+  GetXattr = 29,          // GetXattrReq -> GetXattrReply
+  RemoveXattr = 30,       // RemoveXattrReq -> empty
+  ListXattr = 31,         // ListXattrReq -> ListXattrReply
+  SetAcl = 32,            // SetAclReq -> empty
+  GetAcl = 33,            // GetAclReq -> GetAclReply
+  RemoveAcl = 34,         // HandleReq -> empty
+  SnapshotCreate = 35,    // SnapshotCreateReq -> SnapshotIdReply
+  SnapshotDelete = 36,    // SnapshotIdReq -> empty
+  SnapshotStat = 37,      // SnapshotIdReq -> SnapshotInfo
+  SnapshotList = 38,      // SnapshotListReq -> SnapshotListReply
+  SnapshotStatPath = 39,  // SnapshotStatPathReq -> Stat
+  SnapshotRead = 40,      // SnapshotReadReq -> IoReply (writes into registered VMO)
+  TxBegin = 41,           // empty -> TxIdReply
+  TxStageWrite = 42,      // TxStageWriteReq -> empty
+  TxStageRename = 43,     // TxStageRenameReq -> empty
+  TxStageUnlink = 44,     // TxStageUnlinkReq -> empty
+  TxCommit = 45,          // TxIdReq -> empty
+  TxAbort = 46,           // TxIdReq -> empty
 };
 
 // Async IoRing Submission / Completion Entries (Mode 3)
@@ -289,9 +344,10 @@ static_assert(sizeof(DirEntry) == 72);
 static_assert(rpc::Payload<DirEntry>);
 
 namespace detail {
+template <std::size_t N = MAX_PATH>
 [[nodiscard]] constexpr std::optional<std::string_view> checked_wire_path(
-    const std::array<char, MAX_PATH>& buf, std::uint16_t len) noexcept {
-  if (len == 0 || len > MAX_PATH) [[unlikely]] {
+    const std::array<char, N>& buf, std::uint16_t len) noexcept {
+  if (len == 0 || len > N) [[unlikely]] {
     return std::nullopt;
   }
 
@@ -621,4 +677,332 @@ struct UnpublishDeviceReq {
   std::uint32_t dev_id{0};
 };
 static_assert(rpc::Payload<UnpublishDeviceReq>);
+
+struct SetAttrReq {
+  std::uint32_t handle_id{0};
+  SetAttrMask mask{SetAttrMask::None};
+  std::uint32_t mode{0};
+  std::uint32_t uid{0};
+  std::uint32_t gid{0};
+  std::uint32_t inode_flags{0};
+  std::uint64_t atime_ns{UTIME_OMIT};
+  std::uint64_t mtime_ns{UTIME_OMIT};
+};
+static_assert(sizeof(SetAttrReq) == 40);
+static_assert(rpc::Payload<SetAttrReq>);
+
+struct SymlinkReq {
+  std::uint32_t dir_handle{0};
+  std::uint16_t path_len{0};
+  std::uint16_t target_len{0};
+  std::array<char, MAX_PATH> path{};
+  std::array<char, MAX_PATH> target{};
+
+  [[nodiscard]] constexpr std::optional<std::string_view> checked_path() const noexcept {
+    return detail::checked_wire_path(path, path_len);
+  }
+
+  [[nodiscard]] constexpr std::optional<std::string_view> checked_target() const noexcept {
+    return detail::checked_wire_path(target, target_len);
+  }
+};
+static_assert(sizeof(SymlinkReq) == 488);
+static_assert(rpc::Payload<SymlinkReq>);
+
+struct ReadlinkReply {
+  std::uint16_t target_len{0};
+  std::uint16_t reserved{0};
+  std::array<char, MAX_PATH> target{};
+
+  [[nodiscard]] constexpr std::string_view target_view() const noexcept {
+    return {target.data(), std::min<std::size_t>(target_len, MAX_PATH)};
+  }
+};
+static_assert(sizeof(ReadlinkReply) == 244);
+static_assert(rpc::Payload<ReadlinkReply>);
+
+struct FallocateReq {
+  std::uint32_t handle_id{0};
+  std::uint32_t mode{0};
+  std::uint64_t offset{0};
+  std::uint64_t len{0};
+};
+static_assert(sizeof(FallocateReq) == 24);
+static_assert(rpc::Payload<FallocateReq>);
+
+struct ReflinkReq {
+  std::uint32_t src_handle{0};
+  std::uint32_t dst_handle{0};
+};
+static_assert(sizeof(ReflinkReq) == 8);
+static_assert(rpc::Payload<ReflinkReq>);
+
+// payload[0..name_len) holds the UTF-8 xattr name.
+// If buf_id == 0, payload[name_len..name_len+val_len) holds the inline value.
+// If buf_id != 0, SharedBuffer[buf_offset..buf_offset+val_len) holds an arbitrary-sized value.
+struct SetXattrReq {
+  std::uint32_t handle_id{0};
+  std::uint32_t flags{0};
+  std::uint32_t buf_id{0};
+  std::uint16_t name_len{0};
+  std::uint16_t reserved{0};
+  std::uint64_t buf_offset{0};
+  std::uint64_t val_len{0};
+  std::array<std::byte, MAX_INLINE_XATTR_PAYLOAD> payload{};
+
+  [[nodiscard]] std::optional<std::string_view> checked_name() const noexcept {
+    if (name_len == 0 || name_len > MAX_INLINE_XATTR_PAYLOAD) [[unlikely]] {
+      return std::nullopt;
+    }
+
+    return std::string_view{reinterpret_cast<const char*>(payload.data()), name_len};
+  }
+
+  [[nodiscard]] std::optional<std::span<const std::byte>> checked_inline_val() const noexcept {
+    if (name_len == 0 || name_len > MAX_INLINE_XATTR_PAYLOAD) [[unlikely]] {
+      return std::nullopt;
+    }
+
+    if (val_len > MAX_INLINE_XATTR_PAYLOAD - name_len) [[unlikely]] {
+      return std::nullopt;
+    }
+
+    return std::span<const std::byte>{payload.data() + name_len, static_cast<std::size_t>(val_len)};
+  }
+};
+static_assert(sizeof(SetXattrReq) == 504);
+static_assert(rpc::Payload<SetXattrReq>);
+
+struct GetXattrReq {
+  std::uint32_t handle_id{0};
+  std::uint32_t buf_id{0};
+  std::uint64_t buf_offset{0};
+  std::uint64_t max_len{0};
+  std::uint16_t name_len{0};
+  std::uint16_t reserved0{0};
+  std::uint32_t reserved1{0};
+  std::array<char, MAX_INLINE_XATTR_PAYLOAD> name{};
+
+  [[nodiscard]] constexpr std::optional<std::string_view> checked_name() const noexcept {
+    return detail::checked_wire_path(name, name_len);
+  }
+};
+static_assert(sizeof(GetXattrReq) == 504);
+static_assert(rpc::Payload<GetXattrReq>);
+
+struct GetXattrReply {
+  std::uint64_t val_len{0};
+  std::uint32_t inline_len{0};
+  std::uint32_t reserved{0};
+  std::array<std::byte, MAX_INLINE_IO> inline_val{};
+};
+static_assert(sizeof(GetXattrReply) == 464);
+static_assert(rpc::Payload<GetXattrReply>);
+
+struct RemoveXattrReq {
+  std::uint32_t handle_id{0};
+  std::uint16_t name_len{0};
+  std::uint16_t reserved{0};
+  std::array<char, MAX_INLINE_XATTR_PAYLOAD> name{};
+
+  [[nodiscard]] constexpr std::optional<std::string_view> checked_name() const noexcept {
+    return detail::checked_wire_path(name, name_len);
+  }
+};
+static_assert(sizeof(RemoveXattrReq) == 480);
+static_assert(rpc::Payload<RemoveXattrReq>);
+
+struct ListXattrReq {
+  std::uint32_t handle_id{0};
+  std::uint32_t cursor{0};
+};
+static_assert(sizeof(ListXattrReq) == 8);
+static_assert(rpc::Payload<ListXattrReq>);
+
+struct ListXattrReply {
+  std::uint32_t next_cursor{0};
+  std::uint16_t bytes_len{0};
+  std::uint8_t count{0};
+  std::uint8_t eof{1};
+  std::array<char, MAX_XATTR_LIST_BYTES> names{};  // NUL-separated names
+};
+static_assert(sizeof(ListXattrReply) == 488);
+static_assert(rpc::Payload<ListXattrReply>);
+
+struct AclEntry {
+  std::uint8_t tag{0};
+  std::uint8_t type{0};
+  std::uint16_t flags{0};
+  std::uint32_t perms{0};
+  std::uint32_t principal_id{0};
+  std::uint32_t reserved{0};
+};
+static_assert(sizeof(AclEntry) == 16);
+static_assert(rpc::Payload<AclEntry>);
+
+// If buf_id == 0, entries[0..entry_count) are inline (entry_count <= MAX_INLINE_ACL_ENTRIES).
+// If buf_id != 0, entry_count AclEntry records are read from SharedBuffer[buf_offset..).
+struct SetAclReq {
+  std::uint32_t handle_id{0};
+  std::uint32_t buf_id{0};
+  std::uint64_t buf_offset{0};
+  std::uint32_t entry_count{0};
+  std::uint32_t reserved{0};
+  std::array<AclEntry, MAX_INLINE_ACL_ENTRIES> entries{};
+};
+static_assert(sizeof(SetAclReq) == 504);
+static_assert(rpc::Payload<SetAclReq>);
+
+struct GetAclReq {
+  std::uint32_t handle_id{0};
+  std::uint32_t buf_id{0};
+  std::uint64_t buf_offset{0};
+  std::uint32_t max_entries{0};
+  std::uint32_t reserved{0};
+};
+static_assert(sizeof(GetAclReq) == 24);
+static_assert(rpc::Payload<GetAclReq>);
+
+struct GetAclReply {
+  std::uint32_t entry_count{0};
+  std::uint32_t inline_count{0};
+  std::array<AclEntry, MAX_INLINE_ACL_ENTRIES> entries{};
+};
+static_assert(sizeof(GetAclReply) == 488);
+static_assert(rpc::Payload<GetAclReply>);
+
+struct SnapshotInfo {
+  std::uint32_t snap_id{0};
+  std::uint32_t parent_snap_id{0};
+  std::uint64_t created_gen{0};
+  std::uint64_t created_ns{0};
+  std::uint32_t flags{0};
+  std::uint32_t name_len{0};
+  std::array<char, MAX_SNAPSHOT_NAME> name{};
+
+  [[nodiscard]] constexpr std::string_view name_view() const noexcept {
+    return {name.data(), std::min<std::size_t>(name_len, MAX_SNAPSHOT_NAME)};
+  }
+};
+static_assert(sizeof(SnapshotInfo) == 96);
+static_assert(rpc::Payload<SnapshotInfo>);
+
+struct SnapshotCreateReq {
+  std::uint32_t parent_snap_id{0};
+  std::uint16_t name_len{0};
+  std::uint16_t reserved{0};
+  std::array<char, MAX_SNAPSHOT_NAME> name{};
+
+  [[nodiscard]] constexpr std::optional<std::string_view> checked_name() const noexcept {
+    return detail::checked_wire_path(name, name_len);
+  }
+};
+static_assert(sizeof(SnapshotCreateReq) == 72);
+static_assert(rpc::Payload<SnapshotCreateReq>);
+
+struct SnapshotIdReq {
+  std::uint32_t snap_id{0};
+};
+static_assert(sizeof(SnapshotIdReq) == 4);
+static_assert(rpc::Payload<SnapshotIdReq>);
+
+using SnapshotIdReply = SnapshotIdReq;
+
+struct SnapshotListReq {
+  std::uint32_t start_snap_id{0};
+  std::uint32_t max_entries{MAX_SNAPSHOT_LIST_BATCH};
+};
+static_assert(sizeof(SnapshotListReq) == 8);
+static_assert(rpc::Payload<SnapshotListReq>);
+
+struct SnapshotListReply {
+  std::uint32_t next_snap_id{0};
+  std::uint16_t count{0};
+  std::uint8_t eof{1};
+  std::uint8_t reserved{0};
+  std::array<SnapshotInfo, MAX_SNAPSHOT_LIST_BATCH> entries{};
+};
+static_assert(sizeof(SnapshotListReply) == 488);
+static_assert(rpc::Payload<SnapshotListReply>);
+
+struct SnapshotStatPathReq {
+  std::uint32_t snap_id{0};
+  std::uint16_t path_len{0};
+  std::uint16_t reserved{0};
+  std::array<char, MAX_PATH> path{};
+
+  [[nodiscard]] constexpr std::optional<std::string_view> checked_path() const noexcept {
+    return detail::checked_wire_path(path, path_len);
+  }
+};
+static_assert(sizeof(SnapshotStatPathReq) == 248);
+static_assert(rpc::Payload<SnapshotStatPathReq>);
+
+struct SnapshotReadReq {
+  std::uint32_t snap_id{0};
+  std::uint32_t buf_id{0};
+  std::uint64_t node_id{0};
+  std::uint64_t file_offset{0};
+  std::uint64_t buf_offset{0};
+  std::uint64_t len{0};
+};
+static_assert(sizeof(SnapshotReadReq) == 40);
+static_assert(rpc::Payload<SnapshotReadReq>);
+
+struct TxIdReq {
+  std::uint64_t tx_id{0};
+};
+static_assert(sizeof(TxIdReq) == 8);
+static_assert(rpc::Payload<TxIdReq>);
+
+using TxIdReply = TxIdReq;
+
+struct TxStageWriteReq {
+  std::uint64_t tx_id{0};
+  std::uint32_t handle_id{0};
+  std::uint32_t buf_id{0};
+  std::uint64_t file_offset{0};
+  std::uint64_t buf_offset{0};
+  std::uint64_t len{0};
+  std::uint16_t inline_len{0};
+  std::array<std::uint8_t, 6> reserved{};
+  std::array<std::byte, MAX_INLINE_IO> inline_data{};
+};
+static_assert(sizeof(TxStageWriteReq) == 496);
+static_assert(rpc::Payload<TxStageWriteReq>);
+
+struct TxStageRenameReq {
+  std::uint64_t tx_id{0};
+  std::uint32_t old_dir_handle{0};
+  std::uint32_t new_dir_handle{0};
+  std::uint16_t old_len{0};
+  std::uint16_t new_len{0};
+  std::array<char, MAX_PATH> old_path{};
+  std::array<char, MAX_PATH> new_path{};
+  std::uint32_t reserved{0};
+
+  [[nodiscard]] constexpr std::optional<std::string_view> checked_old() const noexcept {
+    return detail::checked_wire_path(old_path, old_len);
+  }
+
+  [[nodiscard]] constexpr std::optional<std::string_view> checked_new() const noexcept {
+    return detail::checked_wire_path(new_path, new_len);
+  }
+};
+static_assert(sizeof(TxStageRenameReq) == 504);
+static_assert(rpc::Payload<TxStageRenameReq>);
+
+struct TxStageUnlinkReq {
+  std::uint64_t tx_id{0};
+  std::uint32_t dir_handle{0};
+  std::uint16_t path_len{0};
+  std::uint16_t reserved{0};
+  std::array<char, MAX_PATH> path{};
+
+  [[nodiscard]] constexpr std::optional<std::string_view> checked_path() const noexcept {
+    return detail::checked_wire_path(path, path_len);
+  }
+};
+static_assert(sizeof(TxStageUnlinkReq) == 256);
+static_assert(rpc::Payload<TxStageUnlinkReq>);
 }  // namespace user::rt::vfs

@@ -1038,9 +1038,7 @@ KTEST(Orbis, snapshots_isolation_remount_reclamation_and_crash_atomicity) {
     std::array<std::byte, 3> xv{std::byte{'o'}, std::byte{'r'}, std::byte{'b'}};
     KREQUIRE(vol.setxattr(f_ino, "user.tag", xv).has_value());
     std::array<AclEntry, 1> acl{{
-        {.tag = AclTag::Owner,
-         .type = AclType::Allow,
-         .perms = static_cast<std::uint32_t>(AclPerm::Read | AclPerm::Write)},
+        {.tag = AclTag::Owner, .type = AclType::Allow, .perms = AclPerm::Read | AclPerm::Write},
     }};
     KREQUIRE(vol.set_acl(f_ino, acl).has_value());
 
@@ -1297,9 +1295,7 @@ KTEST(Orbis, reclaim_erases_xattr_and_acl_records) {
 
   std::array<std::byte, 4> xv{std::byte{'1'}, std::byte{'2'}, std::byte{'3'}, std::byte{'4'}};
   std::array<AclEntry, 1> acl{{
-      {.tag = AclTag::Everyone,
-       .type = AclType::Allow,
-       .perms = static_cast<std::uint32_t>(AclPerm::Read)},
+      {.tag = AclTag::Everyone, .type = AclType::Allow, .perms = AclPerm::Read},
   }};
 
   {

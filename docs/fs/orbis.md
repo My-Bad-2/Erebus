@@ -21,9 +21,9 @@ Orbis assumes adversarial storage hardware behavior on every I/O:
 - **Volatile Write Caches**: Acknowledged writes without `FUA` / `Flush` may vanish on power loss.
 - **Torn Multi-Sector Writes**: Only a single physical sector (4 KiB native, or guaranteed NVMe AWUPF) is atomic; multi-sector writes may tear arbitrarily.
 - **Silent Corruption Taxonomy**:
-  - *Bit rot*: Media decay flips bits in place.
-  - *Misdirected write*: Valid data and valid internal checksum written to the wrong LBA.
-  - *Phantom (lost) write*: Acknowledged write never reaches non-volatile media, leaving stale data with a stale valid internal checksum.
+  - _Bit rot_: Media decay flips bits in place.
+  - _Misdirected write_: Valid data and valid internal checksum written to the wrong LBA.
+  - _Phantom (lost) write_: Acknowledged write never reaches non-volatile media, leaving stale data with a stale valid internal checksum.
   - **Invariant**: Checksums and expected `generation` counters are always stored in the parent pointer, never solely inside the block itself, catching all three failure modes.
 - **NAND Flash & Write Amplification (WAF)**: NAND programs at page granularity (4-16 KiB) but erases at multi-MiB erase-block granularity. Separating Hot/Warm/Cold streams prevents hot random writes from forcing the SSD FTL to repeatedly copy cold data during GC.
 
@@ -33,14 +33,14 @@ All on-disk integers are strictly little-endian, explicitly padded, 4 KiB-sector
 
 ### 3.1 Volume Layout Map
 
-| Region / Offset | Size | Purpose |
-|---|---|---|
-| `0x0000` - `0xFFFF` | 64 KiB | Reserved boot / GPT / platform firmware padding (untouched) |
-| `0x10000` (64 KiB, LBA 16) | 4 KiB | Superblock Slot 0 (Primary) |
-| LBA 17 .. `17 + wal_ring_blocks - 1` | `wal_ring_blocks` x 4 KiB | Causal WAL ring buffer |
-| Volume Midpoint (4 KiB aligned) | 4 KiB | Superblock Slot 1 (Secondary) |
-| Volume End minus 64 KiB | 4 KiB | Superblock Slot 2 (Tertiary) |
-| Remaining aligned capacity | 4 KiB blocks (grouped into segments) | Metadata CoW B-tree nodes, inline/data extents, and allocation groups |
+| Region / Offset                      | Size                                 | Purpose                                                               |
+| ------------------------------------ | ------------------------------------ | --------------------------------------------------------------------- |
+| `0x0000` - `0xFFFF`                  | 64 KiB                               | Reserved boot / GPT / platform firmware padding (untouched)           |
+| `0x10000` (64 KiB, LBA 16)           | 4 KiB                                | Superblock Slot 0 (Primary)                                           |
+| LBA 17 .. `17 + wal_ring_blocks - 1` | `wal_ring_blocks` x 4 KiB            | Causal WAL ring buffer                                                |
+| Volume Midpoint (4 KiB aligned)      | 4 KiB                                | Superblock Slot 1 (Secondary)                                         |
+| Volume End minus 64 KiB              | 4 KiB                                | Superblock Slot 2 (Tertiary)                                          |
+| Remaining aligned capacity           | 4 KiB blocks (grouped into segments) | Metadata CoW B-tree nodes, inline/data extents, and allocation groups |
 
 ### 3.2 Superblock Structure (4096 bytes)
 
@@ -96,6 +96,7 @@ struct SuperBlock {         // 4096 bytes (v1)
 All metadata resides in a single lexicographically sorted B-tree (`object_id`, `record_type`, `offset_or_hash`, `disambiguator`, `snapshot_id`; `key_flags` is excluded from ordering so lookups match regardless of metadata flags).
 
 Reserved system object IDs (`0..255`):
+
 - `ROOT_INODE_ID = 1`: Root directory inode.
 - `ALLOC_FREE_OBJECT_ID = 2`: `FreeExtent` records stored in `alloc_root`.
 - `ORPHAN_OBJECT_ID = 3`: `OrphanVal` records tracking unlinked-while-open inodes.
@@ -177,6 +178,7 @@ struct SnapshotVal {        // 144 bytes (stored in snap_root under SNAP_OBJECT_
 ```
 
 **Collision-Safe Directories & Deterministic `readdir()`**:
+
 - Directory entries hash filenames with keyed SipHash-2-4 (`fs_uuid` + `hash_seed`) to defeat hash-flooding DoS.
 - Collisions are separated by `disambiguator`.
 - A secondary `DirSeq` key (monotonic `dirent_seq`) lets `readdir()` resume deterministically across concurrent directory mutations without skipping or duplicating untouched entries.
@@ -351,10 +353,11 @@ Verifying integrity before decompression eliminates untrusted-input parser explo
 
 ### 7.1 Dual-Mode Concept Abstraction (`liborbis`)
 
-`liborbis` is split into focused header-only modules under `user/libs/liborbis/include/orbis/`:
-- `format.hpp`, `concepts.hpp`, `block_cache.hpp`, `bplus_tree.hpp`: on-disk structures, concept contracts, bounded LRU block cache, and 4 KiB CoW B-tree (including subtree-pruning `walk_tree()`).
-- `extent_map.hpp`, `volume_types.hpp`, `volume.hpp`: coalescing `ExtentMap`, WAL/session-tx types, and `Volume` class declaration (`TxGuard`, `ScopedRootGuard`).
-- `detail/volume_wal.hpp`, `detail/volume_extents.hpp`, `detail/volume_meta.hpp`, `detail/volume_snapshots.hpp`: lifecycle/WAL/checkpoint/fsck, extent and file I/O, namespace/xattr/ACL/reclamation, and snapshot/reflink/session-tx implementations.
+`liborbis` is organized as a freestanding C++26 module (`erebus.orbis`) under `user/libs/liborbis/interface/`:
+
+- `format.cppm`, `concepts.cppm`, `block_cache.cppm`, `bplus_tree.cppm`: on-disk structures, concept contracts, bounded LRU block cache, and 4 KiB CoW B-tree (including subtree-pruning `walk_tree()`).
+- `extent_map.cppm`, `volume_types.cppm`, `volume_decl.cppm`, `volume.cppm`: coalescing `ExtentMap`, WAL/session-tx types, `Volume` class declaration (`TxGuard`, `ScopedRootGuard`), and module aggregator.
+- `volume_wal.cppm`, `volume_extents.cppm`, `volume_meta.cppm`, `volume_snapshots.cppm`: lifecycle/WAL/checkpoint/fsck, extent and file I/O, namespace/xattr/ACL/reclamation, and snapshot/reflink/session-tx implementations.
 
 `liborbis` depends solely on three static C++26 concepts:
 
@@ -371,13 +374,13 @@ Verifying integrity before decompression eliminates untrusted-input parser explo
 
 ### 7.3 Edge Cases
 
-| Edge Case | Root Cause | Orbis v1 Solution |
-|---|---|---|
-| Re-entrant pager deadlock | FS server faults on its own memory or touches an unpinned client `SharedVmObject` inside a pager handler | Pin FS code, stacks, and mandatory RAM floor (`mlock` / non-pageable VMO); validate and pre-pin all DMA `SharedVmObject` slots before dispatch |
-| `mmap` + `O_DIRECT` + `truncate()` race | Mapped client reads/writes freed pages after `truncate()` or concurrent `O_DIRECT` | **Versioned Pager Leases**: Flush dirty pages and invoke synchronous kernel `vmo_unmap_range()` PTE shootdown before freeing extents; delay segment reuse until the RCU/TLB epoch closes |
-| Priority inversion & ring starvation | Bulk client `IoRing` flood starves high-priority executable demand-paging faults | **Isolated Priority Lanes**: Dedicated high-priority Pager/Fault Lane with reserved worker threads and `blk` queue slots, plus priority inheritance on byte-range locks |
-| Bootstrap chicken-and-egg | Root FS binary lives on the Orbis volume it needs to mount | Early boot via `initrd` (minimal `blk` + `orbis`) or the `< 800 LOC` bootloader read-only subset, followed by direct root-capability handoff |
-| Client crash mid-transaction / lock | Client dies (`SIGKILL`) after `TX_BEGIN` or while holding byte-range locks | Bind transactions, handles, and leases to endpoint lifetime; kernel peer-closed notification triggers instant zero-disk rollback and lock release |
+| Edge Case                               | Root Cause                                                                                               | Orbis v1 Solution                                                                                                                                                                        |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Re-entrant pager deadlock               | FS server faults on its own memory or touches an unpinned client `SharedVmObject` inside a pager handler | Pin FS code, stacks, and mandatory RAM floor (`mlock` / non-pageable VMO); validate and pre-pin all DMA `SharedVmObject` slots before dispatch                                           |
+| `mmap` + `O_DIRECT` + `truncate()` race | Mapped client reads/writes freed pages after `truncate()` or concurrent `O_DIRECT`                       | **Versioned Pager Leases**: Flush dirty pages and invoke synchronous kernel `vmo_unmap_range()` PTE shootdown before freeing extents; delay segment reuse until the RCU/TLB epoch closes |
+| Priority inversion & ring starvation    | Bulk client `IoRing` flood starves high-priority executable demand-paging faults                         | **Isolated Priority Lanes**: Dedicated high-priority Pager/Fault Lane with reserved worker threads and `blk` queue slots, plus priority inheritance on byte-range locks                  |
+| Bootstrap chicken-and-egg               | Root FS binary lives on the Orbis volume it needs to mount                                               | Early boot via `initrd` (minimal `blk` + `orbis`) or the `< 800 LOC` bootloader read-only subset, followed by direct root-capability handoff                                             |
+| Client crash mid-transaction / lock     | Client dies (`SIGKILL`) after `TX_BEGIN` or while holding byte-range locks                               | Bind transactions, handles, and leases to endpoint lifetime; kernel peer-closed notification triggers instant zero-disk rollback and lock release                                        |
 
 ### 7.4 Two-Tier Bounded Memory & S3-FIFO Cache
 

@@ -376,6 +376,56 @@ Reply FsServer::handle_rpc(const rt::rpc::Request& req) noexcept {
       return handle_fs_info(req, badge_flags);
     case FsOp::ReleaseOwner:
       return handle_release_owner(req);
+    case FsOp::SetAttr:
+      return handle_set_attr(req, owner);
+    case FsOp::Link:
+      return handle_link(req, owner, badge_flags);
+    case FsOp::Symlink:
+      return handle_symlink(req, owner, badge_flags);
+    case FsOp::Readlink:
+      return handle_readlink(req, owner, badge_flags);
+    case FsOp::Fallocate:
+      return handle_fallocate(req, owner);
+    case FsOp::Reflink:
+      return handle_reflink(req, owner);
+    case FsOp::SetXattr:
+      return handle_set_xattr(req, owner);
+    case FsOp::GetXattr:
+      return handle_get_xattr(req, owner);
+    case FsOp::RemoveXattr:
+      return handle_remove_xattr(req, owner);
+    case FsOp::ListXattr:
+      return handle_list_xattr(req, owner);
+    case FsOp::SetAcl:
+      return handle_set_acl(req, owner);
+    case FsOp::GetAcl:
+      return handle_get_acl(req, owner);
+    case FsOp::RemoveAcl:
+      return handle_remove_acl(req, owner);
+    case FsOp::SnapshotCreate:
+      return handle_snapshot_create(req, badge_flags);
+    case FsOp::SnapshotDelete:
+      return handle_snapshot_delete(req, badge_flags);
+    case FsOp::SnapshotStat:
+      return handle_snapshot_stat(req, badge_flags);
+    case FsOp::SnapshotList:
+      return handle_snapshot_list(req, badge_flags);
+    case FsOp::SnapshotStatPath:
+      return handle_snapshot_stat_path(req, badge_flags);
+    case FsOp::SnapshotRead:
+      return handle_snapshot_read(req, owner, badge_flags);
+    case FsOp::TxBegin:
+      return handle_tx_begin(req, owner, badge_flags);
+    case FsOp::TxStageWrite:
+      return handle_tx_stage_write(req, owner);
+    case FsOp::TxStageRename:
+      return handle_tx_stage_rename(req, owner, badge_flags);
+    case FsOp::TxStageUnlink:
+      return handle_tx_stage_unlink(req, owner, badge_flags);
+    case FsOp::TxCommit:
+      return handle_tx_commit(req, owner);
+    case FsOp::TxAbort:
+      return handle_tx_abort(req, owner);
   }
 
   req.release_caps(0);

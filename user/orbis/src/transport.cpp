@@ -11,6 +11,17 @@ import std;
 
 namespace user::orbis_srv {
 namespace {
+constexpr std::size_t MAX_PIPELINE_SLOTS = 4;
+
+struct PendingSlot {
+  std::uint64_t tag{0};
+  std::size_t dst_off{0};
+  std::size_t buf_off{0};
+  std::size_t bytes{0};
+  std::uint32_t expected_blocks{0};
+  bool active{false};
+};
+
 [[nodiscard]] bool has_hw_rdrand() noexcept {
   std::uint32_t eax = 1;
   std::uint32_t ebx = 0;
@@ -203,41 +214,112 @@ orbis::Result<void> BlkTransport::read_sectors(std::uint64_t lba, std::uint32_t 
     return std::unexpected(orbis::FsError::OutOfBounds);
   }
 
-  auto max_chunk_sectors = static_cast<std::uint32_t>(std::min<std::size_t>(
-      m_io_buf_bytes / m_info.block_size, std::numeric_limits<std::uint32_t>::max()));
-  if (max_chunk_sectors == 0) [[unlikely]] {
+  std::size_t total_window_sectors = m_io_buf_bytes / m_info.block_size;
+  if (total_window_sectors == 0) [[unlikely]] {
     return std::unexpected(orbis::FsError::InvalidArgument);
   }
 
+  std::size_t slot_count =
+      (count > total_window_sectors && total_window_sectors >= MAX_PIPELINE_SLOTS)
+          ? MAX_PIPELINE_SLOTS
+          : 1;
+  auto slot_sectors = static_cast<std::uint32_t>(std::min<std::size_t>(
+      total_window_sectors / slot_count, std::numeric_limits<std::uint32_t>::max()));
+  std::size_t slot_stride = std::size_t{slot_sectors} * m_info.block_size;
+
+  std::array<PendingSlot, MAX_PIPELINE_SLOTS> inflight{};
+  std::size_t active = 0;
   std::uint32_t remaining = count;
   std::uint64_t cur_lba = lba;
   std::size_t dst_off = 0;
+  orbis::FsError first_err = orbis::FsError::Ok;
 
-  while (remaining > 0) {
-    std::uint32_t chunk = std::min(remaining, max_chunk_sectors);
-    std::size_t chunk_bytes = std::size_t{chunk} * m_info.block_size;
+  while (remaining > 0 || active > 0) {
+    // Submit a wave of up to slot_count SQEs and ring the doorbell once.
+    std::size_t submitted = 0;
+    for (std::size_t s = 0; s < slot_count && remaining > 0 && first_err == orbis::FsError::Ok;
+         ++s) {
+      if (inflight[s].active) {
+        continue;
+      }
 
-    rt::blk::SqEntry sqe{
-        .user_data = m_next_tag++,
-        .lba = cur_lba,
-        .count = chunk,
-        .buf_id = m_buf_id,
-        .buf_offset = 0,
-        .op = rt::blk::IoOp::Read,
-        .flags = rt::blk::IoFlags::None,
-    };
+      std::uint32_t chunk = std::min(remaining, slot_sectors);
+      std::size_t chunk_bytes = std::size_t{chunk} * m_info.block_size;
+      std::uint64_t tag = m_next_tag++;
 
-    if (auto r = submit_and_verify(sqe, chunk); !r) [[unlikely]] {
-      return r;
+      rt::blk::SqEntry sqe{
+          .user_data = tag,
+          .lba = cur_lba,
+          .count = chunk,
+          .buf_id = m_buf_id,
+          .buf_offset = static_cast<std::uint32_t>(s * slot_stride),
+          .op = rt::blk::IoOp::Read,
+          .flags = rt::blk::IoFlags::None,
+      };
+
+      bool is_last_in_wave = (remaining == chunk) || (active + 1 == slot_count);
+      auto pushed = m_queue.submit(sqe, is_last_in_wave);
+      if (!pushed || !*pushed) [[unlikely]] {
+        first_err = pushed ? orbis::FsError::IoError : map_blk_error(pushed.error());
+        break;
+      }
+
+      inflight[s] = PendingSlot{
+          .tag = tag,
+          .dst_off = dst_off,
+          .buf_off = s * slot_stride,
+          .bytes = chunk_bytes,
+          .expected_blocks = chunk,
+          .active = true,
+      };
+      ++active;
+      ++submitted;
+      cur_lba += chunk;
+      dst_off += chunk_bytes;
+      remaining -= chunk;
     }
 
-    std::memcpy(out.data() + dst_off, m_io_buf, chunk_bytes);
-    cur_lba += chunk;
-    dst_off += chunk_bytes;
-    remaining -= chunk;
+    if (submitted == 0 && active == 0) {
+      break;
+    }
+
+    auto cqe = m_queue.wait_complete();
+    if (!cqe) [[unlikely]] {
+      return std::unexpected(map_blk_error(cqe.error()));
+    }
+
+    bool matched = false;
+    for (std::size_t s = 0; s < slot_count; ++s) {
+      if (!inflight[s].active || inflight[s].tag != cqe->user_data) {
+        continue;
+      }
+
+      matched = true;
+      inflight[s].active = false;
+      --active;
+
+      if (cqe->status != sys::Error::Success) [[unlikely]] {
+        if (first_err == orbis::FsError::Ok) {
+          first_err = map_blk_error(cqe->status);
+        }
+      } else if (cqe->transferred_blocks != inflight[s].expected_blocks) [[unlikely]] {
+        if (first_err == orbis::FsError::Ok) {
+          first_err = orbis::FsError::IoError;
+        }
+      } else if (first_err == orbis::FsError::Ok) {
+        std::memcpy(out.data() + inflight[s].dst_off, m_io_buf + inflight[s].buf_off,
+                    inflight[s].bytes);
+      }
+
+      break;
+    }
+
+    if (!matched && first_err == orbis::FsError::Ok) [[unlikely]] {
+      first_err = orbis::FsError::IoError;
+    }
   }
 
-  return {};
+  return first_err == orbis::FsError::Ok ? orbis::Result<void>{} : std::unexpected(first_err);
 }
 
 orbis::Result<void> BlkTransport::write_sectors(std::uint64_t lba, std::uint32_t count,
@@ -264,39 +346,108 @@ orbis::Result<void> BlkTransport::write_sectors(std::uint64_t lba, std::uint32_t
   bool hw_fua = rt::blk::has_flag(m_info.flags, rt::blk::DeviceFlags::SupportsFua);
   auto io_flags = (fua && hw_fua) ? rt::blk::IoFlags::Fua : rt::blk::IoFlags::None;
 
-  auto max_chunk_sectors = static_cast<std::uint32_t>(std::min<std::size_t>(
-      m_io_buf_bytes / m_info.block_size, std::numeric_limits<std::uint32_t>::max()));
-  if (max_chunk_sectors == 0) [[unlikely]] {
+  std::size_t total_window_sectors = m_io_buf_bytes / m_info.block_size;
+  if (total_window_sectors == 0) [[unlikely]] {
     return std::unexpected(orbis::FsError::InvalidArgument);
   }
 
+  std::size_t slot_count =
+      (count > total_window_sectors && total_window_sectors >= MAX_PIPELINE_SLOTS)
+          ? MAX_PIPELINE_SLOTS
+          : 1;
+  auto slot_sectors = static_cast<std::uint32_t>(std::min<std::size_t>(
+      total_window_sectors / slot_count, std::numeric_limits<std::uint32_t>::max()));
+  std::size_t slot_stride = std::size_t{slot_sectors} * m_info.block_size;
+
+  std::array<PendingSlot, MAX_PIPELINE_SLOTS> inflight{};
+  std::size_t active = 0;
   std::uint32_t remaining = count;
   std::uint64_t cur_lba = lba;
   std::size_t src_off = 0;
+  orbis::FsError first_err = orbis::FsError::Ok;
 
-  while (remaining > 0) {
-    std::uint32_t chunk = std::min(remaining, max_chunk_sectors);
-    std::size_t chunk_bytes = std::size_t{chunk} * m_info.block_size;
+  while (remaining > 0 || active > 0) {
+    std::size_t submitted = 0;
+    for (std::size_t s = 0; s < slot_count && remaining > 0 && first_err == orbis::FsError::Ok;
+         ++s) {
+      if (inflight[s].active) {
+        continue;
+      }
 
-    std::memcpy(m_io_buf, in.data() + src_off, chunk_bytes);
+      std::uint32_t chunk = std::min(remaining, slot_sectors);
+      std::size_t chunk_bytes = std::size_t{chunk} * m_info.block_size;
+      std::size_t buf_off = s * slot_stride;
+      std::memcpy(m_io_buf + buf_off, in.data() + src_off, chunk_bytes);
 
-    rt::blk::SqEntry sqe{
-        .user_data = m_next_tag++,
-        .lba = cur_lba,
-        .count = chunk,
-        .buf_id = m_buf_id,
-        .buf_offset = 0,
-        .op = rt::blk::IoOp::Write,
-        .flags = io_flags,
-    };
+      std::uint64_t tag = m_next_tag++;
+      rt::blk::SqEntry sqe{
+          .user_data = tag,
+          .lba = cur_lba,
+          .count = chunk,
+          .buf_id = m_buf_id,
+          .buf_offset = static_cast<std::uint32_t>(buf_off),
+          .op = rt::blk::IoOp::Write,
+          .flags = io_flags,
+      };
 
-    if (auto r = submit_and_verify(sqe, chunk); !r) [[unlikely]] {
-      return r;
+      bool is_last_in_wave = (remaining == chunk) || (active + 1 == slot_count);
+      auto pushed = m_queue.submit(sqe, is_last_in_wave);
+      if (!pushed || !*pushed) [[unlikely]] {
+        first_err = pushed ? orbis::FsError::IoError : map_blk_error(pushed.error());
+        break;
+      }
+
+      inflight[s] = PendingSlot{
+          .tag = tag,
+          .expected_blocks = chunk,
+          .active = true,
+      };
+      ++active;
+      ++submitted;
+      cur_lba += chunk;
+      src_off += chunk_bytes;
+      remaining -= chunk;
     }
 
-    cur_lba += chunk;
-    src_off += chunk_bytes;
-    remaining -= chunk;
+    if (submitted == 0 && active == 0) {
+      break;
+    }
+
+    auto cqe = m_queue.wait_complete();
+    if (!cqe) [[unlikely]] {
+      return std::unexpected(map_blk_error(cqe.error()));
+    }
+
+    bool matched = false;
+    for (std::size_t s = 0; s < slot_count; ++s) {
+      if (!inflight[s].active || inflight[s].tag != cqe->user_data) {
+        continue;
+      }
+
+      matched = true;
+      inflight[s].active = false;
+      --active;
+
+      if (cqe->status != sys::Error::Success) [[unlikely]] {
+        if (first_err == orbis::FsError::Ok) {
+          first_err = map_blk_error(cqe->status);
+        }
+      } else if (cqe->transferred_blocks != inflight[s].expected_blocks) [[unlikely]] {
+        if (first_err == orbis::FsError::Ok) {
+          first_err = orbis::FsError::IoError;
+        }
+      }
+
+      break;
+    }
+
+    if (!matched && first_err == orbis::FsError::Ok) [[unlikely]] {
+      first_err = orbis::FsError::IoError;
+    }
+  }
+
+  if (first_err != orbis::FsError::Ok) [[unlikely]] {
+    return std::unexpected(first_err);
   }
 
   // Emulate FUA durability via explicit flush when the device lacks native FUA.

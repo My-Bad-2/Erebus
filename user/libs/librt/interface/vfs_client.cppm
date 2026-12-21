@@ -369,6 +369,347 @@ class FsClient {
   [[nodiscard]] sys::Result<FsInfoReply> fs_info() const noexcept {
     return rpc::call<FsInfoReply>(m_ep, std::to_underlying(FsOp::FsInfo));
   }
+
+  [[nodiscard]] sys::Result<void> set_attr(const SetAttrReq& req) const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::SetAttr), req);
+  }
+
+  [[nodiscard]] sys::Result<void> link(std::string_view old_path, std::string_view new_path,
+                                       std::uint32_t old_dir_handle = 0,
+                                       std::uint32_t new_dir_handle = 0) const noexcept {
+    if (old_path.empty() || old_path.size() > MAX_PATH || new_path.empty() ||
+        new_path.size() > MAX_PATH) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    RenameReq req{
+        .old_dir_handle = old_dir_handle,
+        .new_dir_handle = new_dir_handle,
+        .old_len = static_cast<std::uint16_t>(old_path.size()),
+        .new_len = static_cast<std::uint16_t>(new_path.size()),
+    };
+    std::memcpy(req.old_path.data(), old_path.data(), old_path.size());
+    std::memcpy(req.new_path.data(), new_path.data(), new_path.size());
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::Link), req);
+  }
+
+  [[nodiscard]] sys::Result<void> symlink(std::string_view rel_path, std::string_view target,
+                                          std::uint32_t dir_handle = 0) const noexcept {
+    if (rel_path.empty() || rel_path.size() > MAX_PATH || target.empty() ||
+        target.size() > MAX_PATH) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    SymlinkReq req{
+        .dir_handle = dir_handle,
+        .path_len = static_cast<std::uint16_t>(rel_path.size()),
+        .target_len = static_cast<std::uint16_t>(target.size()),
+    };
+    std::memcpy(req.path.data(), rel_path.data(), rel_path.size());
+    std::memcpy(req.target.data(), target.data(), target.size());
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::Symlink), req);
+  }
+
+  [[nodiscard]] sys::Result<ReadlinkReply> readlink(std::string_view rel_path,
+                                                    std::uint32_t dir_handle = 0) const noexcept {
+    auto req = PathAtReq::from(dir_handle, rel_path);
+    if (!req) [[unlikely]] {
+      return std::unexpected(req.error());
+    }
+
+    return rpc::call<ReadlinkReply>(m_ep, std::to_underlying(FsOp::Readlink), *req);
+  }
+
+  [[nodiscard]] sys::Result<void> fallocate(std::uint32_t handle_id, std::uint64_t offset,
+                                            std::uint64_t len,
+                                            std::uint32_t mode = 0) const noexcept {
+    return rpc::call_void(
+        m_ep, std::to_underlying(FsOp::Fallocate),
+        FallocateReq{.handle_id = handle_id, .mode = mode, .offset = offset, .len = len});
+  }
+
+  [[nodiscard]] sys::Result<void> reflink(std::uint32_t src_handle,
+                                          std::uint32_t dst_handle) const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::Reflink),
+                          ReflinkReq{.src_handle = src_handle, .dst_handle = dst_handle});
+  }
+
+  [[nodiscard]] sys::Result<void> set_xattr_inline(std::uint32_t handle_id, std::string_view name,
+                                                   std::span<const std::byte> value,
+                                                   std::uint32_t flags = 0) const noexcept {
+    if (name.empty() || name.size() > MAX_INLINE_XATTR_PAYLOAD ||
+        value.size() > MAX_INLINE_XATTR_PAYLOAD - name.size()) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    SetXattrReq req{
+        .handle_id = handle_id,
+        .flags = flags,
+        .buf_id = 0,
+        .name_len = static_cast<std::uint16_t>(name.size()),
+        .val_len = value.size(),
+    };
+    std::memcpy(req.payload.data(), name.data(), name.size());
+    if (!value.empty()) {
+      std::memcpy(req.payload.data() + name.size(), value.data(), value.size());
+    }
+
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::SetXattr), req);
+  }
+
+  [[nodiscard]] sys::Result<void> set_xattr_vmo(std::uint32_t handle_id, std::string_view name,
+                                                std::uint32_t buf_id, std::uint64_t buf_offset,
+                                                std::uint64_t val_len,
+                                                std::uint32_t flags = 0) const noexcept {
+    if (name.empty() || name.size() > MAX_INLINE_XATTR_PAYLOAD || buf_id == 0) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    SetXattrReq req{
+        .handle_id = handle_id,
+        .flags = flags,
+        .buf_id = buf_id,
+        .name_len = static_cast<std::uint16_t>(name.size()),
+        .buf_offset = buf_offset,
+        .val_len = val_len,
+    };
+    std::memcpy(req.payload.data(), name.data(), name.size());
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::SetXattr), req);
+  }
+
+  [[nodiscard]] sys::Result<GetXattrReply> get_xattr(std::uint32_t handle_id, std::string_view name,
+                                                     std::uint64_t max_len,
+                                                     std::uint32_t buf_id = 0,
+                                                     std::uint64_t buf_offset = 0) const noexcept {
+    if (name.empty() || name.size() > MAX_INLINE_XATTR_PAYLOAD) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    GetXattrReq req{
+        .handle_id = handle_id,
+        .buf_id = buf_id,
+        .buf_offset = buf_offset,
+        .max_len = max_len,
+        .name_len = static_cast<std::uint16_t>(name.size()),
+    };
+    std::memcpy(req.name.data(), name.data(), name.size());
+    return rpc::call<GetXattrReply>(m_ep, std::to_underlying(FsOp::GetXattr), req);
+  }
+
+  [[nodiscard]] sys::Result<void> remove_xattr(std::uint32_t handle_id,
+                                               std::string_view name) const noexcept {
+    if (name.empty() || name.size() > MAX_INLINE_XATTR_PAYLOAD) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    RemoveXattrReq req{
+        .handle_id = handle_id,
+        .name_len = static_cast<std::uint16_t>(name.size()),
+    };
+    std::memcpy(req.name.data(), name.data(), name.size());
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::RemoveXattr), req);
+  }
+
+  [[nodiscard]] sys::Result<ListXattrReply> list_xattr(std::uint32_t handle_id,
+                                                       std::uint32_t cursor = 0) const noexcept {
+    return rpc::call<ListXattrReply>(m_ep, std::to_underlying(FsOp::ListXattr),
+                                     ListXattrReq{.handle_id = handle_id, .cursor = cursor});
+  }
+
+  [[nodiscard]] sys::Result<void> set_acl_inline(std::uint32_t handle_id,
+                                                 std::span<const AclEntry> entries) const noexcept {
+    if (entries.size() > MAX_INLINE_ACL_ENTRIES) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    SetAclReq req{
+        .handle_id = handle_id,
+        .buf_id = 0,
+        .entry_count = static_cast<std::uint32_t>(entries.size()),
+    };
+    if (!entries.empty()) {
+      std::memcpy(req.entries.data(), entries.data(), entries.size_bytes());
+    }
+
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::SetAcl), req);
+  }
+
+  [[nodiscard]] sys::Result<void> set_acl_vmo(std::uint32_t handle_id, std::uint32_t buf_id,
+                                              std::uint64_t buf_offset,
+                                              std::uint32_t entry_count) const noexcept {
+    if (buf_id == 0) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::SetAcl),
+                          SetAclReq{.handle_id = handle_id,
+                                    .buf_id = buf_id,
+                                    .buf_offset = buf_offset,
+                                    .entry_count = entry_count});
+  }
+
+  [[nodiscard]] sys::Result<GetAclReply> get_acl(std::uint32_t handle_id, std::uint32_t max_entries,
+                                                 std::uint32_t buf_id = 0,
+                                                 std::uint64_t buf_offset = 0) const noexcept {
+    return rpc::call<GetAclReply>(m_ep, std::to_underlying(FsOp::GetAcl),
+                                  GetAclReq{.handle_id = handle_id,
+                                            .buf_id = buf_id,
+                                            .buf_offset = buf_offset,
+                                            .max_entries = max_entries});
+  }
+
+  [[nodiscard]] sys::Result<void> remove_acl(std::uint32_t handle_id) const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::RemoveAcl),
+                          HandleReq{.handle_id = handle_id});
+  }
+
+  [[nodiscard]] sys::Result<std::uint32_t> create_snapshot(
+      std::string_view name, std::uint32_t parent_snap_id = 0) const noexcept {
+    if (name.empty() || name.size() > MAX_SNAPSHOT_NAME) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    SnapshotCreateReq req{
+        .parent_snap_id = parent_snap_id,
+        .name_len = static_cast<std::uint16_t>(name.size()),
+    };
+    std::memcpy(req.name.data(), name.data(), name.size());
+    return rpc::call<SnapshotIdReply>(m_ep, std::to_underlying(FsOp::SnapshotCreate), req)
+        .transform([](SnapshotIdReply r) noexcept { return r.snap_id; });
+  }
+
+  [[nodiscard]] sys::Result<void> delete_snapshot(std::uint32_t snap_id) const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::SnapshotDelete),
+                          SnapshotIdReq{.snap_id = snap_id});
+  }
+
+  [[nodiscard]] sys::Result<SnapshotInfo> stat_snapshot(std::uint32_t snap_id) const noexcept {
+    return rpc::call<SnapshotInfo>(m_ep, std::to_underlying(FsOp::SnapshotStat),
+                                   SnapshotIdReq{.snap_id = snap_id});
+  }
+
+  [[nodiscard]] sys::Result<SnapshotListReply> list_snapshots(
+      std::uint32_t start_snap_id = 0,
+      std::uint32_t max_entries = MAX_SNAPSHOT_LIST_BATCH) const noexcept {
+    return rpc::call<SnapshotListReply>(
+        m_ep, std::to_underlying(FsOp::SnapshotList),
+        SnapshotListReq{.start_snap_id = start_snap_id, .max_entries = max_entries});
+  }
+
+  [[nodiscard]] sys::Result<Stat> stat_in_snapshot(std::uint32_t snap_id,
+                                                   std::string_view rel_path) const noexcept {
+    if (rel_path.empty() || rel_path.size() > MAX_PATH) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    SnapshotStatPathReq req{
+        .snap_id = snap_id,
+        .path_len = static_cast<std::uint16_t>(rel_path.size()),
+    };
+    std::memcpy(req.path.data(), rel_path.data(), rel_path.size());
+    return rpc::call<Stat>(m_ep, std::to_underlying(FsOp::SnapshotStatPath), req);
+  }
+
+  [[nodiscard]] sys::Result<std::size_t> read_in_snapshot(
+      std::uint32_t snap_id, std::uint64_t node_id, std::uint64_t file_offset, std::uint32_t buf_id,
+      std::uint64_t buf_offset, std::uint64_t len) const noexcept {
+    return rpc::call<IoReply>(m_ep, std::to_underlying(FsOp::SnapshotRead),
+                              SnapshotReadReq{.snap_id = snap_id,
+                                              .buf_id = buf_id,
+                                              .node_id = node_id,
+                                              .file_offset = file_offset,
+                                              .buf_offset = buf_offset,
+                                              .len = len})
+        .transform(
+            [](IoReply r) noexcept { return static_cast<std::size_t>(r.bytes_transferred); });
+  }
+
+  [[nodiscard]] sys::Result<std::uint64_t> tx_begin() const noexcept {
+    return rpc::call<TxIdReply>(m_ep, std::to_underlying(FsOp::TxBegin))
+        .transform([](TxIdReply r) noexcept { return r.tx_id; });
+  }
+
+  [[nodiscard]] sys::Result<void> tx_stage_write_inline(
+      std::uint64_t tx_id, std::uint32_t handle_id, std::uint64_t file_offset,
+      std::span<const std::byte> data) const noexcept {
+    if (data.size() > MAX_INLINE_IO) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    TxStageWriteReq req{
+        .tx_id = tx_id,
+        .handle_id = handle_id,
+        .buf_id = 0,
+        .file_offset = file_offset,
+        .inline_len = static_cast<std::uint16_t>(data.size()),
+    };
+    if (!data.empty()) {
+      std::memcpy(req.inline_data.data(), data.data(), data.size());
+    }
+
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::TxStageWrite), req);
+  }
+
+  [[nodiscard]] sys::Result<void> tx_stage_write_vmo(std::uint64_t tx_id, std::uint32_t handle_id,
+                                                     std::uint64_t file_offset,
+                                                     std::uint32_t buf_id, std::uint64_t buf_offset,
+                                                     std::uint64_t len) const noexcept {
+    if (buf_id == 0) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::TxStageWrite),
+                          TxStageWriteReq{.tx_id = tx_id,
+                                          .handle_id = handle_id,
+                                          .buf_id = buf_id,
+                                          .file_offset = file_offset,
+                                          .buf_offset = buf_offset,
+                                          .len = len});
+  }
+
+  [[nodiscard]] sys::Result<void> tx_stage_rename(std::uint64_t tx_id, std::string_view old_path,
+                                                  std::string_view new_path,
+                                                  std::uint32_t old_dir_handle = 0,
+                                                  std::uint32_t new_dir_handle = 0) const noexcept {
+    if (old_path.empty() || old_path.size() > MAX_PATH || new_path.empty() ||
+        new_path.size() > MAX_PATH) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    TxStageRenameReq req{
+        .tx_id = tx_id,
+        .old_dir_handle = old_dir_handle,
+        .new_dir_handle = new_dir_handle,
+        .old_len = static_cast<std::uint16_t>(old_path.size()),
+        .new_len = static_cast<std::uint16_t>(new_path.size()),
+    };
+    std::memcpy(req.old_path.data(), old_path.data(), old_path.size());
+    std::memcpy(req.new_path.data(), new_path.data(), new_path.size());
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::TxStageRename), req);
+  }
+
+  [[nodiscard]] sys::Result<void> tx_stage_unlink(std::uint64_t tx_id, std::string_view rel_path,
+                                                  std::uint32_t dir_handle = 0) const noexcept {
+    if (rel_path.empty() || rel_path.size() > MAX_PATH) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    TxStageUnlinkReq req{
+        .tx_id = tx_id,
+        .dir_handle = dir_handle,
+        .path_len = static_cast<std::uint16_t>(rel_path.size()),
+    };
+    std::memcpy(req.path.data(), rel_path.data(), rel_path.size());
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::TxStageUnlink), req);
+  }
+
+  [[nodiscard]] sys::Result<void> tx_commit(std::uint64_t tx_id) const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::TxCommit), TxIdReq{.tx_id = tx_id});
+  }
+
+  [[nodiscard]] sys::Result<void> tx_abort(std::uint64_t tx_id) const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(FsOp::TxAbort), TxIdReq{.tx_id = tx_id});
+  }
 };
 
 // RAII registered VMO buffer for Mode 2 (ReadVmo/WriteVmo) and Mode 3 (RingSession) I/O.

@@ -138,10 +138,13 @@ class Backend final : public vfs_server::FsBackend {
   Backend(const Backend&) = delete;
   Backend& operator=(const Backend&) = delete;
 
+  ~Backend() noexcept override { clear_backing_vmos(); }
+
   [[nodiscard]] orbis::Result<void> mount() noexcept { return m_vol.mount(); }
   [[nodiscard]] orbis::Result<void> format(const orbis::FormatOptions& opts = {}) noexcept {
     return m_vol.format(opts);
   }
+
   [[nodiscard]] orbis::Result<void> shutdown_sync() noexcept {
     return m_vol.is_mounted() && !m_vol.is_read_only() ? m_vol.sync() : orbis::Result<void>{};
   }
@@ -197,7 +200,85 @@ class Backend final : public vfs_server::FsBackend {
 
   [[nodiscard]] sys::Result<void> sync(std::uint64_t node_id) noexcept override;
 
+  [[nodiscard]] sys::Result<rt::vfs::BackingVmo> get_backing_vmo(
+      std::uint64_t node_id, rt::vfs::Rights rights) noexcept override;
+
+  [[nodiscard]] sys::Result<void> set_attr(std::uint64_t node_id,
+                                           const rt::vfs::SetAttrReq& attr) noexcept override;
+  [[nodiscard]] sys::Result<void> link(std::uint64_t old_dir_node_id, std::string_view old_path,
+                                       std::uint64_t new_dir_node_id,
+                                       std::string_view new_path) noexcept override;
+  [[nodiscard]] sys::Result<void> symlink(std::uint64_t dir_node_id, std::string_view rel_path,
+                                          std::string_view target) noexcept override;
+  [[nodiscard]] sys::Result<std::size_t> readlink(std::uint64_t dir_node_id,
+                                                  std::string_view rel_path,
+                                                  std::span<char> out) noexcept override;
+  [[nodiscard]] sys::Result<void> fallocate(std::uint64_t node_id, std::uint64_t offset,
+                                            std::uint64_t len,
+                                            std::uint32_t mode) noexcept override;
+  [[nodiscard]] sys::Result<void> reflink(std::uint64_t src_node_id,
+                                          std::uint64_t dst_node_id) noexcept override;
+  [[nodiscard]] sys::Result<void> set_xattr(std::uint64_t node_id, std::string_view name,
+                                            std::span<const std::byte> value,
+                                            std::uint32_t flags) noexcept override;
+  [[nodiscard]] sys::Result<std::size_t> get_xattr(std::uint64_t node_id, std::string_view name,
+                                                   std::span<std::byte> out) noexcept override;
+  [[nodiscard]] sys::Result<void> remove_xattr(std::uint64_t node_id,
+                                               std::string_view name) noexcept override;
+  [[nodiscard]] sys::Result<vfs_server::XattrListBatch> list_xattr(
+      std::uint64_t node_id, std::uint32_t cursor, std::span<char> out) noexcept override;
+  [[nodiscard]] sys::Result<void> set_acl(
+      std::uint64_t node_id, std::span<const rt::vfs::AclEntry> entries) noexcept override;
+  [[nodiscard]] sys::Result<std::size_t> get_acl(
+      std::uint64_t node_id, std::span<rt::vfs::AclEntry> out) noexcept override;
+  [[nodiscard]] sys::Result<void> remove_acl(std::uint64_t node_id) noexcept override;
+  [[nodiscard]] sys::Result<std::uint32_t> create_snapshot(
+      std::string_view name, std::uint32_t parent_snap_id) noexcept override;
+  [[nodiscard]] sys::Result<void> delete_snapshot(std::uint32_t snap_id) noexcept override;
+  [[nodiscard]] sys::Result<rt::vfs::SnapshotInfo> stat_snapshot(
+      std::uint32_t snap_id) noexcept override;
+  [[nodiscard]] sys::Result<vfs_server::SnapshotListBatch> list_snapshots(
+      std::uint32_t start_snap_id, std::span<rt::vfs::SnapshotInfo> out) noexcept override;
+  [[nodiscard]] sys::Result<rt::vfs::Stat> stat_in_snapshot(
+      std::uint32_t snap_id, std::string_view rel_path) noexcept override;
+  [[nodiscard]] sys::Result<std::size_t> read_in_snapshot(
+      std::uint32_t snap_id, std::uint64_t node_id, std::uint64_t offset,
+      std::span<std::byte> out) noexcept override;
+  [[nodiscard]] sys::Result<std::uint64_t> tx_begin(std::uint64_t owner_badge) noexcept override;
+  [[nodiscard]] sys::Result<void> tx_stage_write(std::uint64_t owner_badge, std::uint64_t tx_id,
+                                                 std::uint64_t node_id, std::uint64_t offset,
+                                                 std::span<const std::byte> data) noexcept override;
+  [[nodiscard]] sys::Result<void> tx_stage_rename(std::uint64_t owner_badge, std::uint64_t tx_id,
+                                                  std::uint64_t old_dir_node_id,
+                                                  std::string_view old_path,
+                                                  std::uint64_t new_dir_node_id,
+                                                  std::string_view new_path) noexcept override;
+  [[nodiscard]] sys::Result<void> tx_stage_unlink(std::uint64_t owner_badge, std::uint64_t tx_id,
+                                                  std::uint64_t dir_node_id,
+                                                  std::string_view rel_path) noexcept override;
+  [[nodiscard]] sys::Result<void> tx_commit(std::uint64_t owner_badge,
+                                            std::uint64_t tx_id) noexcept override;
+  [[nodiscard]] sys::Result<void> tx_abort(std::uint64_t owner_badge,
+                                           std::uint64_t tx_id) noexcept override;
+
  private:
+  static constexpr std::uint32_t MAX_SYMLINK_DEPTH = 40;
+
+  struct BackingVmoEntry : ulib::AvlNode {
+    std::uint64_t ino{0};
+    sys::CapId vmo{sys::NULL_CAP};
+    std::uint64_t file_size{0};
+    std::size_t vmo_pages{0};
+  };
+
+  struct BackingVmoTraits {
+    [[nodiscard]] static bool less(const BackingVmoEntry& a, const BackingVmoEntry& b) noexcept {
+      return a.ino < b.ino;
+    }
+  };
+
+  using BackingVmoTree = ulib::AvlTree<BackingVmoEntry, BackingVmoTraits>;
+
   [[nodiscard]] static constexpr std::uint64_t to_ino(std::uint64_t node_id) noexcept {
     return node_id == 0 ? orbis::ROOT_INODE_ID : node_id;
   }
@@ -211,6 +292,16 @@ class Backend final : public vfs_server::FsBackend {
   [[nodiscard]] sys::Result<std::pair<std::uint64_t, std::string_view>> resolve_parent(
       std::uint64_t dir_node_id, std::string_view rel_path) noexcept;
 
+  [[nodiscard]] BackingVmoEntry* find_backing_vmo(std::uint64_t ino) noexcept;
+  void invalidate_backing_vmo(std::uint64_t ino) noexcept;
+  void clear_backing_vmos() noexcept;
+
+  [[nodiscard]] sys::Result<std::uint64_t> resolve_path_depth(std::uint64_t dir_node_id,
+                                                              std::string_view rel_path,
+                                                              bool follow_last,
+                                                              std::uint32_t depth) noexcept;
+
   VolumeType m_vol;
+  BackingVmoTree m_backing_vmos{};
 };
 }  // namespace user::orbis_srv

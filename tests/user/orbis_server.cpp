@@ -638,4 +638,271 @@ KTEST(OrbisServer, security_share_modes_orphans_and_client_disconnect) {
   (*srv_res)->stop_and_sync();
   KEXPECT((*srv_res)->backend.volume().fsck().has_value());
 }
+
+KTEST(OrbisServer, r4_metadata_links_xattr_acl_and_backing_vmo) {
+  auto ram = ramdisk::RamDiskBackend::create("orbis_r4a", 512, 8192);  // 4 MiB
+  KREQUIRE_OK(ram);
+  auto blk_res = BlkHarness::start(*ram, "orbis-blk-r4a");
+  KREQUIRE_OK(blk_res);
+  DeleteGuard<BlkHarness> blk_guard{*blk_res};
+
+  auto srv_res = OrbisServerHarness::start(**blk_res, /*format_fresh=*/true);
+  KREQUIRE_OK(srv_res);
+  DeleteGuard<OrbisServerHarness> srv_guard{*srv_res};
+
+  auto cap = mint_client((*srv_res)->ep, 42);
+  KREQUIRE_OK(cap);
+  rt::vfs::FsClient cli{cap->get()};
+
+  // Verify advertised R4 FsCaps.
+  auto info = cli.fs_info();
+  KREQUIRE_OK(info);
+  const auto expected_caps =
+      rt::vfs::FsCaps::BackingVmo | rt::vfs::FsCaps::Symlink | rt::vfs::FsCaps::HardLink |
+      rt::vfs::FsCaps::Xattr | rt::vfs::FsCaps::Acl | rt::vfs::FsCaps::Fallocate |
+      rt::vfs::FsCaps::Reflink | rt::vfs::FsCaps::Snapshot | rt::vfs::FsCaps::Transaction;
+  KEXPECT(ulib::has_all_flags(info->caps, expected_caps));
+
+  // Create file, write data, test get_backing_vmo + invalidation on write/truncate.
+  auto f = cli.open("/file.bin",
+                    rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat | rt::vfs::Rights::Execute,
+                    rt::vfs::OpenDisposition::CreateNew);
+  KREQUIRE_OK(f);
+  std::array<std::byte, 4096> pat{};
+  fill_seq(pat, 11);
+  KREQUIRE_EQ(cli.write_inline(f->handle_id, 0, std::span{pat}.first(256)).value(), 256u);
+
+  // Writable backing VMO is rejected; Read|Execute succeeds and reflects exact bytes.
+  KEXPECT_ERROR(cli.get_backing_vmo(f->handle_id, rt::vfs::Rights::Read | rt::vfs::Rights::Write),
+                sys::Error::NotImplemented);
+  auto vmo1 = cli.get_backing_vmo(f->handle_id, rt::vfs::Rights::Read | rt::vfs::Rights::Execute);
+  KREQUIRE_OK(vmo1);
+  rt::UniqueCap vmo1_guard{vmo1->vmo};
+  KEXPECT_EQ(vmo1->file_size, 256u);
+  auto map1 = sys::mem::map_object(vmo1->vmo, sys::AccessFlags::Read, 0, vmo1->vmo_pages);
+  KREQUIRE_OK(map1);
+  KEXPECT_EQ(std::memcmp(*map1, pat.data(), 256), 0);
+  (void)sys::mem::unmap(*map1);
+
+  // Overwrite invalidates cached backing VMO; next get_backing_vmo sees new data.
+  std::array<std::byte, 128> pat2{};
+  fill_seq(pat2, 77);
+  KREQUIRE_EQ(cli.write_inline(f->handle_id, 0, pat2).value(), 128u);
+  auto vmo2 = cli.get_backing_vmo(f->handle_id, rt::vfs::Rights::Read);
+  KREQUIRE_OK(vmo2);
+  rt::UniqueCap vmo2_guard{vmo2->vmo};
+  auto map2 = sys::mem::map_object(vmo2->vmo, sys::AccessFlags::Read, 0, vmo2->vmo_pages);
+  KREQUIRE_OK(map2);
+  KEXPECT_EQ(std::memcmp(*map2, pat2.data(), 128), 0);
+  (void)sys::mem::unmap(*map2);
+
+  // SetAttr: chmod, chown, utimens, and Immutable enforcement.
+  KREQUIRE_OK(cli.set_attr(rt::vfs::SetAttrReq{
+      .handle_id = f->handle_id,
+      .mask = rt::vfs::SetAttrMask::Mode | rt::vfs::SetAttrMask::Uid | rt::vfs::SetAttrMask::Gid |
+              rt::vfs::SetAttrMask::Atime | rt::vfs::SetAttrMask::Mtime,
+      .mode = 0640,
+      .uid = 1000,
+      .gid = 1000,
+      .atime_ns = 123456789,
+      .mtime_ns = 987654321,
+  }));
+  auto st = cli.stat_handle(f->handle_id);
+  KREQUIRE_OK(st);
+  KEXPECT_EQ(st->mode, 0640u);
+  KEXPECT_EQ(st->atime_ns, 123456789u);
+  KEXPECT_EQ(st->mtime_ns, 987654321u);
+
+  KREQUIRE_OK(cli.set_attr(rt::vfs::SetAttrReq{
+      .handle_id = f->handle_id,
+      .mask = rt::vfs::SetAttrMask::Flags,
+      .inode_flags = std::to_underlying(orbis::InodeFlags::Immutable),
+  }));
+  KEXPECT_ERROR(cli.write_inline(f->handle_id, 0, pat2), sys::Error::AccessDenied);
+  KREQUIRE_OK(cli.set_attr(rt::vfs::SetAttrReq{
+      .handle_id = f->handle_id,
+      .mask = rt::vfs::SetAttrMask::Flags,
+      .inode_flags = 0,
+  }));
+
+  // Hard link + Symlink + Readlink + traversal + loop detection.
+  KREQUIRE_OK(cli.link("/file.bin", "/file.hard"));
+  KEXPECT_EQ(cli.stat_path("/file.hard").value().nlink, 2u);
+  KREQUIRE_OK(cli.symlink("/file.sym", "/file.bin"));
+  auto rl = cli.readlink("/file.sym");
+  KREQUIRE_OK(rl);
+  KEXPECT_EQ(rl->target_view(), "/file.bin");
+  KEXPECT_EQ(cli.stat_path("/file.sym").value().node_id, st->node_id);
+
+  KREQUIRE_OK(cli.symlink("/loop_a", "/loop_b"));
+  KREQUIRE_OK(cli.symlink("/loop_b", "/loop_a"));
+  KEXPECT_ERROR(cli.stat_path("/loop_a"), sys::Error::InvalidState);
+
+  // Xattr: inline + large VMO (> 472 B) + list + remove.
+  const std::string_view xval_small = "hello-xattr";
+  KREQUIRE_OK(cli.set_xattr_inline(
+      f->handle_id, "user.small",
+      std::span<const std::byte>{reinterpret_cast<const std::byte*>(xval_small.data()),
+                                 xval_small.size()}));
+  auto gx = cli.get_xattr(f->handle_id, "user.small", 64);
+  KREQUIRE_OK(gx);
+  KEXPECT_EQ(gx->val_len, xval_small.size());
+  KEXPECT_EQ(std::memcmp(gx->inline_val.data(), xval_small.data(), xval_small.size()), 0);
+
+  auto shbuf = rt::vfs::SharedBuffer::create(cap->get(), 4096, /*writable=*/true);
+  KREQUIRE_OK(shbuf);
+  constexpr std::size_t LARGE_XATTR = 1024;
+  fill_seq(shbuf->bytes().first(LARGE_XATTR), 33);
+  KREQUIRE_OK(cli.set_xattr_vmo(f->handle_id, "user.large", shbuf->buf_id(), 0, LARGE_XATTR));
+  std::memset(shbuf->bytes().data() + LARGE_XATTR, 0, LARGE_XATTR);
+  auto gxv = cli.get_xattr(f->handle_id, "user.large", LARGE_XATTR, shbuf->buf_id(), LARGE_XATTR);
+  KREQUIRE_OK(gxv);
+  KEXPECT_EQ(gxv->val_len, LARGE_XATTR);
+  KEXPECT_EQ(std::memcmp(shbuf->bytes().data(), shbuf->bytes().data() + LARGE_XATTR, LARGE_XATTR),
+             0);
+
+  auto lx = cli.list_xattr(f->handle_id, 0);
+  KREQUIRE_OK(lx);
+  KEXPECT_EQ(lx->count, 2u);
+  KREQUIRE_OK(cli.remove_xattr(f->handle_id, "user.small"));
+  KEXPECT_ERROR(cli.get_xattr(f->handle_id, "user.small", 64), sys::Error::NotFound);
+
+  // ACL: inline + VMO (> 30 entries) + POSIX mode degradation + remove.
+  std::array<rt::vfs::AclEntry, 3> small_acl{{
+      {.tag = std::to_underlying(orbis::AclTag::Owner),
+       .type = std::to_underlying(orbis::AclType::Allow),
+       .perms = std::to_underlying(orbis::AclPerm::Read | orbis::AclPerm::Write)},
+      {.tag = std::to_underlying(orbis::AclTag::Group),
+       .type = std::to_underlying(orbis::AclType::Allow),
+       .perms = std::to_underlying(orbis::AclPerm::Read)},
+      {.tag = std::to_underlying(orbis::AclTag::Everyone),
+       .type = std::to_underlying(orbis::AclType::Allow),
+       .perms = std::to_underlying(orbis::AclPerm::Execute)},
+  }};
+  KREQUIRE_OK(cli.set_acl_inline(f->handle_id, small_acl));
+  KEXPECT_EQ(cli.stat_handle(f->handle_id).value().mode, 0641u);
+  auto ga = cli.get_acl(f->handle_id, 16);
+  KREQUIRE_OK(ga);
+  KEXPECT_EQ(ga->entry_count, 3u);
+
+  constexpr std::uint32_t BIG_ACL_N = 40;
+  std::array<rt::vfs::AclEntry, BIG_ACL_N> big_acl{};
+  for (std::uint32_t i = 0; i < BIG_ACL_N; ++i) {
+    big_acl[i] = rt::vfs::AclEntry{
+        .tag = std::to_underlying(orbis::AclTag::User),
+        .type = std::to_underlying(orbis::AclType::Allow),
+        .perms = std::to_underlying(orbis::AclPerm::Read),
+        .principal_id = 2000 + i,
+    };
+  }
+  std::memcpy(shbuf->bytes().data(), big_acl.data(), sizeof(big_acl));
+  KREQUIRE_OK(cli.set_acl_vmo(f->handle_id, shbuf->buf_id(), 0, BIG_ACL_N));
+  auto gav = cli.get_acl(f->handle_id, BIG_ACL_N, shbuf->buf_id(), 2048);
+  KREQUIRE_OK(gav);
+  KEXPECT_EQ(gav->entry_count, BIG_ACL_N);
+  KEXPECT_EQ(std::memcmp(shbuf->bytes().data() + 2048, big_acl.data(), sizeof(big_acl)), 0);
+  KREQUIRE_OK(cli.remove_acl(f->handle_id));
+
+  shbuf->close();
+  KREQUIRE_OK(cli.close(f->handle_id));
+  (*srv_res)->stop_and_sync();
+  KEXPECT((*srv_res)->backend.volume().fsck().has_value());
+}
+
+KTEST(OrbisServer, r4_fallocate_reflink_snapshots_and_session_tx) {
+  auto ram = ramdisk::RamDiskBackend::create("orbis_r4b", 512, 8192);  // 4 MiB
+  KREQUIRE_OK(ram);
+  auto blk_res = BlkHarness::start(*ram, "orbis-blk-r4b");
+  KREQUIRE_OK(blk_res);
+  DeleteGuard<BlkHarness> blk_guard{*blk_res};
+
+  auto srv_res = OrbisServerHarness::start(**blk_res, /*format_fresh=*/true);
+  KREQUIRE_OK(srv_res);
+  DeleteGuard<OrbisServerHarness> srv_guard{*srv_res};
+
+  auto cap_a = mint_client((*srv_res)->ep, 100);
+  auto cap_b = mint_client((*srv_res)->ep, 200);
+  KREQUIRE_OK(cap_a);
+  KREQUIRE_OK(cap_b);
+  rt::vfs::FsClient cli_a{cap_a->get()};
+  rt::vfs::FsClient cli_b{cap_b->get()};
+
+  auto shbuf = rt::vfs::SharedBuffer::create(cap_a->get(), 16 * 1024, /*writable=*/true);
+  KREQUIRE_OK(shbuf);
+
+  // Fallocate + write + O(1) reflink + CoW divergence.
+  auto src = cli_a.open("/src.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                        rt::vfs::OpenDisposition::CreateNew);
+  auto dst = cli_a.open("/dst.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                        rt::vfs::OpenDisposition::CreateNew);
+  KREQUIRE_OK(src);
+  KREQUIRE_OK(dst);
+  KREQUIRE_OK(cli_a.fallocate(src->handle_id, 0, 8192));
+  fill_seq(shbuf->bytes().first(8192), 55);
+  KREQUIRE_EQ(cli_a.write_vmo(src->handle_id, shbuf->buf_id(), 0, 0, 8192).value(), 8192u);
+  KREQUIRE_OK(cli_a.reflink(src->handle_id, dst->handle_id));
+
+  std::memset(shbuf->bytes().data() + 8192, 0, 8192);
+  KREQUIRE_EQ(cli_a.read_vmo(dst->handle_id, shbuf->buf_id(), 0, 8192, 8192).value(), 8192u);
+  KEXPECT_EQ(std::memcmp(shbuf->bytes().data(), shbuf->bytes().data() + 8192, 8192), 0);
+
+  // Snapshot create, mutate live, read old data from snapshot, list, delete.
+  auto snap_id = cli_a.create_snapshot("v1");
+  KREQUIRE_OK(snap_id);
+  auto snap_info = cli_a.stat_snapshot(*snap_id);
+  KREQUIRE_OK(snap_info);
+  KEXPECT_EQ(snap_info->name_view(), "v1");
+
+  std::array<std::byte, 64> mutated{};
+  std::memset(mutated.data(), 0xEE, mutated.size());
+  KREQUIRE_EQ(cli_a.write_inline(src->handle_id, 0, mutated).value(), mutated.size());
+
+  auto snap_st = cli_a.stat_in_snapshot(*snap_id, "/src.bin");
+  KREQUIRE_OK(snap_st);
+  std::memset(shbuf->bytes().data() + 8192, 0, 8192);
+  KREQUIRE_EQ(
+      cli_a.read_in_snapshot(*snap_id, snap_st->node_id, 0, shbuf->buf_id(), 8192, 8192).value(),
+      8192u);
+  KEXPECT_EQ(std::memcmp(shbuf->bytes().data(), shbuf->bytes().data() + 8192, 8192), 0);
+
+  auto snap_list = cli_a.list_snapshots(0);
+  KREQUIRE_OK(snap_list);
+  KEXPECT_EQ(snap_list->count, 1u);
+  KREQUIRE_OK(cli_a.delete_snapshot(*snap_id));
+  KEXPECT_ERROR(cli_a.stat_snapshot(*snap_id), sys::Error::NotFound);
+
+  // Session transaction: commit atomically applies write + rename + unlink.
+  auto tx_file = cli_a.open("/tx_a", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                            rt::vfs::OpenDisposition::CreateNew);
+  KREQUIRE_OK(tx_file);
+  auto tx1 = cli_a.tx_begin();
+  KREQUIRE_OK(tx1);
+  KREQUIRE_OK(cli_a.tx_stage_write_inline(*tx1, tx_file->handle_id, 0, mutated));
+  KREQUIRE_OK(cli_a.tx_stage_rename(*tx1, "/tx_a", "/tx_committed"));
+  KREQUIRE_OK(cli_a.tx_stage_unlink(*tx1, "/dst.bin"));
+  KREQUIRE_OK(cli_a.tx_commit(*tx1));
+  KREQUIRE_OK(cli_a.stat_path("/tx_committed"));
+  KEXPECT_ERROR(cli_a.stat_path("/tx_a"), sys::Error::NotFound);
+  KEXPECT_ERROR(cli_a.stat_path("/dst.bin"), sys::Error::NotFound);
+
+  // Client B disconnect (ReleaseOwner) rolls back uncommitted session tx with zero disk impact.
+  auto tx_b_f = cli_b.open("/tx_b", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                           rt::vfs::OpenDisposition::CreateNew);
+  KREQUIRE_OK(tx_b_f);
+  auto tx_b = cli_b.tx_begin();
+  KREQUIRE_OK(tx_b);
+  KREQUIRE_OK(cli_b.tx_stage_write_inline(*tx_b, tx_b_f->handle_id, 0, mutated));
+  KREQUIRE_OK(cli_b.tx_stage_unlink(*tx_b, "/tx_committed"));
+  KREQUIRE_OK(rt::rpc::call_void((*srv_res)->ep, std::to_underlying(rt::vfs::FsOp::ReleaseOwner),
+                                 rt::rpc::OwnerReq{.owner_badge = 200}));
+  KREQUIRE_OK(cli_a.stat_path("/tx_committed"));
+  KEXPECT_EQ(cli_a.stat_path("/tx_b").value().size, 0u);
+
+  shbuf->close();
+  KREQUIRE_OK(cli_a.close(tx_file->handle_id));
+  KREQUIRE_OK(cli_a.close(src->handle_id));
+  KREQUIRE_OK(cli_a.close(dst->handle_id));
+  (*srv_res)->stop_and_sync();
+  KEXPECT((*srv_res)->backend.volume().fsck().has_value());
+}
 }  // namespace user::testing

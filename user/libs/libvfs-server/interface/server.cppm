@@ -165,6 +165,69 @@ class FsServer {
                                               rt::vfs::MountFlags badge_flags) noexcept;
   [[nodiscard]] rt::rpc::Reply handle_release_owner(const rt::rpc::Request& req) noexcept;
 
+  [[nodiscard]] sys::Result<const HandleSlot*> require_handle(std::uint64_t owner,
+                                                              std::uint32_t handle_id,
+                                                              rt::vfs::Rights required) noexcept;
+  [[nodiscard]] sys::Result<std::span<std::byte>> resolve_vmo_slice(std::uint64_t owner,
+                                                                    std::uint32_t buf_id,
+                                                                    std::uint64_t offset,
+                                                                    std::uint64_t len,
+                                                                    bool require_writable) noexcept;
+
+  [[nodiscard]] rt::rpc::Reply handle_set_attr(const rt::rpc::Request& req,
+                                               std::uint64_t owner) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_link(const rt::rpc::Request& req, std::uint64_t owner,
+                                           rt::vfs::MountFlags badge_flags) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_symlink(const rt::rpc::Request& req, std::uint64_t owner,
+                                              rt::vfs::MountFlags badge_flags) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_readlink(const rt::rpc::Request& req, std::uint64_t owner,
+                                               rt::vfs::MountFlags badge_flags) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_fallocate(const rt::rpc::Request& req,
+                                                std::uint64_t owner) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_reflink(const rt::rpc::Request& req,
+                                              std::uint64_t owner) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_set_xattr(const rt::rpc::Request& req,
+                                                std::uint64_t owner) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_get_xattr(const rt::rpc::Request& req,
+                                                std::uint64_t owner) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_remove_xattr(const rt::rpc::Request& req,
+                                                   std::uint64_t owner) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_list_xattr(const rt::rpc::Request& req,
+                                                 std::uint64_t owner) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_set_acl(const rt::rpc::Request& req,
+                                              std::uint64_t owner) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_get_acl(const rt::rpc::Request& req,
+                                              std::uint64_t owner) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_remove_acl(const rt::rpc::Request& req,
+                                                 std::uint64_t owner) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_snapshot_create(const rt::rpc::Request& req,
+                                                      rt::vfs::MountFlags badge_flags) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_snapshot_delete(const rt::rpc::Request& req,
+                                                      rt::vfs::MountFlags badge_flags) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_snapshot_stat(const rt::rpc::Request& req,
+                                                    rt::vfs::MountFlags badge_flags) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_snapshot_list(const rt::rpc::Request& req,
+                                                    rt::vfs::MountFlags badge_flags) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_snapshot_stat_path(const rt::rpc::Request& req,
+                                                         rt::vfs::MountFlags badge_flags) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_snapshot_read(const rt::rpc::Request& req,
+                                                    std::uint64_t owner,
+                                                    rt::vfs::MountFlags badge_flags) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_tx_begin(const rt::rpc::Request& req, std::uint64_t owner,
+                                               rt::vfs::MountFlags badge_flags) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_tx_stage_write(const rt::rpc::Request& req,
+                                                     std::uint64_t owner) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_tx_stage_rename(const rt::rpc::Request& req,
+                                                      std::uint64_t owner,
+                                                      rt::vfs::MountFlags badge_flags) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_tx_stage_unlink(const rt::rpc::Request& req,
+                                                      std::uint64_t owner,
+                                                      rt::vfs::MountFlags badge_flags) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_tx_commit(const rt::rpc::Request& req,
+                                                std::uint64_t owner) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_tx_abort(const rt::rpc::Request& req,
+                                               std::uint64_t owner) noexcept;
+
  public:
   // Pass a Notification cap as doorbell_notif to enable Mode 3 async IoRing support.
   explicit FsServer(FsBackend& backend, sys::CapId doorbell_notif = sys::NULL_CAP,
