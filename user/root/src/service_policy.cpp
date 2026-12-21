@@ -40,10 +40,7 @@ void ServiceContext::record_launched(std::string_view name) noexcept {
     return;
   }
 
-  auto* node = new (std::nothrow_t{}) LaunchedName{};
-  if (node == nullptr) [[unlikely]] {
-    return;
-  }
+  auto* node = new LaunchedName{};
 
   std::memcpy(node->buf.data(), name.data(), name.size());
   node->len = name.size();

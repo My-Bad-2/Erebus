@@ -52,8 +52,8 @@ sys::Result<void> PciService::init() noexcept {
 
   auto devs = m_topo.devices();
   for (std::size_t i = 0; i < count; ++i) {
-    Slot* slot = new (std::nothrow_t{}) Slot{};
-    if (slot == nullptr || !m_slots.push_back(slot)) [[unlikely]] {
+    Slot* slot = new Slot{};
+    if (!m_slots.push_back(slot)) [[unlikely]] {
       delete slot;
       for (Slot* s : m_slots.view()) {
         delete s;

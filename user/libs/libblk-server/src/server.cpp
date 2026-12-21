@@ -99,10 +99,7 @@ sys::Result<std::uint32_t> BlockDriverServer::add_backend(BlockBackend& backend)
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  auto* dev = new (std::nothrow_t{}) DeviceSlot{};
-  if (dev == nullptr) [[unlikely]] {
-    return std::unexpected(sys::Error::OutOfMemory);
-  }
+  auto* dev = new DeviceSlot{};
 
   std::uint32_t id = alloc_device_id();
   info.device_id = id;
@@ -436,12 +433,7 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
 
       req.release_caps(2);
 
-      auto* q = new (std::nothrow_t{}) QueueSlot{};
-      if (q == nullptr) [[unlikely]] {
-        (void)sys::cap::remove(sys::NULL_CAP, ring_vmo);
-        (void)sys::cap::remove(sys::NULL_CAP, client_bell);
-        return Reply::error(sys::Error::OutOfMemory);
-      }
+      auto* q = new QueueSlot{};
 
       auto mapped = sys::mem::map_object(ring_vmo, sys::AccessFlags::ReadWrite, 0, ring_pages);
       if (!mapped) [[unlikely]] {
@@ -533,10 +525,7 @@ rt::rpc::Reply BlockDriverServer::handle_rpc(const rt::rpc::Request& req) noexce
         return Reply::error(sys::Error::OutOfBounds);
       }
 
-      auto* slice = new (std::nothrow_t{}) DeviceSlot{};
-      if (slice == nullptr) [[unlikely]] {
-        return Reply::error(sys::Error::OutOfMemory);
-      }
+      auto* slice = new DeviceSlot{};
 
       std::uint32_t slice_id = alloc_device_id();
       auto extra_flags =

@@ -86,11 +86,10 @@ sys::Result<rt::acpi::RouteIrqReply> AcpiIrqRouter::route(std::uint16_t segment,
   {
     rt::LockGuard guard{m_lock};
     if (find_route_locked(key) == nullptr) {
-      if (auto* entry = new (std::nothrow_t{}) CachedRoute{}; entry != nullptr) {
-        entry->key = key;
-        entry->reply = *routed;
-        m_cache.insert(*entry);
-      }
+      auto* entry = new CachedRoute{};
+      entry->key = key;
+      entry->reply = *routed;
+      m_cache.insert(*entry);
     }
   }
 

@@ -107,11 +107,7 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
       req.release_caps(1);
 
       rt::LockGuard guard{m_lock};
-      auto* driver = new (std::nothrow_t{}) DriverEntry{};
-      if (driver == nullptr) [[unlikely]] {
-        (void)sys::cap::remove(sys::NULL_CAP, drv_ep);
-        return Reply::error(sys::Error::OutOfMemory);
-      }
+      auto* driver = new DriverEntry{};
 
       std::uint32_t driver_id = 0;
       do {
@@ -124,11 +120,7 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
       m_drivers.insert(*driver);
 
       for (std::uint32_t i = 0; i < body->count; ++i) {
-        auto* dev = new (std::nothrow_t{}) DeviceEntry{};
-        if (dev == nullptr) [[unlikely]] {
-          erase_driver(driver);
-          return Reply::error(sys::Error::OutOfMemory);
-        }
+        auto* dev = new DeviceEntry{};
 
         std::uint32_t global_id = 0;
         do {
@@ -203,14 +195,7 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
       }
 
       for (std::uint32_t i = 0; i < body->count; ++i) {
-        auto* dev = new (std::nothrow_t{}) DeviceEntry{};
-        if (dev == nullptr) [[unlikely]] {
-          for (DeviceEntry* inserted : added.view()) {
-            erase_device(inserted);
-          }
-
-          return Reply::error(sys::Error::OutOfMemory);
-        }
+        auto* dev = new DeviceEntry{};
 
         std::uint32_t global_id = 0;
         do {
@@ -577,10 +562,7 @@ void BlockManagerService::probe_pending_disks() noexcept {
         break;
       }
 
-      auto* dev = new (std::nothrow_t{}) DeviceEntry{};
-      if (dev == nullptr) [[unlikely]] {
-        break;
-      }
+      auto* dev = new DeviceEntry{};
 
       std::uint32_t slice_global_id = 0;
       do {

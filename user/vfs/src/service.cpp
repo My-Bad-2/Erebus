@@ -100,10 +100,7 @@ sys::Result<std::uint32_t> VfsService::mount_locked(std::string_view canonical_p
     return std::unexpected(sys::Error::InvalidState);
   }
 
-  auto* entry = new (std::nothrow_t{}) MountEntry{};
-  if (entry == nullptr) [[unlikely]] {
-    return std::unexpected(sys::Error::OutOfMemory);
-  }
+  auto* entry = new MountEntry{};
 
   entry->mount_id = alloc_mount_id_locked();
   entry->owner_badge = owner_badge;

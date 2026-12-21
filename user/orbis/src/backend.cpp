@@ -664,10 +664,7 @@ sys::Result<rt::vfs::BackingVmo> Backend::get_backing_vmo(std::uint64_t node_id,
 
     (void)sys::mem::unmap(base);
 
-    auto* slot = new (std::nothrow) BackingVmoEntry{};
-    if (slot == nullptr) [[unlikely]] {
-      return std::unexpected(sys::Error::OutOfMemory);
-    }
+    auto* slot = new BackingVmoEntry{};
 
     slot->ino = ino;
     slot->vmo = vmo_guard.release();
@@ -864,10 +861,7 @@ sys::Result<void> Backend::set_acl(std::uint64_t node_id,
   std::unique_ptr<orbis::AclEntry[]> tmp{};
   std::span<const orbis::AclEntry> converted{};
   if (!entries.empty()) {
-    tmp.reset(new (std::nothrow) orbis::AclEntry[entries.size()]);
-    if (!tmp) [[unlikely]] {
-      return std::unexpected(sys::Error::OutOfMemory);
-    }
+    tmp.reset(new orbis::AclEntry[entries.size()]);
 
     for (std::size_t i = 0; i < entries.size(); ++i) {
       tmp[i] = orbis::AclEntry{
@@ -892,10 +886,7 @@ sys::Result<std::size_t> Backend::get_acl(std::uint64_t node_id,
   std::unique_ptr<orbis::AclEntry[]> tmp{};
   std::span<orbis::AclEntry> dst{};
   if (!out.empty()) {
-    tmp.reset(new (std::nothrow) orbis::AclEntry[out.size()]);
-    if (!tmp) [[unlikely]] {
-      return std::unexpected(sys::Error::OutOfMemory);
-    }
+    tmp.reset(new orbis::AclEntry[out.size()]);
 
     dst = std::span<orbis::AclEntry>{tmp.get(), out.size()};
   }

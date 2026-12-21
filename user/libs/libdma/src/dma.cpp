@@ -265,14 +265,7 @@ sys::Result<DmaContext> DmaContext::create(const rt::pci::DeviceHandle& dev,
     return std::unexpected(dom_res.error());
   }
 
-  auto* state = new (std::nothrow_t{}) detail::DmaState{domain, quota};
-  if (state == nullptr) [[unlikely]] {
-    if (!domain.is_null()) {
-      (void)sys::cap::remove(sys::NULL_CAP, domain);
-    }
-
-    return std::unexpected(sys::Error::OutOfMemory);
-  }
+  auto* state = new detail::DmaState{domain, quota};
 
   return DmaContext{state};
 }

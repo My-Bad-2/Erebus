@@ -60,15 +60,15 @@ int main() noexcept {
       continue;
     }
 
-    auto* ctrl_ptr = new (std::nothrow_t{}) nvme::NvmeController(std::move(*ctrl));
-    if (ctrl_ptr == nullptr || !controllers.push_back(ctrl_ptr)) {
+    auto* ctrl_ptr = new nvme::NvmeController(std::move(*ctrl));
+    if (!controllers.push_back(ctrl_ptr)) {
       delete ctrl_ptr;
       continue;
     }
 
     for (const nvme::NamespaceInfo& ns : ctrl_ptr->namespaces()) {
-      auto* ns_backend = new (std::nothrow_t{}) nvme::NvmeNamespaceBackend{ctrl_ptr, ns};
-      if (ns_backend == nullptr || !backends.push_back(ns_backend)) {
+      auto* ns_backend = new nvme::NvmeNamespaceBackend{ctrl_ptr, ns};
+      if (!backends.push_back(ns_backend)) {
         delete ns_backend;
         continue;
       }

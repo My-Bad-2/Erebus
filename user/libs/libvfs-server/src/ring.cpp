@@ -223,12 +223,7 @@ Reply FsServer::handle_open_ring(const rt::rpc::Request& req, std::uint64_t owne
 
   req.release_caps(2);
 
-  auto* slot = new (std::nothrow_t{}) RingSlot{};
-  if (slot == nullptr) [[unlikely]] {
-    (void)sys::cap::remove(sys::NULL_CAP, ring_vmo);
-    (void)sys::cap::remove(sys::NULL_CAP, client_bell);
-    return Reply::error(sys::Error::OutOfMemory);
-  }
+  auto* slot = new RingSlot{};
 
   auto mapped = sys::mem::map_object(ring_vmo, sys::AccessFlags::ReadWrite, 0, ring_pages);
   if (!mapped) [[unlikely]] {

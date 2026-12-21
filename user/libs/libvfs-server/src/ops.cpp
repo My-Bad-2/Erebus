@@ -70,13 +70,8 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
 
   // Pre-allocate HandleSlot and spare NodeState before backend.open() so post-open tracking
   // cannot fail with OOM and leave orphaned newly-created files.
-  auto* slot = new (std::nothrow_t{}) HandleSlot{};
-  NodeState* spare_node = need_spare_node ? new (std::nothrow_t{}) NodeState{} : nullptr;
-  if (slot == nullptr || (need_spare_node && spare_node == nullptr)) [[unlikely]] {
-    delete slot;
-    delete spare_node;
-    return Reply::error(sys::Error::OutOfMemory);
-  }
+  auto* slot = new HandleSlot{};
+  NodeState* spare_node = need_spare_node ? new NodeState{} : nullptr;
 
   auto opened = m_backend.open(dir_node_id, *path, body->rights, body->disposition, body->mode);
   if (!opened) [[unlikely]] {
@@ -122,12 +117,7 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
   }
 
   if (find_node(opened->node_id) == nullptr && spare_node == nullptr) [[unlikely]] {
-    spare_node = new (std::nothrow_t{}) NodeState{};
-    if (spare_node == nullptr) {
-      m_backend.close(opened->node_id);
-      delete slot;
-      return Reply::error(sys::Error::OutOfMemory);
-    }
+    spare_node = new NodeState{};
   }
 
   track_node_open(opened->node_id, body->rights, body->share, spare_node);
@@ -973,10 +963,7 @@ Reply FsServer::handle_set_acl(const rt::rpc::Request& req, std::uint64_t owner)
   std::unique_ptr<rt::vfs::AclEntry[]> tmp{};
   std::span<const rt::vfs::AclEntry> entries{};
   if (body->entry_count > 0) {
-    tmp.reset(new (std::nothrow) rt::vfs::AclEntry[body->entry_count]);
-    if (!tmp) [[unlikely]] {
-      return Reply::error(sys::Error::OutOfMemory);
-    }
+    tmp.reset(new rt::vfs::AclEntry[body->entry_count]);
 
     std::memcpy(tmp.get(), slice->data(), slice->size());
     entries = std::span<const rt::vfs::AclEntry>{tmp.get(), body->entry_count};
@@ -1026,10 +1013,7 @@ Reply FsServer::handle_get_acl(const rt::rpc::Request& req, std::uint64_t owner)
   std::unique_ptr<rt::vfs::AclEntry[]> tmp{};
   std::span<rt::vfs::AclEntry> dst{};
   if (body->max_entries > 0) {
-    tmp.reset(new (std::nothrow) rt::vfs::AclEntry[body->max_entries]);
-    if (!tmp) [[unlikely]] {
-      return Reply::error(sys::Error::OutOfMemory);
-    }
+    tmp.reset(new rt::vfs::AclEntry[body->max_entries]);
 
     dst = std::span<rt::vfs::AclEntry>{tmp.get(), body->max_entries};
   }

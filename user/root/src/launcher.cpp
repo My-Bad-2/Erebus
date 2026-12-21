@@ -88,11 +88,7 @@ void ProcessManager::launch_initrd(const sys::BootInfo& bi, const Supervisors& s
       return true;
     }
 
-    auto* node = new (std::nothrow_t{}) ChildNode{};
-    if (node == nullptr) [[unlikely]] {
-      rt::log::error("out of memory before launching '{}'", name);
-      return true;
-    }
+    auto* node = new ChildNode{};
 
     ctx.record_launched(name);
 

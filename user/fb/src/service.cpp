@@ -151,11 +151,7 @@ Reply FbService::handle_attach(const Reader& req) noexcept {
     return Reply::error(sys::Error::InvalidArgument);
   }
 
-  auto* slot = new (std::nothrow_t{}) SurfaceSlot{};
-  if (slot == nullptr) [[unlikely]] {
-    (void)sys::cap::remove(sys::NULL_CAP, vmo);
-    return Reply::error(sys::Error::OutOfMemory);
-  }
+  auto* slot = new SurfaceSlot{};
 
   // Map read-only. Even if the client passed extra rights, fb never writes to a client surface.
   std::size_t needed_pages = ulib::maths::div_round_up<std::size_t>(*needed, 0x1000u);

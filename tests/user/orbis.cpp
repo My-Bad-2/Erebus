@@ -28,8 +28,8 @@ struct TestDisk {
   explicit TestDisk(std::uint64_t blocks = TEST_BLOCKS) noexcept
       : total_secs{blocks * (BLOCK_SIZE / TEST_SECTOR_SIZE)} {
     std::size_t bytes = static_cast<std::size_t>(total_secs) * sec_sz;
-    volatile_img = new (std::nothrow_t{}) std::byte[bytes]{};
-    durable_img = new (std::nothrow_t{}) std::byte[bytes]{};
+    volatile_img = new std::byte[bytes]{};
+    durable_img = new std::byte[bytes]{};
   }
 
   ~TestDisk() noexcept {
@@ -119,7 +119,7 @@ struct TrackingCache {
   std::size_t live_bytes{0};
 
   [[nodiscard]] std::byte* alloc_aligned(std::size_t bytes) noexcept {
-    auto* p = new (std::align_val_t{BLOCK_SIZE}, std::nothrow_t{}) std::byte[bytes];
+    auto* p = new (std::align_val_t{BLOCK_SIZE}) std::byte[bytes];
     if (p != nullptr) {
       ++live_allocs;
       live_bytes += bytes;
@@ -258,8 +258,8 @@ KTEST(Orbis, inline_promotion_multiblock_and_shadow_slicing) {
   auto f_big = vol.create_file(ROOT_INODE_ID, "big.bin");
   KREQUIRE(f_big.has_value());
   constexpr std::size_t BIG_SIZE = 16 * BLOCK_SIZE;  // 64 KiB
-  auto* big_in = new (std::nothrow_t{}) std::byte[BIG_SIZE];
-  auto* big_out = new (std::nothrow_t{}) std::byte[BIG_SIZE];
+  auto* big_in = new std::byte[BIG_SIZE];
+  auto* big_out = new std::byte[BIG_SIZE];
   KREQUIRE(big_in != nullptr && big_out != nullptr);
   fill_pattern({big_in, BIG_SIZE}, 42);
   KREQUIRE_EQ(*vol.write(*f_big, 0, {big_in, BIG_SIZE}), BIG_SIZE);
@@ -303,7 +303,7 @@ KTEST(Orbis, truncate_tail_zeroing_and_straddling_extents) {
   KREQUIRE(f.has_value());
 
   constexpr std::size_t SIZE = 16 * BLOCK_SIZE;
-  auto* buf = new (std::nothrow_t{}) std::byte[SIZE];
+  auto* buf = new std::byte[SIZE];
   KREQUIRE(buf != nullptr);
   fill_pattern({buf, SIZE}, 77);
   KREQUIRE_EQ(*vol.write(*f, 0, {buf, SIZE}), SIZE);
@@ -319,7 +319,7 @@ KTEST(Orbis, truncate_tail_zeroing_and_straddling_extents) {
   KREQUIRE(vol.truncate(*f, SHRINK_TO).has_value());
   KREQUIRE(vol.truncate(*f, SIZE).has_value());
 
-  auto* readback = new (std::nothrow_t{}) std::byte[SIZE];
+  auto* readback = new std::byte[SIZE];
   KREQUIRE(readback != nullptr);
   KREQUIRE_EQ(*vol.read(*f, 0, {readback, SIZE}), SIZE);
   KEXPECT_EQ(std::memcmp(buf, readback, SHRINK_TO), 0);
@@ -555,7 +555,7 @@ KTEST(Orbis, crash_consistency_wal_and_superblock_recovery) {
     KREQUIRE(f3.has_value());
     auto slots = superblock_slot_lbas(512);
     std::uint64_t next_slot = slots[(prev_gen + 1) % 3];
-    std::byte* pre_sync_durable = new (std::nothrow_t{}) std::byte[disk.byte_size()];
+    std::byte* pre_sync_durable = new std::byte[disk.byte_size()];
     KREQUIRE(pre_sync_durable != nullptr);
     std::memcpy(pre_sync_durable, disk.durable_img, disk.byte_size());
     KREQUIRE(vol.sync().has_value());
@@ -857,8 +857,8 @@ KTEST(Orbis, shadow_extent_compaction_and_merge) {
   KREQUIRE(vol.format().has_value());
 
   constexpr std::size_t FILE_BYTES = 16 * BLOCK_SIZE;  // 64 KiB
-  auto* expected = new (std::nothrow_t{}) std::byte[FILE_BYTES];
-  auto* actual = new (std::nothrow_t{}) std::byte[FILE_BYTES];
+  auto* expected = new std::byte[FILE_BYTES];
+  auto* actual = new std::byte[FILE_BYTES];
   KREQUIRE(expected != nullptr && actual != nullptr);
   fill_pattern({expected, FILE_BYTES}, 19);
 
@@ -1376,8 +1376,8 @@ KTEST(Orbis, scalability_session_tx_deep_rename_and_wal_shards) {
     auto big_f = vol.create_file(ROOT_INODE_ID, "bigtx.bin");
     KREQUIRE(big_f.has_value());
     constexpr std::size_t BIG_BYTES = 24 * 1024;
-    auto* payload = new (std::nothrow_t{}) std::byte[BIG_BYTES];
-    auto* actual = new (std::nothrow_t{}) std::byte[BIG_BYTES];
+    auto* payload = new std::byte[BIG_BYTES];
+    auto* actual = new std::byte[BIG_BYTES];
     KREQUIRE(payload != nullptr && actual != nullptr);
     fill_pattern({payload, BIG_BYTES}, 88);
 

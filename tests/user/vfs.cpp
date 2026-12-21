@@ -43,7 +43,7 @@ struct FsHarness {
       bell = *created_bell;
     }
 
-    auto* h = new (std::nothrow_t{}) FsHarness(backend, *ep, bell, flags);
+    auto* h = new FsHarness(backend, *ep, bell, flags);
     if (h == nullptr) {
       if (!bell.is_null()) {
         (void)sys::cap::remove(sys::NULL_CAP, bell);

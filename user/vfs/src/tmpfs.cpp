@@ -75,10 +75,7 @@ sys::Result<std::pair<TmpFs::Node*, std::string_view>> TmpFs::resolve_parent(
 }
 
 sys::Result<TmpFs::Node*> TmpFs::create_node(NodeKind kind, std::uint32_t mode) noexcept {
-  auto* n = new (std::nothrow_t{}) Node{};
-  if (n == nullptr) [[unlikely]] {
-    return std::unexpected(sys::Error::OutOfMemory);
-  }
+  auto* n = new Node{};
 
   std::uint64_t now = sys::time::now();
   n->id = m_next_id++;
@@ -94,10 +91,7 @@ sys::Result<TmpFs::Node*> TmpFs::create_node(NodeKind kind, std::uint32_t mode) 
 }
 
 sys::Result<void> TmpFs::link_child(Node& dir, std::string_view name, Node& child) noexcept {
-  auto* entry = new (std::nothrow_t{}) ChildEntry{};
-  if (entry == nullptr) [[unlikely]] {
-    return std::unexpected(sys::Error::OutOfMemory);
-  }
+  auto* entry = new ChildEntry{};
 
   entry->name_len = static_cast<std::uint8_t>(name.size());
   std::memcpy(entry->name.data(), name.data(), name.size());

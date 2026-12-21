@@ -61,15 +61,15 @@ int main() noexcept {
       continue;
     }
 
-    auto* ctrl_ptr = new (std::nothrow_t{}) ahci::AhciController(std::move(*ctrl));
-    if (ctrl_ptr == nullptr || !controllers.push_back(ctrl_ptr)) {
+    auto* ctrl_ptr = new ahci::AhciController(std::move(*ctrl));
+    if (!controllers.push_back(ctrl_ptr)) {
       delete ctrl_ptr;
       continue;
     }
 
     for (const ahci::PortInfo& p : ctrl_ptr->ports()) {
-      auto* port_backend = new (std::nothrow_t{}) ahci::AhciPortBackend{ctrl_ptr, p};
-      if (port_backend == nullptr || !backends.push_back(port_backend)) {
+      auto* port_backend = new ahci::AhciPortBackend{ctrl_ptr, p};
+      if (!backends.push_back(port_backend)) {
         delete port_backend;
         continue;
       }

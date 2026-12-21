@@ -245,11 +245,7 @@ rt::rpc::Reply ServiceRegistry::register_entry(
     return rt::rpc::Reply::error(sys::Error::InvalidState);
   }
 
-  auto* entry = new (std::nothrow_t{}) Entry{};
-  if (entry == nullptr) [[unlikely]] {
-    (void)sys::cap::remove(sys::NULL_CAP, ep);
-    return rt::rpc::Reply::error(sys::Error::OutOfMemory);
-  }
+  auto* entry = new Entry{};
 
   entry->name = spec.name;
   entry->protocol_id = spec.protocol_id;
@@ -328,10 +324,7 @@ rt::rpc::Reply ServiceRegistry::handle_lookup_protocol(const rt::rpc::Request& r
     return rt::rpc::Reply::none();
   }
 
-  auto* waiter = new (std::nothrow_t{}) Waiter{};
-  if (waiter == nullptr) [[unlikely]] {
-    return rt::rpc::Reply::error(sys::Error::OutOfMemory);
-  }
+  auto* waiter = new Waiter{};
 
   auto saved = sys::ipc::save_reply();
   if (!saved) [[unlikely]] {
@@ -508,10 +501,7 @@ rt::rpc::Reply ServiceRegistry::handle(const rt::rpc::Request& req) noexcept {
       }
 
       // Allocate node before consuming the implicit reply capability so OOM cannot orphan caller.
-      auto* waiter = new (std::nothrow_t{}) Waiter{};
-      if (waiter == nullptr) [[unlikely]] {
-        return rt::rpc::Reply::error(sys::Error::OutOfMemory);
-      }
+      auto* waiter = new Waiter{};
 
       auto saved = sys::ipc::save_reply();
       if (!saved) [[unlikely]] {

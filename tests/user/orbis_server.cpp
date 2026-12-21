@@ -65,7 +65,7 @@ struct BlkHarness {
       return std::unexpected(bell.error());
     }
 
-    auto* h = new (std::nothrow_t{}) BlkHarness(*ep, *bell);
+    auto* h = new BlkHarness(*ep, *bell);
     if (h == nullptr) {
       (void)sys::cap::remove(sys::NULL_CAP, *bell);
       (void)sys::cap::remove(sys::NULL_CAP, *ep);
@@ -157,7 +157,7 @@ struct OrbisServerHarness {
         backend(transport, cache, runtime),
         ep(endpoint),
         bell(doorbell),
-        server(new (std::nothrow_t{}) vfs_server::FsServer(backend, doorbell, mount_flags)) {}
+        server(new vfs_server::FsServer(backend, doorbell, mount_flags)) {}
 
   [[nodiscard]] static sys::Result<OrbisServerHarness*> start(
       BlkHarness& blk, bool format_fresh,
@@ -178,7 +178,7 @@ struct OrbisServerHarness {
       return std::unexpected(bell.error());
     }
 
-    auto* h = new (std::nothrow_t{}) OrbisServerHarness(std::move(*t), *ep, *bell, mount_flags);
+    auto* h = new OrbisServerHarness(std::move(*t), *ep, *bell, mount_flags);
     if (h == nullptr || h->server == nullptr) {
       delete h;
       (void)sys::cap::remove(sys::NULL_CAP, *bell);

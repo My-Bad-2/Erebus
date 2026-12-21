@@ -197,10 +197,7 @@ void DevTmpFs::prune_empty_dirs_locked(Node* leaf, Node* stop_at) noexcept {
 
 sys::Result<DevTmpFs::Node*> DevTmpFs::create_node_locked(NodeKind kind,
                                                           std::uint32_t mode) noexcept {
-  auto* n = new (std::nothrow_t{}) Node{};
-  if (n == nullptr) [[unlikely]] {
-    return std::unexpected(sys::Error::OutOfMemory);
-  }
+  auto* n = new Node{};
 
   std::uint64_t now = sys::time::now();
   n->id = m_next_id++;
@@ -215,10 +212,7 @@ sys::Result<DevTmpFs::Node*> DevTmpFs::create_node_locked(NodeKind kind,
 
 sys::Result<DevTmpFs::ChildEntry*> DevTmpFs::link_child_locked(Node& dir, std::string_view name,
                                                                Node& child) noexcept {
-  auto* entry = new (std::nothrow_t{}) ChildEntry{};
-  if (entry == nullptr) [[unlikely]] {
-    return std::unexpected(sys::Error::OutOfMemory);
-  }
+  auto* entry = new ChildEntry{};
 
   entry->name_len = static_cast<std::uint8_t>(name.size());
   std::memcpy(entry->name.data(), name.data(), name.size());
