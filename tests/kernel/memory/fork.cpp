@@ -1,6 +1,8 @@
-#include "ktest.hpp"
-#include "memory/memory.hpp"
-#include "memory/vmm/vma/vma.hpp"
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -18,7 +20,7 @@ constexpr std::size_t PAGES = 8;
 // The word at `v` in `as`, through the direct map: these page maps are never loaded into CR3,
 // so the faults are driven by hand.
 volatile std::uint64_t* word(AddressSpace* as, VirtualAddress v) noexcept {
-  const auto t = as->pagemap().translate(v);
+  auto t = as->pagemap().translate(v);
   KEXPECT(t.has_value());
   static std::uint64_t nowhere = 0;
   return t ? DirectMap::phys_to_virt(t->phys_address).as<volatile std::uint64_t>() : &nowhere;
@@ -27,7 +29,7 @@ volatile std::uint64_t* word(AddressSpace* as, VirtualAddress v) noexcept {
 
 KTEST(Fork, copies_on_write) {
   auto* parent = new AddressSpace(USER_BASE);
-  const auto va = parent->alloc(PAGES * PAGE_SIZE, RW);
+  auto va = parent->alloc(PAGES * PAGE_SIZE, RW);
   KREQUIRE(va.has_value());
 
   for (std::size_t i = 0; i < PAGES; ++i) {
@@ -39,7 +41,7 @@ KTEST(Fork, copies_on_write) {
     auto* child = new AddressSpace(USER_BASE);
     KREQUIRE(parent->clone_into(*child).has_value());
 
-    const auto pt = parent->pagemap().translate(*va);
+    auto pt = parent->pagemap().translate(*va);
     KREQUIRE(pt.has_value());
     KEXPECT(!has_flag(pt->flags, AccessFlags::Write));
 
@@ -63,7 +65,7 @@ KTEST(Fork, copies_on_write) {
 
     // The kernel half is shared; destroying the child must not take it along.
     delete child;
-    const auto probe = memory::vmm::kernel_space()->alloc(PAGE_SIZE, RW | AccessFlags::Populate);
+    auto probe = memory::vmm::kernel_space()->alloc(PAGE_SIZE, RW | AccessFlags::Populate);
     KREQUIRE(probe.has_value());
     probe->as<volatile std::uint64_t>()[0] = 1;
     KEXPECT(memory::vmm::kernel_space()->free(*probe).has_value());

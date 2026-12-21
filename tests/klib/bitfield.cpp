@@ -1,7 +1,11 @@
-#include <bit/bitfield.hpp>
-#include <cstdint>
+#include <macros/compiler.h>
 
-#include "ktest.hpp"
+#include <macros/bitfield.hpp>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.base;
+import erebus.ktest;
 
 namespace {
 enum class Mode : std::uint8_t { Off = 0, Slow = 1, Fast = 2, Turbo = 3 };
@@ -51,7 +55,7 @@ KTEST(Bitfield, chained_builders) {
 }
 
 KTEST(Bitfield, getters_read_their_bits_only) {
-  const Control ctl{0xFFFF'F7FFu};
+  Control ctl{0xFFFF'F7FFu};
   KEXPECT(ctl.get_busy());
   KEXPECT_EQ(ctl.get_version(), 0x7u);
   KEXPECT_EQ(ctl.get_mode(), Mode::Turbo);
@@ -79,7 +83,7 @@ KTEST(Bitfield, single_bit_helpers) {
 }
 
 KTEST(Bitfield, write_one_to_clear) {
-  const Control status{1u << 2};
+  Control status{1u << 2};
   KEXPECT(status.get_error());
 
   // Acknowledging writes the 1 back.
@@ -97,7 +101,7 @@ KTEST(Bitfield, narrow_storage) {
 }
 
 KTEST(Bitfield, full_width_field) {
-  const auto f = Full{}.with_all(0xFFFF'FFFF'FFFF'FFFFull);
+  auto f = Full{}.with_all(0xFFFF'FFFF'FFFF'FFFFull);
   KEXPECT_EQ(f.get_all(), 0xFFFF'FFFF'FFFF'FFFFull);
 }
 

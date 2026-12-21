@@ -1,14 +1,22 @@
-#include <algorithm>
-#include <limits>
-#include <math/maths.hpp>
-#include <new>
+module erebus.kernel;
 
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/smp.hpp"
-#include "internal.hpp"
-#include "memory/pmm/bootstrap.hpp"
-#include "utils/logger.hpp"
-#include "utils/rcu/rcu.hpp"
+import erebus.base;
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_heap;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::heap {
 namespace {
@@ -81,40 +89,40 @@ std::expected<KmemCache*, Error> KmemCache::create(std::uint32_t obj_size, std::
     end = free_offset + sizeof(void*);
   }
 
-  const std::uint64_t align = std::max<std::uint64_t>(alignment, sizeof(void*));
-  const auto aligned_size = klib::maths::align_up_checked(end, align);
+  std::uint64_t align = std::max<std::uint64_t>(alignment, sizeof(void*));
+  auto aligned_size = klib::maths::align_up_checked(end, align);
   if (!aligned_size || *aligned_size > std::numeric_limits<std::uint32_t>::max()) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const std::uint64_t size64 = *aligned_size;
-  const std::uint8_t order = slab_order_for(size64);
+  std::uint64_t size64 = *aligned_size;
+  std::uint8_t order = slab_order_for(size64);
   if (order > pmm::MAX_ORDER || ((PAGE_SIZE << order) / size64) > 0x7FFF) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const auto cache_mem = g_meta_cache->alloc();
+  auto cache_mem = g_meta_cache->alloc();
   if (!cache_mem) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
 
-  const auto cpu_mem = g_meta_cpu_array->alloc();
+  auto cpu_mem = g_meta_cpu_array->alloc();
   if (!cpu_mem) [[unlikely]] {
     g_meta_cache->free(*cache_mem);
     return std::unexpected(Error::OutOfMemory);
   }
 
-  const auto node_mem = g_meta_node_array->alloc();
+  auto node_mem = g_meta_node_array->alloc();
   if (!node_mem) [[unlikely]] {
     g_meta_cpu_array->free(*cpu_mem);
     g_meta_cache->free(*cache_mem);
     return std::unexpected(Error::OutOfMemory);
   }
 
-  const std::span cpu_span(static_cast<CpuCache*>(*cpu_mem), hw::smp::possible_cpus());
+  std::span cpu_span(static_cast<CpuCache*>(*cpu_mem), hw::smp::possible_cpus());
   std::uninitialized_default_construct(cpu_span.begin(), cpu_span.end());
 
-  const std::span node_span(static_cast<NodeCache*>(*node_mem), pmm::g_topology.active_nodes());
+  std::span node_span(static_cast<NodeCache*>(*node_mem), pmm::g_topology.active_nodes());
   std::uninitialized_default_construct(node_span.begin(), node_span.end());
 
   auto* cache =
@@ -148,7 +156,7 @@ void KmemCache::destroy() noexcept {
   // Slabs that still hold live objects are leaked rather than freed: handing them back to the
   // PMM would turn the caller's bug into silent memory corruption.
   std::uint64_t live_objects = 0;
-  const auto release_if_unused = [&](pmm::Page* slab, std::uint32_t live) {
+  auto release_if_unused = [&](pmm::Page* slab, std::uint32_t live) {
     if (live == 0) {
       release_slab(slab);
     } else {
@@ -206,8 +214,7 @@ void KmemCache::destroy() noexcept {
 }
 
 std::uint16_t KmemCache::index_of(const pmm::Page* slab, const void* obj) const noexcept {
-  const auto delta =
-      static_cast<std::uintptr_t>(static_cast<const char*>(obj) - page_to_virt(slab));
+  auto delta = static_cast<std::uintptr_t>(static_cast<const char*>(obj) - page_to_virt(slab));
   return static_cast<std::uint16_t>((static_cast<std::uint64_t>(delta) * m_size_recip) >> 32);
 }
 
@@ -239,13 +246,13 @@ void* KmemCache::claim_remote_objects(CpuCache& cpu, pmm::Page* slab) const noex
 }
 
 std::expected<pmm::Page*, Error> KmemCache::new_slab() noexcept {
-  const auto phys = pmm::alloc_pages(pmm::PageMobility::Unmovable, m_order);
+  auto phys = pmm::alloc_pages(pmm::PageMobility::Unmovable, m_order);
   if (!phys) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
 
   pmm::Page* slab = pmm::phys_to_page(*phys);
-  const auto total = static_cast<std::uint16_t>((PAGE_SIZE << m_order) / m_size);
+  auto total = static_cast<std::uint16_t>((PAGE_SIZE << m_order) / m_size);
 
   char* obj = page_to_virt(slab);
   for (std::uint16_t i = 0; i < total; ++i, obj += m_size) {
@@ -267,7 +274,7 @@ std::expected<pmm::Page*, Error> KmemCache::new_slab() noexcept {
   slab->slub.next_partial = nullptr;
   slab->slub.on_node_list = false;
 
-  const SlabState init_state = {
+  SlabState init_state = {
       .remote_head_idx = SLUB_NO_IDX,
       .in_use = total,
       .frozen = 1,
@@ -313,12 +320,12 @@ std::expected<void*, Error> KmemCache::refill(CpuCache& cpu) noexcept {
     return obj;
   }
 
-  const auto fresh = new_slab();
+  auto fresh = new_slab();
   if (!fresh) [[unlikely]] {
     return std::unexpected(fresh.error());
   }
 
-  const SlabState state = (*fresh)->read_slub_state();
+  SlabState state = (*fresh)->read_slub_state();
   char* first = page_to_virt(*fresh);
 
   cpu.page = *fresh;
@@ -330,13 +337,13 @@ std::expected<void*, Error> KmemCache::refill(CpuCache& cpu) noexcept {
 }
 
 pmm::Page* KmemCache::slab_of(const void* obj) const noexcept {
-  const auto phys = DirectMap::virt_to_phys(VirtualAddress{obj});
+  auto phys = DirectMap::virt_to_phys(VirtualAddress{obj});
   if (!phys) [[unlikely]] {
     utils::logger::fatal("KmemCache: {} is not a heap pointer\n", obj);
   }
 
   // Slabs are buddy blocks and therefore aligned to their own size.
-  const std::uint64_t pfn = phys->value() >> PAGE_SHIFT_4KB;
+  std::uint64_t pfn = phys->value() >> PAGE_SHIFT_4KB;
   return pmm::pfn_to_page(pfn & ~((1ul << m_order) - 1));
 }
 
@@ -351,7 +358,7 @@ void KmemCache::free_slow(void* obj, std::uint32_t cpu_id) noexcept {
     return;
   }
 
-  const std::uint16_t obj_idx = index_of(slab, obj);
+  std::uint16_t obj_idx = index_of(slab, obj);
   SlabState state = slab->read_slub_state();
 
   // Unlocked fast path when the slab stays frozen or stays strictly partial.
@@ -444,7 +451,7 @@ void KmemCache::deactivate_slab(CpuCache& cpu) noexcept {
   cpu.bump_ptr = nullptr;
   cpu.bump_left = 0;
 
-  const std::uint16_t head_idx = chain_head ? index_of(slab, chain_head) : SLUB_NO_IDX;
+  std::uint16_t head_idx = chain_head ? index_of(slab, chain_head) : SLUB_NO_IDX;
 
   SlabState state = slab->read_slub_state();
   SlabState new_state;
@@ -520,7 +527,7 @@ void KmemCache::publish_partial(pmm::Page* slab) noexcept {
 
     // Frees keep landing while we wait for the lock, so look at the state again. Nobody else
     // can claim the slab: it is unfrozen and not on any list yet.
-    const SlabState state = slab->read_slub_state();
+    SlabState state = slab->read_slub_state();
     if (state.in_use == 0 && node.num_partial >= NodeCache::MIN_PARTIAL_PAGES) {
       release = true;
     } else {

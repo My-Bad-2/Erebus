@@ -1,6 +1,6 @@
-#include "pci/ecam.hpp"
+module erebus.svc.pci;
 
-#include <algorithm>
+import std;
 
 namespace user::pci {
 namespace {
@@ -55,13 +55,13 @@ sys::Result<EcamSpace> EcamSpace::map_all(
       continue;
     }
 
-    const std::uint64_t bus_span = static_cast<std::uint64_t>(cfg.end_bus - cfg.start_bus) + 1;
-    const std::uint64_t max_window_bytes = bus_span << 20;
+    std::uint64_t bus_span = static_cast<std::uint64_t>(cfg.end_bus - cfg.start_bus) + 1;
+    std::uint64_t max_window_bytes = bus_span << 20;
     if (cfg.offset >= max_window_bytes || cfg.bytes > max_window_bytes - cfg.offset) [[unlikely]] {
       continue;
     }
 
-    const auto mapped = sys::dev::mmio_map(cfg.mmio, 0, cfg.bytes);
+    auto mapped = sys::dev::mmio_map(cfg.mmio, 0, cfg.bytes);
     if (!mapped) [[unlikely]] {
       return std::unexpected(mapped.error());
     }
@@ -88,8 +88,8 @@ sys::Result<EcamSpace> EcamSpace::map_all(
     }
 
     // Same segment with overlapping bus ranges: verify physical ECAM bus offsets don't overlap.
-    const auto prev_end = (std::uint64_t{prev.start_bus} << 20) + prev.offset + prev.bytes;
-    const std::uint64_t curr_start = (std::uint64_t{curr.start_bus} << 20) + curr.offset;
+    auto prev_end = (std::uint64_t{prev.start_bus} << 20) + prev.offset + prev.bytes;
+    std::uint64_t curr_start = (std::uint64_t{curr.start_bus} << 20) + curr.offset;
     if (curr_start < prev_end) [[unlikely]] {
       return std::unexpected(sys::Error::InvalidArgument);
     }
@@ -103,19 +103,19 @@ volatile std::byte* EcamSpace::function_base(Bdf bdf) const noexcept {
     return nullptr;
   }
 
-  const auto view = m_windows.view();
+  auto view = m_windows.view();
   if (view.empty()) [[unlikely]] {
     return nullptr;
   }
 
   // Narrow by segment first using lower_bound
-  const auto first = std::ranges::lower_bound(view, bdf.segment, {}, &MappedWindow::segment);
+  auto first = std::ranges::lower_bound(view, bdf.segment, {}, &MappedWindow::segment);
   for (auto it = first; it != view.end() && it->segment == bdf.segment; ++it) {
     if (bdf.bus < it->start_bus || bdf.bus > it->end_bus) {
       continue;
     }
 
-    const std::uint64_t rel = function_window_offset(it->start_bus, bdf);
+    std::uint64_t rel = function_window_offset(it->start_bus, bdf);
     if (rel >= it->offset && (rel - it->offset) <= it->bytes - CONFIG_SPACE_BYTES) {
       return it->base + (rel - it->offset);
     }

@@ -1,5 +1,6 @@
-#include <cstddef>
 #include <cstring>
+
+import std;
 
 extern "C" {
 char* strtok_r(char* __restrict str, const char* __restrict delim,

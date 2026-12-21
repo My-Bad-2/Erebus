@@ -1,12 +1,20 @@
-#include "sched/runqueue.hpp"
+module;
 
-#include <algorithm>
-#include <utility>
+#include <macros/assert.hpp>
 
-#include "sched/numa_domain.hpp"
-#include "sched/thread.hpp"
-#include "utils/assert.hpp"
-#include "utils/lock.hpp"
+module erebus.kernel;
+
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::sched {
 std::uint32_t RunQueue::rt_level(const Thread& thread) noexcept {
@@ -27,7 +35,7 @@ void RunQueue::initialize(std::uint32_t cpu_id, NumaDomain* domain, std::uint32_
   m_charged_until_ns = 0;
 }
 
-std::uint32_t RunQueue::highest_rt_level(const std::uint32_t limit) const noexcept {
+std::uint32_t RunQueue::highest_rt_level(std::uint32_t limit) const noexcept {
   for (std::uint32_t level = 0; level < limit; ++level) {
     if (!m_realtime[level].list.empty()) {
       return level;
@@ -50,7 +58,7 @@ void RunQueue::account_added(const Thread& thread) noexcept {
     return;
   }
 
-  const std::uint32_t stealable = m_stealable.load(std::memory_order_relaxed);
+  std::uint32_t stealable = m_stealable.load(std::memory_order_relaxed);
   m_stealable.store(stealable + 1, std::memory_order_release);
   if (stealable == 0 && m_domain != nullptr) {
     m_domain->set_overloaded(m_slot, true);
@@ -64,18 +72,18 @@ void RunQueue::account_removed(const Thread& thread) noexcept {
     return;
   }
 
-  const std::uint32_t stealable = m_stealable.load(std::memory_order_relaxed);
+  std::uint32_t stealable = m_stealable.load(std::memory_order_relaxed);
   m_stealable.store(stealable - 1, std::memory_order_release);
   if (stealable == 1 && m_domain != nullptr) {
     m_domain->set_overloaded(m_slot, false);
   }
 }
 
-void RunQueue::push_realtime(Thread& thread, const bool at_front) noexcept {
+void RunQueue::push_realtime(Thread& thread, bool at_front) noexcept {
   RtFifo& fifo = m_realtime[rt_level(thread)];
 
   if (at_front || fifo.list.empty()) {
-    const bool was_empty = fifo.list.empty();
+    bool was_empty = fifo.list.empty();
     fifo.list.push_front(thread);
     if (was_empty) {
       fifo.tail = &thread;
@@ -88,7 +96,7 @@ void RunQueue::push_realtime(Thread& thread, const bool at_front) noexcept {
   fifo.tail = &thread;
 }
 
-Thread* RunQueue::pop_realtime(const std::uint32_t level) noexcept {
+Thread* RunQueue::pop_realtime(std::uint32_t level) noexcept {
   RtFifo& fifo = m_realtime[level];
 
   Thread* thread = fifo.list.pop_front();
@@ -119,16 +127,16 @@ bool RunQueue::remove_realtime(Thread& thread) noexcept {
   return false;
 }
 
-void RunQueue::update_clock_locked(const std::uint64_t now_ns) noexcept {
+void RunQueue::update_clock_locked(std::uint64_t now_ns) noexcept {
   if (m_charged_until_ns != 0 && now_ns > m_charged_until_ns) {
-    const std::uint64_t elapsed = now_ns - m_charged_until_ns;
+    std::uint64_t elapsed = now_ns - m_charged_until_ns;
     (void)m_fair.charge(elapsed);
 
     const Thread* running = current();
     if (running != nullptr && rt_level(*running) == BUDGETED_RT_LEVEL) {
       if (m_rt_period_end_ns != 0 && now_ns >= m_rt_period_end_ns) {
-        const std::uint64_t overshoot = now_ns - m_rt_period_end_ns;
-        const std::uint64_t in_period = overshoot % RT_PERIOD_NS;
+        std::uint64_t overshoot = now_ns - m_rt_period_end_ns;
+        std::uint64_t in_period = overshoot % RT_PERIOD_NS;
         m_rt_used_ns = std::min(elapsed, in_period);
         m_rt_period_end_ns = (now_ns - in_period) + RT_PERIOD_NS;
         m_charged_until_ns = now_ns;
@@ -154,7 +162,7 @@ bool RunQueue::enqueue_locked(Thread& thread) noexcept {
 
   thread.mark_queued();
 
-  const std::uint32_t level = rt_level(thread);
+  std::uint32_t level = rt_level(thread);
   if (level < RT_LEVELS) {
     push_realtime(thread, false);
   } else {
@@ -168,11 +176,11 @@ bool RunQueue::enqueue_locked(Thread& thread) noexcept {
     return true;
   }
 
-  const std::uint32_t running_level = rt_level(*running);
+  std::uint32_t running_level = rt_level(*running);
   if (level < RT_LEVELS || running_level < RT_LEVELS) {
     // RealTime held back by its budget ranks below fair threads.
-    const std::uint32_t limit = rt_limit_locked();
-    const auto rank = [limit](const std::uint32_t l) {
+    std::uint32_t limit = rt_limit_locked();
+    auto rank = [limit](std::uint32_t l) {
       return l < limit ? l : (l < RT_LEVELS ? RT_LEVELS + 1 : RT_LEVELS);
     };
 
@@ -214,11 +222,11 @@ bool RunQueue::remove_locked(Thread& thread) noexcept {
   return true;
 }
 
-void RunQueue::set_priority_locked(Thread& thread, const Priority priority) noexcept {
-  const std::uint32_t level = rt_level(priority.priority_class);
+void RunQueue::set_priority_locked(Thread& thread, Priority priority) noexcept {
+  std::uint32_t level = rt_level(priority.priority_class);
 
   if (&thread == current()) {
-    const bool was_fair = m_fair.current() == &thread;
+    bool was_fair = m_fair.current() == &thread;
 
     if (was_fair && level >= RT_LEVELS) {
       m_fair.reweight(thread, priority.weight);
@@ -265,7 +273,7 @@ void RunQueue::requeue_current_fair() noexcept {
   account_added(thread);
 }
 
-void RunQueue::requeue_realtime(Thread& thread, const bool at_front) noexcept {
+void RunQueue::requeue_realtime(Thread& thread, bool at_front) noexcept {
   push_realtime(thread, at_front);
   thread.mark_queued();
   account_added(thread);
@@ -284,13 +292,13 @@ Thread* RunQueue::switch_in(Thread& next, const Thread& prev) noexcept {
   return &next;
 }
 
-Thread* RunQueue::pick_next_locked(Thread& prev, const PickMode mode) noexcept {
+Thread* RunQueue::pick_next_locked(Thread& prev, PickMode mode) noexcept {
   Thread* hint = std::exchange(m_next_hint, nullptr);
-  const bool preempted = mode == PickMode::Preempted;
-  const bool runnable = !prev.is_idle() && (preempted || prev.state() == ThreadState::Running);
-  const bool prev_fair = m_fair.current() == &prev;
-  const std::uint32_t prev_level = rt_level(prev);
-  const bool prev_rt = runnable && prev_level < RT_LEVELS;
+  bool preempted = mode == PickMode::Preempted;
+  bool runnable = !prev.is_idle() && (preempted || prev.state() == ThreadState::Running);
+  bool prev_fair = m_fair.current() == &prev;
+  std::uint32_t prev_level = rt_level(prev);
+  bool prev_rt = runnable && prev_level < RT_LEVELS;
 
   if (!prev.is_idle() && !runnable) {
     if (prev_fair) {
@@ -306,11 +314,11 @@ Thread* RunQueue::pick_next_locked(Thread& prev, const PickMode mode) noexcept {
   }
 
   // RealTime that used up its budget waits behind fair threads, if there are any.
-  const std::uint32_t limit = rt_limit_locked();
-  const bool prev_keeps_rank = prev_rt && prev_level < limit;
+  std::uint32_t limit = rt_limit_locked();
+  bool prev_keeps_rank = prev_rt && prev_level < limit;
 
-  if (const std::uint32_t top = highest_rt_level(limit); top < RT_LEVELS) {
-    const bool outranked = top < prev_level || (top == prev_level && mode == PickMode::Yield);
+  if (std::uint32_t top = highest_rt_level(limit); top < RT_LEVELS) {
+    bool outranked = top < prev_level || (top == prev_level && mode == PickMode::Yield);
     if (prev_keeps_rank && !outranked) {
       return &prev;
     }
@@ -391,13 +399,13 @@ bool RunQueue::should_switch_locked() noexcept {
     return waiting() != 0;
   }
 
-  const std::uint32_t limit = rt_limit_locked();
-  const std::uint32_t running_level = rt_level(*running);
+  std::uint32_t limit = rt_limit_locked();
+  std::uint32_t running_level = rt_level(*running);
   if (running_level < RT_LEVELS && running_level >= limit) {
     return true;  // its budget is spent, and fair threads wait
   }
 
-  if (const std::uint32_t top = highest_rt_level(limit); top < RT_LEVELS) {
+  if (std::uint32_t top = highest_rt_level(limit); top < RT_LEVELS) {
     return top < running_level;
   }
 
@@ -406,7 +414,7 @@ bool RunQueue::should_switch_locked() noexcept {
 
 std::optional<std::uint64_t> RunQueue::timer_delay_locked() const noexcept {
   std::optional<std::uint64_t> delay;
-  const auto consider = [&delay](const std::uint64_t ns) {
+  auto consider = [&delay](std::uint64_t ns) {
     if (!delay || ns < *delay) {
       delay = ns;
     }
@@ -417,7 +425,7 @@ std::optional<std::uint64_t> RunQueue::timer_delay_locked() const noexcept {
   }
 
   const Thread* running = current();
-  const bool spent = m_rt_used_ns >= RT_RUNTIME_NS;
+  bool spent = m_rt_used_ns >= RT_RUNTIME_NS;
   if (!spent && running != nullptr && rt_level(*running) == BUDGETED_RT_LEVEL &&
       (m_fair.queued() != 0 || m_fair.current() != nullptr)) {
     consider(RT_RUNTIME_NS - m_rt_used_ns);
@@ -456,7 +464,7 @@ Thread* RunQueue::find_stealable() noexcept {
       budget));
 }
 
-Thread* RunQueue::try_steal(const std::uint32_t enough, const std::uint32_t thief) noexcept {
+Thread* RunQueue::try_steal(std::uint32_t enough, std::uint32_t thief) noexcept {
   if (spare() < enough || !m_lock.try_lock()) {
     return nullptr;
   }

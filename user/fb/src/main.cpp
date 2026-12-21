@@ -1,16 +1,6 @@
-#include <span>
-#include <utility>
-
-#include "fb/console.hpp"
-#include "fb/font/font.hpp"
-#include "fb/limine_backend.hpp"
-#include "fb/service.hpp"
-#include "rt/fb.hpp"
-#include "rt/log.hpp"
-#include "rt/registry.hpp"
-#include "rt/rpc.hpp"
-#include "rt/startup.hpp"
-#include "rt/sync.hpp"
+import erebus.rt;
+import erebus.svc.fb;
+import std;
 
 namespace user {
 namespace {
@@ -59,7 +49,7 @@ int main() noexcept {
 
   // Publish with PerClientBadge | TrackOwner and Grant (needed for AttachSurface VMO transfer);
   // keep badge=0 private.
-  const auto pub = rt::registry::publish_service(
+  auto pub = rt::registry::publish_service(
       rt::fb::SERVICE_NAME, rt::fb::PROTOCOL_ID, ep, rt::registry::PUBLIC_SERVICE_RIGHTS,
       rt::registry::ServiceFlags::PerClientBadge | rt::registry::ServiceFlags::TrackOwner,
       std::to_underlying(rt::fb::Op::ReleaseOwner));
@@ -80,8 +70,8 @@ int main() noexcept {
   fb::BitmapFont font{};
   fb::console::Console console{*backend, present_lock};
 
-  const bool font_ok = font.load_psf2(std::as_bytes(std::span{kFontBytes}));
-  const bool console_ok =
+  bool font_ok = font.load_psf2(std::as_bytes(std::span{kFontBytes}));
+  bool console_ok =
       font_ok &&
       console.init(font, si->framebuffer.edid_width_mm, si->framebuffer.edid_height_mm) &&
       console.start();

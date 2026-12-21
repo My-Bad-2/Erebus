@@ -1,11 +1,25 @@
-#include "common.hpp"
+module erebus.kernel;
 
-#include <algorithm>
-#include <utility>
-
-#include "core/ipc/object_cap.hpp"
-#include "hal/user.hpp"
-#include "proc/process.hpp"
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_syscall_common;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::syscall {
 std::expected<ipc::ThreadIpcContext*, Error> caller_context() noexcept {
@@ -77,7 +91,7 @@ std::expected<void, Error> copy_to_user(memory::VirtualAddress to,
 std::expected<std::string_view, Error> copy_string_from_user(memory::VirtualAddress from,
                                                              std::size_t length,
                                                              std::span<char> out) noexcept {
-  const std::span<char> used = out.first(std::min(length, out.size()));
+  std::span<char> used = out.first(std::min(length, out.size()));
   return copy_from_user(from, std::as_writable_bytes(used)).transform([used] {
     return std::string_view{used.data(), used.size()};
   });
@@ -124,7 +138,7 @@ std::expected<ipc::CapRights, Error> rights_arg(std::uint64_t raw) noexcept {
 }
 
 std::expected<memory::VirtualAddress, Error> hint_arg(std::uint64_t raw) noexcept {
-  const memory::VirtualAddress hint{raw};
+  memory::VirtualAddress hint{raw};
   if (!hint.is_null() && !hw::user::is_user_address(hint)) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }

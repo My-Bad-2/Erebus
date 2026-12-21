@@ -1,10 +1,30 @@
-#include <algorithm>
-#include <math/maths.hpp>
+module;
 
-#include "internal.hpp"
-#include "memory/heap.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm.hpp"
+#include "hal/iommu/backend_macros.hpp"
+
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_amd_iommu;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::hw::iommu::amd {
 namespace detail {
@@ -29,7 +49,7 @@ namespace {
 
 [[nodiscard]] GuestDevice* add_guest(const GuestDevice& guest) noexcept {
   if (g_guest_count == g_guest_capacity) {
-    const std::uint32_t capacity = std::max<std::uint32_t>(8, g_guest_capacity * 2);
+    std::uint32_t capacity = std::max<std::uint32_t>(8, g_guest_capacity * 2);
     auto* grown = static_cast<GuestDevice*>(
         memory::heap::kmalloc(std::size_t{capacity} * sizeof(GuestDevice), alignof(GuestDevice)));
     if (grown == nullptr) [[unlikely]] {
@@ -64,7 +84,7 @@ void remove_guest(GuestDevice* guest) noexcept { *guest = g_guests[--g_guest_cou
       entry = phys_of(next).value() | regs::GCR3_VALID;
     }
 
-    table = memory::DirectMap::phys_to_virt(memory::PhysicalAddress{entry & ~std::uint64_t{0xFFF}})
+    table = memory::DirectMap::phys_to_virt(memory::PhysicalAddress{entry & ~0xFFFul})
                 .as<std::uint64_t>();
   }
 
@@ -79,8 +99,7 @@ void free_gcr3(const std::uint64_t* table, std::uint8_t level) noexcept {
   if (level > 0) {
     for (std::size_t i = 0; i < 512; ++i) {
       if ((table[i] & regs::GCR3_VALID) != 0) {
-        free_gcr3(memory::DirectMap::phys_to_virt(
-                      memory::PhysicalAddress{table[i] & ~std::uint64_t{0xFFF}})
+        free_gcr3(memory::DirectMap::phys_to_virt(memory::PhysicalAddress{table[i] & ~0xFFFul})
                       .as<std::uint64_t>(),
                   static_cast<std::uint8_t>(level - 1));
       }
@@ -103,12 +122,12 @@ void refresh_unit_mask(Domain& domain) noexcept {
 [[nodiscard]] std::expected<void, Error> attach_guest(Domain& domain, Unit& target_unit,
                                                       Source source,
                                                       const AttachOptions& options) noexcept {
-  const std::uint32_t pasid = pasid_of(options);
+  std::uint32_t pasid = pasid_of(options);
   bool fresh;
   GuestDevice found;
   {
-    const Guard domain_guard{domain.lock};
-    const Guard guard{g_table_lock};
+    Guard domain_guard{domain.lock};
+    Guard guard{g_table_lock};
     std::uint64_t* dte = entry_of(source.segment, source.requester_id);
     GuestDevice* guest = guest_of(source.segment, source.requester_id);
 
@@ -170,15 +189,14 @@ void refresh_unit_mask(Domain& domain) noexcept {
     domain.unit_mask |= std::uint32_t{1} << index_of(target_unit);
 
     if (fresh) {
-      const std::uint64_t root = phys_of(found.gcr3).value();
+      std::uint64_t root = phys_of(found.gcr3).value();
       __atomic_store_n(&dte[2], dte[2] & ~regs::DTE_GUEST_LEVELS, __ATOMIC_RELEASE);
-      const std::uint64_t dte1 =
+      std::uint64_t dte1 =
           (dte[1] & ~(std::uint64_t{0xFFFF} | regs::DTE_IOTLB | regs::DTE_GCR3_HIGH)) |
           found.domain_id | (options.device_iotlb ? regs::DTE_IOTLB : 0) | gcr3_high(root);
-      const std::uint64_t dte0 = regs::DTE_VALID | regs::DTE_TRANSLATE | regs::DTE_READ |
-                                 regs::DTE_WRITE | regs::DTE_GUEST | regs::DTE_GUEST_UNTAGGED |
-                                 (std::uint64_t{g_gcr3_levels} << regs::DTE_GLX_SHIFT) |
-                                 gcr3_low(root);
+      std::uint64_t dte0 = regs::DTE_VALID | regs::DTE_TRANSLATE | regs::DTE_READ |
+                           regs::DTE_WRITE | regs::DTE_GUEST | regs::DTE_GUEST_UNTAGGED |
+                           (std::uint64_t{g_gcr3_levels} << regs::DTE_GLX_SHIFT) | gcr3_low(root);
 
       store_both(dte, dte0, dte1);
     }
@@ -189,7 +207,7 @@ void refresh_unit_mask(Domain& domain) noexcept {
   }
 
   if (target_unit.enabled) {
-    const Guard guard{target_unit.lock};
+    Guard guard{target_unit.lock};
     invalidate_pasid(target_unit, found.domain_id, pasid);
     (void)wait(target_unit);
   }
@@ -197,12 +215,12 @@ void refresh_unit_mask(Domain& domain) noexcept {
 }
 
 void detach_guest(Source source, const AttachOptions& options) noexcept {
-  const std::uint32_t pasid = pasid_of(options);
+  std::uint32_t pasid = pasid_of(options);
   GuestDevice gone{};
   bool empty;
   std::uint16_t domain_id;
   {
-    const Guard guard{g_table_lock};
+    Guard guard{g_table_lock};
     GuestDevice* guest = guest_of(source.segment, source.requester_id);
     if (guest == nullptr) [[unlikely]] {
       return;
@@ -224,7 +242,7 @@ void detach_guest(Source source, const AttachOptions& options) noexcept {
       gone = *guest;
       remove_guest(guest);
       std::uint64_t* dte = entry_of(source.segment, source.requester_id);
-      const std::uint64_t dte1 =
+      std::uint64_t dte1 =
           dte[1] & ~(std::uint64_t{0xFFFF} | regs::DTE_IOTLB | regs::DTE_GCR3_HIGH);
       store_both(dte, denied_entry(), dte1);
       __atomic_store_n(&dte[2], dte[2] & ~regs::DTE_GUEST_LEVELS, __ATOMIC_RELEASE);
@@ -232,7 +250,7 @@ void detach_guest(Source source, const AttachOptions& options) noexcept {
   }
 
   if (Unit* unit = unit_for(source); unit != nullptr && unit->enabled) {
-    const Guard guard{unit->lock};
+    Guard guard{unit->lock};
     if (empty) {
       invalidate_device(*unit, source.requester_id);
     }
@@ -275,16 +293,16 @@ std::expected<void, Error> attach(Domain& domain, Source source,
     return std::unexpected(Error::NotImplemented);
   }
 
-  const std::uint16_t tag = options.nested ? iommu::detail::take_domain_id(1u << 16) : domain.id;
+  std::uint16_t tag = options.nested ? iommu::detail::take_domain_id(1u << 16) : domain.id;
   if (tag == 0) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
 
   {
-    const detail::Guard domain_guard{domain.lock};
-    const detail::Guard guard{detail::g_table_lock};
+    detail::Guard domain_guard{domain.lock};
+    detail::Guard guard{detail::g_table_lock};
     std::uint64_t* dte = detail::entry_of(source.segment, source.requester_id);
-    const Error error =
+    Error error =
         (dte[1] & 0xFFFF) != 0 ? Error::InvalidState
         : !domain.attached.push_back(Attachment{.source = source, .options = options, .tag = tag})
             ? Error::OutOfMemory
@@ -297,15 +315,15 @@ std::expected<void, Error> attach(Domain& domain, Source source,
       return std::unexpected(error);
     }
 
-    const std::uint64_t gcr3 = options.nested ? options.first_stage_root : 0;
-    const std::uint64_t guest =
-        options.nested
-            ? regs::DTE_GUEST | (options.untagged_first_stage ? regs::DTE_GUEST_UNTAGGED : 0) |
-                  (std::uint64_t{options.gcr3_levels} << regs::DTE_GLX_SHIFT) |
-                  detail::gcr3_low(gcr3)
-            : 0;
+    std::uint64_t gcr3 = options.nested ? options.first_stage_root : 0;
+    std::uint64_t guest = options.nested
+                              ? regs::DTE_GUEST |
+                                    (options.untagged_first_stage ? regs::DTE_GUEST_UNTAGGED : 0) |
+                                    (std::uint64_t{options.gcr3_levels} << regs::DTE_GLX_SHIFT) |
+                                    detail::gcr3_low(gcr3)
+                              : 0;
     __atomic_store_n(&dte[2], dte[2] & ~regs::DTE_GUEST_LEVELS, __ATOMIC_RELEASE);
-    const std::uint64_t dte1 =
+    std::uint64_t dte1 =
         (dte[1] & ~(std::uint64_t{0xFFFF} | regs::DTE_IOTLB | regs::DTE_GCR3_HIGH)) | tag |
         (options.device_iotlb ? regs::DTE_IOTLB : 0) |
         (options.nested ? detail::gcr3_high(gcr3) : 0);
@@ -330,7 +348,7 @@ std::expected<void, Error> attach(Domain& domain, Source source,
 std::expected<void, Error> detach(Domain& domain, Source source, std::uint32_t pasid) noexcept {
   Attachment gone;
   {
-    const detail::Guard domain_guard{domain.lock};
+    detail::Guard domain_guard{domain.lock};
     std::size_t at = 0;
     while (at < domain.attached.size() &&
            (domain.attached[at].source != source || domain.attached[at].options.pasid != pasid)) {
@@ -347,9 +365,9 @@ std::expected<void, Error> detach(Domain& domain, Source source, std::uint32_t p
     detail::refresh_unit_mask(domain);
 
     if (!domain.first_stage) {
-      const detail::Guard guard{detail::g_table_lock};
+      detail::Guard guard{detail::g_table_lock};
       std::uint64_t* dte = detail::entry_of(source.segment, source.requester_id);
-      const std::uint64_t dte1 =
+      std::uint64_t dte1 =
           dte[1] & ~(std::uint64_t{0xFFFF} | regs::DTE_IOTLB | regs::DTE_GCR3_HIGH);
       detail::store_both(dte, detail::denied_entry(), dte1);
       __atomic_store_n(&dte[2], dte[2] & ~regs::DTE_GUEST_LEVELS, __ATOMIC_RELEASE);
@@ -365,7 +383,7 @@ std::expected<void, Error> detach(Domain& domain, Source source, std::uint32_t p
   flush_domain(domain);
 
   if (detail::Unit* unit = detail::unit_for(source); unit != nullptr && unit->enabled) {
-    const detail::Guard guard{unit->lock};
+    detail::Guard guard{unit->lock};
     if (gone.options.nested) {
       detail::invalidate_all_or_domain(*unit, &domain);
       detail::invalidate_domain(*unit, gone.tag);
@@ -388,7 +406,7 @@ std::expected<void, Error> detach(Domain& domain, Source source, std::uint32_t p
 }
 
 void flush_domain(Domain& domain) noexcept {
-  const detail::Guard domain_guard{domain.lock};
+  detail::Guard domain_guard{domain.lock};
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     if (domain.unit_mask != 0 && (domain.unit_mask & (std::uint32_t{1} << i)) == 0) {
       continue;
@@ -399,7 +417,7 @@ void flush_domain(Domain& domain) noexcept {
       continue;
     }
 
-    const detail::Guard guard{unit.lock};
+    detail::Guard guard{unit.lock};
     if (!domain.first_stage) {
       detail::invalidate_domain(unit, domain.id);
     }
@@ -437,20 +455,20 @@ void flush_domain(Domain& domain) noexcept {
 }
 
 void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept {
-  const std::uint64_t base = klib::maths::align_down(iova, memory::PAGE_SIZE);
-  const auto span = klib::maths::checked_add<std::uint64_t>(bytes, iova - base);
+  std::uint64_t base = klib::maths::align_down(iova, memory::PAGE_SIZE);
+  auto span = klib::maths::checked_add<std::uint64_t>(bytes, iova - base);
   if (!span) {
     flush_domain(domain);
     return;
   }
 
-  const std::uint64_t pages = klib::maths::div_round_up(*span, memory::PAGE_SIZE);
+  std::uint64_t pages = klib::maths::div_round_up(*span, memory::PAGE_SIZE);
   if (pages > iommu::detail::FLUSH_RANGE_MAX_PAGES) {
     flush_domain(domain);
     return;
   }
 
-  const detail::Guard domain_guard{domain.lock};
+  detail::Guard domain_guard{domain.lock};
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     if (domain.unit_mask != 0 && (domain.unit_mask & (std::uint32_t{1} << i)) == 0) {
       continue;
@@ -461,7 +479,7 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
       continue;
     }
 
-    const detail::Guard guard{unit.lock};
+    detail::Guard guard{unit.lock};
 
     bool devices = false;
     bool everything = false;
@@ -484,7 +502,7 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
           continue;
         }
 
-        const std::uint32_t pasid = detail::pasid_of(attachment.options);
+        std::uint32_t pasid = detail::pasid_of(attachment.options);
         detail::invalidate_range(unit, attachment.tag, base, pages, pasid, true);
       }
     }

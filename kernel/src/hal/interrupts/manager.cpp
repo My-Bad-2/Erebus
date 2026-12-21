@@ -1,17 +1,29 @@
-#include <bit>
-#include <cstddef>
-#include <math/maths.hpp>
+module;
 
-#include "core/syscall/syscall.hpp"
-#include "hal/apic/ioapic.hpp"
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "sched/scheduler.hpp"
-#include "utils/assert.hpp"
-#include "utils/lock.hpp"
-#include "utils/logger.hpp"
-#include "utils/rcu/rcu.hpp"
+#include <macros/assert.hpp>
+
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::hw::interrupts {
 namespace {
@@ -79,8 +91,8 @@ static_assert(InterruptManager::MAX_VECTOR_BLOCK <= 64);
     return 0;
   }
 
-  const auto ptr = reinterpret_cast<std::uintptr_t>(controller);
-  return ((ptr << 7) & ~std::uint64_t{0x3FF}) | (std::uint64_t{1} << 8) | ioapic_vector;
+  auto ptr = reinterpret_cast<std::uintptr_t>(controller);
+  return ((ptr << 7) & ~0x3FFul) | (std::uint64_t{1} << 8) | ioapic_vector;
 }
 
 struct UnpackedEoi {
@@ -96,8 +108,7 @@ struct UnpackedEoi {
     };
   }
 
-  const auto ptr =
-      static_cast<std::uintptr_t>(static_cast<std::int64_t>(packed & ~std::uint64_t{0x3FF}) >> 7);
+  auto ptr = static_cast<std::uintptr_t>(static_cast<std::int64_t>(packed & ~0x3FFul) >> 7);
   return {
       .controller = reinterpret_cast<apic::IoApicController*>(ptr),
       .ioapic_vector = static_cast<std::uint8_t>(packed & 0xFF),
@@ -128,7 +139,7 @@ std::optional<std::uint8_t> InterruptManager::allocate_vectors(std::uint32_t cpu
   }
 
   DynamicVectors& vectors = vectors_of(cpu);
-  const std::uint64_t block = klib::maths::bit_mask<std::uint64_t>(count);
+  std::uint64_t block = klib::maths::bit_mask<std::uint64_t>(count);
   for (std::size_t word = 0; word < vectors.taken.size(); ++word) {
     std::uint64_t taken = vectors.taken[word].load(std::memory_order_relaxed);
     while (true) {
@@ -156,7 +167,7 @@ void InterruptManager::free_vectors(std::uint32_t cpu, std::uint8_t first,
                                     std::uint32_t count) noexcept {
   KASSERT(is_dynamic_vector(first) && count != 0 && count <= MAX_VECTOR_BLOCK &&
           std::has_single_bit(count) && first + count - 1 <= LAST_DYNAMIC_VECTOR);
-  const unsigned index = first - FIRST_DYNAMIC_VECTOR;
+  unsigned index = first - FIRST_DYNAMIC_VECTOR;
   KASSERT(index % count == 0);
 
   DynamicVectors& vectors = vectors_of(cpu);
@@ -164,8 +175,8 @@ void InterruptManager::free_vectors(std::uint32_t cpu, std::uint8_t first,
     KASSERT(vectors.handlers[index + i].load(std::memory_order_relaxed) == nullptr);
   }
 
-  const std::uint64_t block = klib::maths::bit_mask<std::uint64_t>(count) << (index % 64);
-  [[maybe_unused]] const std::uint64_t was =
+  std::uint64_t block = klib::maths::bit_mask<std::uint64_t>(count) << (index % 64);
+  [[maybe_unused]] std::uint64_t was =
       vectors.taken[index / 64].fetch_and(~block, std::memory_order_release);
   KASSERT((was & block) == block);
 }
@@ -282,7 +293,7 @@ void InterruptManager::route_event(const Event& event) noexcept {
     }
 
     percpu::hardirq_enter();
-    const bool dynamic = is_dynamic_vector(event.vector);
+    bool dynamic = is_dynamic_vector(event.vector);
     const VectorSlot& slot = s_slots[event.vector];
 
     bool handled = false;
@@ -314,7 +325,7 @@ void InterruptManager::route_event(const Event& event) noexcept {
     percpu::lapic().eoi();
 
     if (!dynamic) {
-      const auto eoi = unpack_eoi(slot.eoi_packed.load(std::memory_order_acquire));
+      auto eoi = unpack_eoi(slot.eoi_packed.load(std::memory_order_acquire));
       if (eoi.controller != nullptr) [[unlikely]] {
         eoi.controller->send_eoi(event.vector, eoi.ioapic_vector);
       }
@@ -359,13 +370,13 @@ void InterruptManager::route_event(const Event& event) noexcept {
 }
 
 void InterruptManager::handle_exception(const Event& event) noexcept {
-  const auto vector = static_cast<InterruptVector>(event.vector);
-  const MceGuard mce_guard{vector == InterruptVector::MachineCheck};
+  auto vector = static_cast<InterruptVector>(event.vector);
+  MceGuard mce_guard{vector == InterruptVector::MachineCheck};
 
   Callback callback = nullptr;
   void* ctx = nullptr;
   {
-    const utils::rcu::ReadGuard rcu;
+    utils::rcu::ReadGuard rcu;
     if (const InterruptRegistration* reg = s_slots[event.vector].handlers.load(rcu)) {
       callback = reg->m_callback;
       ctx = reg->m_ctx;
@@ -378,7 +389,7 @@ void InterruptManager::handle_exception(const Event& event) noexcept {
 
   if (event.cpl == EventCpl::Ring3 && vector != InterruptVector::MachineCheck &&
       vector != InterruptVector::DoubleFault) {
-    if (const UserFaultHandler handler = s_user_fault_handler.load(std::memory_order_acquire)) {
+    if (UserFaultHandler handler = s_user_fault_handler.load(std::memory_order_acquire)) {
       handler(event);
       return;
     }
@@ -389,7 +400,7 @@ void InterruptManager::handle_exception(const Event& event) noexcept {
 }
 
 void InterruptManager::handle_nmi(const Event& event) noexcept {
-  const NmiGuard nmi_guard{};
+  NmiGuard nmi_guard{};
 
   // A panicking CPU stops the others with NMIs; those never come back from here.
   if (smp::handle_stop_nmi()) {

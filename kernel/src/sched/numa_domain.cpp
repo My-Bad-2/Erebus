@@ -1,22 +1,31 @@
-#include "sched/numa_domain.hpp"
+module;
 
-#include <algorithm>
-#include <array>
-#include <math/maths.hpp>
-#include <memory>
+#include <macros/assert.hpp>
 
-#include "memory/address.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm.hpp"
-#include "sched/balance.hpp"
-#include "utils/assert.hpp"
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::sched {
 namespace {
 template <typename T, std::size_t Align = alignof(T)>
 [[nodiscard]] std::size_t reserve(std::size_t& offset, std::size_t count) noexcept {
-  const std::size_t align = std::max(Align, alignof(T));
-  const std::size_t start = klib::maths::align_up(offset, align);
+  std::size_t align = std::max(Align, alignof(T));
+  std::size_t start = klib::maths::align_up(offset, align);
   offset = start + sizeof(T) * count;
   return start;
 }
@@ -25,8 +34,8 @@ template <typename T, std::size_t Align = alignof(T)>
 // the rest as well means that IDs only have to be unique within what is above them.
 [[nodiscard]] bool share_group(const CpuPlacement& a, const CpuPlacement& b,
                                std::uint32_t level) noexcept {
-  const std::array first{a.core, a.cluster, a.cache, a.package};
-  const std::array second{b.core, b.cluster, b.cache, b.package};
+  std::array first{a.core, a.cluster, a.cache, a.package};
+  std::array second{b.core, b.cluster, b.cache, b.package};
 
   for (std::uint32_t above = level; above < SHARING_LEVELS; ++above) {
     if (first[above] != second[above]) {
@@ -41,8 +50,8 @@ template <typename T, std::size_t Align = alignof(T)>
 auto NumaDomain::initialize(std::uint32_t node_id, std::span<const CpuPlacement> cpus,
                             std::span<const std::uint32_t> neighbors) noexcept
     -> std::expected<void, Error> {
-  const auto cpu_count = static_cast<std::uint32_t>(cpus.size());
-  const std::uint32_t words = klib::maths::div_round_up(cpu_count, BITS_PER_WORD);
+  auto cpu_count = static_cast<std::uint32_t>(cpus.size());
+  std::uint32_t words = klib::maths::div_round_up(cpu_count, BITS_PER_WORD);
 
   std::uint32_t core_count = 0;
   for (std::uint32_t slot = 0; slot < cpu_count; ++slot) {
@@ -52,18 +61,18 @@ auto NumaDomain::initialize(std::uint32_t node_id, std::span<const CpuPlacement>
   // One block for everything, with cache-line separation between independent shared bitmaps.
   constexpr std::size_t kLine = std::hardware_destructive_interference_size;
   std::size_t offset = 0;
-  const std::size_t slots_at = reserve<Slot>(offset, cpu_count);
-  const std::size_t cores_at = reserve<Core>(offset, core_count);
-  const std::size_t idle_cpus_at = reserve<klib::BmiWord, kLine>(offset, words);
-  const std::size_t idle_cores_at = reserve<klib::BmiWord, kLine>(offset, words);
-  const std::size_t overloaded_at = reserve<klib::BmiWord, kLine>(offset, words);
-  const std::size_t neighbors_at = reserve<std::uint32_t, kLine>(offset, neighbors.size());
+  std::size_t slots_at = reserve<Slot>(offset, cpu_count);
+  std::size_t cores_at = reserve<Core>(offset, core_count);
+  std::size_t idle_cpus_at = reserve<klib::BmiWord, kLine>(offset, words);
+  std::size_t idle_cores_at = reserve<klib::BmiWord, kLine>(offset, words);
+  std::size_t overloaded_at = reserve<klib::BmiWord, kLine>(offset, words);
+  std::size_t neighbors_at = reserve<std::uint32_t, kLine>(offset, neighbors.size());
 
-  const std::size_t pages =
+  std::size_t pages =
       klib::maths::div_round_up(std::max(offset, std::size_t{1}), memory::PAGE_SIZE);
-  const auto order = static_cast<std::uint8_t>(std::bit_width(pages - 1));
+  auto order = static_cast<std::uint8_t>(std::bit_width(pages - 1));
 
-  const auto block =
+  auto block =
       memory::pmm::alloc_pages_on_node(node_id, memory::pmm::PageMobility::Unmovable, order);
   if (!block) {
     return std::unexpected(Error::OutOfMemory);
@@ -137,7 +146,7 @@ void NumaDomain::release() noexcept {
     return;
   }
 
-  const auto phys = memory::DirectMap::virt_to_phys(memory::VirtualAddress{m_storage});
+  auto phys = memory::DirectMap::virt_to_phys(memory::VirtualAddress{m_storage});
   KASSERT(phys.has_value());
   memory::pmm::free_pages(*phys, static_cast<std::uint8_t>(m_storage_order));
 
@@ -150,7 +159,7 @@ void NumaDomain::release() noexcept {
 
 void NumaDomain::mark_idle(std::uint32_t slot) const noexcept {
   klib::BmiWord& word = m_idle_cpus[word_of(slot)];
-  const std::uint64_t bit = std::uint64_t{1} << bit_of(slot);
+  std::uint64_t bit = std::uint64_t{1} << bit_of(slot);
 
   // The idle loop comes by here on every pass. Only this CPU ever sets its bit, so looking first
   // is safe, and it keeps a CPU that is already listed off the shared cache line.
@@ -160,7 +169,7 @@ void NumaDomain::mark_idle(std::uint32_t slot) const noexcept {
 
   word.release_bit(bit_of(slot));
 
-  const std::uint32_t core_index = m_slots[slot].core;
+  std::uint32_t core_index = m_slots[slot].core;
   if (m_cores[core_index].busy.fetch_sub(1, std::memory_order_acq_rel) == 1) {
     m_idle_cores[word_of(core_index)].release_bit(bit_of(core_index));
   }
@@ -169,7 +178,7 @@ void NumaDomain::mark_idle(std::uint32_t slot) const noexcept {
 // Done exactly once, by whoever clears the CPU's idle bit, so the count stays right. The core bit
 // may lag when siblings change at once, which claim_idle_core() copes with.
 void NumaDomain::note_busy(std::uint32_t slot) const noexcept {
-  const std::uint32_t core_index = m_slots[slot].core;
+  std::uint32_t core_index = m_slots[slot].core;
   if (m_cores[core_index].busy.fetch_add(1, std::memory_order_acq_rel) == 0) {
     (void)m_idle_cores[word_of(core_index)].acquire_specific(bit_of(core_index));
   }
@@ -185,8 +194,8 @@ bool NumaDomain::claim_cpu(std::uint32_t slot) noexcept {
 }
 
 std::uint32_t NumaDomain::claim_idle_core_in(SlotSpan span, bool fast_only) noexcept {
-  const std::uint32_t first_core = m_slots[span.first].core;
-  const std::uint32_t end_core = m_slots[span.first + span.count - 1].core + 1;
+  std::uint32_t first_core = m_slots[span.first].core;
+  std::uint32_t end_core = m_slots[span.first + span.count - 1].core + 1;
   std::uint32_t claimed = NO_CPU;
 
   (void)for_each_bit(m_idle_cores, first_core, end_core, [&](std::uint32_t core_index) {
@@ -234,7 +243,7 @@ std::uint32_t NumaDomain::claim_idle_core() noexcept {
   }
 
   if (m_mixed_capacity) {
-    if (const std::uint32_t cpu = claim_idle_core_in(whole_node(), true); cpu != NO_CPU) {
+    if (std::uint32_t cpu = claim_idle_core_in(whole_node(), true); cpu != NO_CPU) {
       return cpu;
     }
   }
@@ -248,7 +257,7 @@ std::uint32_t NumaDomain::claim_idle_cpu() noexcept {
   }
 
   if (m_mixed_capacity) {
-    if (const std::uint32_t cpu = claim_idle_cpu_in(whole_node(), true); cpu != NO_CPU) {
+    if (std::uint32_t cpu = claim_idle_cpu_in(whole_node(), true); cpu != NO_CPU) {
       return cpu;
     }
   }
@@ -261,20 +270,20 @@ std::uint32_t NumaDomain::claim_near(std::uint32_t slot) noexcept {
     return NO_CPU;
   }
 
-  const SlotSpan span = group_of(slot, Sharing::Cache);
+  SlotSpan span = group_of(slot, Sharing::Cache);
 
   // On a hybrid part this is the whole node, so here is where the fast CPUs get their chance.
   if (m_mixed_capacity.load(std::memory_order_relaxed)) {
-    if (const std::uint32_t cpu = claim_idle_core_in(span, true); cpu != NO_CPU) {
+    if (std::uint32_t cpu = claim_idle_core_in(span, true); cpu != NO_CPU) {
       return cpu;
     }
 
-    if (const std::uint32_t cpu = claim_idle_cpu_in(span, true); cpu != NO_CPU) {
+    if (std::uint32_t cpu = claim_idle_cpu_in(span, true); cpu != NO_CPU) {
       return cpu;
     }
   }
 
-  const std::uint32_t cpu = claim_idle_core_in(span, false);
+  std::uint32_t cpu = claim_idle_core_in(span, false);
   return cpu != NO_CPU ? cpu : claim_idle_cpu_in(span, false);
 }
 
@@ -285,7 +294,7 @@ void NumaDomain::set_capacity(std::uint32_t slot, std::uint32_t capacity) noexce
   bool mixed = false;
 
   for (std::uint32_t other = 0; other < m_cpu_count; ++other) {
-    const std::uint32_t theirs = m_slots[other].capacity;
+    std::uint32_t theirs = m_slots[other].capacity;
     mixed |= other != 0 && theirs != top;
     top = std::max(top, theirs);
   }

@@ -1,22 +1,19 @@
-#include "root/supervisors.hpp"
+module erebus.svc.root;
 
-#include <cstdint>
-#include <utility>
-
-#include "root/fault_monitor.hpp"
-#include "rt/cap.hpp"
-#include "sys/syscalls.hpp"
+import erebus.rt;
+import erebus.sys;
+import std;
 
 namespace user::root {
 sys::Result<void> Supervisors::start() noexcept {
-  const auto reg = sys::cap::create_endpoint();
+  auto reg = sys::cap::create_endpoint();
   if (!reg) [[unlikely]] {
     return std::unexpected(reg.error());
   }
 
   registry_ep = *reg;
 
-  const auto flt = sys::cap::create_endpoint();
+  auto flt = sys::cap::create_endpoint();
   if (!flt) [[unlikely]] {
     stop();
     return std::unexpected(flt.error());
@@ -39,8 +36,7 @@ sys::Result<void> Supervisors::start() noexcept {
   auto flt_th = rt::Thread::spawn(
       "fault-mon",
       [](void* raw) noexcept {
-        const auto ep =
-            sys::CapId{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(raw))};
+        auto ep = sys::CapId{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(raw))};
         run_fault_monitor(ep);
       },
       reinterpret_cast<void*>(static_cast<std::uintptr_t>(fault_ep.raw())));

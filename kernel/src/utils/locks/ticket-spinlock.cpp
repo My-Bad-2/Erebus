@@ -1,18 +1,28 @@
-#include "hal/hal.hpp"
-#include "utils/lock.hpp"
+module erebus.kernel;
+
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::utils {
 void TicketSpinlock::lock() noexcept {
-  const std::uint32_t my_ticket = m_next_ticket.fetch_add(1, std::memory_order_relaxed);
+  std::uint32_t my_ticket = m_next_ticket.fetch_add(1, std::memory_order_relaxed);
 
   while (true) {
-    const std::uint32_t curr = m_now_serving.load(std::memory_order_acquire);
+    std::uint32_t curr = m_now_serving.load(std::memory_order_acquire);
     if (curr == my_ticket) [[likely]] {
       return;
     }
 
     // Wrap-safe: tickets are handed out in order, so the distance is never "negative".
-    const std::uint32_t distance = my_ticket - curr;
+    std::uint32_t distance = my_ticket - curr;
     if (distance == 1) {
       detail::wait_monitor(&m_now_serving, curr);
     } else {

@@ -1,9 +1,8 @@
-#include <atomic>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm.hpp"
-#include "memory/vmm/vma/vma.hpp"
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -25,7 +24,7 @@ KTEST_ALL_CPUS(Tlb, remapping_reaches_every_cpu, cpu) {
   memory::vmm::AddressSpace* ks = memory::vmm::kernel_space();
 
   if (cpu == 0) {
-    const auto page = ks->alloc(memory::PAGE_SIZE, RW | AccessFlags::Populate);
+    auto page = ks->alloc(memory::PAGE_SIZE, RW | AccessFlags::Populate);
     KEXPECT(page.has_value());
     g_page = page.value_or(VirtualAddress{});
     if (g_page) {
@@ -39,8 +38,8 @@ KTEST_ALL_CPUS(Tlb, remapping_reaches_every_cpu, cpu) {
   sync_cpus();
 
   if (cpu == 0) {
-    const auto old_translation = ks->pagemap().translate(g_page);
-    const auto new_frame = memory::pmm::alloc_pages(memory::pmm::PageMobility::Unmovable, 0);
+    auto old_translation = ks->pagemap().translate(g_page);
+    auto new_frame = memory::pmm::alloc_pages(memory::pmm::PageMobility::Unmovable, 0);
     KEXPECT(old_translation.has_value());
     KEXPECT(new_frame.has_value());
     if (old_translation && new_frame) {

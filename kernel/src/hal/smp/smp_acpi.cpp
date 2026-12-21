@@ -1,13 +1,24 @@
-#include <algorithm>
-#include <cstddef>
-#include <optional>
-#include <span>
+module;
 
-#include "drivers/acpi.hpp"
-#include "internal.hpp"
-#include "memory/heap.hpp"
-#include "memory/pmm.hpp"
-#include "utils/logger.hpp"
+#include <uacpi/acpi.h>
+#include <uacpi/tables.h>
+
+module erebus.kernel;
+
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :percpu;
+import :pmm;
+import :priv_smp;
+import :sched_core;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::hw::smp::detail {
 namespace {
@@ -24,10 +35,10 @@ struct ApicAffinity {
     }
 
     // The domain is split: bits 7:0 up front, 31:8 further down (zero before SRAT revision 2).
-    const std::uint32_t domain = p->proximity_domain_low |
-                                 (std::uint32_t{p->proximity_domain_high[0]} << 8) |
-                                 (std::uint32_t{p->proximity_domain_high[1]} << 16) |
-                                 (std::uint32_t{p->proximity_domain_high[2]} << 24);
+    std::uint32_t domain = p->proximity_domain_low |
+                           (std::uint32_t{p->proximity_domain_high[0]} << 8) |
+                           (std::uint32_t{p->proximity_domain_high[1]} << 16) |
+                           (std::uint32_t{p->proximity_domain_high[2]} << 24);
     return ApicAffinity{.apic_id = p->id, .domain = domain};
   }
 
@@ -52,8 +63,8 @@ void assign_numa_nodes() noexcept {
     return;
   }
 
-  const Table srat = std::move(*srat_res);
-  const auto payload = srat.payload<acpi_srat>();
+  Table srat = std::move(*srat_res);
+  auto payload = srat.payload<acpi_srat>();
   if (!payload) {
     return;
   }
@@ -75,12 +86,12 @@ void assign_numa_nodes() noexcept {
 
   std::size_t filled = 0;
   for (const acpi_entry_hdr* hdr : *payload) {
-    if (const auto affinity = affinity_of(hdr)) {
+    if (auto affinity = affinity_of(hdr)) {
       map[filled++] = *affinity;
     }
   }
 
-  const std::span table{map, filled};
+  std::span table{map, filled};
   std::ranges::sort(table, {}, &ApicAffinity::apic_id);
 
   const memory::pmm::TopologyParser& topology = memory::pmm::g_topology;
@@ -88,12 +99,12 @@ void assign_numa_nodes() noexcept {
 
   for (std::uint32_t cpu = 0; cpu < g_possible; ++cpu) {
     CpuEntry& e = g_cpus[cpu];
-    const auto it = std::ranges::lower_bound(table, e.apic_id, {}, &ApicAffinity::apic_id);
+    auto it = std::ranges::lower_bound(table, e.apic_id, {}, &ApicAffinity::apic_id);
     if (it == table.end() || it->apic_id != e.apic_id) {
       continue;
     }
 
-    const std::uint32_t node = topology.get_internal_node_id(it->domain);
+    std::uint32_t node = topology.get_internal_node_id(it->domain);
     if (node >= topology.active_nodes()) {
       ++memoryless;
       continue;
@@ -118,8 +129,8 @@ void assign_nmi_sources() noexcept {
     return;
   }
 
-  const Table madt = std::move(*madt_res);
-  const auto payload = madt.payload<acpi_madt>();
+  Table madt = std::move(*madt_res);
+  auto payload = madt.payload<acpi_madt>();
   if (!payload) {
     return;
   }
@@ -139,10 +150,10 @@ void assign_nmi_sources() noexcept {
     index[cpu] = {g_cpus[cpu].acpi_uid, cpu};
   }
 
-  const std::span uids{index, g_possible};
+  std::span uids{index, g_possible};
   std::ranges::sort(uids, {}, &UidIndex::uid);
 
-  const auto apply = [](CpuEntry& e, std::uint8_t lint, std::uint16_t flags) {
+  auto apply = [](CpuEntry& e, std::uint8_t lint, std::uint16_t flags) {
     e.nmi_lints |= static_cast<std::uint8_t>(1u << lint);
     if ((flags & ACPI_MADT_POLARITY_MASK) == ACPI_MADT_POLARITY_ACTIVE_LOW) {
       e.nmi_active_low |= static_cast<std::uint8_t>(1u << lint);
@@ -191,7 +202,7 @@ void assign_nmi_sources() noexcept {
       continue;
     }
 
-    const auto it = std::ranges::lower_bound(uids, uid, {}, &UidIndex::uid);
+    auto it = std::ranges::lower_bound(uids, uid, {}, &UidIndex::uid);
     if (it != uids.end() && it->uid == uid) {
       apply(g_cpus[it->cpu], lint, flags);
     }

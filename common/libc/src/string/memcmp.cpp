@@ -1,13 +1,17 @@
+#include <macros/compiler.h>
+
 #include <cstring>
 
-#include "simd/simd.hpp"
+import std;
+import erebus.base;
+import erebus.simd;
 
 namespace {
 namespace simd = KLIB_NAMESPACE::simd;
-[[nodiscard, gnu::always_inline]] int diff_at(std::uintptr_t p1, std::uintptr_t p2,
-                                              std::size_t offset) noexcept {
-  const auto a = *reinterpret_cast<const std::uint8_t*>(p1 + offset);
-  const auto b = *reinterpret_cast<const std::uint8_t*>(p2 + offset);
+[[maybe_unused, nodiscard, gnu::always_inline]] int diff_at(std::uintptr_t p1, std::uintptr_t p2,
+                                                            std::size_t offset) noexcept {
+  auto a = *reinterpret_cast<const std::uint8_t*>(p1 + offset);
+  auto b = *reinterpret_cast<const std::uint8_t*>(p2 + offset);
   return static_cast<int>(a) - static_cast<int>(b);
 }
 
@@ -23,8 +27,8 @@ template <std::size_t W>
 [[nodiscard, gnu::always_inline]] int cmp_vec(std::uintptr_t p1, std::uintptr_t p2,
                                               std::size_t offset) noexcept {
   using S = simd::Simd<W>;
-  const auto neq = S::neq_mask(S::load(reinterpret_cast<const void*>(p1 + offset)),
-                               S::load(reinterpret_cast<const void*>(p2 + offset)));
+  auto neq = S::neq_mask(S::load(reinterpret_cast<const void*>(p1 + offset)),
+                         S::load(reinterpret_cast<const void*>(p2 + offset)));
   return neq == 0 ? 0 : diff_at(p1, p2, offset + simd::first_set_bit(neq));
 }
 
@@ -35,12 +39,12 @@ template <std::size_t W>
 
   if (count <= W) {
     if constexpr (simd::isa::kCurrent.avx512) {
-      const auto valid = simd::low_bits(static_cast<std::uint32_t>(count));
-      const auto neq = S::neq_mask(S::load_masked(reinterpret_cast<const void*>(p1), valid),
-                                   S::load_masked(reinterpret_cast<const void*>(p2), valid));
+      auto valid = simd::low_bits(static_cast<std::uint32_t>(count));
+      auto neq = S::neq_mask(S::load_masked(reinterpret_cast<const void*>(p1), valid),
+                             S::load_masked(reinterpret_cast<const void*>(p2), valid));
       return neq == 0 ? 0 : diff_at(p1, p2, simd::first_set_bit(neq));
     } else if constexpr (W > 16) {
-      if (const int d = cmp_vec<W / 2>(p1, p2, 0)) {
+      if (int d = cmp_vec<W / 2>(p1, p2, 0)) {
         return d;
       }
 
@@ -49,7 +53,7 @@ template <std::size_t W>
   }
 
   if (count <= 2 * W) {
-    if (const int d = cmp_vec<W>(p1, p2, 0)) {
+    if (int d = cmp_vec<W>(p1, p2, 0)) {
       return d;
     }
 
@@ -59,7 +63,7 @@ template <std::size_t W>
   // Main loop
   std::size_t offset = 0;
   for (; count - offset >= kStride; offset += kStride) {
-    const std::array neqs = {
+    std::array neqs = {
         S::neq_mask(S::load(reinterpret_cast<const void*>(p1 + offset + 0 * W)),
                     S::load(reinterpret_cast<const void*>(p2 + offset + 0 * W))),
         S::neq_mask(S::load(reinterpret_cast<const void*>(p1 + offset + 1 * W)),
@@ -80,7 +84,7 @@ template <std::size_t W>
   }
 
   for (; count - offset >= W; offset += W) {
-    if (const int d = cmp_vec<W>(p1, p2, offset)) [[unlikely]] {
+    if (int d = cmp_vec<W>(p1, p2, offset)) [[unlikely]] {
       return d;
     }
   }
@@ -90,13 +94,13 @@ template <std::size_t W>
 
 [[nodiscard, gnu::always_inline]] int cmp32_scalar(std::uintptr_t p1, std::uintptr_t p2,
                                                    std::size_t offset) noexcept {
-  const std::array a = {
+  std::array a = {
       simd::load<std::uint64_t>(reinterpret_cast<const void*>(p1 + offset + 0)),
       simd::load<std::uint64_t>(reinterpret_cast<const void*>(p1 + offset + 8)),
       simd::load<std::uint64_t>(reinterpret_cast<const void*>(p1 + offset + 16)),
       simd::load<std::uint64_t>(reinterpret_cast<const void*>(p1 + offset + 24)),
   };
-  const std::array b = {
+  std::array b = {
       simd::load<std::uint64_t>(reinterpret_cast<const void*>(p2 + offset + 0)),
       simd::load<std::uint64_t>(reinterpret_cast<const void*>(p2 + offset + 8)),
       simd::load<std::uint64_t>(reinterpret_cast<const void*>(p2 + offset + 16)),
@@ -116,14 +120,15 @@ template <std::size_t W>
   return 0;
 }
 
-[[nodiscard]] int memcmp_scalar(std::uintptr_t p1, std::uintptr_t p2, std::size_t count) noexcept {
+[[maybe_unused, nodiscard]] int memcmp_scalar(std::uintptr_t p1, std::uintptr_t p2,
+                                              std::size_t count) noexcept {
   if (count <= 32) {
     return compare_chunks<std::uint64_t>(p1, p2, 0, 8, count - 16, count - 8);
   }
 
   std::size_t offset = 0;
   for (; count - offset >= 32; offset += 32) {
-    if (const int d = cmp32_scalar(p1, p2, offset)) [[unlikely]] {
+    if (int d = cmp32_scalar(p1, p2, offset)) [[unlikely]] {
       return d;
     }
   }
@@ -138,8 +143,8 @@ int memcmp(const void* s1, const void* s2, std::size_t count) noexcept {
     return 0;
   }
 
-  const auto p1 = reinterpret_cast<std::uintptr_t>(s1);
-  const auto p2 = reinterpret_cast<std::uintptr_t>(s2);
+  auto p1 = reinterpret_cast<std::uintptr_t>(s1);
+  auto p2 = reinterpret_cast<std::uintptr_t>(s2);
 
   if (count <= 16) [[likely]] {
     if (count >= 8) return compare_chunks<std::uint64_t>(p1, p2, 0, count - 8);

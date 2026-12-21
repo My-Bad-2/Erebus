@@ -1,12 +1,17 @@
+module erebus.kernel;
+
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
+
 // For a better explanation, visit: https://osdev.wiki/wiki/TSC
-
-#include "hal/timer/calibration.hpp"
-
-#include <limits>
-
-#include "hal/hal.hpp"
-#include "hal/io.hpp"
-#include "hal/msr.hpp"
 
 namespace kernel::hw::timer {
 namespace {
@@ -90,7 +95,7 @@ namespace {
     switch (cpu.microarchitecture()) {
       case UArch::Nehalem:
       case UArch::Westmere: {
-        const std::uint64_t ratio =
+        std::uint64_t ratio =
             MsrPlatformInfo{read::msr(MSR_PLATFORM_INFO)}.get_max_non_turbo_ratio();
         if (ratio != 0) {
           // Intel SDM Vol 3B. 22.7.3.2 (BCLK = 133.333 MHz [400 MHz / 3]).
@@ -106,7 +111,7 @@ namespace {
       case UArch::IvyBridge:
       case UArch::Haswell:
       case UArch::Broadwell: {
-        const std::uint64_t ratio =
+        std::uint64_t ratio =
             MsrPlatformInfo{read::msr(MSR_PLATFORM_INFO)}.get_max_non_turbo_ratio();
         if (ratio != 0) {
           // Intel SDM Vol 3B. 22.7.3.1 (BCLK = 100 MHz).
@@ -131,7 +136,7 @@ namespace {
     return 0;
   }
 
-  const AmdNbCfgMsr nb_cfg{read::msr(MSR_AMD_NB_CFG)};
+  AmdNbCfgMsr nb_cfg{read::msr(MSR_AMD_NB_CFG)};
   if (!nb_cfg.get_enable_cf8_ext_cfg()) {
     write::msr(MSR_AMD_NB_CFG, nb_cfg.with_enable_cf8_ext_cfg().raw());
   }
@@ -142,7 +147,7 @@ namespace {
   pci_cfg.write<std::uint32_t>(0, PCI_CF8);
 
   // Read 0xCFC.
-  const AmdCpbControlReg cpb_ctrl{pci_cfg.read<std::uint32_t>(4)};
+  AmdCpbControlReg cpb_ctrl{pci_cfg.read<std::uint32_t>(4)};
 
   if (!nb_cfg.get_enable_cf8_ext_cfg()) {
     write::msr(MSR_AMD_NB_CFG, nb_cfg.raw());
@@ -152,7 +157,7 @@ namespace {
     return 0;
   }
 
-  const std::uint32_t raw_boost = cpb_ctrl.get_num_boost_states();
+  std::uint32_t raw_boost = cpb_ctrl.get_num_boost_states();
   return cpu.microarchitecture() == UArch::K10 ? (raw_boost & 0x1u) : (raw_boost & 0x7u);
 }
 
@@ -169,9 +174,9 @@ namespace {
     case UArch::Zen3:
     case UArch::Zen4: {
       // P0 COF (Hz) = (CpuFid[7:0] * 200 MHz) / CpuDfsId[13:8]
-      const MsrZenPStateP0 p0{read::msr(MSR_AMD_PSTATE_DEF_BASE)};
-      const std::uint64_t fid = p0.get_cpu_fid();
-      const std::uint64_t dfs_id = p0.get_cpu_dfs_id();
+      MsrZenPStateP0 p0{read::msr(MSR_AMD_PSTATE_DEF_BASE)};
+      std::uint64_t fid = p0.get_cpu_fid();
+      std::uint64_t dfs_id = p0.get_cpu_dfs_id();
 
       if (p0.get_pstate_en() && fid >= 0x10 && dfs_id >= 0x08) {
         res.tsc_hz = fid * 200'000'000ul / dfs_id;
@@ -182,8 +187,8 @@ namespace {
     }
     case UArch::Zen5: {
       // P0 COF (Hz) = CpuFid[11:0] * 5 MHz (where 5 MHz = 100 MHz REFCLK / 20)
-      const MsrZen5PStateP0 p0{read::msr(MSR_AMD_PSTATE_DEF_BASE)};
-      const std::uint64_t fid = p0.get_cpu_fid();
+      MsrZen5PStateP0 p0{read::msr(MSR_AMD_PSTATE_DEF_BASE)};
+      std::uint64_t fid = p0.get_cpu_fid();
 
       if (p0.get_pstate_en() && fid >= 0x10) {
         res.tsc_hz = fid * 5'000'000ul;
@@ -197,11 +202,11 @@ namespace {
     case UArch::Jaguar_Puma: {
       // Software P0 = MSRC0010064 + D18F4x15C[NumBoostStates]
       // CoreCOF = (100 MHz * (CpuFid[5:0] + 10h)) >> CpuDid[8:6]
-      const std::uint32_t boost_states = read_amd_num_boost_states(cpu);
+      std::uint32_t boost_states = read_amd_num_boost_states(cpu);
       if (boost_states < 8) {
-        const MsrLegacyPStateP0 p0{read::msr(MSR_AMD_PSTATE_DEF_BASE + boost_states)};
-        const std::uint64_t fid = p0.get_cpu_fid();
-        const std::uint64_t did = p0.get_cpu_did();
+        MsrLegacyPStateP0 p0{read::msr(MSR_AMD_PSTATE_DEF_BASE + boost_states)};
+        std::uint64_t fid = p0.get_cpu_fid();
+        std::uint64_t did = p0.get_cpu_did();
 
         if (p0.get_pstate_en() && did <= 4) {
           res.tsc_hz = (100'000'000ul * (fid + 0x10)) >> did;
@@ -243,7 +248,7 @@ bool is_tsc_invariant(const CpuInfo& cpu) noexcept {
 }
 
 Result probe_hardware_frequencies(const CpuInfo& cpu) noexcept {
-  const Result hv = probe_hypervisor(cpu);
+  Result hv = probe_hypervisor(cpu);
   if (hv.tsc_hz != 0) {
     return hv;
   }

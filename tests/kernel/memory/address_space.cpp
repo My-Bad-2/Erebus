@@ -1,5 +1,8 @@
-#include "ktest.hpp"
-#include "memory/vmm/vma/vma.hpp"
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -14,7 +17,7 @@ constexpr std::size_t WORDS_PER_PAGE = PAGE_SIZE / sizeof(std::uint64_t);
 
 KTEST(AddressSpace, pages_in_on_demand_and_protects) {
   memory::vmm::AddressSpace* ks = memory::vmm::kernel_space();
-  const auto va = ks->alloc(64 * PAGE_SIZE, RW);
+  auto va = ks->alloc(64 * PAGE_SIZE, RW);
   KREQUIRE(va.has_value());
 
   auto* words = va->as<volatile std::uint64_t>();
@@ -26,7 +29,7 @@ KTEST(AddressSpace, pages_in_on_demand_and_protects) {
   }
 
   KEXPECT(ks->protect(*va + 8 * PAGE_SIZE, 8 * PAGE_SIZE, AccessFlags::Read).has_value());
-  const auto t = ks->pagemap().translate(*va + 9 * PAGE_SIZE);
+  auto t = ks->pagemap().translate(*va + 9 * PAGE_SIZE);
   KEXPECT(t && !has_flag(t->flags, AccessFlags::Write));
   KEXPECT(ks->protect(*va + 8 * PAGE_SIZE, 8 * PAGE_SIZE, RW).has_value());
   words[9 * WORDS_PER_PAGE] = 1234;
@@ -35,11 +38,11 @@ KTEST(AddressSpace, pages_in_on_demand_and_protects) {
 
 KTEST(AddressSpace, aliases_populated_memory) {
   memory::vmm::AddressSpace* ks = memory::vmm::kernel_space();
-  const auto pv = ks->alloc(16 * PAGE_SIZE, RW | AccessFlags::Populate);
+  auto pv = ks->alloc(16 * PAGE_SIZE, RW | AccessFlags::Populate);
   KREQUIRE(pv.has_value());
   pv->as<std::uint64_t>()[3 * WORDS_PER_PAGE] = 0xABCDEF;
 
-  const auto alias = ks->create_alias(*pv, 16 * PAGE_SIZE, RW);
+  auto alias = ks->create_alias(*pv, 16 * PAGE_SIZE, RW);
   KREQUIRE(alias.has_value());
   KEXPECT_EQ(alias->as<std::uint64_t>()[3 * WORDS_PER_PAGE], 0xABCDEFu);
   KEXPECT(ks->destroy_alias(*alias).has_value());
@@ -48,7 +51,7 @@ KTEST(AddressSpace, aliases_populated_memory) {
 
 KTEST(AddressSpace, splits_merges_locks_evicts_and_reallocates) {
   memory::vmm::AddressSpace* ks = memory::vmm::kernel_space();
-  const auto big = ks->alloc(32 * PAGE_SIZE, RW);
+  auto big = ks->alloc(32 * PAGE_SIZE, RW);
   KREQUIRE(big.has_value());
 
   for (std::size_t i = 0; i < 4; ++i) {
@@ -72,7 +75,7 @@ KTEST(AddressSpace, splits_merges_locks_evicts_and_reallocates) {
   KEXPECT(ks->evict_page(*big).has_value());
   KEXPECT_EQ(big->as<volatile std::uint64_t>()[0], 77u);
 
-  const auto grown = ks->realloc(*big, 64 * PAGE_SIZE);
+  auto grown = ks->realloc(*big, 64 * PAGE_SIZE);
   KREQUIRE(grown.has_value());
   KEXPECT_EQ(grown->as<volatile std::uint64_t>()[0], 77u);
   grown->as<volatile std::uint64_t>()[63 * WORDS_PER_PAGE] = 99;
@@ -84,7 +87,7 @@ KTEST(AddressSpace, splits_merges_locks_evicts_and_reallocates) {
 KTEST(AddressSpace, reuses_freed_ranges) {
   memory::vmm::AddressSpace* ks = memory::vmm::kernel_space();
   for (int i = 0; i < 100; ++i) {
-    const auto huge = ks->alloc(1024 * memory::PAGE_SIZE_1GB, RW);
+    auto huge = ks->alloc(1024 * memory::PAGE_SIZE_1GB, RW);
     KREQUIRE(huge.has_value());
     KREQUIRE(ks->free(*huge).has_value());
   }

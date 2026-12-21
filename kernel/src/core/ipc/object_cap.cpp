@@ -1,11 +1,28 @@
-#include "core/ipc/object_cap.hpp"
+module;
 
-#include <utility>
+#include <macros/assert.hpp>
 
-#include "hal/hal.hpp"
-#include "hal/interrupts/interrupts.hpp"
-#include "hal/smp/percpu.hpp"
-#include "sched/scheduler.hpp"
+module erebus.kernel;
+
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::ipc {
 namespace {
@@ -100,7 +117,7 @@ void ThreadCap::on_thread_destroyed(sched::Thread* thread, void* self) noexcept 
 std::expected<CapRef<ThreadCap>, Error> ThreadCap::create_kernel_thread(
     std::string_view name, sched::Thread::RawEntryFn entry, void* arg, CSpace* cspace,
     const sched::ThreadCreateOptions& opts) noexcept {
-  const auto thread = sched::Thread::create_kernel(name, entry, arg, opts);
+  auto thread = sched::Thread::create_kernel(name, entry, arg, opts);
   if (!thread) [[unlikely]] {
     return std::unexpected(thread.error());
   }
@@ -111,7 +128,7 @@ std::expected<CapRef<ThreadCap>, Error> ThreadCap::create_kernel_thread(
     return cap;
   }
 
-  const auto started = sched::Scheduler::enqueue(*thread);
+  auto started = sched::Scheduler::enqueue(*thread);
   if (!started) [[unlikely]] {
     (void)sched::Thread::destroy(*thread);
     return std::unexpected(started.error());
@@ -171,7 +188,7 @@ std::expected<void, Error> ThreadCap::unbind_notification(CapRights rights) noex
     return std::unexpected(Error::AccessDenied);
   }
 
-  const utils::rcu::ReadGuard rcu;
+  utils::rcu::ReadGuard rcu;
   if (Notification* bound = m_ipc.bound_notification()) {
     bound->unbind(m_ipc);
   }
@@ -226,9 +243,9 @@ std::expected<void, Error> ThreadCap::send_fault(FaultMsgLabel label, std::uint6
     return std::unexpected(Error::NotFound);
   }
 
-  const Message request{std::to_underlying(label), arg0, arg1, rip, m_tid};
+  Message request{std::to_underlying(label), arg0, arg1, rip, m_tid};
   Message answer{};
-  if (const auto called = endpoint->call(m_ipc, request, answer, badge, CapRights::Write); !called)
+  if (auto called = endpoint->call(m_ipc, request, answer, badge, CapRights::Write); !called)
       [[unlikely]] {
     return called;
   }
@@ -261,9 +278,9 @@ bool ThreadCap::forward_fault(const hw::interrupts::Event& event) noexcept {
     using memory::vmm::AccessFlags;
     label = FaultMsgLabel::PageFault;
     what = event.payload;
-    const AccessFlags access = (event.error_code & PF_WRITE) != 0   ? AccessFlags::Write
-                               : (event.error_code & PF_FETCH) != 0 ? AccessFlags::Execute
-                                                                    : AccessFlags::Read;
+    AccessFlags access = (event.error_code & PF_WRITE) != 0   ? AccessFlags::Write
+                         : (event.error_code & PF_FETCH) != 0 ? AccessFlags::Execute
+                                                              : AccessFlags::Read;
     detail = std::to_underlying(access);
   }
 
@@ -271,7 +288,7 @@ bool ThreadCap::forward_fault(const hw::interrupts::Event& event) noexcept {
   // nothing, so the thread may block here as it would in a system call.
   hw::irq::enable();
   KASSERT(hw::percpu::can_sleep());
-  const auto answered = self->send_fault(label, what, detail, event.rip);
+  auto answered = self->send_fault(label, what, detail, event.rip);
   hw::irq::disable();
 
   return answered.has_value();
@@ -312,7 +329,7 @@ ProcessCap::~ProcessCap() noexcept {
 
 std::expected<CapRef<ProcessCap>, Error> ProcessCap::create(std::string_view name,
                                                             proc::Process* parent) noexcept {
-  const auto process = proc::Process::create(name, parent);
+  auto process = proc::Process::create(name, parent);
   if (!process) [[unlikely]] {
     return std::unexpected(process.error());
   }
@@ -349,7 +366,7 @@ std::expected<CapRef<ThreadCap>, Error> ThreadCap::spawn_user(
       .fault_badge = fault_badge,
   };
 
-  const auto thread = process.spawn_thread(name, entry, arg, opts, &attach_spawned, &setup);
+  auto thread = process.spawn_thread(name, entry, arg, opts, &attach_spawned, &setup);
   if (!thread) [[unlikely]] {
     return std::unexpected(thread.error());
   }
@@ -392,7 +409,7 @@ std::expected<CapRef<ProcessCap>, Error> ProcessCap::fork_from(
       .fault_badge = fault_badge,
   };
 
-  const auto child = parent.fork(name, entry, arg, opts, &attach_spawned, &setup);
+  auto child = parent.fork(name, entry, arg, opts, &attach_spawned, &setup);
   if (!child) [[unlikely]] {
     return std::unexpected(child.error());
   }
@@ -411,7 +428,7 @@ std::expected<CapRef<ProcessCap>, Error> ProcessCap::fork_here(
   }
 
   if (caller.cspace() != nullptr) {
-    if (const auto copied = caller.cspace()->copy_into(**cspace); !copied) [[unlikely]] {
+    if (auto copied = caller.cspace()->copy_into(**cspace); !copied) [[unlikely]] {
       return std::unexpected(copied.error());
     }
   }
@@ -424,7 +441,7 @@ std::expected<CapRef<ProcessCap>, Error> ProcessCap::fork_here(
       .user_buffer = caller.user_buffer(),
   };
 
-  const auto child = parent.fork_here(name, at, &attach_spawned, &setup);
+  auto child = parent.fork_here(name, at, &attach_spawned, &setup);
   if (!child) [[unlikely]] {
     return std::unexpected(child.error());
   }
@@ -459,7 +476,7 @@ std::expected<CapRef<ProcessCap>, Error> ProcessCap::fork(
   }
 
   // The address space is copied, so it has to stay while that happens.
-  const SpaceLoan loan{*m_process};
+  SpaceLoan loan{*m_process};
   if (loan.get() == nullptr) [[unlikely]] {
     return std::unexpected(Error::InvalidState);
   }
@@ -521,7 +538,7 @@ std::expected<memory::VirtualAddress, Error> ProcessCap::allocate(
     return std::unexpected(Error::AccessDenied);
   }
 
-  const SpaceLoan loan{*m_process};
+  SpaceLoan loan{*m_process};
   if (loan.get() == nullptr) [[unlikely]] {
     return std::unexpected(Error::InvalidState);
   }
@@ -537,12 +554,12 @@ std::expected<memory::VirtualAddress, Error> ProcessCap::map_shared(
     return std::unexpected(Error::AccessDenied);
   }
 
-  const auto held = source.acquire<SharedVmObject>(object);
+  auto held = source.acquire<SharedVmObject>(object);
   if (!held) [[unlikely]] {
     return std::unexpected(held.error());
   }
 
-  const SpaceLoan loan{*m_process};
+  SpaceLoan loan{*m_process};
   if (loan.get() == nullptr) [[unlikely]] {
     return std::unexpected(Error::InvalidState);
   }
@@ -557,12 +574,12 @@ std::expected<memory::VirtualAddress, Error> ProcessCap::map_mmio(
     return std::unexpected(Error::AccessDenied);
   }
 
-  const auto held = source.acquire<MmioRegion>(region);
+  auto held = source.acquire<MmioRegion>(region);
   if (!held) [[unlikely]] {
     return std::unexpected(held.error());
   }
 
-  const SpaceLoan loan{*m_process};
+  SpaceLoan loan{*m_process};
   if (loan.get() == nullptr) [[unlikely]] {
     return std::unexpected(Error::InvalidState);
   }
@@ -577,7 +594,7 @@ std::expected<void, Error> ProcessCap::protect(CapRights rights, memory::Virtual
     return std::unexpected(Error::AccessDenied);
   }
 
-  const SpaceLoan loan{*m_process};
+  SpaceLoan loan{*m_process};
   if (loan.get() == nullptr) [[unlikely]] {
     return std::unexpected(Error::InvalidState);
   }
@@ -591,7 +608,7 @@ std::expected<void, Error> ProcessCap::unmap(CapRights rights,
     return std::unexpected(Error::AccessDenied);
   }
 
-  const SpaceLoan loan{*m_process};
+  SpaceLoan loan{*m_process};
   if (loan.get() == nullptr) [[unlikely]] {
     return std::unexpected(Error::InvalidState);
   }

@@ -5,8 +5,8 @@
 # and a freestanding compiler-rt. Prebuilt downloads: the Limine bootloader and
 # OVMF firmware.
 #
-# Everything that ends up in the kernel is built with the kernel's ABI (no red
-# zone, no SSE): code that broke it would corrupt the stack or registers of
+# Everything that ends up in the kernel is built with the kernel's ABI:
+# code that broke it would corrupt the stack or registers of
 # whatever an interrupt arrived in. Warnings in this code are silenced, and its
 # include directories are system ones, so it does not drown out Erebus's own.
 # ==============================================================================
@@ -17,7 +17,7 @@
 option(EREBUS_FETCH_SUBMODULES "Check out missing git submodules at configure time" ON)
 
 set(missing "")
-foreach(module freestanding-cxx-hdrs-gnu uacpi zydis freestanding-lgrt)
+foreach(module freestanding-libstdcxx uacpi zydis freestanding-lgrt)
   if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${module}/.git")
     list(APPEND missing "${module}")
   endif()
@@ -57,7 +57,8 @@ set(OVMF_DIR "${OVMF_DIR}" PARENT_SCOPE)
 # ------------------------------------------------------------------------------
 # Sources
 # ------------------------------------------------------------------------------
-add_subdirectory(freestanding-cxx-hdrs-gnu-wrapper)
+add_subdirectory(freestanding-libstdcxx)
+add_library(erebus::cxx_headers ALIAS freestanding_libstdcxx_headers)
 add_subdirectory(uacpi-wrapper)
 
 # Compiler-rt's builtins: 128-bit division, bit counting, atomics wider than 8 bytes.

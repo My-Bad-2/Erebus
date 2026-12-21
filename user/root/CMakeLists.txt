@@ -1,9 +1,12 @@
 file(GLOB_RECURSE root_sources CONFIGURE_DEPENDS "src/*.cpp")
 list(REMOVE_ITEM root_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
-file(GLOB_RECURSE root_headers CONFIGURE_DEPENDS "include/*.hpp")
 
-add_library(root_objects OBJECT ${root_sources} ${root_headers})
-target_include_directories(root_objects PUBLIC include)
+add_library(root_objects OBJECT)
+target_sources(
+  root_objects
+  PRIVATE ${root_sources}
+  PUBLIC FILE_SET CXX_MODULES BASE_DIRS interface FILES interface/root.cppm
+)
 target_link_libraries(root_objects PUBLIC erebus::rt erebus::proc)
 erebus_code_quality(root_objects)
 

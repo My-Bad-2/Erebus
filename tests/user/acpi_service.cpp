@@ -1,21 +1,13 @@
 // End-to-end integration tests for the userspace ACPI service (user/acpi/).
-#include <cstddef>
-#include <cstdint>
-#include <span>
-#include <utility>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "ktest.hpp"
-#include "root/fault_monitor.hpp"
-#include "root/registry.hpp"
-#include "rt/acpi.hpp"
-#include "rt/process_builder.hpp"
-#include "rt/registry.hpp"
-#include "rt/runtime.hpp"
-#include "rt/tar.hpp"
-#include "rt/thread.hpp"
-#include "support.hpp"
-#include "sys/abi.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.sys;
+import erebus.rt;
+import erebus.proc;
+import erebus.svc.root;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -41,20 +33,20 @@ class AcpiHarness {
       return std::unexpected(sys::Error::NotFound);
     }
 
-    const auto mapped = sys::mem::map_object(bi.initrd, sys::AccessFlags::Read);
+    auto mapped = sys::mem::map_object(bi.initrd, sys::AccessFlags::Read);
     if (!mapped) {
       return std::unexpected(mapped.error());
     }
 
-    const std::span archive{static_cast<const std::byte*>(*mapped), bi.initrd_size};
-    const auto elf_bytes = rt::tar::find(archive, "acpi.elf");
+    std::span archive{static_cast<const std::byte*>(*mapped), bi.initrd_size};
+    auto elf_bytes = rt::tar::find(archive, "acpi.elf");
     if (!elf_bytes) {
       (void)sys::mem::unmap(*mapped);
       return std::unexpected(elf_bytes.error());
     }
 
-    const auto reg_ep = sys::cap::create_endpoint();
-    const auto fault_ep = sys::cap::create_endpoint();
+    auto reg_ep = sys::cap::create_endpoint();
+    auto fault_ep = sys::cap::create_endpoint();
     if (!reg_ep || !fault_ep) {
       (void)sys::mem::unmap(*mapped);
       if (reg_ep) (void)sys::cap::remove(sys::NULL_CAP, *reg_ep);
@@ -82,8 +74,7 @@ class AcpiHarness {
     auto ft_th = rt::Thread::spawn(
         "acpi-test-flt",
         [](void* raw) noexcept {
-          const auto ep =
-              sys::CapId{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(raw))};
+          auto ep = sys::CapId{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(raw))};
           root::run_fault_monitor(ep);
         },
         reinterpret_cast<void*>(static_cast<std::uintptr_t>(m_fault_ep.raw())));
@@ -111,7 +102,7 @@ class AcpiHarness {
     }
     m_acpi_proc = *spawned;
 
-    const auto ep = rt::registry::wait_for(rt::acpi::SERVICE_NAME, m_reg_ep);
+    auto ep = rt::registry::wait_for(rt::acpi::SERVICE_NAME, m_reg_ep);
     if (!ep) {
       return std::unexpected(ep.error());
     }
@@ -129,7 +120,7 @@ class AcpiHarness {
     }
 
     if (!m_acpi_proc.process.is_null()) {
-      const auto pid = sys::proc::id(m_acpi_proc.process);
+      auto pid = sys::proc::id(m_acpi_proc.process);
       (void)sys::proc::exit(0, m_acpi_proc.process);
       if (pid) {
         (void)sys::proc::wait(*pid);
@@ -171,14 +162,14 @@ KTEST(AcpiService, queries_tables_devices_routes_and_enforces_privilege_boundari
 
   AcpiHarness harness;
   KREQUIRE_OK(harness.start(*bi));
-  const rt::acpi::Client acpi = harness.client();
+  rt::acpi::Client acpi = harness.client();
 
-  const auto info = acpi.get_info();
+  auto info = acpi.get_info();
   KREQUIRE_OK(info);
   KEXPECT_GE(info->fadt_revision, 1u);
 
   // Table queries return real FADT and MADT bytes.
-  const auto facp = acpi.get_table_chunk("FACP");
+  auto facp = acpi.get_table_chunk("FACP");
   KREQUIRE_OK(facp);
   KEXPECT_GE(facp->total_length, 44u);
   KEXPECT_GT(facp->chunk_length, 0u);
@@ -187,13 +178,13 @@ KTEST(AcpiService, queries_tables_devices_routes_and_enforces_privilege_boundari
   KEXPECT_EQ(static_cast<char>(facp->data[2]), 'C');
   KEXPECT_EQ(static_cast<char>(facp->data[3]), 'P');
 
-  const auto apic = acpi.read_table("APIC");
+  auto apic = acpi.read_table("APIC");
   KREQUIRE_OK(apic);
   KEXPECT_GE(apic->size(), 44u);
   KEXPECT_ERROR(acpi.get_table_chunk("XXXX"), sys::Error::NotFound);
 
   // Namespace device queries.
-  const auto dev0 = acpi.list_device(0);
+  auto dev0 = acpi.list_device(0);
   KREQUIRE_OK(dev0);
   KEXPECT_GT(dev0->path_view().size(), 0u);
 
@@ -208,9 +199,9 @@ KTEST(AcpiService, queries_tables_devices_routes_and_enforces_privilege_boundari
   KEXPECT_ERROR(acpi.set_power_state(rt::acpi::PowerAction::Shutdown), sys::Error::AccessDenied);
 
   // Event subscription requires Mint right for per-event badge minting; unsubscription cleans up.
-  const auto notif = sys::cap::create_notification();
+  auto notif = sys::cap::create_notification();
   KREQUIRE_OK(notif);
-  const auto no_mint = sys::cap::copy(sys::NULL_CAP, *notif, sys::NULL_CAP, sys::CapRights::Write);
+  auto no_mint = sys::cap::copy(sys::NULL_CAP, *notif, sys::NULL_CAP, sys::CapRights::Write);
   KREQUIRE_OK(no_mint);
   KEXPECT_ERROR(acpi.subscribe_events(*no_mint), sys::Error::AccessDenied);
   (void)sys::cap::remove(sys::NULL_CAP, *no_mint);
@@ -225,13 +216,12 @@ KTEST(AcpiService, queries_tables_devices_routes_and_enforces_privilege_boundari
   KREQUIRE(badged_clients.reserve(20));
   KREQUIRE(notifs.reserve(20));
   for (std::uint64_t i = 1; i <= 20; ++i) {
-    const auto reg_cap =
-        sys::cap::mint(sys::NULL_CAP, harness.registry_endpoint(), sys::NULL_CAP,
-                       sys::CapRights::ClientCall | sys::CapRights::Grant, 1000 + i);
+    auto reg_cap = sys::cap::mint(sys::NULL_CAP, harness.registry_endpoint(), sys::NULL_CAP,
+                                  sys::CapRights::ClientCall | sys::CapRights::Grant, 1000 + i);
     KREQUIRE_OK(reg_cap);
-    const auto cli_cap = rt::registry::wait_for(rt::acpi::SERVICE_NAME, *reg_cap);
+    auto cli_cap = rt::registry::wait_for(rt::acpi::SERVICE_NAME, *reg_cap);
     (void)sys::cap::remove(sys::NULL_CAP, *reg_cap);
-    const auto n = sys::cap::create_notification();
+    auto n = sys::cap::create_notification();
     KREQUIRE_OK(cli_cap);
     KREQUIRE_OK(n);
     KREQUIRE(badged_clients.push_back(*cli_cap));

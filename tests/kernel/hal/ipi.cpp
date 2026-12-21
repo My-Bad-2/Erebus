@@ -1,12 +1,8 @@
-#include "hal/smp/ipi.hpp"
+#include <macros/ktest.hpp>
 
-#include <atomic>
-
-#include "hal/hal.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "ktest.hpp"
-#include "utils/lock.hpp"
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -97,7 +93,7 @@ KTEST(Ipi, runs_a_call_on_the_cpu_it_names) {
 }
 
 KTEST(Ipi, reaches_every_other_cpu_or_all_of_them) {
-  const std::uint32_t cpus = smp::online_cpus();
+  std::uint32_t cpus = smp::online_cpus();
   if (const char* why = unsuitable(cpus)) {
     KTEST_SKIP(why);
   }
@@ -105,7 +101,7 @@ KTEST(Ipi, reaches_every_other_cpu_or_all_of_them) {
   reset_counters();
   for (std::uint64_t round = 1; round <= 100; ++round) {
     g_payload = 0xC0FFEE00 + round;
-    const std::uint64_t expect = g_payload;
+    std::uint64_t expect = g_payload;
     KEXPECT_EQ(ipi::call_others(&check_payload, const_cast<std::uint64_t*>(&expect)), cpus - 1);
   }
   KEXPECT_EQ(g_saw_stale_data.load(), 0u);
@@ -131,7 +127,7 @@ KTEST(Ipi, reaches_every_other_cpu_or_all_of_them) {
 }
 
 KTEST(Ipi, handles_calls_back_into_a_waiting_caller) {
-  const std::uint32_t cpus = smp::online_cpus();
+  std::uint32_t cpus = smp::online_cpus();
   if (const char* why = unsuitable(cpus)) {
     KTEST_SKIP(why);
   }
@@ -147,7 +143,7 @@ KTEST(Ipi, handles_calls_back_into_a_waiting_caller) {
 
 KTEST(Ipi, delivers_every_fire_and_forget_call) {
   constexpr std::uint32_t CALLS = 20'000;
-  const std::uint32_t cpus = smp::online_cpus();
+  std::uint32_t cpus = smp::online_cpus();
   if (const char* why = unsuitable(cpus)) {
     KTEST_SKIP(why);
   }
@@ -155,7 +151,7 @@ KTEST(Ipi, delivers_every_fire_and_forget_call) {
   reset_counters();
   Rng rng{42};
   for (std::uint32_t i = 0; i < CALLS; ++i) {
-    const auto target = static_cast<std::uint32_t>(1 + rng.below(cpus - 1));
+    auto target = static_cast<std::uint32_t>(1 + rng.below(cpus - 1));
     KEXPECT(ipi::call(target, &count_async, nullptr, ipi::Wait::No).has_value());
   }
 
@@ -169,7 +165,7 @@ KTEST(Ipi, delivers_every_fire_and_forget_call) {
 // fire-and-forget calls to random CPUs.
 KTEST_ALL_CPUS(Ipi, survives_every_cpu_calling_every_other, cpu) {
   constexpr std::uint32_t ROUNDS = 2000;
-  const std::uint32_t cpus = cpu_count();
+  std::uint32_t cpus = cpu_count();
   if (const char* why = unsuitable(cpus)) {
     KTEST_SKIP(why);
   }
@@ -210,7 +206,7 @@ KTEST_ALL_CPUS(Ipi, survives_every_cpu_calling_every_other, cpu) {
 
 // What a panic does: every other CPU parks for good. Runs after normal and KTEST_LAST tests.
 KTEST_DESTRUCTIVE(Smp, stops_every_other_cpu_like_a_panic) {
-  const std::uint32_t cpus = smp::online_cpus();
+  std::uint32_t cpus = smp::online_cpus();
   if (cpus < 2) {
     KTEST_SKIP("needs a second CPU to stop");
   }

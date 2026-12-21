@@ -1,10 +1,9 @@
-#include "root/service_policy.hpp"
+module erebus.svc.root;
 
-#include <cstring>
-#include <new>
-
-#include "rt/cap.hpp"
-#include "sys/syscalls.hpp"
+import erebus.libc;
+import erebus.rt;
+import erebus.sys;
+import std;
 
 namespace user::root {
 ServiceContext::~ServiceContext() noexcept {
@@ -18,7 +17,7 @@ ServiceContext::~ServiceContext() noexcept {
 
 sys::Result<void> ServiceContext::init(const sys::BootInfo& bi) noexcept {
   if (bi.pci_config_count > 0 && m_pci_raw_ep.is_null()) {
-    const auto raw = sys::cap::create_endpoint();
+    auto raw = sys::cap::create_endpoint();
     if (!raw) [[unlikely]] {
       return std::unexpected(raw.error());
     }

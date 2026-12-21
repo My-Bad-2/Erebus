@@ -1,29 +1,28 @@
-#include "hal/smp/smp.hpp"
+module;
 
-#include <algorithm>
-#include <cstddef>
-#include <math/maths.hpp>
-#include <memory>
-#include <time/chrono.hpp>
+#include <boot/limine.h>
 
-#include "hal/apic/ioapic.hpp"
-#include "hal/fpu.hpp"
-#include "hal/hal.hpp"
-#include "hal/interrupts/interrupts.hpp"
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/syscall.hpp"
-#include "hal/timer/timer.hpp"
-#include "internal.hpp"
-#include "memory/heap.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm.hpp"
-#include "memory/pmm/bootstrap.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "sched/scheduler.hpp"
-#include "sched/thread.hpp"
-#include "utils/logger.hpp"
-#include "utils/rcu/rcu.hpp"
+#include <macros/percpu.hpp>
+
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :percpu;
+import :pmm;
+import :priv_smp;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::hw::smp {
 namespace detail {
@@ -71,7 +70,7 @@ void for_each_ap(const limine_mp_response* resp, Fn&& fn) noexcept {
 
 [[nodiscard]] memory::VirtualAddress alloc_stack(std::size_t size, std::uint32_t cpu) noexcept {
   using memory::vmm::AccessFlags;
-  const auto base = memory::vmm::kernel_space()->alloc(
+  auto base = memory::vmm::kernel_space()->alloc(
       size, AccessFlags::Read | AccessFlags::Write | AccessFlags::Stack | AccessFlags::Populate);
   if (!base) {
     utils::logger::fatal("SMP: out of memory for the stacks of CPU {}\n", cpu);
@@ -81,7 +80,7 @@ void for_each_ap(const limine_mp_response* resp, Fn&& fn) noexcept {
 }
 
 void build_registry(const limine_mp_response* resp) noexcept {
-  const std::uint32_t words = klib::maths::div_round_up(g_possible, 64u);
+  std::uint32_t words = klib::maths::div_round_up(g_possible, 64u);
 
   auto* cpus = static_cast<CpuEntry*>(
       memory::heap::kmalloc(sizeof(CpuEntry) * g_possible, alignof(CpuEntry)));
@@ -115,7 +114,7 @@ void build_registry(const limine_mp_response* resp) noexcept {
 }
 
 void build_numa_nodes() noexcept {
-  const std::uint32_t nodes = std::max(memory::pmm::g_topology.active_nodes(), 1u);
+  std::uint32_t nodes = std::max(memory::pmm::g_topology.active_nodes(), 1u);
   constexpr auto order = static_cast<std::uint8_t>(std::bit_width(
       (klib::maths::align_up(sizeof(PerNumaNode), memory::PAGE_SIZE) >> memory::PAGE_SHIFT_4KB) -
       1));
@@ -126,7 +125,7 @@ void build_numa_nodes() noexcept {
   }
 
   for (std::uint32_t node = 0; node < nodes; ++node) {
-    const auto block =
+    auto block =
         memory::pmm::alloc_pages_on_node(node, memory::pmm::PageMobility::Unmovable, order);
     if (!block) {
       utils::logger::fatal("SMP: out of memory for NUMA node {}\n", node);
@@ -141,10 +140,9 @@ void build_numa_nodes() noexcept {
 }
 
 void prepare_stacks(PerCpu* cpu, std::uint32_t id) noexcept {
-  // Each with the CPU's PerCpu at its top, for the entry to find the GS base by (gdt.hpp).
-  const auto ist_stack = [cpu, id] {
-    const memory::VirtualAddress top =
-        alloc_stack(EXCEPTION_STACK_SIZE, id) - gdt::IST_STACK_RESERVE;
+  // Each with the CPU's PerCpu at its top, for the entry to find the GS base by.
+  auto ist_stack = [cpu, id] {
+    memory::VirtualAddress top = alloc_stack(EXCEPTION_STACK_SIZE, id) - gdt::IST_STACK_RESERVE;
     *top.as<PerCpu*>() = cpu;
     return top;
   };
@@ -190,9 +188,8 @@ void bring_up_local(PerCpu* cpu) noexcept {
 }
 
 void adopt_boot_stack(const PerCpu* cpu) noexcept {
-  const std::uint32_t id = cpu->topology.get_cpu_id();
-  const auto thread =
-      sched::Thread::adopt_boot_thread(id, cpu->stack_top - KSTACK_SIZE, KSTACK_SIZE);
+  std::uint32_t id = cpu->topology.get_cpu_id();
+  auto thread = sched::Thread::adopt_boot_thread(id, cpu->stack_top - KSTACK_SIZE, KSTACK_SIZE);
   if (!thread) {
     utils::logger::fatal("SMP: no thread for CPU {}: {:#x}\n", id,
                          std::to_underlying(thread.error()));
@@ -228,7 +225,7 @@ void adopt_boot_stack(const PerCpu* cpu) noexcept {
   adopt_boot_stack(cpu);
   sched::Scheduler::initialize_cpu();
 
-  const std::uint32_t id = percpu::id();
+  std::uint32_t id = percpu::id();
   if (!go_online(id, CpuState::Booting)) {
     dead_loop();
   }
@@ -264,7 +261,7 @@ std::uint32_t start_aps(const limine_mp_response* resp) noexcept {
   std::uint32_t started = 0;
   for_each_ap(resp, [&started](std::uint32_t id, limine_mp_info* info) {
     using memory::vmm::AccessFlags;
-    const auto area = memory::vmm::kernel_space()->alloc(
+    auto area = memory::vmm::kernel_space()->alloc(
         sizeof(PerCpu), AccessFlags::Read | AccessFlags::Write | AccessFlags::Populate);
     if (!area) {
       utils::logger::fatal("SMP: out of memory for the per-CPU area of CPU {}\n", id);
@@ -290,7 +287,7 @@ std::uint32_t start_aps(const limine_mp_response* resp) noexcept {
 }
 
 void wait_for_aps(std::uint32_t started) noexcept {
-  const bool all_up = detail::spin_until(
+  bool all_up = detail::spin_until(
       [started] { return g_online_count.load(std::memory_order_acquire) == started + 1; },
       AP_BOOT_TIMEOUT);
 
@@ -333,10 +330,10 @@ void initialize(memory::VirtualAddress bsp_stack_top) noexcept {
   bsp->stack_top = bsp_stack_top;
   prepare_stacks(bsp, 0);
 
-  const memory::PhysicalAddress lapic_phys{
+  memory::PhysicalAddress lapic_phys{
       apic::BaseMsrSchema{read::msr(apic::IA32_APIC_BASE)}.get_base_address()
       << memory::PAGE_SHIFT_4KB};
-  const auto lapic_mmio = memory::vmm::map_device_registers(lapic_phys, memory::PAGE_SIZE);
+  auto lapic_mmio = memory::vmm::map_device_registers(lapic_phys, memory::PAGE_SIZE);
   if (!lapic_mmio) {
     utils::logger::fatal("SMP: failed to map the local APIC: {}\n",
                          std::to_underlying(lapic_mmio.error()));

@@ -1,6 +1,8 @@
 #include <cstring>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
+import std;
+import erebus.ktest;
 
 namespace ktest::strings {
 KTEST(Strpbrk, finds_the_first_character_of_a_set) {

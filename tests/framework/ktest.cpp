@@ -1,11 +1,13 @@
+module;
+
+#include <macros/compiler.h>
+
+module erebus.ktest;
+
+import std;
+
 // The part of the runner that is the same wherever it runs: walking the registered tests, keeping
-// count, and the checks. platform.hpp says what each place adds.
-#include "ktest.hpp"
-
-#include <algorithm>
-#include <atomic>
-
-#include "platform.hpp"
+// count, and the checks.
 
 extern "C" {
 [[gnu::visibility("hidden")]] extern const std::uint8_t __ktest_cases_start[];
@@ -18,11 +20,11 @@ using detail::TestCase;
 
 // Source paths relative to the tests directory, which is where nearly all failures are.
 [[nodiscard]] std::string_view short_path(std::string_view path) noexcept {
-  if (const auto tests = path.rfind("/tests/"); tests != std::string_view::npos) {
+  if (auto tests = path.rfind("/tests/"); tests != std::string_view::npos) {
     return path.substr(tests + 1);
   }
 
-  const auto slash = path.rfind('/');
+  auto slash = path.rfind('/');
   return slash == std::string_view::npos ? path : path.substr(slash + 1);
 }
 
@@ -39,16 +41,16 @@ Outcome run(const TestCase& test) noexcept {
   g_failures.store(0, std::memory_order_relaxed);
   g_skip_reason.store(nullptr, std::memory_order_relaxed);
 
-  const std::uint64_t start = platform::now_ns();
+  std::uint64_t start = platform::now_ns();
   if (test.mode == detail::Mode::AllCpus) {
     platform::run_everywhere(test);
   } else {
     test.body(0);
   }
 
-  const std::uint64_t ms = (platform::now_ns() - start) / 1'000'000;
+  std::uint64_t ms = (platform::now_ns() - start) / 1'000'000;
 
-  const std::uint32_t failures = g_failures.load(std::memory_order_acquire);
+  std::uint32_t failures = g_failures.load(std::memory_order_acquire);
   const char* skipped = g_skip_reason.load(std::memory_order_acquire);
   g_current = nullptr;
 
@@ -69,8 +71,8 @@ Outcome run(const TestCase& test) noexcept {
 
 namespace detail {
 std::span<const TestCase> registered_tests() noexcept {
-  const std::size_t bytes = reinterpret_cast<std::uintptr_t>(__ktest_cases_end) -
-                            reinterpret_cast<std::uintptr_t>(__ktest_cases_start);
+  std::size_t bytes = reinterpret_cast<std::uintptr_t>(__ktest_cases_end) -
+                      reinterpret_cast<std::uintptr_t>(__ktest_cases_start);
   return {reinterpret_cast<const TestCase*>(__ktest_cases_start), bytes / sizeof(TestCase)};
 }
 
@@ -110,9 +112,9 @@ void report(const Totals& totals) noexcept {
 void fail(std::source_location where, std::string_view message) noexcept {
   g_failures.fetch_add(1, std::memory_order_relaxed);
 
-  const std::string_view suite = g_current != nullptr ? g_current->suite : "?";
-  const std::string_view name = g_current != nullptr ? g_current->name : "?";
-  const std::string_view file = short_path(where.file_name());
+  std::string_view suite = g_current != nullptr ? g_current->suite : "?";
+  std::string_view name = g_current != nullptr ? g_current->name : "?";
+  std::string_view file = short_path(where.file_name());
   if (cpu_count() > 1) {
     print("  {}.{}: {}:{} on {} {}: {}\n", suite, name, file, where.line(),
           platform::participant_kind(), platform::participant(), message);
@@ -136,7 +138,7 @@ bool compare_strings(std::string_view a, std::string_view b, const char* expr_a,
 bool compare_byte_spans(std::span<const std::byte> a, std::span<const std::byte> b,
                         const char* expr_a, const char* expr_b,
                         std::source_location where) noexcept {
-  const std::size_t common = std::min(a.size(), b.size());
+  std::size_t common = std::min(a.size(), b.size());
   std::size_t at = 0;
   while (at < common && a[at] == b[at]) {
     ++at;

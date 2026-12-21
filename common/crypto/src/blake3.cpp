@@ -1,12 +1,14 @@
-#include "crypto/blake3.hpp"
+module;
 
-#include <algorithm>
-#include <bit>
+#include <macros/compiler.h>
+
 #include <cassert>
-#include <cstring>
-#include <utility>
 
-#include "simd/simd.hpp"
+module erebus.crypto;
+
+import std;
+import erebus.libc;
+import erebus.simd;
 
 namespace KLIB_NAMESPACE::crypto {
 namespace {
@@ -152,7 +154,7 @@ struct Output {
 
   [[nodiscard]] Cv chaining_value() const noexcept {
     State s = compress(input_cv, block_words, counter, block_len, flags);
-    const Cv cv = first8(s);
+    Cv cv = first8(s);
     secure_zero(s);
     return cv;
   }
@@ -169,7 +171,7 @@ struct Output {
         store_le32(std::span{block_bytes}.subspan(4 * i).template first<4>(), words[i]);
       }
 
-      const std::size_t take = std::min(out.size(), Blake3::BLOCK_BYTES - offset_in_block);
+      std::size_t take = std::min(out.size(), Blake3::BLOCK_BYTES - offset_in_block);
       std::memcpy(out.data(), block_bytes.data() + offset_in_block, take);
       out = out.subspan(take);
 
@@ -269,19 +271,19 @@ template <typename S, std::size_t Round>
           cv[i] = S::broadcast_u32(key_words[i]);
         }
 
-        const Vec counter_lo = S::make_u32(static_cast<std::uint32_t>(chunk_counter + 0),
-                                           static_cast<std::uint32_t>(chunk_counter + 1),
-                                           static_cast<std::uint32_t>(chunk_counter + 2),
-                                           static_cast<std::uint32_t>(chunk_counter + 3));
-        const Vec counter_hi = S::make_u32(static_cast<std::uint32_t>((chunk_counter + 0) >> 32),
-                                           static_cast<std::uint32_t>((chunk_counter + 1) >> 32),
-                                           static_cast<std::uint32_t>((chunk_counter + 2) >> 32),
-                                           static_cast<std::uint32_t>((chunk_counter + 3) >> 32));
-        const Vec iv0 = S::broadcast_u32(BLAKE3_IV[0]);
-        const Vec iv1 = S::broadcast_u32(BLAKE3_IV[1]);
-        const Vec iv2 = S::broadcast_u32(BLAKE3_IV[2]);
-        const Vec iv3 = S::broadcast_u32(BLAKE3_IV[3]);
-        const Vec block_len_v = S::broadcast_u32(Blake3::BLOCK_BYTES);
+        Vec counter_lo = S::make_u32(static_cast<std::uint32_t>(chunk_counter + 0),
+                                     static_cast<std::uint32_t>(chunk_counter + 1),
+                                     static_cast<std::uint32_t>(chunk_counter + 2),
+                                     static_cast<std::uint32_t>(chunk_counter + 3));
+        Vec counter_hi = S::make_u32(static_cast<std::uint32_t>((chunk_counter + 0) >> 32),
+                                     static_cast<std::uint32_t>((chunk_counter + 1) >> 32),
+                                     static_cast<std::uint32_t>((chunk_counter + 2) >> 32),
+                                     static_cast<std::uint32_t>((chunk_counter + 3) >> 32));
+        Vec iv0 = S::broadcast_u32(BLAKE3_IV[0]);
+        Vec iv1 = S::broadcast_u32(BLAKE3_IV[1]);
+        Vec iv2 = S::broadcast_u32(BLAKE3_IV[2]);
+        Vec iv3 = S::broadcast_u32(BLAKE3_IV[3]);
+        Vec block_len_v = S::broadcast_u32(Blake3::BLOCK_BYTES);
 
         const std::byte* c0 = chunks.data() + 0 * Blake3::CHUNK_BYTES;
         const std::byte* c1 = chunks.data() + 1 * Blake3::CHUNK_BYTES;
@@ -292,9 +294,9 @@ template <typename S, std::size_t Round>
         std::array<Vec, 16> v{};
 
         for (std::size_t b = 0; b < BLOCKS_PER_CHUNK; ++b) {
-          const std::size_t off = b * Blake3::BLOCK_BYTES;
+          std::size_t off = b * Blake3::BLOCK_BYTES;
           for (std::size_t q = 0; q < 4; ++q) {
-            const std::size_t woff = off + q * 16;
+            std::size_t woff = off + q * 16;
             Vec r0 = S::load(c0 + woff);
             Vec r1 = S::load(c1 + woff);
             Vec r2 = S::load(c2 + woff);
@@ -443,14 +445,14 @@ void Blake3::push_cv(const Cv& cv) noexcept {
 }
 
 Blake3::Cv Blake3::pop_cv() noexcept {
-  const Cv cv = m_cv_stack[--m_cv_stack_len];
+  Cv cv = m_cv_stack[--m_cv_stack_len];
   secure_zero(m_cv_stack[m_cv_stack_len]);
   return cv;
 }
 
 void Blake3::add_chunk_cv(Cv new_cv, std::uint64_t total_chunks) noexcept {
   while ((total_chunks & 1u) == 0u) {
-    const Cv left_cv = pop_cv();
+    Cv left_cv = pop_cv();
     Output parent = parent_output(left_cv, new_cv, m_key, m_flags);
     new_cv = parent.chaining_value();
     secure_zero(parent);
@@ -471,7 +473,7 @@ void Blake3::update(std::span<const std::byte> data) noexcept {
       secure_zero(m);
       secure_zero(s);
 
-      const std::uint64_t total_chunks = m_chunk.chunk_counter + 1;
+      std::uint64_t total_chunks = m_chunk.chunk_counter + 1;
       add_chunk_cv(chunk_cv, total_chunks);
       m_chunk.reset(m_key, total_chunks, m_flags);
     }
@@ -483,7 +485,7 @@ void Blake3::update(std::span<const std::byte> data) noexcept {
         std::array<Cv, 4> cvs =
             hash_4_chunks(data.first<BATCH_BYTES>(), m_key, m_chunk.chunk_counter, m_flags);
         for (std::size_t k = 0; k < 4; ++k) {
-          const std::uint64_t total_chunks = m_chunk.chunk_counter + 1;
+          std::uint64_t total_chunks = m_chunk.chunk_counter + 1;
           add_chunk_cv(cvs[k], total_chunks);
           m_chunk.chunk_counter = total_chunks;
         }
@@ -503,8 +505,8 @@ void Blake3::update(std::span<const std::byte> data) noexcept {
       continue;
     }
 
-    const std::size_t want = CHUNK_BYTES - m_chunk.len();
-    const std::size_t take_chunk = std::min(want, data.size());
+    std::size_t want = CHUNK_BYTES - m_chunk.len();
+    std::size_t take_chunk = std::min(want, data.size());
     std::span<const std::byte> piece = data.first(take_chunk);
     data = data.subspan(take_chunk);
 
@@ -539,8 +541,7 @@ void Blake3::update(std::span<const std::byte> data) noexcept {
         secure_zero(s);
       }
 
-      const std::size_t take_block =
-          std::min<std::size_t>(BLOCK_BYTES - m_chunk.buf_len, piece.size());
+      std::size_t take_block = std::min<std::size_t>(BLOCK_BYTES - m_chunk.buf_len, piece.size());
       std::memcpy(m_chunk.buf.data() + m_chunk.buf_len, piece.data(), take_block);
       m_chunk.buf_len = static_cast<std::uint8_t>(m_chunk.buf_len + take_block);
       piece = piece.subspan(take_block);
@@ -563,7 +564,7 @@ void Blake3::finalize_seek(std::uint64_t seek, std::span<std::byte> out) noexcep
     std::uint8_t remaining = m_cv_stack_len;
     while (remaining > 0) {
       --remaining;
-      const Cv right_cv = current.chaining_value();
+      Cv right_cv = current.chaining_value();
       current = parent_output(m_cv_stack[remaining], right_cv, m_key, m_flags);
     }
 

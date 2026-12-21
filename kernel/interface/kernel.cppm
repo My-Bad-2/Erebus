@@ -1,0 +1,21 @@
+export module erebus.kernel;
+
+export import :base;
+export import erebus.kernel.build_info;
+export import :hal_cpu_io;
+export import :hal_patch_irq;
+export import :hal_core;
+export import :hal_drivers;
+export import :vm;
+export import :thread;
+export import :percpu;
+export import :pagemap_detail;
+export import :sched_core;
+export import :sched_sync;
+export import :heap_rcu;
+export import :pmm;
+export import :vma;
+export import :proc;
+export import :devices;
+export import :ipc_core;
+export import :ipc_objects;

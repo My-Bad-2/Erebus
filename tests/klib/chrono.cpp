@@ -1,8 +1,10 @@
-#include <cstdint>
-#include <limits>
-#include <time/chrono.hpp>
+#include <macros/compiler.h>
 
-#include "ktest.hpp"
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.base;
+import erebus.ktest;
 
 using namespace KLIB_NAMESPACE::literals;
 
@@ -27,8 +29,8 @@ KTEST(Duration, arithmetic) {
 }
 
 KTEST(TimePoint, add_and_subtract) {
-  const KLIB_NAMESPACE::TimePoint start{1'000};
-  const KLIB_NAMESPACE::TimePoint later = start + 5_us;
+  KLIB_NAMESPACE::TimePoint start{1'000};
+  KLIB_NAMESPACE::TimePoint later = start + 5_us;
   KEXPECT_EQ(later.raw_ns(), 6'000u);
   KEXPECT_EQ((later - start).to_ns(), 5'000);
   KEXPECT_EQ((start - later).to_ns(), -5'000);
@@ -37,8 +39,8 @@ KTEST(TimePoint, add_and_subtract) {
 }
 
 KTEST(TimePoint, difference_survives_wrap_around) {
-  const KLIB_NAMESPACE::TimePoint before{std::numeric_limits<std::uint64_t>::max() - 10};
-  const KLIB_NAMESPACE::TimePoint after = before + 20_ns;
+  KLIB_NAMESPACE::TimePoint before{std::numeric_limits<std::uint64_t>::max() - 10};
+  KLIB_NAMESPACE::TimePoint after = before + 20_ns;
   KEXPECT_EQ(after.raw_ns(), 9u);
   KEXPECT_EQ((after - before).to_ns(), 20);
 }

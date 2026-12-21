@@ -1,8 +1,17 @@
-#include "hal/smp/cpu_info.hpp"
+module erebus.kernel;
 
-#include <cstring>
-
-#include "utils/lock.hpp"
+import erebus.libc;
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::hw {
 namespace {
@@ -48,17 +57,17 @@ void CpuInfo::parse_brand() noexcept {
 }
 
 void CpuInfo::parse_caches() noexcept {
-  const std::uint32_t cache_leaf = (m_vendor == Vendor::Amd) ? 0x8000001D : 0x04;
+  std::uint32_t cache_leaf = (m_vendor == Vendor::Amd) ? 0x8000001D : 0x04;
 
   // AMD only fills in 0x8000001D when TOPOEXT is set.
   constexpr std::uint32_t TOPOEXT = 1u << 22;
-  const bool amd_ok = m_vendor == Vendor::Amd && m_max_ext_leaf >= cache_leaf &&
-                      (m_leaves[3][std::to_underlying(Reg::ECX)] & TOPOEXT) != 0;
+  bool amd_ok = m_vendor == Vendor::Amd && m_max_ext_leaf >= cache_leaf &&
+                (m_leaves[3][std::to_underlying(Reg::ECX)] & TOPOEXT) != 0;
 
   if (amd_ok || (m_vendor == Vendor::Intel && m_max_leaf >= cache_leaf)) {
     for (std::uint32_t i = 0; i < m_caches.size(); ++i) {
-      const auto [eax, ebx, ecx, edx] = query(cache_leaf, i);
-      const std::uint32_t type = eax & 0x1F;
+      auto [eax, ebx, ecx, edx] = query(cache_leaf, i);
+      std::uint32_t type = eax & 0x1F;
       if (type == 0) {
         break;
       }
@@ -68,7 +77,7 @@ void CpuInfo::parse_caches() noexcept {
       c.level = (eax >> 5) & 0x7;
       c.ways = ((ebx >> 22) & 0x3FF) + 1;
       c.line_size = (ebx & 0xFFF) + 1;
-      const std::uint32_t partitions = ((ebx >> 12) & 0x3FF) + 1;
+      std::uint32_t partitions = ((ebx >> 12) & 0x3FF) + 1;
       c.sets = ecx + 1;
       c.threads_sharing = ((eax >> 14) & 0xFFF) + 1;
       c.size_bytes = c.ways * partitions * c.line_size * c.sets;
@@ -80,10 +89,10 @@ void CpuInfo::parse_caches() noexcept {
 
 void CpuInfo::parse_tlb() noexcept {
   if (m_vendor == Vendor::Intel && m_max_leaf >= 0x18) {
-    const std::uint32_t max_subleaf = query(0x18, 0).eax;
+    std::uint32_t max_subleaf = query(0x18, 0).eax;
     for (std::uint32_t i = 0; i <= max_subleaf && m_num_tlbs < m_tlbs.size(); ++i) {
-      const auto r = query(0x18, i);
-      const std::uint32_t type = r.edx & 0x1F;
+      auto r = query(0x18, i);
+      std::uint32_t type = r.edx & 0x1F;
       if (type == 0) {
         continue;
       }
@@ -91,10 +100,10 @@ void CpuInfo::parse_tlb() noexcept {
       TlbInfo t{};
       t.type = static_cast<CacheType>(type);
       t.ways = (r.ebx >> 16) & 0xFFFF;
-      const std::uint32_t ways_for_entries = t.ways != 0 ? t.ways : 1;
+      std::uint32_t ways_for_entries = t.ways != 0 ? t.ways : 1;
       t.entries = r.ecx * ways_for_entries;
 
-      const std::uint32_t page_mask = r.ebx & 0xF;
+      std::uint32_t page_mask = r.ebx & 0xF;
       if (page_mask & 1) {
         t.page_size = PageSize::Size4K;
       } else if (page_mask & 2) {
@@ -116,7 +125,7 @@ void CpuInfo::parse_tlb() noexcept {
   if (m_vendor == Vendor::Amd) {
     auto push = [this](std::uint32_t reg, PageSize size, bool is_l2) {
       if (m_num_tlbs < m_tlbs.size()) {
-        const std::uint32_t d_entries = is_l2 ? ((reg >> 16) & 0xFFF) : ((reg >> 16) & 0xFF);
+        std::uint32_t d_entries = is_l2 ? ((reg >> 16) & 0xFFF) : ((reg >> 16) & 0xFF);
         if (d_entries > 0) {
           m_tlbs[m_num_tlbs++] = {
               .type = CacheType::Data,
@@ -128,7 +137,7 @@ void CpuInfo::parse_tlb() noexcept {
       }
 
       if (m_num_tlbs < m_tlbs.size()) {
-        const std::uint32_t i_entries = is_l2 ? (reg & 0xfff) : (reg & 0xff);
+        std::uint32_t i_entries = is_l2 ? (reg & 0xfff) : (reg & 0xff);
         if (i_entries > 0) {
           m_tlbs[m_num_tlbs++] = {
               .type = CacheType::Instruction,
@@ -142,14 +151,14 @@ void CpuInfo::parse_tlb() noexcept {
 
     // Leaf 0x80000005: L1 TLBs
     if (m_max_ext_leaf >= 0x80000005) {
-      const auto r = query(0x80000005);
+      auto r = query(0x80000005);
       push(r.ebx, PageSize::Size4K, false);
       push(r.eax, PageSize::Size2M, false);
     }
 
     // Leaf 0x80000006: L2 TLBs
     if (m_max_ext_leaf >= 0x80000006) {
-      const auto r = query(0x80000006);
+      auto r = query(0x80000006);
       push(r.ebx, PageSize::Size4K, true);
       push(r.eax, PageSize::Size2M, true);
     }
@@ -157,7 +166,7 @@ void CpuInfo::parse_tlb() noexcept {
     // Leaf 0x80000019: 1GB Page TLBs (L1 and L2). Both registers use the 4-bit associativity,
     // 12-bit entry count layout of the L2 leaf.
     if (m_max_ext_leaf >= 0x80000019) {
-      const auto r = query(0x80000019);
+      auto r = query(0x80000019);
       push(r.eax, PageSize::Size1G, true);
       push(r.ebx, PageSize::Size1G, true);
     }
@@ -165,10 +174,10 @@ void CpuInfo::parse_tlb() noexcept {
 }
 
 void CpuInfo::parse_topology() noexcept {
-  const auto try_x2apic_topo = [this](std::uint32_t leaf) noexcept {
+  auto try_x2apic_topo = [this](std::uint32_t leaf) noexcept {
     for (std::uint32_t i = 0; i < m_topology.size() && m_num_topology < m_topology.size(); ++i) {
-      const auto r = query(leaf, i);
-      const std::uint32_t type = (r.ecx >> 8) & 0xFF;
+      auto r = query(leaf, i);
+      std::uint32_t type = (r.ecx >> 8) & 0xFF;
       if (type == 0) {
         break;
       }
@@ -192,7 +201,7 @@ void CpuInfo::parse_topology() noexcept {
   if (m_num_topology == 0 && m_vendor == Vendor::Amd && m_max_ext_leaf >= 0x8000001E &&
       (m_leaves[3][std::to_underlying(Reg::ECX)] & (1u << 22)) != 0) {
     if (m_num_topology < m_topology.size()) {
-      const auto r = query(0x8000001E);
+      auto r = query(0x8000001E);
 
       TopologyInfo t{};
       t.level_type = TopoLevel::SMT;
@@ -204,13 +213,13 @@ void CpuInfo::parse_topology() noexcept {
 
 void CpuInfo::parse_hypervisor() noexcept {
   if (m_is_virtualized) {
-    const auto r = query(0x40000000);
+    auto r = query(0x40000000);
     std::array<char, 13> hv{};
     std::memcpy(hv.data() + 0, &r.ebx, 4);
     std::memcpy(hv.data() + 4, &r.ecx, 4);
     std::memcpy(hv.data() + 8, &r.edx, 4);
 
-    const std::string_view hv_sv{hv.data()};
+    std::string_view hv_sv{hv.data()};
     if (hv_sv == "KVMKVMKVM") {
       m_hypervisor = Hypervisor::Kvm;
     } else if (hv_sv == "VMwareVMware") {
@@ -235,11 +244,11 @@ void CpuInfo::parse_hypervisor() noexcept {
 
 void CpuInfo::parse_fms(std::uint32_t eax) noexcept {
   m_stepping = eax & 0xF;
-  const std::uint32_t base_model = (eax >> 4) & 0xF;
-  const std::uint32_t base_family = (eax >> 8) & 0xF;
+  std::uint32_t base_model = (eax >> 4) & 0xF;
+  std::uint32_t base_family = (eax >> 8) & 0xF;
   m_processor_type = (eax >> 12) & 0x3;
-  const std::uint32_t ext_model = (eax >> 16) & 0xF;
-  const std::uint32_t ext_family = (eax >> 20) & 0xF;
+  std::uint32_t ext_model = (eax >> 16) & 0xF;
+  std::uint32_t ext_family = (eax >> 20) & 0xF;
 
   // The extended fields only count for families 6 and 15 (Intel SDM Vol. 2A, CPUID leaf 1).
   if (base_family == 0xF) {
@@ -256,7 +265,7 @@ void CpuInfo::parse_fms(std::uint32_t eax) noexcept {
 
 void CpuInfo::parse_frequencies() noexcept {
   if (m_vendor == Vendor::Intel && m_max_leaf >= 0x16) {
-    const auto [eax, ebx, ecx, edx] = query(0x16);
+    auto [eax, ebx, ecx, edx] = query(0x16);
     m_base_mhz = eax & 0xFFFF;
     m_max_mhz = ebx & 0xFFFF;
     m_bus_mhz = ecx & 0xFFFF;
@@ -264,25 +273,25 @@ void CpuInfo::parse_frequencies() noexcept {
 }
 
 void CpuInfo::initialize() noexcept {
-  const auto r0 = query(0);
+  auto r0 = query(0);
   m_max_leaf = r0.eax;
 
   std::memcpy(m_vendor_string.data(), &r0.ebx, 4);
   std::memcpy(m_vendor_string.data() + 4, &r0.edx, 4);
   std::memcpy(m_vendor_string.data() + 8, &r0.ecx, 4);
 
-  const std::string_view vendor_sv{m_vendor_string.data()};
+  std::string_view vendor_sv{m_vendor_string.data()};
   if (vendor_sv == "GenuineIntel") {
     m_vendor = Vendor::Intel;
   } else if (vendor_sv == "AuthenticAMD") {
     m_vendor = Vendor::Amd;
   }
 
-  const auto rx = query(0x80000000);
+  auto rx = query(0x80000000);
   m_max_ext_leaf = rx.eax;
 
   if (m_max_leaf >= 1) {
-    const auto r = query(1);
+    auto r = query(1);
     m_leaves[0] = {r.eax, r.ebx, r.ecx, r.edx};
     m_is_virtualized = (r.ecx & (1u << 31)) != 0;
     m_clflush_size = ((r.ebx >> 8) & 0xFF) * 8;
@@ -290,7 +299,7 @@ void CpuInfo::initialize() noexcept {
   }
 
   if (m_max_leaf >= 5) {
-    const auto r5 = query(5);
+    auto r5 = query(5);
     m_leaves[6] = {r5.eax, r5.ebx, r5.ecx, r5.edx};
   }
 
@@ -305,22 +314,22 @@ void CpuInfo::initialize() noexcept {
 
   // Which XSAVE variants exist. Leaf 0xD means nothing on a CPU without XSAVE.
   if (m_max_leaf >= 0xD && has<Feature::XSAVE>()) {
-    const auto [eax, ebx, ecx, edx] = query(0xD, 1);
+    auto [eax, ebx, ecx, edx] = query(0xD, 1);
     m_leaves[5] = {eax, ebx, ecx, edx};
   }
 
   if (m_max_ext_leaf >= 0x80000001) {
-    const auto [eax, ebx, ecx, edx] = query(0x80000001);
+    auto [eax, ebx, ecx, edx] = query(0x80000001);
     m_leaves[3] = {eax, ebx, ecx, edx};
   }
 
   if (m_max_ext_leaf >= 0x80000007) {
-    const auto r7 = query(0x80000007);
+    auto r7 = query(0x80000007);
     m_leaves[7] = {r7.eax, r7.ebx, r7.ecx, r7.edx};
   }
 
   if (m_max_ext_leaf >= 0x80000008) {
-    const auto [eax, ebx, ecx, edx] = query(0x80000008);
+    auto [eax, ebx, ecx, edx] = query(0x80000008);
     m_leaves[4] = {eax, ebx, ecx, edx};
     m_phys_addr_bits = eax & 0xFF;
     m_virt_addr_bits = (eax >> 8) & 0xFF;
@@ -457,8 +466,8 @@ utils::TicketSpinlock cpu_profile_lock;
 }
 
 std::uint64_t CpuProfileManager::generate_fingerprint() noexcept {
-  const auto leaf0 = CpuInfo::query(0);
-  const auto leaf1 = CpuInfo::query(1);
+  auto leaf0 = CpuInfo::query(0);
+  auto leaf1 = CpuInfo::query(1);
   std::uint64_t core_type = 0;
 
   // Leaf 0x1A only means something on hybrid parts, where it tells P- and E-cores apart.
@@ -482,7 +491,7 @@ const CpuInfo* CpuProfileManager::find(std::uint64_t fingerprint,
 }
 
 const CpuInfo* CpuProfileManager::register_cpu() noexcept {
-  const std::uint64_t fingerprint = generate_fingerprint();
+  std::uint64_t fingerprint = generate_fingerprint();
 
   if (const CpuInfo* info = find(fingerprint, m_active_profiles.load(std::memory_order_acquire))) {
     return info;
@@ -491,7 +500,7 @@ const CpuInfo* CpuProfileManager::register_cpu() noexcept {
   utils::IrqSaveGuard guard(cpu_profile_lock);
 
   // Another CPU of the same kind may have created the profile while we waited for the lock.
-  const std::size_t active = m_active_profiles.load(std::memory_order_relaxed);
+  std::size_t active = m_active_profiles.load(std::memory_order_relaxed);
   if (const CpuInfo* info = find(fingerprint, active)) {
     return info;
   }
@@ -507,7 +516,7 @@ const CpuInfo* CpuProfileManager::register_cpu() noexcept {
 }
 
 const CpuInfo* CpuProfileManager::get_current() const noexcept {
-  const std::size_t active = m_active_profiles.load(std::memory_order_acquire);
+  std::size_t active = m_active_profiles.load(std::memory_order_acquire);
   if (const CpuInfo* info = find(generate_fingerprint(), active)) {
     return info;
   }

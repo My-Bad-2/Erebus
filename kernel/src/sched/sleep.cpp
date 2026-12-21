@@ -1,10 +1,20 @@
-#include "sched/sleep.hpp"
+module;
 
-#include "drivers/clock.hpp"
-#include "hal/hal.hpp"
-#include "hal/smp/percpu.hpp"
-#include "sched/scheduler.hpp"
-#include "utils/assert.hpp"
+#include <macros/assert.hpp>
+
+module erebus.kernel;
+
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::sched {
 hw::timer::TimerAction Alarm::ring(hw::timer::Timer&, void* alarm) noexcept {
@@ -34,8 +44,8 @@ bool sleep_until(klib::TimePoint deadline, klib::Duration slack, SleepMode mode)
   KASSERT(hw::percpu::can_sleep() && hw::irq::is_enabled());
 
   Thread* self = current();
-  const Alarm alarm{deadline, slack};
-  const KillableWait exit_ends{mode == SleepMode::Killable};
+  Alarm alarm{deadline, slack};
+  KillableWait exit_ends{mode == SleepMode::Killable};
   bool cancelled = false;
 
   // Sleeping first, then looking: whatever happens after the look finds the thread asleep, and

@@ -1,9 +1,24 @@
-#include "memory/memory.hpp"
-#include "memory/pmm.hpp"
-#include "memory/vmm/pagemap/pagemap.hpp"
-#include "memory/vmm/pagemap/tlb.hpp"
-#include "patch/static_call.hpp"
-#include "utils/lock.hpp"
+module;
+
+#include <macros/static_call.hpp>
+
+module erebus.kernel;
+
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::vmm {
 namespace {
@@ -20,7 +35,7 @@ std::expected<void, Error> PageMap::shatter_huge_page(PageTableEntry* pte, Virtu
                                                       std::uint8_t curr_lvl) noexcept {
   // Serialize shatter + TLB shootdown so concurrent walkers cannot modify child PTEs while a CPU
   // still holds the huge leaf translation in its TLB.
-  const utils::PreemptGuard shatter_guard{m_shatter_lock};
+  utils::PreemptGuard shatter_guard{m_shatter_lock};
 
   PTEntry old_schema = pte->load(std::memory_order_acquire);
   if (!old_schema.get_present() || !old_schema.get_huge()) {
@@ -32,29 +47,29 @@ std::expected<void, Error> PageMap::shatter_huge_page(PageTableEntry* pte, Virtu
     return std::unexpected(Error::InvalidFlags);
   }
 
-  const PageSize curr_size = (curr_lvl == 3) ? PageSize::Size1G : PageSize::Size2M;
-  const PageSize next_size = (curr_lvl == 3) ? PageSize::Size2M : PageSize::Size4K;
-  const std::size_t step_bytes = get_page_bytes(next_size);
+  PageSize curr_size = (curr_lvl == 3) ? PageSize::Size1G : PageSize::Size2M;
+  PageSize next_size = (curr_lvl == 3) ? PageSize::Size2M : PageSize::Size4K;
+  std::size_t step_bytes = get_page_bytes(next_size);
 
-  const auto base_phys = PageTableEntry{old_schema.raw()}.extract_address(curr_size);
+  auto base_phys = PageTableEntry{old_schema.raw()}.extract_address(curr_size);
   if (!base_phys) {
     return std::unexpected(Error::NotMapped);
   }
 
-  const AccessFlags flags = extract_flags(old_schema);
-  const CacheMode cache = extract_cache(old_schema, true);
-  const std::uint8_t pkey = old_schema.get_pkey();
+  AccessFlags flags = extract_flags(old_schema);
+  CacheMode cache = extract_cache(old_schema, true);
+  std::uint8_t pkey = old_schema.get_pkey();
 
-  const auto new_page_res = pmm::alloc_pages_zeroed(pmm::PageMobility::Unmovable, 0);
+  auto new_page_res = pmm::alloc_pages_zeroed(pmm::PageMobility::Unmovable, 0);
   if (!new_page_res) {
     return std::unexpected(Error::OutOfMemory);
   }
 
-  const PhysicalAddress new_phys = *new_page_res;
+  PhysicalAddress new_phys = *new_page_res;
   PageTableEntry* new_table = table_at(new_phys);
 
   for (std::uint32_t i = 0; i < MAX_PAGE_ENTRIES; ++i) {
-    const PhysicalAddress offset_phys =
+    PhysicalAddress offset_phys =
         *base_phys + static_cast<PhysicalAddress::OffsetType>(i * step_bytes);
     PTEntry child = PageTableEntry::build_schema(offset_phys, flags, cache, next_size, pkey);
 
@@ -64,11 +79,11 @@ std::expected<void, Error> PageMap::shatter_huge_page(PageTableEntry* pte, Virtu
     new_table[i].store(child, std::memory_order_relaxed);
   }
 
-  const PTEntry dir_schema = PageTableEntry::build_directory(new_phys, !virt.is_upper_half());
+  PTEntry dir_schema = PageTableEntry::build_directory(new_phys, !virt.is_upper_half());
   if (pte->cas(old_schema, dir_schema, std::memory_order_release, std::memory_order_acquire))
       [[likely]] {
     // The huge translation and the new small ones must not coexist in the TLB.
-    const std::size_t size = get_page_bytes(curr_size);
+    std::size_t size = get_page_bytes(curr_size);
     tlb::ShootdownCoordinator::broadcast(this, virt.align_down(size), size, curr_size);
     return {};
   }
@@ -82,8 +97,8 @@ template <std::uint8_t Levels>
 std::expected<PageTableEntry*, Error> PageMap::walk_impl(VirtualAddress virt, bool alloc,
                                                          PageSize target_size) noexcept {
   PageTableEntry* curr_table = table_at(m_root_phys);
-  const std::uint8_t target_lvl = std::to_underlying(target_size);
-  const bool user = !virt.is_upper_half();
+  std::uint8_t target_lvl = std::to_underlying(target_size);
+  bool user = !virt.is_upper_half();
 
   for (std::uint8_t lvl = Levels; lvl > target_lvl; --lvl) {
     PageTableEntry* pte = &curr_table[virt.pt_index(lvl)];
@@ -96,12 +111,12 @@ std::expected<PageTableEntry*, Error> PageMap::walk_impl(VirtualAddress virt, bo
           return std::unexpected(Error::NotMapped);
         }
 
-        const auto new_phys_res = pmm::alloc_pages_zeroed(pmm::PageMobility::Unmovable, 0);
+        auto new_phys_res = pmm::alloc_pages_zeroed(pmm::PageMobility::Unmovable, 0);
         if (!new_phys_res) {
           return std::unexpected(Error::OutOfMemory);
         }
 
-        const PTEntry dir_schema = PageTableEntry::build_directory(*new_phys_res, user);
+        PTEntry dir_schema = PageTableEntry::build_directory(*new_phys_res, user);
         if (pte->cas(schema, dir_schema, std::memory_order_release, std::memory_order_acquire))
             [[likely]] {
           curr_table = table_at(*new_phys_res);
@@ -115,7 +130,7 @@ std::expected<PageTableEntry*, Error> PageMap::walk_impl(VirtualAddress virt, bo
 
       // A huge leaf above the target level has to be split before we can go deeper.
       if (schema.get_huge()) [[unlikely]] {
-        if (const auto shatter_res = shatter_huge_page(pte, virt, lvl); !shatter_res) {
+        if (auto shatter_res = shatter_huge_page(pte, virt, lvl); !shatter_res) {
           return std::unexpected(shatter_res.error());
         }
 
@@ -173,10 +188,10 @@ PageMap::Probe PageMap::probe_impl(VirtualAddress virt) const noexcept {
 
   for (std::uint8_t lvl = Levels;; --lvl) {
     PageTableEntry* pte = &table[virt.pt_index(lvl)];
-    const PTEntry value = pte->load(std::memory_order_acquire);
+    PTEntry value = pte->load(std::memory_order_acquire);
 
     // The PS bit only means "leaf" in PDEs and PDPTEs; it is reserved above that.
-    const bool leaf = (lvl == 1) || (lvl <= 3 && value.get_huge());
+    bool leaf = (lvl == 1) || (lvl <= 3 && value.get_huge());
     if (!value.get_present() || leaf) {
       return {.entry = pte, .level = lvl, .value = value};
     }
@@ -191,7 +206,7 @@ PageMap::Probe PageMap::probe(VirtualAddress virt) const noexcept {
 
 void patch_static_calls() noexcept {
   if (g_paging_features.levels == 5) {
-    const std::array ops{
+    std::array ops{
         patch::make_patch_op(&detail::walk_sc, &detail::WalkOps::walk_5),
         patch::make_patch_op(&detail::probe_sc, &detail::WalkOps::probe_5),
     };
@@ -200,14 +215,14 @@ void patch_static_calls() noexcept {
 }
 
 std::optional<TranslationResult> PageMap::translate(VirtualAddress virt) const noexcept {
-  const auto [_, lvl, value] = probe(virt);
+  auto [_, lvl, value] = probe(virt);
   if (!value.get_present()) {
     return std::nullopt;
   }
 
   // probe() only stops at a present entry when it is a leaf, i.e. at levels 1-3.
-  const auto mapped_size = static_cast<PageSize>(lvl);
-  const auto base_phys = PageTableEntry{value.raw()}.extract_address(mapped_size);
+  auto mapped_size = static_cast<PageSize>(lvl);
+  auto base_phys = PageTableEntry{value.raw()}.extract_address(mapped_size);
   if (!base_phys) [[unlikely]] {
     return std::nullopt;
   }

@@ -1,15 +1,20 @@
-#include "sched/mutex.hpp"
+module;
 
-#include <algorithm>
+#include <macros/assert.hpp>
 
-#include "drivers/clock.hpp"
-#include "hal/hal.hpp"
-#include "hal/smp/smp.hpp"
-#include "sched/scheduler.hpp"
-#include "sched/sleep.hpp"
-#include "utils/assert.hpp"
-#include "utils/lock.hpp"
-#include "utils/logger.hpp"
+module erebus.kernel;
+
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::sched {
 namespace {
@@ -28,7 +33,7 @@ bool Mutex::spin_on_owner() noexcept {
       return false;
     }
 
-    const std::uintptr_t state = m_state.load(std::memory_order_relaxed);
+    std::uintptr_t state = m_state.load(std::memory_order_relaxed);
     if (state == 0) {
       if (try_lock()) {
         return true;
@@ -43,7 +48,7 @@ bool Mutex::spin_on_owner() noexcept {
       return false;
     }
 
-    const std::uint32_t cpu = m_owner_cpu.load(std::memory_order_relaxed);
+    std::uint32_t cpu = m_owner_cpu.load(std::memory_order_relaxed);
     if (cpu != cached_cpu) {
       if (!hw::smp::is_online(cpu)) {
         return false;
@@ -74,9 +79,8 @@ bool Mutex::try_take_locked(MutexWaiter& waiter) noexcept {
       return false;
     }
 
-    const bool others_left =
-        first != nullptr && (first != &waiter || Line::next(waiter) != nullptr);
-    const std::uintptr_t next = word_of(waiter.thread) | (others_left ? WAITERS : 0);
+    bool others_left = first != nullptr && (first != &waiter || Line::next(waiter) != nullptr);
+    std::uintptr_t next = word_of(waiter.thread) | (others_left ? WAITERS : 0);
 
     if (m_state.compare_exchange_weak(state, next, std::memory_order_acquire,
                                       std::memory_order_relaxed)) {
@@ -127,7 +131,7 @@ void Mutex::settle_owner_locked(MutexWaiter& waiter) noexcept {
 // Returns false if the lock turned out to be free, so that there is no point in sleeping.
 bool Mutex::stand_in_line_locked(MutexWaiter& waiter) noexcept {
   Thread& self = *waiter.thread;
-  const bool first_visit = !waiter.in_tree();
+  bool first_visit = !waiter.in_tree();
 
   if (first_visit) {
     utils::NakedGuard pi_guard{self.m_pi_lock};
@@ -138,7 +142,7 @@ bool Mutex::stand_in_line_locked(MutexWaiter& waiter) noexcept {
   }
 
   // Back here after being woken, first in line, and the lock is gone: enough of that.
-  const std::uintptr_t flags = WAITERS | (!first_visit && m_line.first() == &waiter ? HANDOFF : 0);
+  std::uintptr_t flags = WAITERS | (!first_visit && m_line.first() == &waiter ? HANDOFF : 0);
 
   std::uintptr_t state = m_state.load(std::memory_order_relaxed);
   while (true) {
@@ -204,7 +208,7 @@ void Mutex::propagate(Mutex* mutex, const Thread* deadlock_on) noexcept {
   WakeList wakes;
 
   // Holds on to one thread at a time, for when nothing else does.
-  const auto retain = [&retained](Thread* thread) {
+  auto retain = [&retained](Thread* thread) {
     if (retained != thread) {
       if (retained != nullptr) {
         retained->release();
@@ -246,7 +250,7 @@ void Mutex::propagate(Mutex* mutex, const Thread* deadlock_on) noexcept {
       owner->m_contended_mutexes.remove(*mutex);
     }
 
-    const bool changed = refresh_priority(*owner);
+    bool changed = refresh_priority(*owner);
 
     // Last, and in this order: let go of the lock after updating the owner's priority. Leave
     // WAITERS intact so any subsequent unlock serializes through m_wait_lock instead of racing
@@ -280,7 +284,7 @@ void Mutex::leave_line_locked(MutexWaiter& waiter) noexcept {
     return;
   }
 
-  const bool was_first = m_line.first() == &waiter;
+  bool was_first = m_line.first() == &waiter;
   m_line.erase(waiter);
 
   {
@@ -380,7 +384,7 @@ void Mutex::unlock_slow() noexcept {
     hw::percpu::preempt_disable();
     m_wait_lock.lock();
 
-    const std::uintptr_t state = m_state.load(std::memory_order_relaxed);
+    std::uintptr_t state = m_state.load(std::memory_order_relaxed);
     KASSERT(owner_of(state) == self);
 
     if (is_linked()) {
@@ -409,7 +413,7 @@ void Mutex::unlock_slow() noexcept {
     }
 
     if ((state & HANDOFF) != 0) {
-      const bool others_left = Line::next(*first) != nullptr;
+      bool others_left = Line::next(*first) != nullptr;
 
       m_state.store(word_of(first->thread) | (others_left ? WAITERS : 0),
                     std::memory_order_release);
@@ -436,9 +440,9 @@ bool Mutex::try_lock_for(klib::Duration timeout) noexcept {
     return true;
   }
 
-  const klib::TimePoint deadline = timeout.count() <= 0
-                                       ? drivers::SystemClock::now()
-                                       : drivers::SystemClock::now().saturating_add(timeout);
+  klib::TimePoint deadline = timeout.count() <= 0
+                                 ? drivers::SystemClock::now()
+                                 : drivers::SystemClock::now().saturating_add(timeout);
   return lock_slow(&deadline);
 }
 
@@ -451,7 +455,7 @@ void Mutex::set_base_priority(Thread& thread, Priority priority) noexcept {
 
   thread.m_pi_lock.lock();
   thread.m_base_priority = priority;
-  const bool changed = refresh_priority(thread);
+  bool changed = refresh_priority(thread);
   if (!changed) {
     thread.m_pi_lock.unlock();
     hw::percpu::preempt_enable();
@@ -459,7 +463,7 @@ void Mutex::set_base_priority(Thread& thread, Priority priority) noexcept {
   }
 
   Thread* retained = nullptr;
-  const auto retain = [&retained](Thread* t) {
+  auto retain = [&retained](Thread* t) {
     if (retained != t) {
       if (retained != nullptr) {
         retained->release();

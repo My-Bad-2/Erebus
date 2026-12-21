@@ -1,14 +1,24 @@
-#include "hpet.hpp"
+module;
 
+#include <uacpi/acpi.h>
 #include <uacpi/tables.h>
 
-#include <limits>
-#include <utility>
+module erebus.kernel;
 
-#include "drivers/acpi.hpp"
-#include "drivers/clock.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/logger.hpp"
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :percpu;
+import :pmm;
+import :priv_hpet;
+import :sched_core;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::drivers {
 namespace {
@@ -18,7 +28,7 @@ constexpr std::size_t HPET_REGISTER_BYTES = 0x400;
 std::uint64_t SystemClock::initialize_hpet() noexcept {
   using namespace acpi;
 
-  const auto hpet_res = Table::find<ACPI_HPET_SIGNATURE>();
+  auto hpet_res = Table::find<ACPI_HPET_SIGNATURE>();
   if (!hpet_res) {
     utils::logger::info("No HPET table.\n");
     return 0;
@@ -65,7 +75,7 @@ std::uint64_t SystemClock::initialize_hpet() noexcept {
   s_hpet_mask = s_hpet_64bit ? std::numeric_limits<std::uint64_t>::max()
                              : std::numeric_limits<std::uint32_t>::max();
 
-  const hpet::GeneralConfig cfg{s_hpet.read<std::uint64_t>(hpet::GENERAL_CONFIG_OFFSET)};
+  hpet::GeneralConfig cfg{s_hpet.read<std::uint64_t>(hpet::GENERAL_CONFIG_OFFSET)};
   if (!cfg.get_enable_cnf() || cfg.get_legacy_replacement_cnf()) {
     s_hpet.write<std::uint64_t>(hpet::GENERAL_CONFIG_OFFSET,
                                 cfg.without_legacy_replacement_cnf().with_enable_cnf().raw());
@@ -93,9 +103,9 @@ bool SystemClock::initialize_pm_timer() noexcept {
   constexpr std::uint64_t MAX_PMIO_32_PORT = 0xFFFF - 3;
 
   std::uint64_t port = 0;
-  const acpi_gas blk = fadt->x_pm_tmr_blk;
+  acpi_gas blk = fadt->x_pm_tmr_blk;
   if (blk.address != 0) {
-    const bool width_ok =
+    bool width_ok =
         blk.register_bit_width == 0 ? fadt->pm_tmr_len >= 4 : blk.register_bit_width >= 24;
     if (blk.address_space_id != UACPI_ADDRESS_SPACE_SYSTEM_IO || blk.address > MAX_PMIO_32_PORT ||
         !width_ok) {

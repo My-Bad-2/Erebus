@@ -1,20 +1,26 @@
-#include "memory/vmm/rmap.hpp"
+module;
 
-#include <algorithm>
-#include <array>
-#include <bit>
-#include <containers/vector.hpp>
-#include <cstring>
-#include <optional>
-#include <span>
-#include <utility>
+#include <macros/assert.hpp>
 
-#include "hal/smp/percpu.hpp"
-#include "memory/pmm.hpp"
-#include "memory/vmm/pagemap/tlb.hpp"
-#include "memory/vmm/vma/vm_object.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/rcu/rcu.hpp"
+module erebus.kernel;
+
+import erebus.containers;
+import erebus.libc;
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::vmm::rmap {
 namespace {
@@ -65,7 +71,7 @@ class ObjectRef {
 
   std::optional<PhysicalAddress> found;
   while (rejected_count < MAX_REJECTED) {
-    const auto frame = pmm::alloc_pages(mobility, order);
+    auto frame = pmm::alloc_pages(mobility, order);
     if (!frame) {
       break;
     }
@@ -103,10 +109,10 @@ class Walker {
     while (true) {
       VMObject* left_out = nullptr;  // One whose reference could not be kept in the list.
       {
-        const Guard guard{current->m_lock};
+        Guard guard{current->m_lock};
         for (VMArea* vma = current->m_mappings; vma != nullptr; vma = vma->next_mapping) {
-          if (const auto at = vma->address_of(index)) {
-            const utils::rcu::ReadGuard rcu;
+          if (auto at = vma->address_of(index)) {
+            utils::rcu::ReadGuard rcu;
             visit(*vma, *at);
           }
         }
@@ -163,25 +169,25 @@ class Walker {
     std::expected<void, Error> result{};
     Pending current{
         .object = owner,
-        .visible = items.size() == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << items.size()) - 1,
+        .visible = items.size() == 64 ? ~0ul : (std::uint64_t{1} << items.size()) - 1,
     };
 
     while (true) {
       VMObject* left_out = nullptr;
       {
-        const Guard guard{current.object->m_lock};
+        Guard guard{current.object->m_lock};
         for (const VMArea* vma = current.object->m_mappings; vma != nullptr;
              vma = vma->next_mapping) {
-          const PageSize size = vma->flags.get_page_size();
+          PageSize size = vma->flags.get_page_size();
           PageMap& pagemap = vma->space->pagemap();
-          std::uint64_t low = ~std::uint64_t{0};
+          std::uint64_t low = ~0ul;
           std::uint64_t high = 0;
 
           {
-            const utils::rcu::ReadGuard rcu;
+            utils::rcu::ReadGuard rcu;
             for (std::uint64_t left = current.visible; left != 0; left &= left - 1) {
               const Item& item = items[static_cast<std::size_t>(std::countr_zero(left))];
-              const auto at = vma->address_of(item.index);
+              auto at = vma->address_of(item.index);
 
               if (at && pagemap.clear_if(*at, item.frame, size)) {
                 low = std::min(low, at->value());
@@ -199,7 +205,7 @@ class Walker {
              child = child->m_next_sibling) {
           std::uint64_t visible = current.visible;
           for (std::uint64_t left = visible; left != 0; left &= left - 1) {
-            const auto i = static_cast<std::size_t>(std::countr_zero(left));
+            auto i = static_cast<std::size_t>(std::countr_zero(left));
             if (child->lookup_local(items[i].index).state != Slot::State::Absent) {
               visible &= ~(std::uint64_t{1} << i);
             }
@@ -238,13 +244,12 @@ class Walker {
   [[nodiscard]] static std::expected<std::size_t, Error> count(VMObject* owner, std::size_t index,
                                                                PhysicalAddress frame) noexcept {
     std::size_t found = 0;
-    const auto walked =
-        for_each(owner, index, [frame, &found](const VMArea& vma, VirtualAddress at) {
-          if (const auto mapped = vma.space->pagemap().translate(at);
-              mapped && mapped->phys_address == frame) {
-            ++found;
-          }
-        });
+    auto walked = for_each(owner, index, [frame, &found](const VMArea& vma, VirtualAddress at) {
+      if (auto mapped = vma.space->pagemap().translate(at);
+          mapped && mapped->phys_address == frame) {
+        ++found;
+      }
+    });
 
     return walked.transform([found] { return found; });
   }
@@ -259,7 +264,7 @@ class Walker {
     bool marked;  // Its slot holds the marker.
   };
 
-  // Moves the pages of moves together, each as rmap.hpp says, sharing the grace periods and
+  // Moves the pages of moves together, sharing the grace periods and
   // the shootdowns. Requires: each frame has a reference of the caller's, and moves.size() <= 64.
   static void migrate_batch(std::span<Move> moves, Avoid avoid) noexcept {
     // Somewhere to go first, while the allocator may still take its time.
@@ -268,7 +273,7 @@ class Walker {
         move.result = Error::NotFound;
       } else if (move.owner->mobility() != pmm::PageMobility::Movable) {
         move.result = Error::InvalidState;
-      } else if (const auto to =
+      } else if (auto to =
                      allocate_outside(move.owner->mobility(), move.owner->page_order(), avoid)) {
         move.destination = *to;
         move.result = Error::Success;
@@ -277,7 +282,7 @@ class Walker {
       }
     }
 
-    const auto give_up = [](Move& move, Error error) {
+    auto give_up = [](Move& move, Error error) {
       pmm::free_pages(move.destination, move.owner->page_order());
       move.destination = PhysicalAddress{};
       move.result = error;
@@ -285,7 +290,7 @@ class Walker {
 
     // Waiters for a marked page may spin with preemption off; on this CPU they'd spin forever. So
     // nothing below may be preempted, the grace periods included.
-    const NoPreemption no_preemption;
+    NoPreemption no_preemption;
 
     // Step 1. Two references are the object's and the caller's; anyone else's means a device or
     // someone else's scan holds the frame. Whoever pins one takes this lock to do it.
@@ -295,8 +300,8 @@ class Walker {
         continue;
       }
 
-      const Guard guard{move.owner->m_lock};
-      const Slot slot = move.owner->lookup_local(move.index);
+      Guard guard{move.owner->m_lock};
+      Slot slot = move.owner->lookup_local(move.index);
       if (slot.state == Slot::State::Migrating) {
         give_up(move, Error::WouldBlock);
       } else if (slot.state != Slot::State::Present || slot.page != move.frame) {
@@ -336,11 +341,11 @@ class Walker {
         }
       }
 
-      if (const auto unmapped = unmap_batch(owner, std::span{items}.first(count)); !unmapped)
+      if (auto unmapped = unmap_batch(owner, std::span{items}.first(count)); !unmapped)
           [[unlikely]] {
         for (std::size_t i = first; i < moves.size(); ++i) {
           if (moves[i].marked && moves[i].owner == owner) {
-            const Guard guard{owner->m_lock};
+            Guard guard{owner->m_lock};
             (void)owner->m_pages.replace(moves[i].index, VMObject::migrating(),
                                          VMObject::pack(moves[i].frame));
             moves[i].marked = false;
@@ -360,13 +365,13 @@ class Walker {
         continue;
       }
 
-      const std::uint8_t order = move.owner->page_order();
+      std::uint8_t order = move.owner->page_order();
       std::memcpy(DirectMap::phys_to_virt(move.destination).as<void>(),
                   DirectMap::phys_to_virt(move.frame).as<void>(), PAGE_SIZE << order);
       {
-        const Guard guard{move.owner->m_lock};
+        Guard guard{move.owner->m_lock};
         pmm::phys_to_page(move.destination)->set_object(move.owner, move.index);
-        [[maybe_unused]] const bool replaced = move.owner->m_pages.replace(
+        [[maybe_unused]] bool replaced = move.owner->m_pages.replace(
             move.index, VMObject::migrating(), VMObject::pack(move.destination));
         KASSERT(replaced);
         pmm::phys_to_page(move.frame)->clear_object();
@@ -392,8 +397,8 @@ class Walker {
   // Pins owner, if its page index is still in frame.
   [[nodiscard]] static std::expected<void, Error> pin(VMObject* owner, std::size_t index,
                                                       PhysicalAddress frame) noexcept {
-    const Guard guard{owner->m_lock};
-    const Slot slot = owner->lookup_local(index);
+    Guard guard{owner->m_lock};
+    Slot slot = owner->lookup_local(index);
     if (slot.state == Slot::State::Migrating) {
       return std::unexpected(Error::WouldBlock);
     }
@@ -414,13 +419,13 @@ namespace {
     const pmm::Page* page) noexcept {
   // The object's memory outlives its last reference by a grace period, so a pointer read here is
   // good enough to ask whether that reference is gone.
-  const utils::rcu::ReadGuard rcu;
+  utils::rcu::ReadGuard rcu;
   if (!page->is_object()) {
     return std::nullopt;
   }
 
   VMObject* owner = page->object.owner;
-  const std::size_t index = page->object.index;
+  std::size_t index = page->object.index;
   if (!owner->try_add_ref()) {
     return std::nullopt;
   }
@@ -435,7 +440,7 @@ void migrate_held(std::span<const PhysicalAddress> frames, std::span<Error> resu
   KASSERT(frames.size() <= pmm::MIGRATION_BATCH && results.size() >= frames.size());
   std::array<Walker::Move, pmm::MIGRATION_BATCH> moves{};
   for (std::size_t i = 0; i < frames.size(); ++i) {
-    const auto owner = owner_of(pmm::phys_to_page(frames[i]));
+    auto owner = owner_of(pmm::phys_to_page(frames[i]));
     moves[i] = Walker::Move{
         .frame = frames[i],
         .owner = owner ? owner->first : nullptr,
@@ -468,13 +473,13 @@ std::expected<PhysicalAddress, Error> migrate(PhysicalAddress frame, Avoid avoid
     return std::unexpected(Error::NotFound);
   }
 
-  const FrameRef frame_ref{frame, page->get_order()};
-  const auto owner = owner_of(page);
+  FrameRef frame_ref{frame, page->get_order()};
+  auto owner = owner_of(page);
   if (!owner) {
     return std::unexpected(Error::NotFound);
   }
 
-  const ObjectRef object_ref{owner->first};
+  ObjectRef object_ref{owner->first};
   std::array move{
       Walker::Move{
           .frame = frame,
@@ -508,13 +513,13 @@ std::expected<void, Error> pin(PhysicalAddress frame) noexcept {
     return std::unexpected(Error::NotFound);
   }
 
-  const FrameRef frame_ref{frame, page->get_order()};
-  const auto owner = owner_of(page);
+  FrameRef frame_ref{frame, page->get_order()};
+  auto owner = owner_of(page);
   if (!owner) {
     return {};  // Nothing moves a frame that is not a page of an object.
   }
 
-  const ObjectRef object_ref{owner->first};
+  ObjectRef object_ref{owner->first};
   return Walker::pin(owner->first, owner->second, frame);
 }
 
@@ -528,13 +533,13 @@ std::expected<std::size_t, Error> count_mappings(PhysicalAddress frame) noexcept
     return std::unexpected(Error::NotFound);
   }
 
-  const FrameRef frame_ref{frame, page->get_order()};
-  const auto owner = owner_of(page);
+  FrameRef frame_ref{frame, page->get_order()};
+  auto owner = owner_of(page);
   if (!owner) {
     return std::unexpected(Error::NotFound);
   }
 
-  const ObjectRef object_ref{owner->first};
+  ObjectRef object_ref{owner->first};
   return Walker::count(owner->first, owner->second, frame);
 }
 

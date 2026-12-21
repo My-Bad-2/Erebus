@@ -22,8 +22,7 @@ background_index = false
 skip_function_body = true
 
 # Core OS subsystems (kernel, common, userspace) and tests.
-# Strip LTO, frame-pointer elimination, and CMake PCH flags (-Xclang -include-pch *.pch)
-# while preserving the underlying -include <cmake_pch.hxx> forced include.
+# Strip LTO and frame-pointer elimination.
 [[rules]]
 patterns = ["kernel/**", "common/**", "user/**", "tests/**"]
 lint = true
@@ -33,10 +32,6 @@ remove = [
   "-flto=thin",
   "-flto*",
   "-fomit-frame-pointer",
-  "-Winvalid-pch",
-  "-Xclang",
-  "-include-pch",
-  "*.pch",
 ]
 
 # Fallback rule for any remaining files in the workspace.
@@ -46,8 +41,4 @@ remove = [
   "-flto=thin",
   "-flto*",
   "-fomit-frame-pointer",
-  "-Winvalid-pch",
-  "-Xclang",
-  "-include-pch",
-  "*.pch",
 ]

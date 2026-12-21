@@ -1,18 +1,10 @@
-#include "rt/heap.hpp"
+module erebus.rt;
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <bit>
-#include <containers/linked_list.hpp>
-#include <cstdint>
-#include <cstring>
-#include <math/maths.hpp>
-#include <new>
-
-#include "rt/runtime.hpp"
-#include "rt/sync.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.base;
+import erebus.containers;
+import erebus.libc;
+import erebus.sys;
 
 namespace user::rt::heap {
 namespace {
@@ -97,7 +89,7 @@ constexpr auto CLASS_LUT = []() consteval {
   std::array<std::uint8_t, (MAX_SLAB_SIZE >> 4)> lut{};
   std::size_t cls = 0;
   for (std::size_t i = 0; i < lut.size(); ++i) {
-    const std::size_t sz = (i + 1) << 4;
+    std::size_t sz = (i + 1) << 4;
     while (cls + 1 < CLASS_COUNT && CLASS_SIZES[cls] < sz) {
       ++cls;
     }
@@ -115,10 +107,10 @@ struct ClassMeta {
 constexpr auto CLASS_META = []() consteval {
   std::array<ClassMeta, CLASS_COUNT> meta{};
   for (std::size_t i = 0; i < CLASS_COUNT; ++i) {
-    const std::uint64_t slot = CLASS_SIZES[i];
-    const std::uint16_t cap = static_cast<std::uint16_t>((PAGE_SIZE - sizeof(PageHeader)) / slot);
-    const std::uint64_t d = slot >> 4;
-    const std::uint32_t inv =
+    std::uint64_t slot = CLASS_SIZES[i];
+    std::uint16_t cap = static_cast<std::uint16_t>((PAGE_SIZE - sizeof(PageHeader)) / slot);
+    std::uint64_t d = slot >> 4;
+    std::uint32_t inv =
         d == 1 ? 0xFFFFFFFFu : static_cast<std::uint32_t>(((std::uint64_t{1} << 32) + d - 1) / d);
     meta[i] = ClassMeta{
         .slot_size = static_cast<std::uint16_t>(slot),
@@ -139,11 +131,11 @@ constexpr auto CLASS_CAPACITIES = []() consteval {
 
 consteval bool verify_div_table() noexcept {
   for (std::size_t cls = 0; cls < CLASS_COUNT; ++cls) {
-    const std::uint32_t d = CLASS_SIZES[cls] >> 4;
-    const std::uint32_t c = CLASS_META[cls].inv_div16;
-    const std::uint32_t max_q = (PAGE_SIZE - sizeof(PageHeader)) >> 4;
+    std::uint32_t d = CLASS_SIZES[cls] >> 4;
+    std::uint32_t c = CLASS_META[cls].inv_div16;
+    std::uint32_t max_q = (PAGE_SIZE - sizeof(PageHeader)) >> 4;
     for (std::uint32_t q = 0; q <= max_q; ++q) {
-      const bool fast = d == 1 ? true : (static_cast<std::uint32_t>(q * c) < c);
+      bool fast = d == 1 ? true : (static_cast<std::uint32_t>(q * c) < c);
       if (fast != ((q % d) == 0)) {
         return false;
       }
@@ -229,7 +221,7 @@ struct SegmentPool {
     SegmentHeader* to_unmap = nullptr;
     {
       LockGuard guard{lock};
-      const bool was_full = (seg->free_count == 0);
+      bool was_full = (seg->free_count == 0);
       seg->free_bitmap[slice_index / 64] |= (1ul << (slice_index % 64));
       ++seg->free_count;
 
@@ -280,7 +272,7 @@ struct SegmentPool {
           partial.remove(seg);
         }
 
-        const auto idx = static_cast<std::uint16_t>(w * 64 + bit);
+        auto idx = static_cast<std::uint16_t>(w * 64 + bit);
         auto* base = reinterpret_cast<std::byte*>(&seg);
         return RawPage{
             .addr = base + idx * PAGE_SIZE,
@@ -335,7 +327,7 @@ struct LargeCache {
       return nullptr;
     }
 
-    const std::size_t b = bucket_for(bytes);
+    std::size_t b = bucket_for(bytes);
     LockGuard guard{lock};
     if (buckets[b].empty()) {
       return nullptr;
@@ -351,7 +343,7 @@ struct LargeCache {
       return false;
     }
 
-    const std::size_t b = bucket_for(bytes);
+    std::size_t b = bucket_for(bytes);
     LockGuard guard{lock};
     if (counts[b] >= LARGE_CACHE_PER_BUCKET) {
       return false;
@@ -376,7 +368,7 @@ struct LargeCache {
     }
 
     for (std::size_t b = 0; b < LARGE_CACHE_BUCKETS; ++b) {
-      const std::size_t bytes = PAGE_SIZE << b;
+      std::size_t bytes = PAGE_SIZE << b;
       while (!detached[b].empty()) {
         CachedMapping* node = detached[b].pop_front();
         (void)sys::mem::unmap(node);
@@ -388,7 +380,6 @@ struct LargeCache {
 
 LargeCache g_large_cache{};
 
-// Thread-Local Heap
 struct ThreadHeap {
   std::array<PageHeader*, CLASS_COUNT> active{};
   std::array<ulib::SList<PageHeader>, CLASS_COUNT> pages{};
@@ -428,7 +419,7 @@ struct ThreadHeap {
   }
 
   [[gnu::noinline]] void retire_page(PageHeader* page) noexcept {
-    const std::size_t cls = page->size_class;
+    std::size_t cls = page->size_class;
     if (page->is_linked()) {
       (void)pages[cls].remove(*page);
     }
@@ -438,7 +429,7 @@ struct ThreadHeap {
     }
 
     SegmentHeader* seg = page->segment;
-    const std::uint16_t slice = page->slice_index;
+    std::uint16_t slice = page->slice_index;
     page->magic = 0;
     page->owner.store(nullptr, std::memory_order_relaxed);
     g_active_pages.fetch_sub(1, std::memory_order_relaxed);
@@ -492,13 +483,13 @@ struct ThreadHeap {
     }
 
     // Allocate a fresh 4KiB page from the 2MiB segment pool
-    const auto raw = g_segments.alloc_page();
+    auto raw = g_segments.alloc_page();
     if (raw.addr == nullptr) [[unlikely]] {
       return nullptr;
     }
 
-    const std::uint16_t slot_size = CLASS_SIZES[cls];
-    const std::uint16_t cap = CLASS_CAPACITIES[cls];
+    std::uint16_t slot_size = CLASS_SIZES[cls];
+    std::uint16_t cap = CLASS_CAPACITIES[cls];
 
     auto* page = new (raw.addr)
         PageHeader(PAGE_MAGIC, cls, slot_size, cap, raw.slice_index, this, raw.segment);
@@ -535,7 +526,7 @@ thread_local ThreadHeap t_heap{};
   std::size_t eff_align = std::max(alignment, alignof(LargeHeader));
   std::size_t overhead = sizeof(LargeHeader) + (eff_align - 1);
 
-  const auto needed = ulib::maths::checked_add(size, overhead);
+  auto needed = ulib::maths::checked_add(size, overhead);
   if (!needed) [[unlikely]] {
     return nullptr;
   }
@@ -562,8 +553,8 @@ thread_local ThreadHeap t_heap{};
 
   g_active_large.fetch_add(1, std::memory_order_relaxed);
 
-  const auto base = reinterpret_cast<std::uintptr_t>(base_ptr);
-  const std::uintptr_t payload = ulib::maths::align_up(base + sizeof(LargeHeader), eff_align);
+  auto base = reinterpret_cast<std::uintptr_t>(base_ptr);
+  std::uintptr_t payload = ulib::maths::align_up(base + sizeof(LargeHeader), eff_align);
 
   // Clear offset 0 when alignment >= sizeof(PageHeader) places LargeHeader away from the page start
   // so stale data there can never match PAGE_MAGIC.
@@ -571,7 +562,7 @@ thread_local ThreadHeap t_heap{};
     *reinterpret_cast<std::uint64_t*>(base) = 0;
   }
 
-  const std::size_t usable = (base + mapping_bytes) - payload;
+  std::size_t usable = (base + mapping_bytes) - payload;
 
   auto* hdr = reinterpret_cast<LargeHeader*>(payload - sizeof(LargeHeader));
   new (hdr) LargeHeader{
@@ -590,26 +581,26 @@ thread_local ThreadHeap t_heap{};
 }
 
 [[nodiscard, gnu::always_inline]] PageHeader* find_page_header(const void* ptr) noexcept {
-  const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
-  const std::size_t page_off = addr & (PAGE_SIZE - 1);
+  auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+  std::size_t page_off = addr & (PAGE_SIZE - 1);
   if (page_off < sizeof(PageHeader) || (addr & 15u) != 0) [[unlikely]] {
     return nullptr;
   }
 
   auto* page = reinterpret_cast<PageHeader*>(addr & ~(PAGE_SIZE - 1));
-  const std::uint16_t cls = page->size_class;
+  std::uint16_t cls = page->size_class;
   if (page->magic != PAGE_MAGIC || cls >= CLASS_COUNT) [[unlikely]] {
     return nullptr;
   }
 
-  const ClassMeta meta = CLASS_META[cls];
-  const std::size_t slot_off = page_off - sizeof(PageHeader);
+  ClassMeta meta = CLASS_META[cls];
+  std::size_t slot_off = page_off - sizeof(PageHeader);
   if (page->slot_size != meta.slot_size || slot_off >= meta.max_offset) [[unlikely]] {
     return nullptr;
   }
 
   if (cls != 0) {
-    const auto q = static_cast<std::uint32_t>(slot_off >> 4);
+    auto q = static_cast<std::uint32_t>(slot_off >> 4);
     if (static_cast<std::uint32_t>(q * meta.inv_div16) >= meta.inv_div16) [[unlikely]] {
       return nullptr;
     }
@@ -619,7 +610,7 @@ thread_local ThreadHeap t_heap{};
 }
 
 [[nodiscard]] LargeHeader* find_large_header(const void* ptr) noexcept {
-  const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+  auto addr = reinterpret_cast<std::uintptr_t>(ptr);
   if (addr < sizeof(LargeHeader)) {
     return nullptr;
   }
@@ -629,7 +620,7 @@ thread_local ThreadHeap t_heap{};
     return nullptr;
   }
 
-  const auto base = reinterpret_cast<std::uintptr_t>(hdr->mapping_base);
+  auto base = reinterpret_cast<std::uintptr_t>(hdr->mapping_base);
   if (hdr->mapping_base == nullptr || hdr->mapping_bytes < PAGE_SIZE ||
       addr < base + sizeof(LargeHeader) || addr >= base + hdr->mapping_bytes) {
     return nullptr;
@@ -652,7 +643,7 @@ thread_local ThreadHeap t_heap{};
   }
 
   void* base = hdr->mapping_base;
-  const std::size_t bytes = hdr->mapping_bytes;
+  std::size_t bytes = hdr->mapping_bytes;
   hdr->magic = 0;
   g_active_large.fetch_sub(1, std::memory_order_relaxed);
 
@@ -664,12 +655,12 @@ thread_local ThreadHeap t_heap{};
 }  // namespace
 
 void* alloc(std::size_t raw_size) noexcept {
-  const std::size_t size = raw_size == 0 ? 1 : raw_size;
+  std::size_t size = raw_size == 0 ? 1 : raw_size;
   if (size > MAX_SLAB_SIZE) [[unlikely]] {
     return alloc_large(size, alignof(std::max_align_t), false);
   }
 
-  const std::size_t cls = class_index(size);
+  std::size_t cls = class_index(size);
   PageHeader* page = t_heap.active[cls];
   if (page != nullptr) [[likely]] {
     void* ptr = ThreadHeap::pop_from_page(page);
@@ -699,7 +690,7 @@ void* alloc_aligned(std::size_t alignment, std::size_t raw_size) noexcept {
 }
 
 void* calloc(std::size_t count, std::size_t size) noexcept {
-  const auto total = ulib::maths::checked_mul(count, size);
+  auto total = ulib::maths::checked_mul(count, size);
   if (!total) [[unlikely]] {
     return nullptr;
   }
@@ -776,7 +767,7 @@ void* realloc(void* ptr, std::size_t new_size) noexcept {
     return nullptr;
   }
 
-  const std::size_t old_usable = usable_size(ptr);
+  std::size_t old_usable = usable_size(ptr);
   if (old_usable == 0) [[unlikely]] {
     abort();
   }
@@ -808,7 +799,7 @@ void purge() noexcept {
       ThreadHeap::collect_remote(page);
       if (page->used == 0) {
         SegmentHeader* seg = page->segment;
-        const std::uint16_t slice = page->slice_index;
+        std::uint16_t slice = page->slice_index;
         page->magic = 0;
         g_active_pages.fetch_sub(1, std::memory_order_relaxed);
         g_segments.free_page(page, seg, slice);
@@ -853,64 +844,4 @@ void* aligned_alloc(std::size_t alignment, std::size_t size) noexcept {
 }
 
 void free(void* ptr) noexcept { user::rt::heap::free(ptr); }
-}
-
-namespace {
-[[nodiscard]] void* alloc_or_abort(std::size_t size) noexcept {
-  void* ptr = user::rt::heap::alloc(size);
-  if (ptr == nullptr) [[unlikely]] {
-    user::rt::abort();
-  }
-
-  return ptr;
-}
-
-[[nodiscard]] void* alloc_aligned_or_abort(std::size_t alignment, std::size_t size) noexcept {
-  void* ptr = user::rt::heap::alloc_aligned(alignment, size);
-  if (ptr == nullptr) [[unlikely]] {
-    user::rt::abort();
-  }
-
-  return ptr;
-}
-}  // namespace
-
-void* operator new(std::size_t size) { return alloc_or_abort(size); }
-void* operator new[](std::size_t size) { return alloc_or_abort(size); }
-void* operator new(std::size_t size, std::align_val_t al) {
-  return alloc_aligned_or_abort(static_cast<std::size_t>(al), size);
-}
-
-void* operator new[](std::size_t size, std::align_val_t al) {
-  return alloc_aligned_or_abort(static_cast<std::size_t>(al), size);
-}
-
-void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
-  return user::rt::heap::alloc(size);
-}
-
-void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
-  return user::rt::heap::alloc(size);
-}
-
-void* operator new(std::size_t size, std::align_val_t al, const std::nothrow_t&) noexcept {
-  return user::rt::heap::alloc_aligned(static_cast<std::size_t>(al), size);
-}
-
-void* operator new[](std::size_t size, std::align_val_t al, const std::nothrow_t&) noexcept {
-  return user::rt::heap::alloc_aligned(static_cast<std::size_t>(al), size);
-}
-
-void operator delete(void* ptr) noexcept { user::rt::heap::free(ptr); }
-void operator delete[](void* ptr) noexcept { user::rt::heap::free(ptr); }
-void operator delete(void* ptr, std::size_t) noexcept { user::rt::heap::free(ptr); }
-void operator delete[](void* ptr, std::size_t) noexcept { user::rt::heap::free(ptr); }
-void operator delete(void* ptr, std::align_val_t) noexcept { user::rt::heap::free(ptr); }
-void operator delete[](void* ptr, std::align_val_t) noexcept { user::rt::heap::free(ptr); }
-void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept {
-  user::rt::heap::free(ptr);
-}
-
-void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept {
-  user::rt::heap::free(ptr);
 }

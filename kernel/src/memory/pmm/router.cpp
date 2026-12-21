@@ -1,6 +1,20 @@
-#include "memory/pmm/router.hpp"
+module erebus.kernel;
 
-#include <algorithm>
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::pmm {
 void Router::initialize(std::uint32_t active_nodes, NumaNode** nodes_array,
@@ -13,7 +27,7 @@ void Router::initialize(std::uint32_t active_nodes, NumaNode** nodes_array,
       alloc(sizeof(FallbackRoute) * active_nodes * active_nodes, alignof(FallbackRoute))
           .as<FallbackRoute>();
 
-  const std::uint32_t mask_elems = (active_nodes + 63) / 64;
+  std::uint32_t mask_elems = (active_nodes + 63) / 64;
   m_starved_nodes = alloc(sizeof(std::atomic<std::uint64_t>) * mask_elems,
                           std::hardware_destructive_interference_size)
                         .as<std::atomic<std::uint64_t>>();
@@ -25,7 +39,7 @@ void Router::initialize(std::uint32_t active_nodes, NumaNode** nodes_array,
   for (std::uint32_t source_id = 0; source_id < active_nodes; ++source_id) {
     std::uint32_t fallback_idx = 0;
     NumaNode* source_node = nodes_array[source_id];
-    const MemoryTier source_tier = source_node->get_tier();
+    MemoryTier source_tier = source_node->get_tier();
 
     FallbackRoute* current_node_matrix = &m_fallback_matrix[source_id * active_nodes];
 
@@ -34,7 +48,7 @@ void Router::initialize(std::uint32_t active_nodes, NumaNode** nodes_array,
         continue;
       }
 
-      const std::uint32_t latency = slit_latencies[source_id * active_nodes + target_id];
+      std::uint32_t latency = slit_latencies[source_id * active_nodes + target_id];
       if (latency > MAX_ACCEPTABLE_LATENCY_NS) {
         continue;
       }
@@ -50,7 +64,7 @@ void Router::initialize(std::uint32_t active_nodes, NumaNode** nodes_array,
 
     // Same tier first, then slower tiers (DDR -> CXL -> PMEM), and only then faster ones: spilling
     // into HBM is a waste of a scarce resource.
-    const auto tier_penalty = [source_tier](MemoryTier t) -> int {
+    auto tier_penalty = [source_tier](MemoryTier t) -> int {
       if (t == source_tier) {
         return 0;
       }
@@ -60,8 +74,8 @@ void Router::initialize(std::uint32_t active_nodes, NumaNode** nodes_array,
 
     std::ranges::sort(std::span{current_node_matrix, fallback_idx},
                       [&](const FallbackRoute& a, const FallbackRoute& b) {
-                        const int penalty_a = tier_penalty(a.tier);
-                        const int penalty_b = tier_penalty(b.tier);
+                        int penalty_a = tier_penalty(a.tier);
+                        int penalty_b = tier_penalty(b.tier);
 
                         if (penalty_a != penalty_b) {
                           return penalty_a < penalty_b;
@@ -106,7 +120,7 @@ Page* Router::alloc_single(std::uint32_t preferred_node, PageMobility mobility,
 
   const RoutingTableEntry& route = m_routing_table[preferred_node];
   for (std::uint32_t i = 0; i < route.fallback_count; ++i) {
-    const std::uint32_t remote_id = route.fallbacks[i].target_node;
+    std::uint32_t remote_id = route.fallbacks[i].target_node;
 
     if (i + 1 < route.fallback_count) [[likely]] {
       __builtin_prefetch(m_routing_table[route.fallbacks[i + 1].target_node].node, 0, 3);
@@ -148,12 +162,12 @@ std::size_t Router::alloc_bulk(std::uint32_t preferred_node, PageMobility mobili
     return 0;
   }
 
-  const std::uint32_t target_node = preferred_node >= m_num_active_nodes ? 0 : preferred_node;
+  std::uint32_t target_node = preferred_node >= m_num_active_nodes ? 0 : preferred_node;
   std::size_t allocated = fill_from_node(target_node, mobility, order, out_span);
 
   const RoutingTableEntry& route = m_routing_table[target_node];
   for (std::uint32_t i = 0; i < route.fallback_count && allocated < out_span.size(); ++i) {
-    const std::uint32_t remote_id = route.fallbacks[i].target_node;
+    std::uint32_t remote_id = route.fallbacks[i].target_node;
     if (is_node_starved(remote_id)) {
       continue;
     }
@@ -165,7 +179,7 @@ std::size_t Router::alloc_bulk(std::uint32_t preferred_node, PageMobility mobili
 }
 
 void Router::free_single(Page* page, std::uint8_t order) const noexcept {
-  const std::uint32_t node_id = page->get_numa_node();
+  std::uint32_t node_id = page->get_numa_node();
 
   m_routing_table[node_id].node->get_zone(page->get_mobility()).free_page(page, order);
 
@@ -176,11 +190,11 @@ void Router::free_single(Page* page, std::uint8_t order) const noexcept {
 
 void Router::free_bulk(std::span<Page*> pages, std::uint8_t order) const noexcept {
   utils::IrqDisableGuard irq_guard;
-  const std::uint32_t cpu = hw::percpu::id();
-  const std::uint32_t local_node = hw::percpu::numa_node_id();
+  std::uint32_t cpu = hw::percpu::id();
+  std::uint32_t local_node = hw::percpu::numa_node_id();
 
   for (Page* page : pages) {
-    const std::uint32_t node_id = page->get_numa_node();
+    std::uint32_t node_id = page->get_numa_node();
     m_routing_table[node_id]
         .node->get_zone(page->get_mobility())
         .free_page_irq_disabled(page, order, cpu, local_node);

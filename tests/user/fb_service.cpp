@@ -1,39 +1,16 @@
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <containers/vector.hpp>
-#include <cstddef>
-#include <cstdint>
 #include <cstring>
-#include <limits>
-#include <math/maths.hpp>
-#include <span>
-#include <string_view>
-#include <utility>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "fb/backend.hpp"
-#include "fb/console/palette.hpp"
-#include "fb/console/renderer.hpp"
-#include "fb/console/text_grid.hpp"
-#include "fb/console/vt_parser.hpp"
-#include "fb/dirty.hpp"
-#include "fb/font/font.hpp"
-#include "fb/font/font_renderer.hpp"
-#include "fb/service.hpp"
-#include "ktest.hpp"
-#include "root/fault_monitor.hpp"
-#include "root/registry.hpp"
-#include "rt/fb.hpp"
-#include "rt/process_builder.hpp"
-#include "rt/registry.hpp"
-#include "rt/rpc.hpp"
-#include "rt/runtime.hpp"
-#include "rt/sync.hpp"
-#include "rt/tar.hpp"
-#include "rt/thread.hpp"
-#include "support.hpp"
-#include "sys/abi.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.base;
+import erebus.containers;
+import erebus.sys;
+import erebus.rt;
+import erebus.proc;
+import erebus.svc.fb;
+import erebus.svc.root;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -46,7 +23,7 @@ struct Psf2Blob {
 };
 
 void build_test_font(Psf2Blob& out) noexcept {
-  const fb::Psf2Header hdr{
+  fb::Psf2Header hdr{
       .magic = fb::Psf2Header::MAGIC,
       .version = 0,
       .header_size = sizeof(fb::Psf2Header),
@@ -108,11 +85,11 @@ class MockDisplayBackend final : public fb::DisplayBackend {
     }
 
     ++present_calls;
-    const std::uint32_t max_w = std::min(m_info.width, src.width);
-    const std::uint32_t max_h = std::min(m_info.height, src.height);
+    std::uint32_t max_w = std::min(m_info.width, src.width);
+    std::uint32_t max_h = std::min(m_info.height, src.height);
 
     for (const fb::Rect& raw : dirty) {
-      const fb::Rect r = raw.clip(max_w, max_h);
+      fb::Rect r = raw.clip(max_w, max_h);
       if (r.empty()) {
         continue;
       }
@@ -146,9 +123,9 @@ struct MockConsoleState {
             [](void* raw, std::string_view text) noexcept {
               auto* st = static_cast<MockConsoleState*>(raw);
               rt::LockGuard guard{st->lock};
-              const std::size_t space =
+              std::size_t space =
                   st->bytes_written < st->log.size() ? st->log.size() - st->bytes_written : 0;
-              const std::size_t take = std::min(space, text.size());
+              std::size_t take = std::min(space, text.size());
               if (take > 0) {
                 std::memcpy(st->log.data() + st->bytes_written, text.data(), take);
               }
@@ -189,7 +166,7 @@ struct MockFbServer {
   ~MockFbServer() noexcept { stop(); }
 
   [[nodiscard]] sys::Result<void> start() noexcept {
-    const auto created = sys::cap::create_endpoint();
+    auto created = sys::cap::create_endpoint();
     if (!created) {
       return std::unexpected(created.error());
     }
@@ -247,21 +224,21 @@ class FbHarness {
       return std::unexpected(sys::Error::NotFound);
     }
 
-    const auto mapped = sys::mem::map_object(bi.initrd, sys::AccessFlags::Read);
+    auto mapped = sys::mem::map_object(bi.initrd, sys::AccessFlags::Read);
     if (!mapped) {
       return std::unexpected(mapped.error());
     }
 
-    const std::span archive{static_cast<const std::byte*>(*mapped), bi.initrd_size};
-    const auto elf_bytes = rt::tar::find(archive, "fb.elf");
+    std::span archive{static_cast<const std::byte*>(*mapped), bi.initrd_size};
+    auto elf_bytes = rt::tar::find(archive, "fb.elf");
     if (!elf_bytes) {
       (void)sys::mem::unmap(*mapped);
       return std::unexpected(elf_bytes.error());
     }
 
-    const auto reg_ep = sys::cap::create_endpoint();
-    const auto fault_ep = sys::cap::create_endpoint();
-    const auto svc_ep = sys::cap::create_endpoint();
+    auto reg_ep = sys::cap::create_endpoint();
+    auto fault_ep = sys::cap::create_endpoint();
+    auto svc_ep = sys::cap::create_endpoint();
     if (!reg_ep || !fault_ep || !svc_ep) {
       (void)sys::mem::unmap(*mapped);
       if (reg_ep) (void)sys::cap::remove(sys::NULL_CAP, *reg_ep);
@@ -291,8 +268,7 @@ class FbHarness {
     auto ft_th = rt::Thread::spawn(
         "fb-test-flt",
         [](void* raw) noexcept {
-          const auto ep =
-              sys::CapId{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(raw))};
+          auto ep = sys::CapId{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(raw))};
           root::run_fault_monitor(ep);
         },
         reinterpret_cast<void*>(static_cast<std::uintptr_t>(m_fault_ep.raw())));
@@ -319,7 +295,7 @@ class FbHarness {
     }
     m_fb_proc = *spawned;
 
-    const auto ep = rt::registry::wait_for(rt::fb::SERVICE_NAME, m_reg_ep);
+    auto ep = rt::registry::wait_for(rt::fb::SERVICE_NAME, m_reg_ep);
     if (!ep) {
       return std::unexpected(ep.error());
     }
@@ -340,7 +316,7 @@ class FbHarness {
     }
 
     if (!m_fb_proc.process.is_null()) {
-      const auto pid = sys::proc::id(m_fb_proc.process);
+      auto pid = sys::proc::id(m_fb_proc.process);
       (void)sys::proc::exit(0, m_fb_proc.process);
       if (pid) {
         (void)sys::proc::wait(*pid);
@@ -386,7 +362,7 @@ KTEST(FbConsole, vt_parser_and_text_grid_behavior) {
 
   // Printable chars, SGR RGB/256, wrapping, and scrolling.
   parser.feed("\x1b[1;31mABC\x1b[38;2;10;20;30mD\x1b[0m", grid);
-  const auto row0 = grid.visible_row(0);
+  auto row0 = grid.visible_row(0);
   KREQUIRE_EQ(row0.size(), 10u);
   KEXPECT_EQ(row0[0].ch, 'A');
   KEXPECT_EQ(row0[0].fg, fb::console::kDefaultTheme.ansi[1 + 8]);
@@ -465,7 +441,7 @@ KTEST(FbConsole, font_and_console_renderer_clipping_and_rasterization) {
   constexpr std::uint32_t W = 64;
   constexpr std::uint32_t H = 48;
   KREQUIRE(surf_buf.resize(W * H));
-  const fb::MutableSurfaceView view{
+  fb::MutableSurfaceView view{
       .data = reinterpret_cast<std::uint8_t*>(surf_buf.data()),
       .width = W,
       .height = H,
@@ -473,22 +449,22 @@ KTEST(FbConsole, font_and_console_renderer_clipping_and_rasterization) {
   };
 
   // Verify 1x and 2x SIMD glyph rasterization pixel-by-pixel against glyph bitmap.
-  const fb::TextStyle st1{.fg = 0x00AABBCCu, .bg = 0x00112233u, .scale = 1, .underline = true};
+  fb::TextStyle st1{.fg = 0x00AABBCCu, .bg = 0x00112233u, .scale = 1, .underline = true};
   fr.draw_glyph(view, 4, 2, 'A', st1);
   for (std::uint32_t row = 0; row < 16; ++row) {
-    const std::uint8_t bits = (row == 15) ? 0xFFu : font.glyph('A')[row];
+    std::uint8_t bits = (row == 15) ? 0xFFu : font.glyph('A')[row];
     for (std::uint32_t col = 0; col < 8; ++col) {
-      const bool on = (bits & (0x80u >> col)) != 0;
+      bool on = (bits & (0x80u >> col)) != 0;
       KEXPECT_EQ(surf_buf[(2 + row) * W + (4 + col)], on ? st1.fg : st1.bg);
     }
   }
 
-  const fb::TextStyle st2{.fg = 0x00FFEEDDu, .bg = 0x00010203u, .scale = 2, .underline = false};
+  fb::TextStyle st2{.fg = 0x00FFEEDDu, .bg = 0x00010203u, .scale = 2, .underline = false};
   fr.draw_glyph(view, 16, 4, '#', st2);
   for (std::uint32_t row = 0; row < 16; ++row) {
-    const std::uint8_t bits = font.glyph('#')[row];
+    std::uint8_t bits = font.glyph('#')[row];
     for (std::uint32_t col = 0; col < 8; ++col) {
-      const std::uint32_t expected = (bits & (0x80u >> col)) != 0 ? st2.fg : st2.bg;
+      std::uint32_t expected = (bits & (0x80u >> col)) != 0 ? st2.fg : st2.bg;
       for (std::uint32_t dy = 0; dy < 2; ++dy) {
         for (std::uint32_t dx = 0; dx < 2; ++dx) {
           KEXPECT_EQ(surf_buf[(4 + row * 2 + dy) * W + (16 + col * 2 + dx)], expected);
@@ -498,8 +474,7 @@ KTEST(FbConsole, font_and_console_renderer_clipping_and_rasterization) {
   }
 
   // Huge scale must clip cleanly without wrapping cur_x.
-  const std::uint32_t next_x =
-      fr.draw_text(view, 0, 0, "ABCD", {.fg = 1, .bg = 2, .scale = 0x40000000u});
+  std::uint32_t next_x = fr.draw_text(view, 0, 0, "ABCD", {.fg = 1, .bg = 2, .scale = 0x40000000u});
   KEXPECT_EQ(next_x, std::numeric_limits<std::uint32_t>::max());
 
   // ConsoleRenderer renders dirty cells and emits covering dirty rects.
@@ -523,22 +498,22 @@ KTEST(FbService, mock_backend_surface_clipping_bounds_and_owner_isolation) {
   MockFbServer srv;
   KREQUIRE_OK(srv.start());
 
-  const auto owner_a = sys::cap::mint(sys::NULL_CAP, srv.ep, sys::NULL_CAP,
-                                      sys::CapRights::ClientCall | sys::CapRights::Grant, 10);
-  const auto owner_b = sys::cap::mint(sys::NULL_CAP, srv.ep, sys::NULL_CAP,
-                                      sys::CapRights::ClientCall | sys::CapRights::Grant, 20);
-  const auto no_grant =
+  auto owner_a = sys::cap::mint(sys::NULL_CAP, srv.ep, sys::NULL_CAP,
+                                sys::CapRights::ClientCall | sys::CapRights::Grant, 10);
+  auto owner_b = sys::cap::mint(sys::NULL_CAP, srv.ep, sys::NULL_CAP,
+                                sys::CapRights::ClientCall | sys::CapRights::Grant, 20);
+  auto no_grant =
       sys::cap::mint(sys::NULL_CAP, srv.ep, sys::NULL_CAP, sys::CapRights::ClientCall, 30);
   KREQUIRE_OK(owner_a);
   KREQUIRE_OK(owner_b);
   KREQUIRE_OK(no_grant);
 
-  const rt::fb::Client sup_cli{srv.ep};
-  const rt::fb::Client cli_a{*owner_a};
-  const rt::fb::Client cli_b{*owner_b};
+  rt::fb::Client sup_cli{srv.ep};
+  rt::fb::Client cli_a{*owner_a};
+  rt::fb::Client cli_b{*owner_b};
 
   // GetInfo returns exact mock geometry.
-  const auto info = cli_a.get_info();
+  auto info = cli_a.get_info();
   KREQUIRE_OK(info);
   KEXPECT_EQ(info->width, MOCK_W);
   KEXPECT_EQ(info->height, MOCK_H);
@@ -557,7 +532,7 @@ KTEST(FbService, mock_backend_surface_clipping_bounds_and_owner_isolation) {
   }
 
   // Zero-sized rect, out-of-bounds rect, overflow rect, and overlapping partial rect.
-  const std::array<rt::fb::DirtyRect, 4> rects{{
+  std::array<rt::fb::DirtyRect, 4> rects{{
       {.x = 0, .y = 0, .w = 0, .h = 10},
       {.x = 200, .y = 200, .w = 10, .h = 10},
       {.x = 48, .y = 16, .w = std::numeric_limits<std::uint32_t>::max(), .h = 4},
@@ -612,7 +587,7 @@ KTEST(FbService, mock_backend_surface_clipping_bounds_and_owner_isolation) {
   KEXPECT_OK(many_surfaces.back().present());
   KEXPECT_EQ(srv.backend.vram[0], 0x00C0FFEEu);
   // Release surface handles without RPC detach so ReleaseOwner(10) drops all 36 live surfaces.
-  const std::uint32_t last_id = many_surfaces.back().id();
+  std::uint32_t last_id = many_surfaces.back().id();
   many_surfaces.clear();
 
   // ReleaseOwner(10) drops all 36 of owner_a's surfaces and resumes the console.
@@ -622,9 +597,9 @@ KTEST(FbService, mock_backend_surface_clipping_bounds_and_owner_isolation) {
   KEXPECT_ERROR(cli_a.present(last_id), sys::Error::NotFound);
 
   // Bounds, alignment, rights, and invalid opcode checks.
-  const auto vmo = sys::cap::create_vmo(4096);
+  auto vmo = sys::cap::create_vmo(4096);
   KREQUIRE_OK(vmo);
-  const auto no_read_vmo = sys::cap::mint(sys::NULL_CAP, *vmo, sys::NULL_CAP, sys::CapRights::None);
+  auto no_read_vmo = sys::cap::mint(sys::NULL_CAP, *vmo, sys::NULL_CAP, sys::CapRights::None);
   KREQUIRE_OK(no_read_vmo);
 
   KEXPECT_ERROR(cli_a.attach_surface(*vmo, 0, 16, 64, 4096), sys::Error::InvalidArgument);
@@ -638,19 +613,19 @@ KTEST(FbService, mock_backend_surface_clipping_bounds_and_owner_isolation) {
   // Missing Grant on endpoint (drops transferred cap) and missing Read on VMO cap.
   KEXPECT_ERROR(rt::fb::Client{*no_grant}.attach_surface(*vmo, 16, 16, 64, 4096),
                 sys::Error::InvalidArgument);
-  const std::array<sys::CapTransfer, 1> bad_xfer{{
+  std::array<sys::CapTransfer, 1> bad_xfer{{
       {.src_cap = *no_read_vmo, .rights_mask = sys::CapRights::None},
   }};
-  const rt::fb::AttachReq valid_req{.width = 16, .height = 16, .pitch = 64, .vmo_bytes = 4096};
+  rt::fb::AttachReq valid_req{.width = 16, .height = 16, .pitch = 64, .vmo_bytes = 4096};
   KEXPECT_ERROR(rt::rpc::call_void(*owner_a, std::to_underlying(rt::fb::Op::AttachSurface),
                                    valid_req, bad_xfer),
                 sys::Error::AccessDenied);
 
   // Oversized Present rect_count, oversized ConsoleWrite, unknown surface, and invalid opcode.
-  const rt::fb::PresentReq bad_present{.surface_id = 1, .rect_count = rt::fb::MAX_INLINE_RECTS + 1};
+  rt::fb::PresentReq bad_present{.surface_id = 1, .rect_count = rt::fb::MAX_INLINE_RECTS + 1};
   KEXPECT_ERROR(rt::rpc::call_void(*owner_a, std::to_underlying(rt::fb::Op::Present), bad_present),
                 sys::Error::InvalidArgument);
-  const rt::fb::ConsoleWriteReq bad_write{.len = rt::fb::MAX_CONSOLE_CHUNK + 1};
+  rt::fb::ConsoleWriteReq bad_write{.len = rt::fb::MAX_CONSOLE_CHUNK + 1};
   KEXPECT_ERROR(
       rt::rpc::call_void(*owner_a, std::to_underlying(rt::fb::Op::ConsoleWrite), bad_write),
       sys::Error::InvalidArgument);
@@ -673,10 +648,10 @@ KTEST(FbService, live_service_geometry_rendering_and_security) {
 
   FbHarness harness;
   KREQUIRE_OK(harness.start(*bi));
-  const rt::fb::Client fb_pub = harness.public_client();
-  const rt::fb::Client fb_sup = harness.supervisor_client();
+  rt::fb::Client fb_pub = harness.public_client();
+  rt::fb::Client fb_sup = harness.supervisor_client();
 
-  const auto info = fb_pub.get_info();
+  auto info = fb_pub.get_info();
   KREQUIRE_OK(info);
   KEXPECT_EQ(info->width, bi->framebuffer.width);
   KEXPECT_EQ(info->height, bi->framebuffer.height);
@@ -688,15 +663,15 @@ KTEST(FbService, live_service_geometry_rendering_and_security) {
   KEXPECT_ERROR(fb_pub.release_owner(1), sys::Error::AccessDenied);
 
   // Mint isolated client caps (badges 10 and 20) from service_ep.
-  const auto ep_a = sys::cap::mint(sys::NULL_CAP, harness.service_ep(), sys::NULL_CAP,
-                                   sys::CapRights::ClientCall | sys::CapRights::Grant, 10);
-  const auto ep_b = sys::cap::mint(sys::NULL_CAP, harness.service_ep(), sys::NULL_CAP,
-                                   sys::CapRights::ClientCall | sys::CapRights::Grant, 20);
+  auto ep_a = sys::cap::mint(sys::NULL_CAP, harness.service_ep(), sys::NULL_CAP,
+                             sys::CapRights::ClientCall | sys::CapRights::Grant, 10);
+  auto ep_b = sys::cap::mint(sys::NULL_CAP, harness.service_ep(), sys::NULL_CAP,
+                             sys::CapRights::ClientCall | sys::CapRights::Grant, 20);
   KREQUIRE_OK(ep_a);
   KREQUIRE_OK(ep_b);
 
-  const rt::fb::Client cli_a{*ep_a};
-  const rt::fb::Client cli_b{*ep_b};
+  rt::fb::Client cli_a{*ep_a};
+  rt::fb::Client cli_b{*ep_b};
 
   auto sa =
       rt::fb::Surface::create(cli_a, std::min(info->width, 128u), std::min(info->height, 64u));
@@ -705,7 +680,7 @@ KTEST(FbService, live_service_geometry_rendering_and_security) {
   KREQUIRE_OK(sb);
 
   std::fill_n(sa->pixels(), (sa->pitch() / 4u) * sa->height(), 0x00182838u);
-  const std::array<rt::fb::DirtyRect, 2> dirty{{
+  std::array<rt::fb::DirtyRect, 2> dirty{{
       {.x = 0, .y = 0, .w = 32, .h = 16},
       {.x = 16, .y = 8, .w = 32, .h = 16},
   }};

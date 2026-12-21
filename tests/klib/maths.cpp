@@ -1,8 +1,10 @@
-#include <cstdint>
-#include <limits>
-#include <math/maths.hpp>
+#include <macros/compiler.h>
 
-#include "ktest.hpp"
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.base;
+import erebus.ktest;
 
 namespace ktest {
 namespace maths = KLIB_NAMESPACE::maths;

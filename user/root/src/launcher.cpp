@@ -1,20 +1,10 @@
-#include "root/launcher.hpp"
+module erebus.svc.root;
 
-#include <containers/vector.hpp>
-#include <cstddef>
-#include <cstdint>
-#include <new>
-#include <span>
-#include <string_view>
-#include <utility>
-
-#include "rt/cap.hpp"
-#include "rt/log.hpp"
-#include "rt/process_builder.hpp"
-#include "rt/registry.hpp"
-#include "rt/rpc.hpp"
-#include "rt/tar.hpp"
-#include "sys/syscalls.hpp"
+import erebus.containers;
+import erebus.proc;
+import erebus.rt;
+import erebus.sys;
+import std;
 
 namespace user::root {
 namespace {
@@ -106,7 +96,7 @@ void ProcessManager::launch_initrd(const sys::BootInfo& bi, const Supervisors& s
 
     ctx.record_launched(name);
 
-    const std::uint64_t badge = next_badge++;
+    std::uint64_t badge = next_badge++;
     if (next_badge <= 1) {
       next_badge = 2;
     }
@@ -123,7 +113,7 @@ void ProcessManager::launch_initrd(const sys::BootInfo& bi, const Supervisors& s
       return true;
     }
 
-    const auto pid = sys::proc::id(spawned->process);
+    auto pid = sys::proc::id(spawned->process);
     if (!pid || *pid == 0 || find_child_by_pid(*pid) != nullptr) [[unlikely]] {
       delete node;
       rt::log::error("failed to query pid for '{}', terminating child", name);
@@ -156,14 +146,14 @@ void ProcessManager::cleanup_pid(sys::ProcessId target_pid, sys::CapId registry_
   }
 
   for (std::size_t idx = 0; idx < worklist.size(); ++idx) {
-    const sys::ProcessId pid = worklist[idx];
+    sys::ProcessId pid = worklist[idx];
     ChildNode* node = find_child_by_pid(pid);
     if (node == nullptr) {
       continue;
     }
 
-    const std::uint64_t badge = node->badge;
-    const rt::elf::Spawned spawned = node->spawned;
+    std::uint64_t badge = node->badge;
+    rt::elf::Spawned spawned = node->spawned;
     m_by_pid.erase(*node);
     m_by_badge.erase(*node);
     delete node;
@@ -180,7 +170,7 @@ void ProcessManager::cleanup_pid(sys::ProcessId target_pid, sys::CapId registry_
       }
 
       for (std::uint32_t i = 0; i < batch->count; ++i) {
-        const TrackerTarget target{
+        TrackerTarget target{
             .owner_badge = batch->entries[i].owner_badge,
             .release_owner_op = batch->entries[i].release_owner_op,
             .endpoint = batch->endpoints[i],
@@ -227,7 +217,7 @@ void ProcessManager::cleanup_pid(sys::ProcessId target_pid, sys::CapId registry_
 void ProcessManager::reap_all(sys::CapId registry_ep) noexcept {
   while (!m_by_pid.empty()) {
     int status = 0;
-    const auto pid = sys::proc::wait(sys::ANY_CHILD, &status);
+    auto pid = sys::proc::wait(sys::ANY_CHILD, &status);
     if (!pid) {
       if (pid.error() != sys::Error::NotFound) {
         rt::log::error("wait error: {}", sys::to_string(pid.error()));

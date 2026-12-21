@@ -6,23 +6,16 @@
 // Without an IOMMU the pin names the CPU itself. With interrupt remapping it goes through the
 // IOMMU's table, and on AMD-Vi the redirection entry holds the table index where the vector would
 // be: the acknowledgement has to use that, not the vector the CPU got.
-#include "hal/apic/ioapic.hpp"
+#include <uacpi/acpi.h>
 
-#include <atomic>
-#include <bit>
-#include <cstdint>
-#include <optional>
-#include <time/chrono.hpp>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "../sched/support.hpp"
-#include "drivers/acpi.hpp"
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/io.hpp"
-#include "hal/iommu/iommu.hpp"
-#include "hal/smp/percpu.hpp"
-#include "ktest.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/logger.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -67,7 +60,7 @@ struct Comparator {
     return std::nullopt;
   }
 
-  const auto hpet = table->as<acpi_hpet>();
+  auto hpet = table->as<acpi_hpet>();
   if (!hpet || (*hpet)->address.address == 0) {
     return std::nullopt;
   }
@@ -76,9 +69,9 @@ struct Comparator {
   if (!mapped) {
     // The HPET driver keeps the block for the kernel already: a mapping of the test's own is all
     // this needs.
-    const memory::PhysicalAddress registers{(*hpet)->address.address};
-    const memory::PhysicalAddress page = registers.align_down(memory::PAGE_SIZE);
-    const auto at = memory::vmm::kernel_space()->map_mmio(page, memory::PAGE_SIZE);
+    memory::PhysicalAddress registers{(*hpet)->address.address};
+    memory::PhysicalAddress page = registers.align_down(memory::PAGE_SIZE);
+    auto at = memory::vmm::kernel_space()->map_mmio(page, memory::PAGE_SIZE);
     if (!at || registers.value() - page.value() + 0x400 > memory::PAGE_SIZE) {
       return std::nullopt;
     }
@@ -87,15 +80,15 @@ struct Comparator {
         *at + static_cast<memory::VirtualAddress::OffsetType>(registers.value() - page.value());
   }
 
-  const hw::MmioResource registers{*mapped};
-  const auto capabilities = registers.read<std::uint64_t>(CAPABILITIES);
-  const unsigned timer = static_cast<unsigned>((capabilities >> 8) & 0x1F);
-  const auto period_fs = static_cast<std::uint32_t>(capabilities >> 32);
-  const auto routes =
+  hw::MmioResource registers{*mapped};
+  auto capabilities = registers.read<std::uint64_t>(CAPABILITIES);
+  unsigned timer = static_cast<unsigned>((capabilities >> 8) & 0x1F);
+  auto period_fs = static_cast<std::uint32_t>(capabilities >> 32);
+  auto routes =
       static_cast<std::uint32_t>(registers.read<std::uint64_t>(timer_config(timer)) >> 32);
 
   // Pins 16-23 are the PCI lines, which nothing else here drives.
-  const std::uint32_t pci_lines = routes & 0x00FF0000u;
+  std::uint32_t pci_lines = routes & 0x00FF0000u;
   if (timer < 2 || pci_lines == 0 || period_fs == 0) {
     return std::nullopt;
   }
@@ -122,10 +115,10 @@ hw::interrupts::InterruptStatus on_fire(const hw::interrupts::Event&, void* cont
 
 void arm(const Comparator& comparator, bool level) noexcept {
   const hw::MmioResource& registers = comparator.registers;
-  const std::uint64_t config = registers.read<std::uint64_t>(timer_config(comparator.timer));
-  const std::uint64_t armed = (config & ~(TIMER_LEVEL | (0x1Full << TIMER_ROUTE_SHIFT))) |
-                              TIMER_ENABLE | (level ? TIMER_LEVEL : 0) |
-                              (std::uint64_t{comparator.gsi} << TIMER_ROUTE_SHIFT);
+  std::uint64_t config = registers.read<std::uint64_t>(timer_config(comparator.timer));
+  std::uint64_t armed = (config & ~(TIMER_LEVEL | (0x1Full << TIMER_ROUTE_SHIFT))) | TIMER_ENABLE |
+                        (level ? TIMER_LEVEL : 0) |
+                        (std::uint64_t{comparator.gsi} << TIMER_ROUTE_SHIFT);
   registers.write<std::uint64_t>(timer_config(comparator.timer), armed);
   registers.write<std::uint64_t>(timer_comparator(comparator.timer),
                                  registers.read<std::uint64_t>(COUNTER) + comparator.ticks_per_ms);
@@ -133,7 +126,7 @@ void arm(const Comparator& comparator, bool level) noexcept {
 
 void disarm(const Comparator& comparator) noexcept {
   const hw::MmioResource& registers = comparator.registers;
-  const std::uint64_t config = registers.read<std::uint64_t>(timer_config(comparator.timer));
+  std::uint64_t config = registers.read<std::uint64_t>(timer_config(comparator.timer));
   registers.write<std::uint64_t>(timer_config(comparator.timer), config & ~TIMER_ENABLE);
   registers.write<std::uint64_t>(STATUS, comparator.mask());
 }
@@ -144,8 +137,8 @@ void disarm(const Comparator& comparator) noexcept {
   hw::interrupts::InterruptRegistration registration{&on_fire, &fired};
   hw::interrupts::InterruptManager::register_handler(HPET_VECTOR, &registration);
 
-  const auto trigger = level ? hw::apic::TriggerMode::Level : hw::apic::TriggerMode::Edge;
-  const auto routed = hw::apic::io_apic_manager.route_direct_gsi(
+  auto trigger = level ? hw::apic::TriggerMode::Level : hw::apic::TriggerMode::Edge;
+  auto routed = hw::apic::io_apic_manager.route_direct_gsi(
       comparator.gsi, HPET_VECTOR, hw::percpu::lapic().id(), hw::apic::PinPolarity::High, trigger,
       false);
   KEXPECT(routed.has_value());
@@ -164,13 +157,13 @@ void disarm(const Comparator& comparator) noexcept {
 }  // namespace
 
 KTEST(IoApic, an_hpet_comparator_interrupts_through_its_pin) {
-  const auto found = comparator();
+  auto found = comparator();
   if (!found) {
     KTEST_SKIP("no HPET comparator that can drive a PCI interrupt line");
   }
 
   // The counter has to run, and the legacy routes must not take the comparators over.
-  const std::uint64_t config = found->registers.read<std::uint64_t>(CONFIG);
+  std::uint64_t config = found->registers.read<std::uint64_t>(CONFIG);
   found->registers.write<std::uint64_t>(CONFIG, (config | ENABLE) & ~LEGACY_ROUTES);
 
   utils::logger::info("IoApic: HPET timer {} on GSI {}, remapped: {}\n", found->timer, found->gsi,

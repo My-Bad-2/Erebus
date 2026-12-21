@@ -1,20 +1,12 @@
 // Orbis filesystem tests: format/mount, inline/multi-block/shadow extents, truncate, dirs,
 // symlink/rename, CowBTree splits/collapse, epoch-deferred reclamation, ENOSPC reserve,
 // WAL/superblock crash recovery, rollback atomicity, corruption detection, and feature flags.
-#include <array>
-#include <cstddef>
-#include <cstdint>
 #include <cstring>
-#include <limits>
-#include <new>
-#include <span>
-#include <string_view>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
-#include "orbis/bplus_tree.hpp"
-#include "orbis/concepts.hpp"
-#include "orbis/format.hpp"
-#include "orbis/volume.hpp"
+import std;
+import erebus.orbis;
+import erebus.ktest.user;
 
 namespace user::testing {
 namespace {
@@ -35,7 +27,7 @@ struct TestDisk {
 
   explicit TestDisk(std::uint64_t blocks = TEST_BLOCKS) noexcept
       : total_secs{blocks * (BLOCK_SIZE / TEST_SECTOR_SIZE)} {
-    const std::size_t bytes = static_cast<std::size_t>(total_secs) * sec_sz;
+    std::size_t bytes = static_cast<std::size_t>(total_secs) * sec_sz;
     volatile_img = new (std::nothrow_t{}) std::byte[bytes]{};
     durable_img = new (std::nothrow_t{}) std::byte[bytes]{};
   }
@@ -57,7 +49,7 @@ struct TestDisk {
 
   [[nodiscard]] Result<void> read_sectors(std::uint64_t lba, std::uint32_t count,
                                           std::span<std::byte> out) noexcept {
-    const std::size_t byte_len = static_cast<std::size_t>(count) * sec_sz;
+    std::size_t byte_len = static_cast<std::size_t>(count) * sec_sz;
     if (lba > total_secs || count > total_secs - lba || byte_len > out.size()) {
       return std::unexpected(FsError::OutOfBounds);
     }
@@ -71,7 +63,7 @@ struct TestDisk {
     if (write_ops >= io_fail_after) {
       return std::unexpected(FsError::IoError);
     }
-    const std::size_t byte_len = static_cast<std::size_t>(count) * sec_sz;
+    std::size_t byte_len = static_cast<std::size_t>(count) * sec_sz;
     if (lba > total_secs || count > total_secs - lba || byte_len > in.size()) {
       return std::unexpected(FsError::OutOfBounds);
     }
@@ -100,7 +92,7 @@ struct TestDisk {
   void simulate_power_loss() noexcept { std::memcpy(volatile_img, durable_img, byte_size()); }
 
   void flip_bit(std::uint64_t block_lba, std::size_t byte_off, std::uint8_t mask = 0x01) noexcept {
-    const std::size_t off = static_cast<std::size_t>(block_lba) * BLOCK_SIZE + byte_off;
+    std::size_t off = static_cast<std::size_t>(block_lba) * BLOCK_SIZE + byte_off;
     volatile_img[off] ^= std::byte{mask};
     durable_img[off] ^= std::byte{mask};
   }
@@ -109,7 +101,7 @@ struct TestDisk {
 
   template <typename T>
   void write_struct_durable(std::uint64_t block_lba, const T& obj) noexcept {
-    const std::size_t off = static_cast<std::size_t>(block_lba) * BLOCK_SIZE;
+    std::size_t off = static_cast<std::size_t>(block_lba) * BLOCK_SIZE;
     std::memcpy(volatile_img + off, &obj, sizeof(obj));
     std::memcpy(durable_img + off, &obj, sizeof(obj));
   }
@@ -202,9 +194,9 @@ KTEST(Orbis, format_mount_and_statfs) {
     KEXPECT_STREQ(vol.label(), "erebus-root");
     KEXPECT(vol.fsck().has_value());
 
-    const auto slots = superblock_slot_lbas(TEST_BLOCKS);
+    auto slots = superblock_slot_lbas(TEST_BLOCKS);
     for (std::uint64_t slot : slots) {
-      const auto sb = disk.read_struct<SuperBlock>(slot);
+      auto sb = disk.read_struct<SuperBlock>(slot);
       KEXPECT(verify_superblock_checksum(sb));
       KEXPECT_EQ(sb.magic, SUPERBLOCK_MAGIC);
       KEXPECT_EQ(sb.generation, 1u);
@@ -442,7 +434,7 @@ KTEST(Orbis, cow_btree_splits_and_root_collapse) {
   constexpr std::uint64_t N = 24;
   for (std::uint64_t i = 0; i < N; ++i) {
     fill_pattern(payload, static_cast<std::uint8_t>(i));
-    const Key k{FIRST_USER_INODE_ID + i, 0, 0, 0, RecordType::InlineData, KeyFlags::None};
+    Key k{FIRST_USER_INODE_ID + i, 0, 0, 0, RecordType::InlineData, KeyFlags::None};
     auto next = tree.put(*root, k, payload, 1, alloc);
     KREQUIRE(next.has_value());
     root = *next;
@@ -452,7 +444,7 @@ KTEST(Orbis, cow_btree_splits_and_root_collapse) {
 
   // Erase every key and verify the root collapses back to level 0.
   for (std::uint64_t i = 0; i < N; ++i) {
-    const Key k{FIRST_USER_INODE_ID + i, 0, 0, 0, RecordType::InlineData, KeyFlags::None};
+    Key k{FIRST_USER_INODE_ID + i, 0, 0, 0, RecordType::InlineData, KeyFlags::None};
     auto next = tree.erase(*root, k, 2, alloc);
     KREQUIRE(next.has_value());
     root = *next;
@@ -536,7 +528,7 @@ KTEST(Orbis, crash_consistency_wal_and_superblock_recovery) {
     KREQUIRE_EQ(*vol.write(*f2, 0, payload2), payload2.size());
     KREQUIRE(vol.fsync().has_value());
 
-    const std::uint64_t wal2_lba = vol.superblock().wal_ring_start_lba + 1;
+    std::uint64_t wal2_lba = vol.superblock().wal_ring_start_lba + 1;
     disk.flip_bit(wal2_lba, 16, 0xFF);
     disk.simulate_power_loss();
   }
@@ -558,11 +550,11 @@ KTEST(Orbis, crash_consistency_wal_and_superblock_recovery) {
 
     // Sync to gen G+1, then simulate a torn write to slot (G+1)%3 before discard/flush completes;
     // remount must fall back cleanly to durable slot G%3.
-    const std::uint64_t prev_gen = vol.superblock().generation;
+    std::uint64_t prev_gen = vol.superblock().generation;
     auto f3 = vol.create_file(ROOT_INODE_ID, "after_wal");
     KREQUIRE(f3.has_value());
-    const auto slots = superblock_slot_lbas(512);
-    const std::uint64_t next_slot = slots[(prev_gen + 1) % 3];
+    auto slots = superblock_slot_lbas(512);
+    std::uint64_t next_slot = slots[(prev_gen + 1) % 3];
     std::byte* pre_sync_durable = new (std::nothrow_t{}) std::byte[disk.byte_size()];
     KREQUIRE(pre_sync_durable != nullptr);
     std::memcpy(pre_sync_durable, disk.durable_img, disk.byte_size());
@@ -625,7 +617,7 @@ KTEST(Orbis, corruption_and_feature_flags) {
     KREQUIRE(vol.sync().has_value());
 
     // Locate the first physical block written to the data extent by scanning past the WAL ring.
-    const std::uint64_t start =
+    std::uint64_t start =
         first_data_lba(vol.superblock().wal_ring_start_lba, vol.superblock().wal_ring_blocks);
     for (std::uint64_t lba = start; lba < vol.superblock().next_alloc_lba; ++lba) {
       std::array<std::byte, BLOCK_SIZE> raw{};
@@ -652,11 +644,11 @@ KTEST(Orbis, corruption_and_feature_flags) {
   }
 
   // Unknown ro_compat flag -> read-only mount.
-  const auto slots = superblock_slot_lbas(512);
+  auto slots = superblock_slot_lbas(512);
   SuperBlock sb = disk.read_struct<SuperBlock>(slots[0]);
   SuperBlock best = sb;
   for (std::uint64_t slot : slots) {
-    const SuperBlock cand = disk.read_struct<SuperBlock>(slot);
+    SuperBlock cand = disk.read_struct<SuperBlock>(slot);
     if (verify_superblock_checksum(cand) && cand.generation > best.generation) {
       best = cand;
     }
@@ -798,8 +790,8 @@ KTEST(Orbis, block_cache_hits_eviction_flush_and_invalidation) {
 
     // Repeated reads of a hot file must hit cache with zero extra disk reads.
     KREQUIRE_EQ(*vol.read(*f, 0, out), out.size());
-    const std::uint64_t reads_after_warm = disk.read_ops;
-    const std::uint64_t hits_after_warm = vol.cache_stats().hits;
+    std::uint64_t reads_after_warm = disk.read_ops;
+    std::uint64_t hits_after_warm = vol.cache_stats().hits;
     for (int i = 0; i < 8; ++i) {
       KREQUIRE(vol.stat(*f).has_value());
       KREQUIRE_EQ(*vol.read(*f, 0, out), out.size());
@@ -822,7 +814,7 @@ KTEST(Orbis, block_cache_hits_eviction_flush_and_invalidation) {
       fill_pattern(blk, static_cast<std::uint8_t>(b * 7 + 3));
       KREQUIRE_EQ(*vol.write(*many, b * BLOCK_SIZE, blk), blk.size());
     }
-    const auto st_evict = vol.cache_stats();
+    auto st_evict = vol.cache_stats();
     KEXPECT(st_evict.cached_pages <= CACHE_PAGES);
     KEXPECT(st_evict.evictions > 0u);
     KEXPECT(st_evict.dirty_flushes > 0u);
@@ -1043,9 +1035,9 @@ KTEST(Orbis, snapshots_isolation_remount_reclamation_and_crash_atomicity) {
     sym_ino = *sym;
 
     KREQUIRE_EQ(*vol.write(f_ino, 0, v1_data), v1_data.size());
-    const std::array<std::byte, 3> xv{std::byte{'o'}, std::byte{'r'}, std::byte{'b'}};
+    std::array<std::byte, 3> xv{std::byte{'o'}, std::byte{'r'}, std::byte{'b'}};
     KREQUIRE(vol.setxattr(f_ino, "user.tag", xv).has_value());
-    const std::array<AclEntry, 1> acl{{
+    std::array<AclEntry, 1> acl{{
         {.tag = AclTag::Owner,
          .type = AclType::Allow,
          .perms = static_cast<std::uint32_t>(AclPerm::Read | AclPerm::Write)},
@@ -1241,7 +1233,7 @@ KTEST(Orbis, immutable_check_mutable_blocks_all_mutations) {
     KREQUIRE_EQ(*vol.write(*f_imm, 0, blk), blk.size());
     KREQUIRE_EQ(*vol.write(*f_mut, 0, blk), blk.size());
 
-    const std::array<std::byte, 2> xv{std::byte{'a'}, std::byte{'b'}};
+    std::array<std::byte, 2> xv{std::byte{'a'}, std::byte{'b'}};
     KREQUIRE(vol.setxattr(*f_imm, "user.k", xv).has_value());
 
     KREQUIRE(vol.set_flags(*f_imm, InodeFlags::Immutable).has_value());
@@ -1303,8 +1295,8 @@ KTEST(Orbis, reclaim_erases_xattr_and_acl_records) {
   std::uint64_t d_ino = 0;
   std::uint32_t snap = 0;
 
-  const std::array<std::byte, 4> xv{std::byte{'1'}, std::byte{'2'}, std::byte{'3'}, std::byte{'4'}};
-  const std::array<AclEntry, 1> acl{{
+  std::array<std::byte, 4> xv{std::byte{'1'}, std::byte{'2'}, std::byte{'3'}, std::byte{'4'}};
+  std::array<AclEntry, 1> acl{{
       {.tag = AclTag::Everyone,
        .type = AclType::Allow,
        .perms = static_cast<std::uint32_t>(AclPerm::Read)},
@@ -1423,8 +1415,7 @@ KTEST(Orbis, scalability_session_tx_deep_rename_and_wal_shards) {
     auto wf = vol.create_file(ROOT_INODE_ID, "wal_shard.bin");
     KREQUIRE(wf.has_value());
     vol.set_active_wal_shard(2);
-    const std::array<std::byte, 4> wb{std::byte{'W'}, std::byte{'A'}, std::byte{'L'},
-                                      std::byte{'2'}};
+    std::array<std::byte, 4> wb{std::byte{'W'}, std::byte{'A'}, std::byte{'L'}, std::byte{'2'}};
     KREQUIRE_EQ(*vol.write(*wf, 0, wb), wb.size());
     KREQUIRE(vol.fsync_inode(*wf, 2).has_value());
     disk.simulate_power_loss();

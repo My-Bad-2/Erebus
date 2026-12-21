@@ -1,13 +1,21 @@
-#include "memory/vmm/io_pagetable.hpp"
+module erebus.kernel;
 
-#include <algorithm>
-#include <math/maths.hpp>
-#include <new>
-#include <utility>
-
-#include "hal/hal.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm.hpp"
+import erebus.base;
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::vmm {
 namespace {
@@ -61,8 +69,8 @@ template <IoPteFormat Fmt>
 template <IoPteFormat Fmt>
 [[nodiscard]] constexpr std::uint64_t make_leaf_entry(PhysicalAddress page,
                                                       IoAccess access) noexcept {
-  const bool read = has(access, IoAccess::Read);
-  const bool write = has(access, IoAccess::Write);
+  bool read = has(access, IoAccess::Read);
+  bool write = has(access, IoAccess::Write);
   if constexpr (Fmt == IoPteFormat::IntelSecondLevel) {
     return (page.value() & ADDRESS_MASK) | (read ? VTD_READ : 0) | (write ? VTD_WRITE : 0);
   } else if constexpr (Fmt == IoPteFormat::FirstStage) {
@@ -106,8 +114,8 @@ class FlushBatch {
  public:
   void add(const void* entry) noexcept {
     if constexpr (!Coherent) {
-      const auto addr = reinterpret_cast<std::uintptr_t>(entry);
-      const auto page = klib::maths::align_down(addr, std::uintptr_t{PAGE_SIZE});
+      auto addr = reinterpret_cast<std::uintptr_t>(entry);
+      auto page = klib::maths::align_down(addr, std::uintptr_t{PAGE_SIZE});
 
       if (m_min == 0 || page != m_page) {
         commit();
@@ -136,7 +144,7 @@ class FlushBatch {
 template <IoPteFormat Fmt, bool Coherent>
 struct IoPageTableOps {
   static std::expected<PhysicalAddress, Error> new_table() noexcept {
-    const auto table = pmm::alloc_pages_zeroed(pmm::PageMobility::Unmovable, 0);
+    auto table = pmm::alloc_pages_zeroed(pmm::PageMobility::Unmovable, 0);
     if (!table) [[unlikely]] {
       return std::unexpected(Error::OutOfMemory);
     }
@@ -160,7 +168,7 @@ struct IoPageTableOps {
           return nullptr;
         }
 
-        const auto next = new_table();
+        auto next = new_table();
         if (!next) [[unlikely]] {
           return nullptr;
         }
@@ -186,14 +194,14 @@ struct IoPageTableOps {
       std::uint8_t stopped_level = 1;
       std::uint64_t* base_leaf = walk(tree, addr, false, &stopped_level);
       if (base_leaf == nullptr) {
-        const std::uint64_t step = std::uint64_t{PAGE_SIZE} << (9 * (stopped_level - 1));
+        std::uint64_t step = std::uint64_t{PAGE_SIZE} << (9 * (stopped_level - 1));
         addr = std::min(end, klib::maths::align_down(addr, step) + step);
         continue;
       }
 
-      const std::size_t idx1 = index_at(addr, 1);
-      const std::size_t rem_pages = static_cast<std::size_t>((end - addr) >> PAGE_SHIFT_4KB);
-      const std::size_t chunk_pages = std::min(rem_pages, ENTRIES - idx1);
+      std::size_t idx1 = index_at(addr, 1);
+      std::size_t rem_pages = static_cast<std::size_t>((end - addr) >> PAGE_SHIFT_4KB);
+      std::size_t chunk_pages = std::min(rem_pages, ENTRIES - idx1);
       for (std::size_t k = 0; k < chunk_pages; ++k) {
         if (is_present<Fmt>(base_leaf[k])) {
           base_leaf[k] = 0;
@@ -212,11 +220,11 @@ struct IoPageTableOps {
   static std::expected<void, Error> map(const IoPageTable& tree, std::uint64_t iova,
                                         PhysicalAddress phys, std::size_t bytes,
                                         IoAccess access) noexcept {
-    const utils::PreemptGuard guard{tree.m_lock};
+    utils::PreemptGuard guard{tree.m_lock};
     FlushBatch<Coherent> batch{};
 
     for (std::size_t done = 0; done < bytes;) {
-      const std::uint64_t addr = iova + done;
+      std::uint64_t addr = iova + done;
       std::uint64_t* base_leaf = walk(tree, addr, true);
       if (base_leaf == nullptr) [[unlikely]] {
         batch.commit();
@@ -224,9 +232,9 @@ struct IoPageTableOps {
         return std::unexpected(Error::OutOfMemory);
       }
 
-      const std::size_t idx1 = index_at(addr, 1);
-      const std::size_t rem_pages = (bytes - done) >> PAGE_SHIFT_4KB;
-      const std::size_t chunk_pages = std::min(rem_pages, ENTRIES - idx1);
+      std::size_t idx1 = index_at(addr, 1);
+      std::size_t rem_pages = (bytes - done) >> PAGE_SHIFT_4KB;
+      std::size_t chunk_pages = std::min(rem_pages, ENTRIES - idx1);
       for (std::size_t k = 0; k < chunk_pages; ++k) {
         if (is_present<Fmt>(base_leaf[k])) [[unlikely]] {
           batch.commit();
@@ -247,13 +255,13 @@ struct IoPageTableOps {
 
   static std::size_t unmap(const IoPageTable& tree, std::uint64_t start,
                            std::uint64_t end) noexcept {
-    const utils::PreemptGuard guard{tree.m_lock};
+    utils::PreemptGuard guard{tree.m_lock};
     return unmap_locked(tree, start, end);
   }
 
   static std::optional<PhysicalAddress> translate(const IoPageTable& tree,
                                                   std::uint64_t iova) noexcept {
-    const utils::PreemptGuard guard{tree.m_lock};
+    utils::PreemptGuard guard{tree.m_lock};
     const std::uint64_t* leaf = walk(tree, iova, false);
     if (leaf == nullptr || !is_present<Fmt>(*leaf)) {
       return std::nullopt;
@@ -294,8 +302,8 @@ std::expected<IoPageTable*, Error> IoPageTable::create(IoPteFormat format, std::
     return std::unexpected(Error::OutOfMemory);
   }
 
-  const auto root = dispatch(
-      format, coherent, []<typename Ops>(std::type_identity<Ops>) { return Ops::new_table(); });
+  auto root = dispatch(format, coherent,
+                       []<typename Ops>(std::type_identity<Ops>) { return Ops::new_table(); });
   if (!root) [[unlikely]] {
     delete tree;
     return std::unexpected(root.error());
@@ -331,7 +339,7 @@ std::expected<void, Error> IoPageTable::map(std::uint64_t iova, PhysicalAddress 
     return std::unexpected(Error::InvalidAlignment);
   }
 
-  const std::uint64_t lim = limit();
+  std::uint64_t lim = limit();
   if (iova >= lim || bytes > lim - iova) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
@@ -342,15 +350,15 @@ std::expected<void, Error> IoPageTable::map(std::uint64_t iova, PhysicalAddress 
 }
 
 std::size_t IoPageTable::unmap(std::uint64_t iova, std::size_t bytes) noexcept {
-  const std::uint64_t lim = limit();
+  std::uint64_t lim = limit();
   if (bytes == 0 || iova >= lim) {
     return 0;
   }
 
-  const std::uint64_t start = klib::maths::align_down(iova, PAGE_SIZE);
-  const auto sum = klib::maths::checked_add<std::uint64_t>(iova, bytes);
-  const auto aligned_end = sum ? klib::maths::align_up_checked(*sum, PAGE_SIZE) : std::nullopt;
-  const std::uint64_t end = aligned_end ? std::min(*aligned_end, lim) : lim;
+  std::uint64_t start = klib::maths::align_down(iova, PAGE_SIZE);
+  auto sum = klib::maths::checked_add<std::uint64_t>(iova, bytes);
+  auto aligned_end = sum ? klib::maths::align_up_checked(*sum, PAGE_SIZE) : std::nullopt;
+  std::uint64_t end = aligned_end ? std::min(*aligned_end, lim) : lim;
 
   return dispatch(m_format, m_coherent, [&]<typename Ops>(std::type_identity<Ops>) {
     return Ops::unmap(*this, start, end);

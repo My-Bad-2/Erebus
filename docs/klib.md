@@ -3,22 +3,22 @@
 Shared code lives under `common/` as seven independent subprojects with a strict dependency DAG so
 one category cannot pull in or pollute another:
 
-| Subproject | CMake target(s) | Depends on | Contents |
+| Subproject | CMake target(s) | Depends on | Module / Contents |
 |---|---|---|---|
-| `common/base/` | `erebus::base` (`INTERFACE`) | — | `internal/compiler.h`, `bit/*`, `math/maths.hpp`, `text/*`, `time/chrono.hpp` |
-| `common/api/` | `erebus::api` (`INTERFACE`) | `erebus::base` | `erebus/abi.hpp`, `erebus/errors.hpp`, `erebus/pci_regs.hpp` |
-| `common/simd/` | `erebus::simd` (`INTERFACE`) | `erebus::base` | `simd/simd.hpp`, `simd/isa.hpp`, `simd/arch_x86.hpp` |
-| `common/libc/` | `erebus::klibc` / `erebus::ulibc` (`STATIC`) | `erebus::base`, `PRIVATE erebus::simd`, `erebus::cxx_headers` | ISO C headers, `<c*>` wrappers, `elf.h`, string/stdlib implementations |
-| `common/containers/` | `erebus::containers` (`INTERFACE`) | `erebus::base` | `allocator.hpp`, `avl_tree.hpp`, `bplus_tree.hpp`, `hashmap.hpp`, `linked_list.hpp`, `lock_policy.hpp`, `ring_buffer.hpp`, `vector.hpp` |
-| `common/crypto/` | `erebus::kcrypto` / `erebus::ucrypto` (`STATIC`) | `erebus::klibc` / `erebus::ulibc`, `PRIVATE erebus::simd` | `blake2b.hpp`, `chacha20.hpp`, `bytes.hpp` and implementations |
-| `common/format/` | `erebus::format` (`INTERFACE`) | `erebus::base` | `kformat.hpp` (PCH), `format_string.hpp`, `formatters.hpp`, `string_buffer.hpp`, `fixed_point.hpp`, `log.hpp` |
+| `common/base/` | `erebus::kbase` / `erebus::ubase` (`STATIC`) | — | `erebus.base`, `macros/compiler.h`, `macros/bitfield.hpp` |
+| `common/api/` | `erebus::kapi` / `erebus::uapi` (`STATIC`) | `erebus::*base` | `erebus.api` (`:errors`, `:abi`, `:pci_regs`) |
+| `common/simd/` | `erebus::ksimd` / `erebus::usimd` (`STATIC`) | `erebus::*base` | `erebus.simd` (`:isa`, `:arch_x86`) |
+| `common/libc/` | `erebus::klibc` / `erebus::ulibc` (`STATIC`) | `erebus::*base`, `PRIVATE erebus::*simd`, `erebus::cxx_headers` | `erebus.libc`, ISO C headers, `<c*>` wrappers, `elf.h`, string/stdlib implementations |
+| `common/containers/` | `erebus::kcontainers` / `erebus::ucontainers` (`STATIC`) | `erebus::*base` | `erebus.containers` (`allocator`, `avl_tree`, `bplus_tree`, `hashmap`, `linked_list`, `lock_policy`, `ring_buffer`, `vector`) |
+| `common/crypto/` | `erebus::kcrypto` / `erebus::ucrypto` (`STATIC`) | `erebus::*libc`, `PRIVATE erebus::*simd` | `erebus.crypto` (`bytes`, `blake2b`, `blake3`, `chacha20`, `siphash`) and implementations |
+| `common/format/` | `erebus::kformat` / `erebus::uformat` (`STATIC`) | `erebus::*base` | `erebus.format` (`string_buffer`, `format_string`, `formatters`, `kformat`, `fixed_point`, `log`) |
 
 A kernel can't use the host's C library: there's no operating system underneath it to call.
-`common/libc` and `common/crypto` are each built twice—for `erebus::kernel_abi` (`klibc`/`kcrypto`)
-and `erebus::user_abi` (`ulibc`/`ucrypto`, with `KLIB_USER` and `KLIB_THREAD_LOCAL_STRTOK`). All
-`common/` targets mark their headers `SYSTEM`. `common/libc` links `erebus::cxx_headers` after its
-own `include/` so `#include_next <cstdlib>` chains to `freestanding-cxx-hdrs-gnu`.
-`common/base/include/internal/compiler.h` defines `KLIB_NAMESPACE` as `klib` for kernel builds and
+All `common/` libraries are built twice as C++26 named modules—for `erebus::kernel_abi` (`k*`,
+`KLIB_NAMESPACE=klib`) and `erebus::user_abi` (`u*`, `KLIB_USER`, `KLIB_THREAD_LOCAL_STRTOK`,
+`KLIB_NAMESPACE=ulib`). `common/base` links `erebus::cxx_headers` so `freestanding-libstdcxx`'s
+C++ `<c*>` wrapper headers resolve `common/libc`'s ISO C headers (`*.h`).
+`common/base/include/macros/compiler.h` defines `KLIB_NAMESPACE` as `klib` for kernel builds and
 `ulib` when `KLIB_USER` is defined, while `C_BEGIN_DECLS`/`C_END_DECLS` keep standard C library
 symbols at global `extern "C"` linkage. Shared tests in `tests/klib/` are compiled into both
 `kernel_test` and `user_test` and run in QEMU via `ninja -C build check` (there are no host-side
@@ -112,15 +112,14 @@ take the lowest free slot or the lowest free run of slots. Operations that find 
 
 ## The C library parts
 
-`common/libc/include/` exposes both ISO C headers (`string.h`, `stdlib.h`, `ctype.h`,
-`inttypes.h`, `assert.h`) with global `extern "C"` linkage and C++ wrapper headers (`<cstring>`,
-`<cstdlib>`, `<cctype>`, `<cinttypes>`, `<cassert>`) that import the standard functions into
-`namespace std` (including `const`-correct `std::memchr`/`std::strchr`/`std::strrchr`/`std::strpbrk`/
-`std::strstr` and `std::abs`/`std::div` overloads). C++ code includes `<cstring>`, `<cstdlib>`,
-`<cctype>`, `<cinttypes>`, or `<cassert>` and calls `std::memset`, `std::strtol`, etc. directly
-without a `klib::`/`ulib::` prefix. POSIX extensions (`strnlen`, `strtok_r`) stay at global scope
-(`::strnlen`, `::strtok_r`). `<cstdlib>` uses `#include_next <cstdlib>` to chain into
-`freestanding-cxx-hdrs-gnu`'s freestanding `abort`/`atexit`/`exit`.
+`common/libc/include/` exposes the ISO C headers (`string.h`, `stdlib.h`, `ctype.h`,
+`inttypes.h`, `assert.h`) with global `extern "C"` linkage, while `freestanding-libstdcxx` provides
+the C++ wrapper headers (`<cstring>`, `<cstdlib>`, `<cctype>`, `<cinttypes>`, `<cassert>`) that
+import the standard functions into `namespace std` (including `const`-correct `std::memchr`/
+`std::strchr`/`std::strrchr`/`std::strpbrk`/`std::strstr` and `std::abs`/`std::div` overloads).
+C++ code includes `<cstring>`, `<cstdlib>`, `<cctype>`, `<cinttypes>`, or `<cassert>` and calls
+`std::memset`, `std::strtol`, etc. directly without a `klib::`/`ulib::` prefix. POSIX extensions
+(`strnlen`, `strtok_r`) stay at global scope (`::strnlen`, `::strtok_r`).
 
 Implementation notes:
 

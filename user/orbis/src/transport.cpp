@@ -1,16 +1,13 @@
-#include "orbis_srv/transport.hpp"
+module erebus.svc.orbis;
 
-#include <algorithm>
-#include <array>
-#include <cstring>
-#include <limits>
-#include <math/maths.hpp>
-#include <utility>
-
-#include "crypto/blake3.hpp"
-#include "orbis/format.hpp"
-#include "rt/heap.hpp"
-#include "sys/syscalls.hpp"
+import erebus.base;
+import erebus.crypto;
+import erebus.libc;
+import erebus.orbis;
+import erebus.rt;
+import erebus.sys;
+import erebus.vfs_server;
+import std;
 
 namespace user::orbis_srv {
 namespace {
@@ -58,7 +55,7 @@ namespace {
 }
 
 [[nodiscard]] bool is_all_zero(std::span<const std::byte> data) noexcept {
-  for (const std::byte b : data) {
+  for (std::byte b : data) {
     if (b != std::byte{0}) {
       return false;
     }
@@ -103,19 +100,19 @@ sys::Result<BlkTransport> BlkTransport::open(rt::blk::OpenedDevice opened,
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const std::uint64_t sectors_per_block = orbis::BLOCK_SIZE / opened.info.block_size;
+  std::uint64_t sectors_per_block = orbis::BLOCK_SIZE / opened.info.block_size;
   if (opened.info.block_count < sectors_per_block) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const std::size_t clamped = std::max(io_window_bytes, std::size_t{orbis::BLOCK_SIZE});
-  const auto window_aligned = ulib::maths::align_up_checked(clamped, sys::PAGE_SIZE);
+  std::size_t clamped = std::max(io_window_bytes, std::size_t{orbis::BLOCK_SIZE});
+  auto window_aligned = ulib::maths::align_up_checked(clamped, sys::PAGE_SIZE);
   if (!window_aligned || *window_aligned == 0) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const std::size_t window_bytes = *window_aligned;
-  const std::size_t window_pages = window_bytes / sys::PAGE_SIZE;
+  std::size_t window_bytes = *window_aligned;
+  std::size_t window_pages = window_bytes / sys::PAGE_SIZE;
 
   auto vmo = sys::cap::create_vmo(window_bytes);
   if (!vmo) [[unlikely]] {
@@ -169,7 +166,7 @@ void BlkTransport::close() noexcept {
 
 orbis::Result<void> BlkTransport::submit_and_verify(const rt::blk::SqEntry& sqe,
                                                     std::uint32_t expected_blocks) noexcept {
-  const auto cqe = m_queue.submit_sync(sqe);
+  auto cqe = m_queue.submit_sync(sqe);
   if (!cqe) [[unlikely]] {
     return std::unexpected(map_blk_error(cqe.error()));
   }
@@ -206,7 +203,7 @@ orbis::Result<void> BlkTransport::read_sectors(std::uint64_t lba, std::uint32_t 
     return std::unexpected(orbis::FsError::OutOfBounds);
   }
 
-  const auto max_chunk_sectors = static_cast<std::uint32_t>(std::min<std::size_t>(
+  auto max_chunk_sectors = static_cast<std::uint32_t>(std::min<std::size_t>(
       m_io_buf_bytes / m_info.block_size, std::numeric_limits<std::uint32_t>::max()));
   if (max_chunk_sectors == 0) [[unlikely]] {
     return std::unexpected(orbis::FsError::InvalidArgument);
@@ -217,10 +214,10 @@ orbis::Result<void> BlkTransport::read_sectors(std::uint64_t lba, std::uint32_t 
   std::size_t dst_off = 0;
 
   while (remaining > 0) {
-    const std::uint32_t chunk = std::min(remaining, max_chunk_sectors);
-    const std::size_t chunk_bytes = std::size_t{chunk} * m_info.block_size;
+    std::uint32_t chunk = std::min(remaining, max_chunk_sectors);
+    std::size_t chunk_bytes = std::size_t{chunk} * m_info.block_size;
 
-    const rt::blk::SqEntry sqe{
+    rt::blk::SqEntry sqe{
         .user_data = m_next_tag++,
         .lba = cur_lba,
         .count = chunk,
@@ -264,10 +261,10 @@ orbis::Result<void> BlkTransport::write_sectors(std::uint64_t lba, std::uint32_t
     return std::unexpected(orbis::FsError::OutOfBounds);
   }
 
-  const bool hw_fua = rt::blk::has_flag(m_info.flags, rt::blk::DeviceFlags::SupportsFua);
-  const auto io_flags = (fua && hw_fua) ? rt::blk::IoFlags::Fua : rt::blk::IoFlags::None;
+  bool hw_fua = rt::blk::has_flag(m_info.flags, rt::blk::DeviceFlags::SupportsFua);
+  auto io_flags = (fua && hw_fua) ? rt::blk::IoFlags::Fua : rt::blk::IoFlags::None;
 
-  const auto max_chunk_sectors = static_cast<std::uint32_t>(std::min<std::size_t>(
+  auto max_chunk_sectors = static_cast<std::uint32_t>(std::min<std::size_t>(
       m_io_buf_bytes / m_info.block_size, std::numeric_limits<std::uint32_t>::max()));
   if (max_chunk_sectors == 0) [[unlikely]] {
     return std::unexpected(orbis::FsError::InvalidArgument);
@@ -278,12 +275,12 @@ orbis::Result<void> BlkTransport::write_sectors(std::uint64_t lba, std::uint32_t
   std::size_t src_off = 0;
 
   while (remaining > 0) {
-    const std::uint32_t chunk = std::min(remaining, max_chunk_sectors);
-    const std::size_t chunk_bytes = std::size_t{chunk} * m_info.block_size;
+    std::uint32_t chunk = std::min(remaining, max_chunk_sectors);
+    std::size_t chunk_bytes = std::size_t{chunk} * m_info.block_size;
 
     std::memcpy(m_io_buf, in.data() + src_off, chunk_bytes);
 
-    const rt::blk::SqEntry sqe{
+    rt::blk::SqEntry sqe{
         .user_data = m_next_tag++,
         .lba = cur_lba,
         .count = chunk,
@@ -323,7 +320,7 @@ orbis::Result<void> BlkTransport::flush() noexcept {
     return {};
   }
 
-  const rt::blk::SqEntry sqe{
+  rt::blk::SqEntry sqe{
       .user_data = m_next_tag++,
       .lba = 0,
       .count = 0,
@@ -354,7 +351,7 @@ orbis::Result<void> BlkTransport::discard(std::uint64_t lba, std::uint32_t count
     return std::unexpected(orbis::FsError::OutOfBounds);
   }
 
-  const rt::blk::SqEntry sqe{
+  rt::blk::SqEntry sqe{
       .user_data = m_next_tag++,
       .lba = lba,
       .count = count,
@@ -422,7 +419,7 @@ std::byte* PageCache::alloc_aligned(std::size_t bytes) noexcept {
   }
 
   if (bytes > sys::PAGE_SIZE) {
-    const auto aligned = ulib::maths::align_up_checked(bytes, sys::PAGE_SIZE);
+    auto aligned = ulib::maths::align_up_checked(bytes, sys::PAGE_SIZE);
     if (!aligned || m_allocated_bytes > m_max_bytes || *aligned > m_max_bytes - m_allocated_bytes)
         [[unlikely]] {
       return nullptr;
@@ -468,7 +465,7 @@ void PageCache::free_aligned(std::byte* ptr, std::size_t bytes) noexcept {
     m_allocated_bytes -= sys::PAGE_SIZE;
     m_pooled_bytes += sys::PAGE_SIZE;
   } else if (bytes >= sys::PAGE_SIZE) {
-    const auto aligned = ulib::maths::align_up_checked(bytes, sys::PAGE_SIZE).value_or(bytes);
+    auto aligned = ulib::maths::align_up_checked(bytes, sys::PAGE_SIZE).value_or(bytes);
     (void)sys::mem::unmap(ptr);
     m_allocated_bytes = (m_allocated_bytes >= aligned) ? (m_allocated_bytes - aligned) : 0;
   } else {
@@ -523,25 +520,25 @@ bool is_orbis_partition(const rt::blk::DeviceInfo& info) noexcept {
     return false;
   }
 
-  const std::uint64_t spb = orbis::BLOCK_SIZE / info.block_size;
+  std::uint64_t spb = orbis::BLOCK_SIZE / info.block_size;
   return (info.block_count / spb) >= orbis::MIN_VOLUME_BLOCKS;
 }
 
 orbis::Result<bool> is_blank_partition(BlkTransport& transport) noexcept {
-  const std::uint32_t sec_sz = transport.sector_size();
+  std::uint32_t sec_sz = transport.sector_size();
   if (sec_sz == 0 || !ulib::maths::is_pow2(sec_sz) || sec_sz > orbis::BLOCK_SIZE) [[unlikely]] {
     return std::unexpected(orbis::FsError::InvalidArgument);
   }
 
-  const std::uint32_t spb = orbis::BLOCK_SIZE / sec_sz;
-  const std::uint64_t total_blocks = transport.total_sectors() / spb;
+  std::uint32_t spb = orbis::BLOCK_SIZE / sec_sz;
+  std::uint64_t total_blocks = transport.total_sectors() / spb;
   if (total_blocks < orbis::MIN_VOLUME_BLOCKS) [[unlikely]] {
     return std::unexpected(orbis::FsError::NoSpace);
   }
 
   std::array<std::byte, orbis::BLOCK_SIZE> buf{};
-  for (const std::uint64_t slot_lba : orbis::superblock_slot_lbas(total_blocks)) {
-    const auto sec_lba = ulib::maths::checked_mul(slot_lba, std::uint64_t{spb});
+  for (std::uint64_t slot_lba : orbis::superblock_slot_lbas(total_blocks)) {
+    auto sec_lba = ulib::maths::checked_mul(slot_lba, std::uint64_t{spb});
     if (!sec_lba) [[unlikely]] {
       return std::unexpected(orbis::FsError::OutOfBounds);
     }

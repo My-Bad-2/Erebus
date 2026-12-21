@@ -70,7 +70,7 @@ SECTIONS {
         *(.got .got.plt)
     } :rodata
 
-    /* The test image's registered tests (tests/framework/ktest.hpp); empty in the real one. */
+    /* The test image's registered tests (erebus.ktest); empty in the real one. */
     .ktest : {
         . = ALIGN(8);
         PROVIDE_HIDDEN(__ktest_cases_start = .);

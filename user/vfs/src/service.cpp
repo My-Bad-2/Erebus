@@ -1,14 +1,10 @@
-#include "vfs/service.hpp"
+module erebus.svc.vfs;
 
-#include <array>
-#include <containers/vector.hpp>
-#include <cstring>
-#include <new>
-#include <utility>
-
-#include "rt/registry.hpp"
-#include "sys/syscalls.hpp"
-#include "vfs/devtmpfs.hpp"
+import erebus.containers;
+import erebus.libc;
+import erebus.rt;
+import erebus.sys;
+import std;
 
 namespace user::vfs {
 using rt::rpc::Reply;
@@ -25,7 +21,7 @@ constexpr auto CLIENT_FS_RIGHTS = sys::CapRights::ClientCall | sys::CapRights::G
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  for (const std::uint64_t probe_badge : {1, 2}) {
+  for (std::uint64_t probe_badge : {1, 2}) {
     auto probe = sys::cap::mint(sys::NULL_CAP, ep, sys::NULL_CAP, CLIENT_FS_RIGHTS, probe_badge);
     if (!probe) [[unlikely]] {
       return std::unexpected(probe.error());
@@ -74,7 +70,7 @@ VfsService::MountEntry* VfsService::find_exact_mount_locked(
 VfsService::MountEntry* VfsService::match_longest_locked(std::string_view canonical_path) noexcept {
   MountEntry* best = nullptr;
   for (auto& m : m_mounts) {
-    const std::string_view p = m.path_view();
+    std::string_view p = m.path_view();
     if (rt::vfs::prefix_matches(canonical_path, p) &&
         (best == nullptr || p.size() > best->path_len)) {
       best = &m;
@@ -127,31 +123,31 @@ sys::Result<std::uint32_t> VfsService::mount_internal(std::string_view mount_poi
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  if (const auto valid = validate_fs_endpoint(fs_ep); !valid) [[unlikely]] {
+  if (auto valid = validate_fs_endpoint(fs_ep); !valid) [[unlikely]] {
     return std::unexpected(valid.error());
   }
 
   std::array<char, rt::vfs::MAX_PATH> canon_buf{};
-  const auto canon_len = rt::vfs::canonicalize_path(mount_point, canon_buf);
+  auto canon_len = rt::vfs::canonicalize_path(mount_point, canon_buf);
   if (!canon_len) [[unlikely]] {
     return std::unexpected(canon_len.error());
   }
 
-  const std::string_view canon{canon_buf.data(), *canon_len};
+  std::string_view canon{canon_buf.data(), *canon_len};
 
   rt::LockGuard guard{m_lock};
   return mount_locked(canon, fs_ep, /*owner_badge=*/0, flags);
 }
 
 Reply VfsService::handle_rpc(const rt::rpc::Request& req) noexcept {
-  const auto op = static_cast<VfsOp>(req.label());
-  const std::uint64_t owner = req.badge();
+  auto op = static_cast<VfsOp>(req.label());
+  std::uint64_t owner = req.badge();
 
   switch (op) {
     case VfsOp::Mount: {
-      const auto body = req.read<rt::vfs::MountReq>();
-      const sys::CapId fs_ep = req.cap(0);
-      const auto raw_path = body ? body->checked_path() : std::nullopt;
+      auto body = req.read<rt::vfs::MountReq>();
+      sys::CapId fs_ep = req.cap(0);
+      auto raw_path = body ? body->checked_path() : std::nullopt;
       if (!body || !raw_path || fs_ep.is_null() || !rt::vfs::is_valid_mount_flags(body->flags))
           [[unlikely]] {
         req.release_caps(0);
@@ -160,22 +156,22 @@ Reply VfsService::handle_rpc(const rt::rpc::Request& req) noexcept {
 
       req.release_caps(1);
 
-      if (const auto valid = validate_fs_endpoint(fs_ep); !valid) [[unlikely]] {
+      if (auto valid = validate_fs_endpoint(fs_ep); !valid) [[unlikely]] {
         (void)sys::cap::remove(sys::NULL_CAP, fs_ep);
         return Reply::error(valid.error());
       }
 
       std::array<char, rt::vfs::MAX_PATH> canon_buf{};
-      const auto canon_len = rt::vfs::canonicalize_path(*raw_path, canon_buf);
+      auto canon_len = rt::vfs::canonicalize_path(*raw_path, canon_buf);
       if (!canon_len) [[unlikely]] {
         (void)sys::cap::remove(sys::NULL_CAP, fs_ep);
         return Reply::error(canon_len.error());
       }
 
-      const std::string_view canon{canon_buf.data(), *canon_len};
+      std::string_view canon{canon_buf.data(), *canon_len};
 
       rt::LockGuard guard{m_lock};
-      const auto id = mount_locked(canon, fs_ep, owner, body->flags);
+      auto id = mount_locked(canon, fs_ep, owner, body->flags);
       if (!id) [[unlikely]] {
         (void)sys::cap::remove(sys::NULL_CAP, fs_ep);
         return Reply::error(id.error());
@@ -186,7 +182,7 @@ Reply VfsService::handle_rpc(const rt::rpc::Request& req) noexcept {
 
     case VfsOp::Unmount: {
       req.release_caps(0);
-      const auto body = req.read<rt::vfs::UnmountReq>();
+      auto body = req.read<rt::vfs::UnmountReq>();
       if (!body) [[unlikely]] {
         return Reply::error(body.error());
       }
@@ -218,19 +214,19 @@ Reply VfsService::handle_rpc(const rt::rpc::Request& req) noexcept {
 
     case VfsOp::ResolveMount: {
       req.release_caps(0);
-      const auto body = req.read<rt::vfs::PathAtReq>();
-      const auto raw_path = body ? body->checked_path() : std::nullopt;
+      auto body = req.read<rt::vfs::PathAtReq>();
+      auto raw_path = body ? body->checked_path() : std::nullopt;
       if (!body || !raw_path) [[unlikely]] {
         return Reply::error(sys::Error::InvalidArgument);
       }
 
       std::array<char, rt::vfs::MAX_PATH> canon_buf{};
-      const auto canon_len = rt::vfs::canonicalize_path(*raw_path, canon_buf);
+      auto canon_len = rt::vfs::canonicalize_path(*raw_path, canon_buf);
       if (!canon_len) [[unlikely]] {
         return Reply::error(canon_len.error());
       }
 
-      const std::string_view canon{canon_buf.data(), *canon_len};
+      std::string_view canon{canon_buf.data(), *canon_len};
 
       std::uint32_t mount_id = 0;
       MountFlags flags = MountFlags::None;
@@ -245,9 +241,9 @@ Reply VfsService::handle_rpc(const rt::rpc::Request& req) noexcept {
         }
 
         // Pack mount flags into high badge bits so the FS server enforces ReadOnly/NoExec.
-        const std::uint64_t base_badge = (owner != 0) ? owner : rt::registry::ANON_CLIENT_BADGE;
-        const std::uint64_t client_badge = rt::vfs::pack_mount_badge(base_badge, m->flags);
-        const auto minted =
+        std::uint64_t base_badge = (owner != 0) ? owner : rt::registry::ANON_CLIENT_BADGE;
+        std::uint64_t client_badge = rt::vfs::pack_mount_badge(base_badge, m->flags);
+        auto minted =
             sys::cap::mint(sys::NULL_CAP, m->fs_ep, sys::NULL_CAP, CLIENT_FS_RIGHTS, client_badge);
         if (!minted) [[unlikely]] {
           return Reply::error(minted.error());
@@ -266,7 +262,7 @@ Reply VfsService::handle_rpc(const rt::rpc::Request& req) noexcept {
       };
       std::memcpy(reply.rel_path.data(), rel.data(), rel.size());
 
-      const std::array<sys::CapTransfer, 1> caps{
+      std::array<sys::CapTransfer, 1> caps{
           sys::CapTransfer{.src_cap = badged, .rights_mask = CLIENT_FS_RIGHTS, .move = 1},
       };
       return Reply::ok(reply, caps);
@@ -278,7 +274,7 @@ Reply VfsService::handle_rpc(const rt::rpc::Request& req) noexcept {
         return Reply::error(sys::Error::AccessDenied);
       }
 
-      const auto body = req.read<rt::rpc::OwnerReq>();
+      auto body = req.read<rt::rpc::OwnerReq>();
       if (!body || body->owner_badge == 0) [[unlikely]] {
         return Reply::error(sys::Error::InvalidArgument);
       }
@@ -303,7 +299,7 @@ Reply VfsService::handle_rpc(const rt::rpc::Request& req) noexcept {
 
             delete m;
           } else if (!m->fs_ep.is_null()) {
-            if (const auto dup = sys::cap::copy(sys::NULL_CAP, m->fs_ep, sys::NULL_CAP)) {
+            if (auto dup = sys::cap::copy(sys::NULL_CAP, m->fs_ep, sys::NULL_CAP)) {
               if (!surviving_eps.push_back(*dup)) {
                 (void)sys::cap::remove(sys::NULL_CAP, *dup);
               }
@@ -313,7 +309,7 @@ Reply VfsService::handle_rpc(const rt::rpc::Request& req) noexcept {
         }
       }
 
-      for (const sys::CapId ep : surviving_eps) {
+      for (sys::CapId ep : surviving_eps) {
         (void)rt::rpc::call_void(ep, std::to_underlying(FsOp::ReleaseOwner), *body);
         (void)sys::cap::remove(sys::NULL_CAP, ep);
       }
@@ -322,9 +318,9 @@ Reply VfsService::handle_rpc(const rt::rpc::Request& req) noexcept {
     }
 
     case VfsOp::PublishDevice: {
-      const auto body = req.read<rt::vfs::PublishDeviceReq>();
-      const sys::CapId dev_ep = req.cap(0);
-      const auto path = body ? body->checked_path() : std::nullopt;
+      auto body = req.read<rt::vfs::PublishDeviceReq>();
+      sys::CapId dev_ep = req.cap(0);
+      auto path = body ? body->checked_path() : std::nullopt;
       if (m_devtmpfs == nullptr || !body || !path || dev_ep.is_null()) [[unlikely]] {
         req.release_caps(0);
         return Reply::error(m_devtmpfs == nullptr ? sys::Error::NotImplemented
@@ -333,8 +329,8 @@ Reply VfsService::handle_rpc(const rt::rpc::Request& req) noexcept {
 
       req.release_caps(1);
 
-      const auto id = m_devtmpfs->publish_device(owner, *path, dev_ep, body->kind, body->size,
-                                                 body->block_size, body->mode);
+      auto id = m_devtmpfs->publish_device(owner, *path, dev_ep, body->kind, body->size,
+                                           body->block_size, body->mode);
       if (!id) [[unlikely]] {
         (void)sys::cap::remove(sys::NULL_CAP, dev_ep);
         return Reply::error(id.error());
@@ -349,12 +345,12 @@ Reply VfsService::handle_rpc(const rt::rpc::Request& req) noexcept {
         return Reply::error(sys::Error::NotImplemented);
       }
 
-      const auto body = req.read<rt::vfs::UnpublishDeviceReq>();
+      auto body = req.read<rt::vfs::UnpublishDeviceReq>();
       if (!body) [[unlikely]] {
         return Reply::error(body.error());
       }
 
-      const auto res = m_devtmpfs->unpublish_device(owner, body->dev_id);
+      auto res = m_devtmpfs->unpublish_device(owner, body->dev_id);
       return res ? Reply::ok() : Reply::error(res.error());
     }
   }

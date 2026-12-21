@@ -1,18 +1,14 @@
 // CSpaces: what a capability names and allows, how it is copied, moved and revoked, when its
 // object goes, and lookups that run while everything changes underneath them.
-#include "core/cspace.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <atomic>
-#include <cstdint>
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "../sched/support.hpp"
-#include "drivers/clock.hpp"
-#include "ktest.hpp"
-#include "memory/quota.hpp"
 #include "probe.hpp"
-#include "utils/logger.hpp"
-#include "utils/rcu/rcu.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -41,7 +37,7 @@ using klib::Duration;
 // What a lookup says about @p id, in a read section of its own.
 [[nodiscard]] std::expected<ipc::CapEntry, Error> look(const CSpace& cs, CapId id,
                                                        CapRights required = CapRights::None) {
-  const utils::rcu::ReadGuard rcu;
+  utils::rcu::ReadGuard rcu;
   return cs.lookup(id, rcu, required);
 }
 
@@ -54,13 +50,13 @@ KTEST(CSpace, a_capability_is_found_until_it_is_removed_and_never_again) {
   auto probe = new_probe(counters);
   KREQUIRE(cs && probe);
 
-  const auto id = cs->insert(*probe, CapRights::ReadWrite);
+  auto id = cs->insert(*probe, CapRights::ReadWrite);
   KREQUIRE(id.has_value());
   KEXPECT_EQ(probe->cap_count(), 1u);
   KEXPECT_EQ(probe->ref_count(), 2u);
   KEXPECT_EQ(cs->active_count(), 1u);
 
-  const auto entry = look(*cs, *id);
+  auto entry = look(*cs, *id);
   KREQUIRE(entry.has_value());
   KEXPECT(entry->object() == probe.get());
   KEXPECT(entry->rights() == CapRights::ReadWrite);
@@ -73,7 +69,7 @@ KTEST(CSpace, a_capability_is_found_until_it_is_removed_and_never_again) {
   KEXPECT_EQ(cs->active_count(), 0u);
 
   // The slot comes back, with a new generation: the old ID names nothing.
-  const auto again = cs->insert(*probe, CapRights::Read);
+  auto again = cs->insert(*probe, CapRights::Read);
   KREQUIRE(again.has_value());
   KEXPECT_EQ(again->get_index(), id->get_index());
   KEXPECT(again->get_generation() != id->get_generation());
@@ -96,12 +92,12 @@ KTEST(CSpace, rights_only_shrink_and_a_badge_is_set_once) {
   auto probe = new_probe(counters);
   KREQUIRE(a && b && probe);
 
-  const auto all = a->insert(*probe, CapRights::All);
+  auto all = a->insert(*probe, CapRights::All);
   KREQUIRE(all.has_value());
 
-  const auto badged = a->mint(*all, *b, CapRights::ReadWrite, 7);
+  auto badged = a->mint(*all, *b, CapRights::ReadWrite, 7);
   KREQUIRE(badged.has_value());
-  const auto entry = look(*b, *badged);
+  auto entry = look(*b, *badged);
   KREQUIRE(entry.has_value());
   KEXPECT_EQ(entry->badge, 7u);
   KEXPECT(ipc::has_cap_flag(entry->flags(), CapFlags::Badged));
@@ -111,18 +107,18 @@ KTEST(CSpace, rights_only_shrink_and_a_badge_is_set_once) {
   KEXPECT(b->mint(*badged, *a, CapRights::All).error() == Error::PrivilegeEscalationDetected);
   KEXPECT(b->mint(*badged, *a, CapRights::ReadWrite, 9).error() == Error::AccessDenied);
 
-  const auto copied = b->copy(*badged, *a, CapRights::Read);
+  auto copied = b->copy(*badged, *a, CapRights::Read);
   KREQUIRE(copied.has_value());
   KEXPECT(look(*a, *copied)->rights() == CapRights::Read);
   KEXPECT_EQ(look(*a, *copied)->badge, 7u);
 
   // A badge takes Mint, and a capability that has Mint but already carries a badge cannot change
   // it.
-  const auto plain = a->insert(*probe, CapRights::ReadWrite);
+  auto plain = a->insert(*probe, CapRights::ReadWrite);
   KREQUIRE(plain.has_value());
   KEXPECT(a->mint(*plain, *b, CapRights::Read, 5).error() == Error::AccessDenied);
 
-  const auto minted_badged = a->mint(*all, *a, CapRights::All, 3);
+  auto minted_badged = a->mint(*all, *a, CapRights::All, 3);
   KREQUIRE(minted_badged.has_value());
   KEXPECT(a->mint(*minted_badged, *b, CapRights::Read, 4).error() == Error::SecurityViolation);
 
@@ -139,13 +135,13 @@ KTEST(CSpace, a_move_keeps_everything_and_pinned_or_one_shot_ones_stay_put) {
   auto probe = new_probe(counters);
   KREQUIRE(a && b && probe);
 
-  const auto original = a->insert(*probe, CapRights::All, CapFlags::Original, 11);
+  auto original = a->insert(*probe, CapRights::All, CapFlags::Original, 11);
   KREQUIRE(original.has_value());
-  const auto moved = a->move(*original, *b);
+  auto moved = a->move(*original, *b);
   KREQUIRE(moved.has_value());
   KEXPECT(!found(*a, *original));
 
-  const auto entry = look(*b, *moved);
+  auto entry = look(*b, *moved);
   KREQUIRE(entry.has_value());
   KEXPECT(entry->rights() == CapRights::All);
   KEXPECT_EQ(entry->badge, 11u);
@@ -155,18 +151,18 @@ KTEST(CSpace, a_move_keeps_everything_and_pinned_or_one_shot_ones_stay_put) {
   // An original that moved can still revoke.
   KEXPECT(b->revoke(*moved).has_value());
 
-  const auto pinned = a->insert(*probe, CapRights::Read, CapFlags::Original | CapFlags::Pinned);
+  auto pinned = a->insert(*probe, CapRights::Read, CapFlags::Original | CapFlags::Pinned);
   KREQUIRE(pinned.has_value());
   KEXPECT(a->move(*pinned, *b).error() == Error::AccessDenied);
   KEXPECT(a->remove(*pinned).error() == Error::AccessDenied);
   KEXPECT(found(*a, *pinned));
 
-  const auto once = a->insert(*probe, CapRights::Write, CapFlags::OneShot);
+  auto once = a->insert(*probe, CapRights::Write, CapFlags::OneShot);
   KREQUIRE(once.has_value());
   KEXPECT(a->copy(*once, *b).error() == Error::InvalidArgument);
   KEXPECT(a->consume<Probe>(*pinned).error() == Error::InvalidArgument);
 
-  const std::uint32_t refs = probe->ref_count();
+  std::uint32_t refs = probe->ref_count();
   auto taken = a->consume<Probe>(*once, CapRights::Write);
   KREQUIRE(taken.has_value());
   KEXPECT(taken->object.get() == probe.get());
@@ -175,9 +171,9 @@ KTEST(CSpace, a_move_keeps_everything_and_pinned_or_one_shot_ones_stay_put) {
   taken->object.reset();
 
   // Into a CSpace that was cleared, nothing goes, and the capability stays where it was.
-  const auto stays = a->insert(*probe, CapRights::Read);
+  auto stays = a->insert(*probe, CapRights::Read);
   KREQUIRE(stays.has_value());
-  const std::uint32_t caps = probe->cap_count();
+  std::uint32_t caps = probe->cap_count();
   b->clear();
   KEXPECT_EQ(probe->cap_count(), caps - 1);  // b's original went with it
   KEXPECT(a->move(*stays, *b).error() == Error::InvalidState);
@@ -200,14 +196,14 @@ KTEST(CSpace, a_revoke_reaches_derived_capabilities_in_every_cspace) {
   auto probe = new_probe(counters);
   KREQUIRE(a && b && c && probe);
 
-  const auto original = a->insert(*probe, CapRights::All);
+  auto original = a->insert(*probe, CapRights::All);
   KREQUIRE(original.has_value());
-  const auto child = a->mint(*original, *b, CapRights::ReadWrite, 1);
-  const auto grandchild = b->copy(*child, *c, CapRights::Read);
-  const auto local = a->copy(*original, *a, CapRights::Write);
+  auto child = a->mint(*original, *b, CapRights::ReadWrite, 1);
+  auto grandchild = b->copy(*child, *c, CapRights::Read);
+  auto local = a->copy(*original, *a, CapRights::Write);
   KREQUIRE(child && grandchild && local);
 
-  const auto removed = a->revoke(*original);
+  auto removed = a->revoke(*original);
   KREQUIRE(removed.has_value());
   KEXPECT_EQ(*removed, 1u);  // the copy in a
   KEXPECT(!found(*a, *local));
@@ -218,13 +214,13 @@ KTEST(CSpace, a_revoke_reaches_derived_capabilities_in_every_cspace) {
   // Dead copies cannot make live ones.
   KEXPECT(b->copy(*child, *c).error() == Error::NotFound);
 
-  const auto fresh = a->mint(*original, *b, CapRights::Read);
+  auto fresh = a->mint(*original, *b, CapRights::Read);
   KREQUIRE(fresh.has_value());
   KEXPECT(found(*b, *fresh));
 
   // Only an original revokes, and only with Revoke.
   KEXPECT(b->revoke(*fresh).error() == Error::AccessDenied);
-  const auto weak = a->insert(*probe, CapRights::ReadWrite);
+  auto weak = a->insert(*probe, CapRights::ReadWrite);
   KREQUIRE(weak.has_value());
   KEXPECT(a->revoke(*weak).error() == Error::AccessDenied);
 
@@ -246,9 +242,9 @@ KTEST(CSpace, the_last_capability_and_the_last_reference_each_end_something) {
   auto probe = new_probe(counters);
   KREQUIRE(a && b && probe);
 
-  const auto one = a->insert(*probe, CapRights::All);
+  auto one = a->insert(*probe, CapRights::All);
   KREQUIRE(one.has_value());
-  const auto two = a->copy(*one, *b);
+  auto two = a->copy(*one, *b);
   KREQUIRE(two.has_value());
   KEXPECT_EQ(probe->cap_count(), 2u);
 
@@ -291,7 +287,7 @@ KTEST(CSpace, it_fills_up_to_its_capacity_and_reuses_what_is_freed) {
   CapId in_node_3{};
   std::uint32_t inserted = 0;
   while (true) {
-    const auto id = cs->insert(*probe, CapRights::Read);
+    auto id = cs->insert(*probe, CapRights::Read);
     if (!id) {
       KEXPECT(id.error() == Error::OutOfMemory);
       break;
@@ -308,7 +304,7 @@ KTEST(CSpace, it_fills_up_to_its_capacity_and_reuses_what_is_freed) {
   KEXPECT_EQ(cs->active_count(), CSpace::MAX_CAPACITY - 1);
 
   KEXPECT(cs->remove(in_node_3).has_value());
-  const auto reused = cs->insert(*probe, CapRights::Read);
+  auto reused = cs->insert(*probe, CapRights::Read);
   KREQUIRE(reused.has_value());
   KEXPECT_EQ(reused->get_index(), in_node_3.get_index());
 
@@ -341,12 +337,12 @@ KTEST(CSpace, a_copy_keeps_every_id_and_the_originals_keep_revoking) {
   auto other = new_probe(counters);
   KREQUIRE(from && to && probe && other);
 
-  const auto original = from->insert(*probe, CapRights::All);
+  auto original = from->insert(*probe, CapRights::All);
   KREQUIRE(original.has_value());
-  const auto badged = from->mint(*original, *from, CapRights::ReadWrite, 42);
-  const auto pinned = from->insert(*other, CapRights::Read, CapFlags::Original | CapFlags::Pinned);
-  const auto once = from->insert(*other, CapRights::Write, CapFlags::OneShot);
-  const auto gone = from->insert(*other, CapRights::Read);
+  auto badged = from->mint(*original, *from, CapRights::ReadWrite, 42);
+  auto pinned = from->insert(*other, CapRights::Read, CapFlags::Original | CapFlags::Pinned);
+  auto once = from->insert(*other, CapRights::Write, CapFlags::OneShot);
+  auto gone = from->insert(*other, CapRights::Read);
   KREQUIRE(badged && pinned && once && gone);
   KEXPECT(from->remove(*gone).has_value());
 
@@ -354,9 +350,9 @@ KTEST(CSpace, a_copy_keeps_every_id_and_the_originals_keep_revoking) {
   KEXPECT_EQ(to->active_count(), from->active_count() - 1);
   KEXPECT_EQ(probe->cap_count(), 4u);
 
-  for (const CapId id : {*original, *badged, *pinned}) {
-    const auto here = look(*from, id);
-    const auto there = look(*to, id);
+  for (CapId id : {*original, *badged, *pinned}) {
+    auto here = look(*from, id);
+    auto there = look(*to, id);
     KREQUIRE(here.has_value() && there.has_value());
     KEXPECT(there->object() == here->object());
     KEXPECT(there->rights() == here->rights());
@@ -402,12 +398,12 @@ KTEST(CSpace, a_copy_takes_every_node_and_pays_for_them) {
   constexpr std::size_t NODES = 4;
   std::array<CapId, CAPS> ids{};
   for (CapId& id : ids) {
-    const auto inserted = from->insert(*probe, CapRights::Read);
+    auto inserted = from->insert(*probe, CapRights::Read);
     KREQUIRE(inserted.has_value());
     id = *inserted;
   }
 
-  const auto quota = memory::QuotaRef::adopt(
+  auto quota = memory::QuotaRef::adopt(
       memory::Quota::create(sizeof(CSpace) + NODES * sizeof(ipc::CapTableNode)));
   KREQUIRE(quota.get() != nullptr);
   auto to = CSpace::create_charged(quota.get());
@@ -416,8 +412,8 @@ KTEST(CSpace, a_copy_takes_every_node_and_pays_for_them) {
   KREQUIRE(from->copy_into(**to).has_value());
   KEXPECT_EQ(quota.get()->used(), sizeof(CSpace) + NODES * sizeof(ipc::CapTableNode));
   KEXPECT_EQ((*to)->active_count(), CAPS);
-  for (const CapId id : ids) {
-    const auto there = look(**to, id);
+  for (CapId id : ids) {
+    auto there = look(**to, id);
     KEXPECT(there.has_value() && there->object() == probe.get());
   }
 
@@ -428,7 +424,7 @@ KTEST(CSpace, a_copy_takes_every_node_and_pays_for_them) {
   KEXPECT_EQ(busy->active_count(), 0u);
 
   // Nor past the quota of the one it goes into.
-  const auto small = memory::QuotaRef::adopt(
+  auto small = memory::QuotaRef::adopt(
       memory::Quota::create(sizeof(CSpace) + 2 * sizeof(ipc::CapTableNode)));
   KREQUIRE(small.get() != nullptr);
   auto cramped = CSpace::create_charged(small.get());
@@ -479,19 +475,19 @@ KTEST_ALL_CPUS(CSpace, lookups_stay_safe_while_capabilities_come_and_go, cpu) {
   sync_cpus();
 
   // Whether what a lookup found is what it should be.
-  const auto intact = [](const ipc::CapEntry& entry) noexcept {
+  auto intact = [](const ipc::CapEntry& entry) noexcept {
     const auto* probe = static_cast<const Probe*>(entry.object());
     return probe->alive() && probe->serial == entry.badge >> 16;
   };
 
   support::Rng rng{0xC5 + cpu};
   if (cpu == 0) {
-    const klib::TimePoint end = drivers::SystemClock::now() + RUN;
+    klib::TimePoint end = drivers::SystemClock::now() + RUN;
     std::uint64_t local = 0;
     std::uint64_t serial = 0;
     while (drivers::SystemClock::now() < end) {
-      const std::uint32_t slot = static_cast<std::uint32_t>(rng.below(IDS));
-      const CapId current{ids[slot].load(std::memory_order_relaxed)};
+      std::uint32_t slot = static_cast<std::uint32_t>(rng.below(IDS));
+      CapId current{ids[slot].load(std::memory_order_relaxed)};
       switch (rng.below(4)) {
         case 0: {
           // A new object, its original here, and nothing else holding it.
@@ -500,10 +496,9 @@ KTEST_ALL_CPUS(CSpace, lookups_stay_safe_while_capabilities_come_and_go, cpu) {
             break;
           }
 
-          const auto id =
-              shared->insert(**probe, CapRights::All, CapFlags::Original, (serial << 16) | 1);
+          auto id = shared->insert(**probe, CapRights::All, CapFlags::Original, (serial << 16) | 1);
           if (id) {
-            if (const std::uint32_t old = ids[slot].exchange(id->raw())) {
+            if (std::uint32_t old = ids[slot].exchange(id->raw())) {
               (void)shared->remove(CapId{old});
             }
           }
@@ -514,15 +509,15 @@ KTEST_ALL_CPUS(CSpace, lookups_stay_safe_while_capabilities_come_and_go, cpu) {
         case 1:
           // A derived one, in place of whatever was here: the object may go with this.
           if (!current.is_null()) {
-            if (const auto id = shared->copy(current, *shared, CapRights::ReadWrite)) {
-              if (const std::uint32_t old = ids[slot].exchange(id->raw())) {
+            if (auto id = shared->copy(current, *shared, CapRights::ReadWrite)) {
+              if (std::uint32_t old = ids[slot].exchange(id->raw())) {
                 (void)shared->remove(CapId{old});
               }
             }
           }
           break;
         case 2:
-          if (const std::uint32_t old = ids[slot].exchange(0, std::memory_order_acq_rel)) {
+          if (std::uint32_t old = ids[slot].exchange(0, std::memory_order_acq_rel)) {
             (void)shared->remove(CapId{old});
           }
           break;
@@ -545,12 +540,12 @@ KTEST_ALL_CPUS(CSpace, lookups_stay_safe_while_capabilities_come_and_go, cpu) {
     std::uint64_t local_lookups = 0;
     std::uint64_t local_broken = 0;
     while (!stop.load(std::memory_order_acquire)) {
-      const CapId id{ids[rng.below(IDS)].load(std::memory_order_acquire)};
+      CapId id{ids[rng.below(IDS)].load(std::memory_order_acquire)};
       {
         // Half the time, in the read section for a while before looking, as code that uses what
         // it found would be: long enough for an object freed too early to be gone by then.
-        const utils::rcu::ReadGuard rcu;
-        if (const auto entry = shared->lookup(id, rcu)) {
+        utils::rcu::ReadGuard rcu;
+        if (auto entry = shared->lookup(id, rcu)) {
           if (rng.below(2) == 0) {
             support::spin_for(Duration::microseconds(static_cast<std::int64_t>(rng.below(50))));
           }
@@ -559,9 +554,9 @@ KTEST_ALL_CPUS(CSpace, lookups_stay_safe_while_capabilities_come_and_go, cpu) {
         }
       }
 
-      if (const auto held = shared->acquire<Probe>(id, CapRights::Read)) {
+      if (auto held = shared->acquire<Probe>(id, CapRights::Read)) {
         local_broken += held->object->alive() && held->object->serial == held->badge >> 16 ? 0 : 1;
-        if (const auto copied = shared->copy(id, *mine, CapRights::Read)) {
+        if (auto copied = shared->copy(id, *mine, CapRights::Read)) {
           (void)mine->remove(*copied);
         }
       }

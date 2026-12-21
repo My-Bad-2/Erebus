@@ -1,7 +1,6 @@
-#include "pci/iommu.hpp"
+module erebus.svc.pci;
 
-#include <cstdint>
-#include <utility>
+import std;
 
 namespace user::pci {
 namespace {
@@ -124,18 +123,18 @@ sys::Result<sys::CapId> DeviceIommu::attach(const EcamSpace& ecam, sys::CapId io
       return std::unexpected(sys::Error::InvalidState);
     }
 
-    const auto max_pasids = 1u << caps.pasid.max_pasid_width;
+    auto max_pasids = 1u << caps.pasid.max_pasid_width;
     if (req.pasid >= max_pasids) [[unlikely]] {
       return std::unexpected(sys::Error::OutOfBounds);
     }
   }
 
-  const auto domain = sys::dev::domain_create(iommu_cap, req.first_stage);
+  auto domain = sys::dev::domain_create(iommu_cap, req.first_stage);
   if (!domain) [[unlikely]] {
     return std::unexpected(domain.error());
   }
 
-  const sys::dev::AttachOptions opts{
+  sys::dev::AttachOptions opts{
       .device_iotlb = req.enable_ats,
       .ats_queue_depth = req.enable_ats ? caps.ats.queue_depth : static_cast<std::uint8_t>(0),
       .pasid = req.pasid,
@@ -145,22 +144,22 @@ sys::Result<sys::CapId> DeviceIommu::attach(const EcamSpace& ecam, sys::CapId io
       .untagged_first_stage = req.untagged_first_stage,
   };
 
-  const auto res = sys::dev::domain_attach(*domain, iommu_cap, bdf.packed(), opts);
+  auto res = sys::dev::domain_attach(*domain, iommu_cap, bdf.packed(), opts);
   if (!res) [[unlikely]] {
     (void)sys::cap::remove(sys::NULL_CAP, *domain);
     return std::unexpected(res.error());
   }
 
   // Mint a revocable handle for the claiming driver; pci.elf retains the root domain.
-  const auto driver_cap = sys::cap::copy(sys::NULL_CAP, *domain, sys::NULL_CAP,
-                                         sys::CapRights::ReadWrite | sys::CapRights::Manage);
+  auto driver_cap = sys::cap::copy(sys::NULL_CAP, *domain, sys::NULL_CAP,
+                                   sys::CapRights::ReadWrite | sys::CapRights::Manage);
   if (!driver_cap) [[unlikely]] {
     (void)sys::dev::domain_detach(*domain, iommu_cap, bdf.packed(), req.pasid);
     (void)sys::cap::remove(sys::NULL_CAP, *domain);
     return std::unexpected(driver_cap.error());
   }
 
-  const Attachment attachment{.domain = *domain, .pasid = req.pasid};
+  Attachment attachment{.domain = *domain, .pasid = req.pasid};
   if (!m_attachments.push_back(attachment)) {
     (void)sys::cap::remove(sys::NULL_CAP, *driver_cap);
     (void)sys::dev::domain_detach(*domain, iommu_cap, bdf.packed(), req.pasid);

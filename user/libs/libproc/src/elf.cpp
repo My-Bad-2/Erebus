@@ -1,14 +1,15 @@
-#include "rt/elf.hpp"
+module;
 
 #include <elf.h>
 
-#include <array>
-#include <bit>
-#include <cstring>
-#include <math/maths.hpp>
-#include <optional>
+module erebus.proc;
 
-#include "sys/syscalls.hpp"
+import std;
+import erebus.base;
+import erebus.containers;
+import erebus.libc;
+import erebus.rt;
+import erebus.sys;
 
 namespace user::rt::elf {
 namespace {
@@ -40,10 +41,10 @@ struct ValidatedSegment {
                                              std::span<const std::byte> image,
                                              const ValidatedSegment& seg) noexcept {
   const Elf64_Phdr& phdr = seg.phdr;
-  const std::uint64_t page_off = phdr.p_vaddr - seg.seg_base;
-  const std::size_t seg_bytes = static_cast<std::size_t>(seg.seg_end - seg.seg_base);
+  std::uint64_t page_off = phdr.p_vaddr - seg.seg_base;
+  std::size_t seg_bytes = static_cast<std::size_t>(seg.seg_end - seg.seg_base);
 
-  const auto vmo = sys::cap::create_vmo(seg_bytes);
+  auto vmo = sys::cap::create_vmo(seg_bytes);
   if (!vmo) [[unlikely]] {
     return std::unexpected(vmo.error());
   }
@@ -63,7 +64,7 @@ struct ValidatedSegment {
 
   // Map into the child at its exact link address with final W^X permissions.
   auto* target_addr = reinterpret_cast<void*>(seg.seg_base);
-  const auto mapped = sys::mem::map_object(*vmo, seg.access, 0, 0, target_addr, child_proc);
+  auto mapped = sys::mem::map_object(*vmo, seg.access, 0, 0, target_addr, child_proc);
   (void)sys::cap::remove(sys::NULL_CAP, *vmo);
 
   if (!mapped) [[unlikely]] {
@@ -82,7 +83,7 @@ constexpr bool is_valid_elf(const Elf64_Ehdr& ehdr) noexcept {
   constexpr std::string_view kElfMagic =
       "\x7F"
       "ELF";
-  const std::string_view magic(reinterpret_cast<const char*>(ehdr.e_ident), 4);
+  std::string_view magic(reinterpret_cast<const char*>(ehdr.e_ident), 4);
 
   if (magic != kElfMagic || ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
       ehdr.e_ident[EI_DATA] != ELFDATA2LSB || ehdr.e_ident[EI_VERSION] != EV_CURRENT) {
@@ -111,9 +112,9 @@ sys::Result<std::uint64_t> load_into(sys::CapId child_proc,
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const auto ph_bytes =
+  auto ph_bytes =
       ulib::maths::checked_mul(std::size_t{ehdr.e_phnum}, std::size_t{ehdr.e_phentsize});
-  const auto ph_end =
+  auto ph_end =
       ph_bytes ? ulib::maths::checked_add(std::size_t{ehdr.e_phoff}, *ph_bytes) : std::nullopt;
   if (!ph_end || *ph_end > image.size()) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
@@ -126,7 +127,7 @@ sys::Result<std::uint64_t> load_into(sys::CapId child_proc,
 
   for (std::uint16_t i = 0; i < ehdr.e_phnum; ++i) {
     Elf64_Phdr phdr{};
-    const std::size_t off = ehdr.e_phoff + std::size_t{i} * ehdr.e_phentsize;
+    std::size_t off = ehdr.e_phoff + std::size_t{i} * ehdr.e_phentsize;
     std::memcpy(&phdr, image.data() + off, sizeof(phdr));
 
     if (phdr.p_type != PT_LOAD) {
@@ -143,11 +144,11 @@ sys::Result<std::uint64_t> load_into(sys::CapId child_proc,
     }
 
     if (phdr.p_align > 1) {
-      const auto align = phdr.p_align;
+      auto align = phdr.p_align;
 
       if (align > 1) {
-        const bool is_power_of_two = std::has_single_bit(align);
-        const bool is_congruent = ((phdr.p_vaddr ^ phdr.p_offset) & (align - 1)) == 0;
+        bool is_power_of_two = std::has_single_bit(align);
+        bool is_congruent = ((phdr.p_vaddr ^ phdr.p_offset) & (align - 1)) == 0;
 
         if (!is_power_of_two || !is_congruent) [[unlikely]] {
           return std::unexpected(sys::Error::InvalidAlignment);
@@ -160,10 +161,9 @@ sys::Result<std::uint64_t> load_into(sys::CapId child_proc,
       return std::unexpected(access.error());
     }
 
-    const std::uint64_t seg_base = ulib::maths::align_down(phdr.p_vaddr, PAGE_SIZE);
-    const auto vaddr_end = ulib::maths::checked_add(phdr.p_vaddr, phdr.p_memsz);
-    const auto seg_end =
-        vaddr_end ? ulib::maths::align_up_checked(*vaddr_end, PAGE_SIZE) : std::nullopt;
+    std::uint64_t seg_base = ulib::maths::align_down(phdr.p_vaddr, PAGE_SIZE);
+    auto vaddr_end = ulib::maths::checked_add(phdr.p_vaddr, phdr.p_memsz);
+    auto seg_end = vaddr_end ? ulib::maths::align_up_checked(*vaddr_end, PAGE_SIZE) : std::nullopt;
     if (!seg_end || seg_base < USER_MIN_ADDR || *seg_end > USER_MAX_ADDR) [[unlikely]] {
       return std::unexpected(sys::Error::OutOfBounds);
     }
@@ -200,7 +200,7 @@ sys::Result<std::uint64_t> load_into(sys::CapId child_proc,
   }
 
   for (std::size_t i = 0; i < load_count; ++i) {
-    if (const auto loaded = load_segment(child_proc, image, segments[i]); !loaded) [[unlikely]] {
+    if (auto loaded = load_segment(child_proc, image, segments[i]); !loaded) [[unlikely]] {
       for (std::size_t j = 0; j < i; ++j) {
         (void)sys::mem::unmap(reinterpret_cast<void*>(segments[j].seg_base), child_proc);
       }
@@ -214,23 +214,23 @@ sys::Result<std::uint64_t> load_into(sys::CapId child_proc,
 
 sys::Result<Spawned> spawn(std::string_view name, std::span<const std::byte> image,
                            std::uint64_t arg) noexcept {
-  const auto proc = sys::proc::create(name);
+  auto proc = sys::proc::create(name);
   if (!proc) [[unlikely]] {
     return std::unexpected(proc.error());
   }
 
-  const auto abort_child = [&] {
+  auto abort_child = [&] {
     (void)sys::proc::exit(-1, *proc);
     (void)sys::cap::remove(sys::NULL_CAP, *proc);
   };
 
-  const auto entry = load_into(*proc, image);
+  auto entry = load_into(*proc, image);
   if (!entry) [[unlikely]] {
     abort_child();
     return std::unexpected(entry.error());
   }
 
-  const auto entry_fn = reinterpret_cast<void (*)(std::uint64_t)>(*entry);
+  auto entry_fn = reinterpret_cast<void (*)(std::uint64_t)>(*entry);
   auto thread = sys::thread::spawn(name, entry_fn, arg, *proc);
   if (!thread) [[unlikely]] {
     abort_child();

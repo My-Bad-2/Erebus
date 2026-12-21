@@ -1,9 +1,12 @@
-#include <algorithm>
-#include <array>
-#include <crypto/chacha20.hpp>
+#include <macros/compiler.h>
+
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.crypto;
+import erebus.ktest;
 
 #include "hex.hpp"
-#include "ktest.hpp"
 
 // Expected values: the same construction worked by hand in Python on top of the `cryptography`
 // package's ChaCha20.
@@ -32,7 +35,7 @@ struct Joined {
   std::size_t length = 0;
 
   void append(const Hex& hex) noexcept {
-    for (const char c : std::string_view{hex}) {
+    for (char c : std::string_view{hex}) {
       text[length++] = c;
     }
   }

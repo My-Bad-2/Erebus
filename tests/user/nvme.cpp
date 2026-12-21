@@ -1,17 +1,13 @@
 // Unit tests for NVMe register wrappers, SQE factories, Identify parsing, and PRP builders.
-#include <array>
-#include <bit/endian.hpp>
-#include <cstddef>
-#include <cstdint>
 #include <cstring>
-#include <span>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "ktest.hpp"
-#include "nvme/controller.hpp"
-#include "nvme/regs.hpp"
-#include "support.hpp"
-#include "sys/abi.hpp"
-#include "sys/errors.hpp"
+import std;
+import erebus.base;
+import erebus.sys;
+import erebus.svc.nvme;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -29,8 +25,8 @@ void write_u64_le(std::span<std::byte, 4096> buf, std::size_t off, std::uint64_t
 }  // namespace
 
 KTEST(Nvme, registers_sqe_and_cqe_helpers) {
-  const nvme::CapReg cap{(std::uint64_t{1} << 37) | (std::uint64_t{2} << 32) |
-                         (std::uint64_t{10} << 24) | 63u};
+  nvme::CapReg cap{(std::uint64_t{1} << 37) | (std::uint64_t{2} << 32) | (std::uint64_t{10} << 24) |
+                   63u};
   KEXPECT(cap.get_css_nvm());
   KEXPECT_EQ(cap.get_dstrd(), 2u);
   KEXPECT_EQ(cap.doorbell_stride(), 16u);
@@ -38,7 +34,7 @@ KTEST(Nvme, registers_sqe_and_cqe_helpers) {
   KEXPECT_EQ(cap.timeout_ns(), 5'000'000'000ull);
   KEXPECT_EQ(cap.min_page_size(), 4096u);
 
-  const nvme::VsReg vs{(1u << 16) | (4u << 8) | 0u};
+  nvme::VsReg vs{(1u << 16) | (4u << 8) | 0u};
   KEXPECT_EQ(vs.get_mjr(), 1u);
   KEXPECT_EQ(vs.get_mnr(), 4u);
 
@@ -52,26 +48,26 @@ KTEST(Nvme, registers_sqe_and_cqe_helpers) {
   KEXPECT_EQ(cc.get_iosqes(), 6u);
   KEXPECT_EQ(cc.get_iocqes(), 4u);
 
-  const nvme::CstsReg csts{(nvme::CSTS_SHST_COMPLETE << 2) | 1u};
+  nvme::CstsReg csts{(nvme::CSTS_SHST_COMPLETE << 2) | 1u};
   KEXPECT(csts.get_rdy());
   KEXPECT(!csts.get_cfs());
   KEXPECT_EQ(csts.get_shst(), nvme::CSTS_SHST_COMPLETE);
 
-  const nvme::CqEntry ok_cqe{.status = 1u};
+  nvme::CqEntry ok_cqe{.status = 1u};
   KEXPECT_EQ(ok_cqe.phase(), 1u);
   KEXPECT(ok_cqe.succeeded());
 
-  const nvme::CqEntry err_cqe{.status = static_cast<std::uint16_t>((0x02u << 1) | (0x01u << 9))};
+  nvme::CqEntry err_cqe{.status = static_cast<std::uint16_t>((0x02u << 1) | (0x01u << 9))};
   KEXPECT(!err_cqe.succeeded());
   KEXPECT_EQ(err_cqe.status_code(), 0x02u);
   KEXPECT_EQ(err_cqe.status_code_type(), 0x01u);
 
-  const auto nq = nvme::SqEntry::set_num_queues(1, 2);
+  auto nq = nvme::SqEntry::set_num_queues(1, 2);
   KEXPECT_EQ(nq.opcode, nvme::ADMIN_SET_FEATURES);
   KEXPECT_EQ(nq.cdw10, nvme::FID_NUM_QUEUES);
   KEXPECT_EQ(nq.cdw11, (1u << 16) | 0u);
 
-  const auto rw = nvme::SqEntry::rw(true, 1, 0x1'0000'0010ull, 8, 0x2000, 0x3000);
+  auto rw = nvme::SqEntry::rw(true, 1, 0x1'0000'0010ull, 8, 0x2000, 0x3000);
   KEXPECT_EQ(rw.opcode, nvme::NVM_WRITE);
   KEXPECT_EQ(rw.nsid, 1u);
   KEXPECT_EQ(rw.cdw10, 0x10u);
@@ -80,7 +76,7 @@ KTEST(Nvme, registers_sqe_and_cqe_helpers) {
   KEXPECT_EQ(rw.prp1, 0x2000u);
   KEXPECT_EQ(rw.prp2, 0x3000u);
 
-  const auto dsm = nvme::SqEntry::dsm_deallocate(1, 0x4000, 1);
+  auto dsm = nvme::SqEntry::dsm_deallocate(1, 0x4000, 1);
   KEXPECT_EQ(dsm.opcode, nvme::NVM_DSM);
   KEXPECT_EQ(dsm.cdw10, 0u);
   KEXPECT_EQ(dsm.cdw11, nvme::DSM_ATTR_DEALLOCATE);
@@ -101,7 +97,7 @@ KTEST(Nvme, parse_identify_controller_fields_and_mdts) {
   write_u16_le(buf, 520, nvme::ONCS_DSM | nvme::ONCS_WRITE_ZEROES);
   buf[525] = std::byte{1};  // VWC Flush
 
-  const auto info = nvme::parse_identify_controller(buf, 0);
+  auto info = nvme::parse_identify_controller(buf, 0);
   KEXPECT_EQ(info.nn, 4u);
   KEXPECT_EQ(info.mdts, 5u);
   KEXPECT_EQ(info.max_transfer_bytes, 128u * 1024u);
@@ -112,11 +108,11 @@ KTEST(Nvme, parse_identify_controller_fields_and_mdts) {
 
   // MDTS = 0 means unlimited (0), and huge MDTS must not shift past UB.
   buf[77] = std::byte{0};
-  const auto unlim = nvme::parse_identify_controller(buf, 0);
+  auto unlim = nvme::parse_identify_controller(buf, 0);
   KEXPECT_EQ(unlim.max_transfer_bytes, 0u);
 
   buf[77] = std::byte{255};
-  const auto clamped = nvme::parse_identify_controller(buf, 4);
+  auto clamped = nvme::parse_identify_controller(buf, 4);
   KEXPECT(clamped.max_transfer_bytes > 0u);
 }
 
@@ -129,7 +125,7 @@ KTEST(Nvme, parse_identify_namespace_formats_and_validation) {
   write_u32_le(buf, 128, 9u << 16);
   write_u32_le(buf, 132, 12u << 16);  // Format 1 = 4096 B
 
-  const auto ns4k = nvme::parse_identify_namespace(buf);
+  auto ns4k = nvme::parse_identify_namespace(buf);
   KREQUIRE_OK(ns4k);
   KEXPECT_EQ(ns4k->nsze, 2048u);
   KEXPECT_EQ(ns4k->block_size, 4096u);
@@ -139,7 +135,7 @@ KTEST(Nvme, parse_identify_namespace_formats_and_validation) {
   buf[25] = std::byte{20};
   buf[26] = std::byte{(1u << 5) | 2u};
   write_u32_le(buf, 128 + 18 * 4, 9u << 16);
-  const auto ns20 = nvme::parse_identify_namespace(buf);
+  auto ns20 = nvme::parse_identify_namespace(buf);
   KREQUIRE_OK(ns20);
   KEXPECT_EQ(ns20->block_size, 512u);
 
@@ -154,13 +150,13 @@ KTEST(Nvme, parse_identify_namespace_formats_and_validation) {
 
 KTEST(Nvme, populate_prp_pages_validation) {
   std::array<std::uint64_t, 8> pages{};
-  const std::array<sys::DmaSegment, 3> segs{{
+  std::array<sys::DmaSegment, 3> segs{{
       {.phys_addr = 0x10000u, .size_bytes = 8192u},
       {.phys_addr = 0x20000u, .size_bytes = 0u},
       {.phys_addr = 0x30000u, .size_bytes = 4096u},
   }};
 
-  const auto res = nvme::populate_prp_pages(pages, segs, 3, 4096);
+  auto res = nvme::populate_prp_pages(pages, segs, 3, 4096);
   KREQUIRE_OK(res);
   KEXPECT_EQ(*res, 3u);
   KEXPECT_EQ(pages[0], 0x10000u);
@@ -168,7 +164,7 @@ KTEST(Nvme, populate_prp_pages_validation) {
   KEXPECT_EQ(pages[2], 0x30000u);
 
   // Reject unaligned address and insufficient segment coverage.
-  const sys::DmaSegment bad_align{.phys_addr = 0x10800u, .size_bytes = 4096u};
+  sys::DmaSegment bad_align{.phys_addr = 0x10800u, .size_bytes = 4096u};
   KEXPECT_ERROR(nvme::populate_prp_pages(pages, std::span{&bad_align, 1}, 1, 4096),
                 sys::Error::InvalidArgument);
   KEXPECT_ERROR(nvme::populate_prp_pages(pages, segs, 4, 4096), sys::Error::OutOfBounds);

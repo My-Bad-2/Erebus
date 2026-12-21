@@ -1,21 +1,24 @@
-#include "hal/syscall.hpp"
+module;
 
 #include <cstddef>
-#include <cstdint>
-#include <utility>
 
-#include "core/syscall/syscall.hpp"
-#include "hal/hal.hpp"
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/interrupts/interrupts.hpp"
-#include "hal/msr.hpp"
-#include "hal/smp/cpu_info.hpp"
-#include "hal/smp/gdt.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/user.hpp"
-#include "interrupts/register_asm.hpp"
-#include "sched/scheduler.hpp"
-#include "utils/logger.hpp"
+#include "hal/interrupts/register_asm.hpp"
+
+module erebus.kernel;
+
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :pagemap_detail;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::hw::syscall {
 namespace {
@@ -57,7 +60,7 @@ constexpr RFlags CLEARED_ON_ENTRY = RFlags{}
 // A non-canonical return address is a kernel bug, and both ways back fault in ring 0 on Intel
 // with the user's GS loaded. The thread gets the #GP it would have had on AMD.
 [[noreturn]] void refuse_return(Frame& frame) noexcept {
-  const interrupts::Event event{
+  interrupts::Event event{
       .category = interrupts::EventClass::Exception,
       .vector = std::to_underlying(interrupts::InterruptVector::GeneralProtectionFault),
       .cpl = interrupts::EventCpl::Ring3,
@@ -89,7 +92,7 @@ constexpr RFlags CLEARED_ON_ENTRY = RFlags{}
 
   // SYSRET cannot restore RF, and with TF it traps right after it rather than one instruction
   // later. Neither is ever set by the time SYSCALL saves RFLAGS, short of a debugger.
-  const RFlags flags{frame->rflags};
+  RFlags flags{frame->rflags};
   return !flags.get_trap_flag() && !flags.get_resume_flag();
 }
 
@@ -150,7 +153,7 @@ constexpr RFlags CLEARED_ON_ENTRY = RFlags{}
 // SYSCALL from 32-bit compatibility mode (AMD). Switches GS and kernel stack safely, then
 // delivers #UD cleanly rather than executing sysretl with a 64-bit STAR layout.
 [[noreturn, gnu::used]] void refuse_compat(Frame* frame) noexcept {
-  const interrupts::Event event{
+  interrupts::Event event{
       .category = interrupts::EventClass::Exception,
       .vector = std::to_underlying(interrupts::InterruptVector::InvalidOpcode),
       .cpl = interrupts::EventCpl::Ring3,

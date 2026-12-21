@@ -1,5 +1,31 @@
-#include "internal.hpp"
-#include "utils/logger.hpp"
+module;
+
+#include <macros/static_call.hpp>
+
+#include "hal/iommu/backend_macros.hpp"
+
+module erebus.kernel;
+
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_vtd_iommu;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::hw::iommu::vtd::detail {
 namespace {
@@ -67,7 +93,7 @@ void flush_unit_mem_per_unit(const Unit& unit, const void* at, std::size_t bytes
 
 void sync_write_buffer_impl(const Unit& unit) noexcept {
   if (unit.caps.rwbf()) {
-    const std::uint32_t enables = unit.regs.read<std::uint32_t>(regs::GSTS) & regs::ENABLES;
+    std::uint32_t enables = unit.regs.read<std::uint32_t>(regs::GSTS) & regs::ENABLES;
     unit.regs.write<std::uint32_t>(regs::GCMD, enables | regs::WBF);
     (void)iommu::detail::spin_until(
         [&] { return (unit.regs.read<std::uint32_t>(regs::GSTS) & regs::WBF) == 0; });
@@ -85,7 +111,7 @@ bool wait(Unit& unit) noexcept {
   qi_commit_sc(unit);
 
   std::uint32_t poll_count = 0;
-  const bool done = iommu::detail::spin_until([&] {
+  bool done = iommu::detail::spin_until([&] {
     if (*unit.wait_word == 1) [[likely]] {
       return true;
     }
@@ -98,7 +124,7 @@ bool wait(Unit& unit) noexcept {
     return true;
   }
 
-  const std::uint32_t errors = unit.regs.read<std::uint32_t>(regs::FSTS) & regs::FSTS_QI_ERRORS;
+  std::uint32_t errors = unit.regs.read<std::uint32_t>(regs::FSTS) & regs::FSTS_QI_ERRORS;
   utils::logger::error("VT-d: invalidation failed (status {:#x}); IOMMU caches may be stale\n",
                        errors);
   if (errors != 0) {
@@ -125,11 +151,11 @@ void invalidate_iotlb_domain(Unit& unit, std::uint16_t domain) noexcept {
 void invalidate_iotlb_page(Unit& unit, std::uint16_t domain, std::uint64_t addr,
                            std::uint8_t am) noexcept {
   submit(unit, 0x2 | (3u << 4) | unit.caps.drain() | (std::uint64_t{domain} << 16),
-         (addr & ~std::uint64_t{0xFFF}) | (am & 0x3Fu));
+         (addr & ~0xFFFul) | (am & 0x3Fu));
 }
 
 void invalidate_device_tlb(Unit& unit, Source source, const AttachOptions& options) noexcept {
-  const std::uint64_t rid = source.requester_id;
+  std::uint64_t rid = source.requester_id;
   if (options.pasid == NO_PASID) {
     constexpr std::uint64_t EVERYTHING = 0x7FFF'FFFF'FFFF'F000ul | 1;
     submit(unit,
@@ -147,24 +173,24 @@ void invalidate_device_tlb(Unit& unit, Source source, const AttachOptions& optio
 
 void invalidate_device_tlb_range(Unit& unit, Source source, const AttachOptions& options,
                                  std::uint64_t addr, std::uint8_t am) noexcept {
-  const std::uint64_t pages = std::uint64_t{1} << am;
-  const std::uint64_t aligned = addr & ~((pages << 12) - 1);
-  const std::uint64_t mask = (pages - 1) << 12;
-  const std::uint64_t rid = source.requester_id;
-  const std::uint64_t encoded =
-      am == 0 ? (aligned & ~std::uint64_t{0xFFF})
-              : ((aligned & ~std::uint64_t{0xFFF}) | ((mask >> 1) & 0xFFFF'FFFF'FFFF'F000ull) | 1);
+  std::uint64_t pages = std::uint64_t{1} << am;
+  std::uint64_t aligned = addr & ~((pages << 12) - 1);
+  std::uint64_t mask = (pages - 1) << 12;
+  std::uint64_t rid = source.requester_id;
+  std::uint64_t encoded =
+      am == 0 ? (aligned & ~0xFFFul)
+              : ((aligned & ~0xFFFul) | ((mask >> 1) & 0xFFFF'FFFF'FFFF'F000ull) | 1);
   if (options.pasid == NO_PASID) {
     submit(unit,
            0x3 | (std::uint64_t{options.ats_queue_depth & 0x1Fu} << 16) | (rid << 32) |
                throttle_id(unit, rid),
            encoded);
   } else {
-    const std::uint64_t s = am == 0 ? 0 : (std::uint64_t{1} << 11);
+    std::uint64_t s = am == 0 ? 0 : (std::uint64_t{1} << 11);
     submit(unit,
            0x8 | (std::uint64_t{options.ats_queue_depth & 0x1Fu} << 4) | (rid << 16) |
                (std::uint64_t{options.pasid & 0xFFFFFu} << 32) | throttle_id(unit, rid),
-           (encoded & ~std::uint64_t{1}) | s);
+           (encoded & ~1ul) | s);
   }
 }
 
@@ -185,6 +211,6 @@ void invalidate_pasid_iotlb(Unit& unit, std::uint16_t domain, std::uint32_t pasi
 void invalidate_pasid_iotlb_page(Unit& unit, std::uint16_t domain, std::uint32_t pasid,
                                  std::uint64_t addr, std::uint8_t am) noexcept {
   submit(unit, 0x6 | (3u << 4) | (std::uint64_t{domain} << 16) | (std::uint64_t{pasid} << 32),
-         (addr & ~std::uint64_t{0xFFF}) | (am & 0x3Fu));
+         (addr & ~0xFFFul) | (am & 0x3Fu));
 }
 }  // namespace kernel::hw::iommu::vtd::detail

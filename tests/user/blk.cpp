@@ -1,26 +1,18 @@
 // Tests for blk_mgr partition parsing, libblk_server I/O ring & bounds enforcement, and
 // BlockManagerService probe/slice/ownership lifecycle.
-#include "rt/blk.hpp"
-
-#include <array>
-#include <bit/endian.hpp>
-#include <containers/vector.hpp>
-#include <cstddef>
-#include <cstdint>
 #include <cstring>
-#include <span>
-#include <utility>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "blk_mgr/partition.hpp"
-#include "blk_mgr/service.hpp"
-#include "blk_server/server.hpp"
-#include "ktest.hpp"
-#include "ramdisk/backend.hpp"
-#include "rt/rpc.hpp"
-#include "rt/thread.hpp"
-#include "support.hpp"
-#include "sys/abi.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.base;
+import erebus.containers;
+import erebus.sys;
+import erebus.rt;
+import erebus.blk_server;
+import erebus.svc.blk_mgr;
+import erebus.svc.ramdisk;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -47,7 +39,7 @@ void build_gpt_image(std::span<std::byte> buf, std::uint64_t total_blocks, std::
   buf[511] = std::byte{0xAA};
 
   // Partition entries starting at LBA 2.
-  const std::size_t entries_off = 2 * SECTOR_SIZE;
+  std::size_t entries_off = 2 * SECTOR_SIZE;
   std::byte* e0 = &buf[entries_off];
   e0[0] = std::byte{0x28};  // Non-zero type GUID.
   write_u64_le(&e0[32], p1_first);
@@ -58,7 +50,7 @@ void build_gpt_image(std::span<std::byte> buf, std::uint64_t total_blocks, std::
   write_u64_le(&e1[32], p2_first);
   write_u64_le(&e1[40], p2_last);
 
-  const std::uint32_t entries_crc = blk_mgr::crc32_ieee(buf.subspan(entries_off, 128 * 128));
+  std::uint32_t entries_crc = blk_mgr::crc32_ieee(buf.subspan(entries_off, 128 * 128));
 
   // GPT header at LBA 1.
   std::byte* hdr = &buf[SECTOR_SIZE];
@@ -75,14 +67,14 @@ void build_gpt_image(std::span<std::byte> buf, std::uint64_t total_blocks, std::
   write_u32_le(&hdr[84], 128);
   write_u32_le(&hdr[88], entries_crc);
 
-  const std::uint32_t hdr_crc = blk_mgr::crc32_ieee(buf.subspan(SECTOR_SIZE, 92));
+  std::uint32_t hdr_crc = blk_mgr::crc32_ieee(buf.subspan(SECTOR_SIZE, 92));
   write_u32_le(&hdr[16], hdr_crc);
 }
 }  // namespace
 
 KTEST(BlkPartition, crc32_ieee_and_gpt_mbr_parsing) {
   constexpr char CHECK_INPUT[] = "123456789";
-  const std::uint32_t check =
+  std::uint32_t check =
       blk_mgr::crc32_ieee(std::as_bytes(std::span{CHECK_INPUT, sizeof(CHECK_INPUT) - 1}));
   KEXPECT_EQ(check, 0xCBF43926u);
 
@@ -90,7 +82,7 @@ KTEST(BlkPartition, crc32_ieee_and_gpt_mbr_parsing) {
   constexpr std::uint64_t TOTAL_BLOCKS = 2048;
   build_gpt_image(disk, TOTAL_BLOCKS, 40, 139, 200, 599);
 
-  const auto gpt_parts = blk_mgr::parse_partitions(disk, SECTOR_SIZE, TOTAL_BLOCKS);
+  auto gpt_parts = blk_mgr::parse_partitions(disk, SECTOR_SIZE, TOTAL_BLOCKS);
   KREQUIRE_EQ(gpt_parts.size(), 2u);
   KEXPECT(gpt_parts[0].is_gpt);
   KEXPECT_EQ(gpt_parts[0].index, 1u);
@@ -102,7 +94,7 @@ KTEST(BlkPartition, crc32_ieee_and_gpt_mbr_parsing) {
 
   // Corrupted GPT entry CRC should not emit bogus GPT partitions or treat 0xEE protective MBR.
   disk[2 * SECTOR_SIZE] = std::byte{0x99};
-  const auto bad_gpt = blk_mgr::parse_partitions(disk, SECTOR_SIZE, TOTAL_BLOCKS);
+  auto bad_gpt = blk_mgr::parse_partitions(disk, SECTOR_SIZE, TOTAL_BLOCKS);
   KEXPECT_EQ(bad_gpt.size(), 0u);
 
   // Valid legacy MBR with two good entries and one out-of-bounds entry.
@@ -122,7 +114,7 @@ KTEST(BlkPartition, crc32_ieee_and_gpt_mbr_parsing) {
   disk[510] = std::byte{0x55};
   disk[511] = std::byte{0xAA};
 
-  const auto mbr_parts = blk_mgr::parse_partitions(disk, SECTOR_SIZE, TOTAL_BLOCKS);
+  auto mbr_parts = blk_mgr::parse_partitions(disk, SECTOR_SIZE, TOTAL_BLOCKS);
   KREQUIRE_EQ(mbr_parts.size(), 2u);
   KEXPECT(!mbr_parts[0].is_gpt);
   KEXPECT_EQ(mbr_parts[0].start_lba, 64u);
@@ -141,7 +133,7 @@ KTEST(BlkDriver, ioring_read_write_discard_and_bounds) {
   KREQUIRE_OK(bell);
 
   blk_server::BlockDriverServer server_obj{*bell};
-  const auto dev_id = server_obj.add_backend(*disk);
+  auto dev_id = server_obj.add_backend(*disk);
   KREQUIRE_OK(dev_id);
 
   struct ServerCtx {
@@ -162,7 +154,7 @@ KTEST(BlkDriver, ioring_read_write_discard_and_bounds) {
       &ctx);
   KREQUIRE_OK(srv_thread);
 
-  const auto stop_server = [&]() noexcept {
+  auto stop_server = [&]() noexcept {
     if (!drv_ep->is_null()) {
       (void)sys::cap::revoke(sys::NULL_CAP, *drv_ep);
       (void)sys::cap::remove(sys::NULL_CAP, *drv_ep);
@@ -180,20 +172,20 @@ KTEST(BlkDriver, ioring_read_write_discard_and_bounds) {
     }
   };
 
-  const auto client_ep = sys::cap::mint(sys::NULL_CAP, *drv_ep, sys::NULL_CAP,
-                                        sys::CapRights::ClientCall | sys::CapRights::Grant, 7);
+  auto client_ep = sys::cap::mint(sys::NULL_CAP, *drv_ep, sys::NULL_CAP,
+                                  sys::CapRights::ClientCall | sys::CapRights::Grant, 7);
   KREQUIRE_OK(client_ep);
-  const rt::blk::DriverClient client{*client_ep};
+  rt::blk::DriverClient client{*client_ep};
 
-  const auto vmo = sys::cap::create_vmo(8192);
+  auto vmo = sys::cap::create_vmo(8192);
   KREQUIRE_OK(vmo);
-  const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, 2);
+  auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, 2);
   KREQUIRE_OK(mapped);
 
   // Oversized RegisterBuffer exceeding VMO bounds must fail instead of mapping short.
   KEXPECT_ERROR(client.register_buffer(*vmo, 16384, true), sys::Error::OutOfBounds);
 
-  const auto buf_id = client.register_buffer(*vmo, 8192, true);
+  auto buf_id = client.register_buffer(*vmo, 8192, true);
   KREQUIRE_OK(buf_id);
 
   auto session = rt::blk::QueueSession::open(*client_ep, *dev_id);
@@ -207,7 +199,7 @@ KTEST(BlkDriver, ioring_read_write_discard_and_bounds) {
   }
   std::memset(bytes + 2048, 0, 2048);
 
-  const auto wr = session->submit_sync({
+  auto wr = session->submit_sync({
       .user_data = 11,
       .lba = 8,
       .count = 4,
@@ -219,7 +211,7 @@ KTEST(BlkDriver, ioring_read_write_discard_and_bounds) {
   KEXPECT_EQ(wr->status, sys::Error::Success);
   KEXPECT_EQ(wr->transferred_blocks, 4u);
 
-  const auto rd = session->submit_sync({
+  auto rd = session->submit_sync({
       .user_data = 12,
       .lba = 8,
       .count = 4,
@@ -232,7 +224,7 @@ KTEST(BlkDriver, ioring_read_write_discard_and_bounds) {
   KEXPECT_EQ(std::memcmp(bytes, bytes + 2048, 2048), 0);
 
   // Discard zeroes those sectors.
-  const auto dc = session->submit_sync({
+  auto dc = session->submit_sync({
       .user_data = 13,
       .lba = 8,
       .count = 4,
@@ -241,7 +233,7 @@ KTEST(BlkDriver, ioring_read_write_discard_and_bounds) {
   KREQUIRE_OK(dc);
   KEXPECT_EQ(dc->status, sys::Error::Success);
 
-  const auto rd2 = session->submit_sync({
+  auto rd2 = session->submit_sync({
       .user_data = 14,
       .lba = 8,
       .count = 4,
@@ -256,14 +248,14 @@ KTEST(BlkDriver, ioring_read_write_discard_and_bounds) {
   }
 
   // Invalid opcode and out-of-bounds LBA are rejected explicitly.
-  const auto bad_op = session->submit_sync({
+  auto bad_op = session->submit_sync({
       .user_data = 15,
       .op = static_cast<rt::blk::IoOp>(99),
   });
   KREQUIRE_OK(bad_op);
   KEXPECT_EQ(bad_op->status, sys::Error::InvalidArgument);
 
-  const auto oob = session->submit_sync({
+  auto oob = session->submit_sync({
       .user_data = 16,
       .lba = 127,
       .count = 2,
@@ -290,7 +282,7 @@ KTEST(BlkManager, probes_gpt_disk_creates_slices_and_enforces_bounds) {
   // Stamp a GPT directly onto the backing disk before registering with BlockManagerService.
   std::array<std::byte, 34 * SECTOR_SIZE> gpt_prefix{};
   build_gpt_image(gpt_prefix, TOTAL_BLOCKS, 40, 139, 200, 599);
-  const auto prep = disk->execute({
+  auto prep = disk->execute({
       .op = rt::blk::IoOp::Write,
       .lba = 0,
       .block_count = 34,
@@ -308,7 +300,7 @@ KTEST(BlkManager, probes_gpt_disk_creates_slices_and_enforces_bounds) {
   KREQUIRE_OK(probe_notif);
 
   blk_server::BlockDriverServer drv_srv{*drv_bell};
-  const auto local_id = drv_srv.add_backend(*disk);
+  auto local_id = drv_srv.add_backend(*disk);
   KREQUIRE_OK(local_id);
 
   blk_mgr::BlockManagerService mgr_srv{*probe_notif};
@@ -347,23 +339,22 @@ KTEST(BlkManager, probes_gpt_disk_creates_slices_and_enforces_bounds) {
       &mgr_ctx);
   KREQUIRE_OK(mgr_thread);
 
-  const auto drv_mgr_cap = sys::cap::mint(sys::NULL_CAP, *mgr_ep, sys::NULL_CAP,
-                                          sys::CapRights::ClientCall | sys::CapRights::Grant, 10);
-  const auto client_mgr_cap =
-      sys::cap::mint(sys::NULL_CAP, *mgr_ep, sys::NULL_CAP,
-                     sys::CapRights::ClientCall | sys::CapRights::Grant, 20);
+  auto drv_mgr_cap = sys::cap::mint(sys::NULL_CAP, *mgr_ep, sys::NULL_CAP,
+                                    sys::CapRights::ClientCall | sys::CapRights::Grant, 10);
+  auto client_mgr_cap = sys::cap::mint(sys::NULL_CAP, *mgr_ep, sys::NULL_CAP,
+                                       sys::CapRights::ClientCall | sys::CapRights::Grant, 20);
   KREQUIRE_OK(drv_mgr_cap);
   KREQUIRE_OK(client_mgr_cap);
 
-  const rt::blk::ManagerClient drv_mgr{*drv_mgr_cap};
-  const std::array ids{*local_id};
+  rt::blk::ManagerClient drv_mgr{*drv_mgr_cap};
+  std::array ids{*local_id};
   KEXPECT_OK(drv_mgr.register_driver(*drv_ep, ids));
 
   // Probe the newly registered disk and create partition slices on the driver.
   mgr_srv.probe_pending_disks();
 
-  const rt::blk::ManagerClient client_mgr{*client_mgr_cap};
-  const auto list = client_mgr.list_devices();
+  rt::blk::ManagerClient client_mgr{*client_mgr_cap};
+  auto list = client_mgr.list_devices();
   KREQUIRE_OK(list);
   KREQUIRE_EQ(list->total, 3u);
   KEXPECT_EQ(list->entries[0].name_view(), "gptdisk");
@@ -373,21 +364,21 @@ KTEST(BlkManager, probes_gpt_disk_creates_slices_and_enforces_bounds) {
   KEXPECT_EQ(list->entries[2].block_count, 400u);
 
   // Open slice 1 and verify LBA 0 maps to physical LBA 40 and respects 100-block limit.
-  const auto opened = client_mgr.open_device(list->entries[1].device_id);
+  auto opened = client_mgr.open_device(list->entries[1].device_id);
   KREQUIRE_OK(opened);
-  const rt::blk::DriverClient slice_drv{opened->driver_ep};
-  const auto vmo = sys::cap::create_vmo(4096);
+  rt::blk::DriverClient slice_drv{opened->driver_ep};
+  auto vmo = sys::cap::create_vmo(4096);
   KREQUIRE_OK(vmo);
-  const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, 1);
+  auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, 1);
   KREQUIRE_OK(mapped);
-  const auto buf_id = slice_drv.register_buffer(*vmo, 4096, true);
+  auto buf_id = slice_drv.register_buffer(*vmo, 4096, true);
   KREQUIRE_OK(buf_id);
 
   auto session = rt::blk::QueueSession::open(opened->driver_ep, opened->local_device_id);
   KREQUIRE_OK(session);
 
   std::memset(*mapped, 0x5A, SECTOR_SIZE);
-  const auto wr = session->submit_sync({
+  auto wr = session->submit_sync({
       .user_data = 1,
       .lba = 0,
       .count = 1,
@@ -407,7 +398,7 @@ KTEST(BlkManager, probes_gpt_disk_creates_slices_and_enforces_bounds) {
   }));
   KEXPECT_EQ(std::memcmp(verify.data(), *mapped, SECTOR_SIZE), 0);
 
-  const auto slice_oob = session->submit_sync({
+  auto slice_oob = session->submit_sync({
       .user_data = 2,
       .lba = 100,
       .count = 1,
@@ -424,7 +415,7 @@ KTEST(BlkManager, probes_gpt_disk_creates_slices_and_enforces_bounds) {
   (void)sys::cap::remove(sys::NULL_CAP, opened->driver_ep);
 
   // Release client badge 20 via supervisor manager endpoint and verify cleanup.
-  const rt::blk::ManagerClient sup_mgr{*mgr_ep};
+  rt::blk::ManagerClient sup_mgr{*mgr_ep};
   KEXPECT_OK(sup_mgr.release_owner(20));
 
   (void)sys::cap::remove(sys::NULL_CAP, *drv_mgr_cap);
@@ -459,13 +450,13 @@ KTEST(BlkManager, scalability_batches_slices_multiplexed_queues_and_large_gpt) {
   img[510] = std::byte{0x55};
   img[511] = std::byte{0xAA};
 
-  const std::size_t entries_off = 2 * SECTOR_SIZE;
+  std::size_t entries_off = 2 * SECTOR_SIZE;
   std::byte* e199 = &img[entries_off + 199 * 128];
   e199[0] = std::byte{0x42};
   write_u64_le(&e199[32], 128);
   write_u64_le(&e199[40], 255);
 
-  const std::uint32_t entries_crc =
+  std::uint32_t entries_crc =
       blk_mgr::crc32_ieee(std::span{img.data() + entries_off, GPT_ENTRIES * 128});
   std::byte* hdr = &img[SECTOR_SIZE];
   write_u64_le(&hdr[0], GPT_SIG);
@@ -483,7 +474,7 @@ KTEST(BlkManager, scalability_batches_slices_multiplexed_queues_and_large_gpt) {
   write_u32_le(&hdr[16], blk_mgr::crc32_ieee(std::span{hdr, 92}));
 
   // Direct parser check.
-  const auto parsed = blk_mgr::parse_partitions(img.view(), SECTOR_SIZE, TOTAL_BLOCKS);
+  auto parsed = blk_mgr::parse_partitions(img.view(), SECTOR_SIZE, TOTAL_BLOCKS);
   KREQUIRE_EQ(parsed.size(), 1u);
   KEXPECT_EQ(parsed[0].index, 200u);
   KEXPECT_EQ(parsed[0].start_lba, 128u);
@@ -506,10 +497,10 @@ KTEST(BlkManager, scalability_batches_slices_multiplexed_queues_and_large_gpt) {
       .data = marker,
   }));
 
-  const auto drv_ep = sys::cap::create_endpoint();
-  const auto drv_bell = sys::cap::create_notification();
-  const auto mgr_ep = sys::cap::create_endpoint();
-  const auto probe_notif = sys::cap::create_notification();
+  auto drv_ep = sys::cap::create_endpoint();
+  auto drv_bell = sys::cap::create_notification();
+  auto mgr_ep = sys::cap::create_endpoint();
+  auto probe_notif = sys::cap::create_notification();
   KREQUIRE_OK(drv_ep);
   KREQUIRE_OK(drv_bell);
   KREQUIRE_OK(mgr_ep);
@@ -518,11 +509,11 @@ KTEST(BlkManager, scalability_batches_slices_multiplexed_queues_and_large_gpt) {
   blk_server::BlockDriverServer drv_srv{*drv_bell};
   ulib::Vector<std::uint32_t> local_ids{};
   KREQUIRE(local_ids.reserve(70));
-  const auto primary_id = drv_srv.add_backend(*disk);
+  auto primary_id = drv_srv.add_backend(*disk);
   KREQUIRE_OK(primary_id);
   KREQUIRE(local_ids.push_back(*primary_id));
   for (std::size_t i = 1; i < 70; ++i) {
-    const auto id = drv_srv.add_backend(*disk);
+    auto id = drv_srv.add_backend(*disk);
     KREQUIRE_OK(id);
     KREQUIRE(local_ids.push_back(*id));
   }
@@ -561,38 +552,38 @@ KTEST(BlkManager, scalability_batches_slices_multiplexed_queues_and_large_gpt) {
   KREQUIRE_OK(drv_thread);
   KREQUIRE_OK(mgr_thread);
 
-  const rt::blk::DriverClient sup_drv{*drv_ep};
+  rt::blk::DriverClient sup_drv{*drv_ep};
   // >128 slices total (past old MAX_DEVICES = 128).
   for (std::uint32_t i = 0; i < 70; ++i) {
-    const rt::blk::CreateSliceReq sreq{
+    rt::blk::CreateSliceReq sreq{
         .parent_id = *primary_id,
         .start_lba = 0,
         .block_count = 16,
         .partition_index = i + 1,
     };
-    const auto sid = sup_drv.create_slice(sreq);
+    auto sid = sup_drv.create_slice(sreq);
     KREQUIRE_OK(sid);
   }
 
   // Register >64 devices in a single driver (exercises AddDriverDevices chunking).
-  const auto drv_mgr_cap = sys::cap::mint(sys::NULL_CAP, *mgr_ep, sys::NULL_CAP,
-                                          sys::CapRights::ClientCall | sys::CapRights::Grant, 77);
+  auto drv_mgr_cap = sys::cap::mint(sys::NULL_CAP, *mgr_ep, sys::NULL_CAP,
+                                    sys::CapRights::ClientCall | sys::CapRights::Grant, 77);
   KREQUIRE_OK(drv_mgr_cap);
-  const rt::blk::ManagerClient drv_mgr{*drv_mgr_cap};
+  rt::blk::ManagerClient drv_mgr{*drv_mgr_cap};
   KREQUIRE_OK(drv_mgr.register_driver(*drv_ep, local_ids.view()));
 
   mgr_srv.probe_pending_disks();
-  const auto first_info = drv_mgr.list_devices(0);
+  auto first_info = drv_mgr.list_devices(0);
   KREQUIRE_OK(first_info);
   // 70 whole disks + 70 wide-GPT partitions (each backend sees entry #200).
   KEXPECT_EQ(first_info->total, 140u);
 
   // Open >64 concurrent QueueSessions (past old MAX_QUEUES = 64, exercises doorbell multiplexing).
-  const auto vmo = sys::cap::create_vmo(4096);
+  auto vmo = sys::cap::create_vmo(4096);
   KREQUIRE_OK(vmo);
-  const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, 1);
+  auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, 1);
   KREQUIRE_OK(mapped);
-  const auto buf_id = sup_drv.register_buffer(*vmo, 4096, true);
+  auto buf_id = sup_drv.register_buffer(*vmo, 4096, true);
   KREQUIRE_OK(buf_id);
 
   ulib::Vector<rt::blk::QueueSession> queues{};
@@ -604,9 +595,9 @@ KTEST(BlkManager, scalability_batches_slices_multiplexed_queues_and_large_gpt) {
   }
 
   // Verify I/O on queue 0 and multiplexed queues 64..69.
-  for (const std::size_t qi : std::array<std::size_t, 3>{0, 64, 69}) {
+  for (std::size_t qi : std::array<std::size_t, 3>{0, 64, 69}) {
     std::memset(*mapped, 0, SECTOR_SIZE);
-    const auto cqe = queues[qi].submit_sync({
+    auto cqe = queues[qi].submit_sync({
         .user_data = qi + 1,
         .lba = 128,
         .count = 1,

@@ -11,6 +11,7 @@ target_sources(
   klibc
   PRIVATE ${erebus_libc_sources}
   PUBLIC FILE_SET HEADERS BASE_DIRS include FILES ${erebus_libc_headers}
+  PUBLIC FILE_SET CXX_MODULES BASE_DIRS interface FILES interface/libc.cppm
 )
 set_target_properties(klibc PROPERTIES SYSTEM TRUE)
 
@@ -18,22 +19,23 @@ target_sources(
   ulibc
   PRIVATE ${erebus_libc_sources}
   PUBLIC FILE_SET HEADERS BASE_DIRS include FILES ${erebus_libc_headers}
+  PUBLIC FILE_SET CXX_MODULES BASE_DIRS interface FILES interface/libc.cppm
 )
 set_target_properties(ulibc PROPERTIES SYSTEM TRUE)
 
-# Link cxx_headers after this target's own include/ FILE_SET so #include_next <cstdlib>
-# chains into freestanding-cxx-hdrs-gnu.
+# Link kbase/ubase (which transitively link freestanding::libstdcxx_headers) so the C++ <c*>
+# wrapper headers in freestanding-libstdcxx resolve this target's ISO C headers (*.h).
 target_link_libraries(
   klibc
-  PRIVATE erebus::kernel_abi erebus::warnings erebus::simd
-  PUBLIC erebus::base erebus::cxx_headers
+  PRIVATE erebus::kernel_abi erebus::warnings erebus::ksimd
+  PUBLIC erebus::kbase
 )
 
 target_link_libraries(
   ulibc
-  PRIVATE erebus::user_abi erebus::warnings erebus::simd
-  PUBLIC erebus::base erebus::cxx_headers
+  PRIVATE erebus::user_abi erebus::warnings erebus::usimd
+  PUBLIC erebus::ubase
 )
-target_compile_definitions(ulibc PUBLIC KLIB_USER PRIVATE KLIB_THREAD_LOCAL_STRTOK)
+target_compile_definitions(ulibc PRIVATE KLIB_THREAD_LOCAL_STRTOK)
 
 erebus_code_quality(klibc)

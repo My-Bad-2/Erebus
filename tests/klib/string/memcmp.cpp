@@ -1,7 +1,10 @@
 #include <cstring>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.ktest;
 
 #include "buffers.hpp"
-#include "ktest.hpp"
 
 namespace ktest::strings {
 namespace {
@@ -12,7 +15,7 @@ alignas(64) std::uint8_t g_b[BUFFER_BYTES];
 }  // namespace
 
 KTEST(Memcmp, finds_the_first_difference_at_every_position) {
-  for (const std::size_t count : SIZES) {
+  for (std::size_t count : SIZES) {
     for (std::size_t align_a = 0; align_a < 8; align_a += 3) {
       for (std::size_t align_b = 0; align_b < 8; align_b += 2) {
         std::uint8_t* a = g_a + align_a;

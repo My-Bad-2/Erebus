@@ -1,7 +1,10 @@
 #include <cstring>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.ktest;
 
 #include "buffers.hpp"
-#include "ktest.hpp"
 
 namespace ktest::strings {
 namespace {

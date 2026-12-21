@@ -1,24 +1,17 @@
+module;
+
 #include <uacpi/acpi.h>
 #include <uacpi/kernel_api.h>
 #include <uacpi/status.h>
 #include <uacpi/tables.h>
 
-#include <atomic>
-#include <containers/vector.hpp>
-#include <cstddef>
-#include <cstdint>
-#include <math/maths.hpp>
-#include <new>
-#include <string_view>
-#include <time/chrono.hpp>
-#include <utility>
+module erebus.svc.acpi;
 
-#include "acpi/osal.hpp"
-#include "rt/heap.hpp"
-#include "rt/log.hpp"
-#include "rt/sync.hpp"
-#include "rt/thread.hpp"
-#include "sys/syscalls.hpp"
+import erebus.base;
+import erebus.containers;
+import erebus.rt;
+import erebus.sys;
+import std;
 
 namespace user::acpi {
 namespace {
@@ -58,8 +51,8 @@ constexpr std::uint16_t TIMEOUT_INFINITE = 0xFFFF;
 }
 
 [[nodiscard]] std::uint64_t deadline_from_ms(std::uint16_t timeout_ms) noexcept {
-  const std::uint64_t now = sys::time::now();
-  const std::uint64_t delta = static_cast<std::uint64_t>(timeout_ms) * ONE_MS;
+  std::uint64_t now = sys::time::now();
+  std::uint64_t delta = static_cast<std::uint64_t>(timeout_ms) * ONE_MS;
   return ((~0ul - now) < delta) ? ~0ul : (now + delta);
 }
 
@@ -72,7 +65,7 @@ struct AcpiSemaphore {
   std::uint32_t waiters{0};
 
   explicit AcpiSemaphore(std::uint32_t initial) noexcept : units(initial) {
-    if (const auto cap = sys::cap::create_notification()) {
+    if (auto cap = sys::cap::create_notification()) {
       bell = *cap;
     }
   }
@@ -89,7 +82,7 @@ struct AcpiSemaphore {
     sys::CapId target = sys::NULL_CAP;
     {
       rt::LockGuard guard{lock};
-      if (units < ~std::uint32_t{0}) {
+      if (units < ~0u) {
         ++units;
       }
 
@@ -105,7 +98,7 @@ struct AcpiSemaphore {
   }
 
   [[nodiscard]] uacpi_status wait(std::uint16_t timeout_ms) noexcept {
-    const auto try_consume = [&]() noexcept -> bool {
+    auto try_consume = [&]() noexcept -> bool {
       rt::LockGuard guard{lock};
       if (units > 0) {
         --units;
@@ -160,14 +153,14 @@ struct AcpiSemaphore {
       }
     }
 
-    const std::uint64_t deadline = deadline_from_ms(timeout_ms);
+    std::uint64_t deadline = deadline_from_ms(timeout_ms);
     std::uint32_t spins = 0;
     while (true) {
       if (try_consume()) {
         return UACPI_STATUS_OK;
       }
 
-      const std::uint64_t now = sys::time::now();
+      std::uint64_t now = sys::time::now();
       if (now >= deadline) {
         return UACPI_STATUS_TIMEOUT;
       }
@@ -176,7 +169,7 @@ struct AcpiSemaphore {
         ++spins;
         sys::thread::yield();
       } else {
-        const std::uint64_t remaining = deadline - now;
+        std::uint64_t remaining = deadline - now;
         (void)sys::time::sleep_for(remaining < ONE_MS ? remaining : ONE_MS);
       }
     }
@@ -191,7 +184,6 @@ struct MmioMapping {
   sys::CapId mmio_cap{sys::NULL_CAP};
 };
 
-// Deferred workqueue
 struct WorkItem {
   WorkItem* next{nullptr};
   uacpi_work_handler handler{nullptr};
@@ -265,11 +257,11 @@ class WorkQueue {
 
  public:
   [[nodiscard]] sys::Result<void> start() noexcept {
-    if (const auto b = sys::cap::create_notification()) {
+    if (auto b = sys::cap::create_notification()) {
       m_work_bell = *b;
     }
 
-    if (const auto b = sys::cap::create_notification()) {
+    if (auto b = sys::cap::create_notification()) {
       m_idle_bell = *b;
     }
 
@@ -403,7 +395,7 @@ struct IrqBinding {
   static void thread_entry(void* raw) noexcept {
     const auto* self = static_cast<IrqBinding*>(raw);
     while (!self->stop.load(std::memory_order_acquire)) {
-      const auto bits = sys::ipc::wait(self->notif_cap);
+      auto bits = sys::ipc::wait(self->notif_cap);
       if (!bits || self->stop.load(std::memory_order_acquire)) {
         break;
       }
@@ -457,7 +449,6 @@ struct IrqBinding {
   }
 };
 
-// Global OSAL state
 struct OsalState {
   std::uint64_t rsdp_phys{0};
   sys::CapId device_memory{sys::NULL_CAP};
@@ -486,15 +477,15 @@ OsalState g_state{};
 constexpr std::uint64_t PCI_HANDLE_TAG = 1ul << 63;
 
 [[nodiscard]] uacpi_handle pack_pci_handle(uacpi_pci_address addr) noexcept {
-  const std::uintptr_t bits = PCI_HANDLE_TAG | (static_cast<std::uintptr_t>(addr.segment) << 16) |
-                              (static_cast<std::uintptr_t>(addr.bus) << 8) |
-                              (static_cast<std::uintptr_t>(addr.device & 0x1F) << 3) |
-                              static_cast<std::uintptr_t>(addr.function & 0x7);
+  std::uintptr_t bits = PCI_HANDLE_TAG | (static_cast<std::uintptr_t>(addr.segment) << 16) |
+                        (static_cast<std::uintptr_t>(addr.bus) << 8) |
+                        (static_cast<std::uintptr_t>(addr.device & 0x1F) << 3) |
+                        static_cast<std::uintptr_t>(addr.function & 0x7);
   return reinterpret_cast<uacpi_handle>(bits);
 }
 
 [[nodiscard]] bool unpack_pci_handle(uacpi_handle handle, uacpi_pci_address& out) noexcept {
-  const auto bits = reinterpret_cast<std::uintptr_t>(handle);
+  auto bits = reinterpret_cast<std::uintptr_t>(handle);
   if ((bits & PCI_HANDLE_TAG) == 0) {
     return false;
   }
@@ -538,8 +529,8 @@ struct ResolvedSci {
         if (iso->bus == 0 && iso->source == c->irq) {
           c->out.gsi = iso->gsi;
 
-          const bool edge = (iso->flags & ACPI_MADT_TRIGGERING_MASK) == ACPI_MADT_TRIGGERING_EDGE;
-          const bool active_high =
+          bool edge = (iso->flags & ACPI_MADT_TRIGGERING_MASK) == ACPI_MADT_TRIGGERING_EDGE;
+          bool active_high =
               (iso->flags & ACPI_MADT_POLARITY_MASK) == ACPI_MADT_POLARITY_ACTIVE_HIGH;
 
           // ACPI SCI conforms to Level + Active-Low when flags are conforming (0b00).
@@ -571,7 +562,7 @@ template <sys::dev::IoPortWidth T>
     return UACPI_STATUS_INVALID_ARGUMENT;
   }
 
-  const sys::CapId cap{static_cast<std::uint32_t>(reinterpret_cast<std::uint64_t>(handle))};
+  sys::CapId cap{static_cast<std::uint32_t>(reinterpret_cast<std::uint64_t>(handle))};
   auto res = sys::dev::ioport_read<T>(cap, static_cast<std::uint32_t>(offset));
   if (!res) [[unlikely]] {
     return map_error(res.error());
@@ -587,8 +578,8 @@ template <sys::dev::IoPortWidth T>
     return UACPI_STATUS_INVALID_ARGUMENT;
   }
 
-  const sys::CapId cap{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(handle))};
-  const auto res = sys::dev::ioport_write<T>(cap, static_cast<std::uint32_t>(offset), value);
+  sys::CapId cap{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(handle))};
+  auto res = sys::dev::ioport_write<T>(cap, static_cast<std::uint32_t>(offset), value);
   return res ? UACPI_STATUS_OK : map_error(res.error());
 }
 
@@ -611,7 +602,7 @@ template <typename T>
   }
 
   std::uint32_t raw = 0;
-  const uacpi_status st = ops.read(ops.ctx, addr, offset, sizeof(T), &raw);
+  uacpi_status st = ops.read(ops.ctx, addr, offset, sizeof(T), &raw);
   if (st == UACPI_STATUS_OK) {
     *out_value = static_cast<T>(raw);
   }
@@ -657,7 +648,7 @@ sys::Result<void> init(const rt::StartupInfo& info) noexcept {
     return std::unexpected(sys::Error::NotFound);
   }
 
-  const auto wq = g_state.work_queue.start();
+  auto wq = g_state.work_queue.start();
   if (!wq) [[unlikely]] {
     return std::unexpected(wq.error());
   }
@@ -757,27 +748,26 @@ void uacpi_kernel_log(uacpi_log_level lvl, const uacpi_char* str) {
   }
 }
 
-// Physical MMIO Mapping
 void* uacpi_kernel_map(uacpi_phys_addr addr, uacpi_size len) {
   if (len == 0 || g_state.device_memory.is_null()) [[unlikely]] {
     return UACPI_MAP_FAILED;
   }
 
-  const std::uint64_t phys_base = maths::align_down(static_cast<std::uint64_t>(addr), PAGE_SIZE);
-  const std::size_t page_offset = static_cast<std::size_t>(addr - phys_base);
-  const auto total = maths::checked_add<std::size_t>(page_offset, len);
-  const auto map_size = total ? maths::align_up_checked(*total, PAGE_SIZE) : std::nullopt;
+  std::uint64_t phys_base = maths::align_down(static_cast<std::uint64_t>(addr), PAGE_SIZE);
+  std::size_t page_offset = static_cast<std::size_t>(addr - phys_base);
+  auto total = maths::checked_add<std::size_t>(page_offset, len);
+  auto map_size = total ? maths::align_up_checked(*total, PAGE_SIZE) : std::nullopt;
   if (!map_size || *map_size == 0) [[unlikely]] {
     return UACPI_MAP_FAILED;
   }
 
-  const auto mmio_cap = sys::dev::memory_create(g_state.device_memory, phys_base, *map_size,
-                                                sys::CacheMode::Uncacheable);
+  auto mmio_cap = sys::dev::memory_create(g_state.device_memory, phys_base, *map_size,
+                                          sys::CacheMode::Uncacheable);
   if (!mmio_cap) [[unlikely]] {
     return UACPI_MAP_FAILED;
   }
 
-  const auto virt = sys::dev::mmio_map(*mmio_cap);
+  auto virt = sys::dev::mmio_map(*mmio_cap);
   if (!virt) [[unlikely]] {
     (void)sys::cap::remove(sys::NULL_CAP, *mmio_cap);
     return UACPI_MAP_FAILED;
@@ -786,7 +776,7 @@ void* uacpi_kernel_map(uacpi_phys_addr addr, uacpi_size len) {
   void* user_ptr = static_cast<std::byte*>(*virt) + page_offset;
   {
     rt::LockGuard guard{g_state.mmio_lock};
-    const MmioMapping mapping{
+    MmioMapping mapping{
         .virt_base = *virt,
         .user_ptr = user_ptr,
         .mapped_bytes = *map_size,
@@ -828,7 +818,6 @@ void uacpi_kernel_unmap(void* addr, uacpi_size) {
   }
 }
 
-// Heap Allocation
 void* uacpi_kernel_alloc(uacpi_size size) { return rt::heap::alloc(size == 0 ? 1 : size); }
 
 void* uacpi_kernel_alloc_zeroed(uacpi_size size) {
@@ -851,7 +840,7 @@ uacpi_status uacpi_kernel_io_map(uacpi_io_addr base, uacpi_size len, uacpi_handl
     return UACPI_STATUS_DENIED;
   }
 
-  const auto derived =
+  auto derived =
       sys::dev::ioport_derive(g_state.io_port, static_cast<std::uint32_t>(base),
                               static_cast<std::uint32_t>(len), sys::CapRights::ReadWrite);
   if (!derived) [[unlikely]] {
@@ -867,7 +856,7 @@ void uacpi_kernel_io_unmap(uacpi_handle handle) {
     return;
   }
 
-  const sys::CapId cap{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(handle))};
+  sys::CapId cap{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(handle))};
   (void)sys::cap::remove(sys::NULL_CAP, cap);
 }
 
@@ -895,7 +884,6 @@ uacpi_status uacpi_kernel_io_write32(uacpi_handle h, uacpi_size off, uacpi_u32 i
   return io_write_impl<std::uint32_t>(h, off, in_value);
 }
 
-// PCI Configuration Space
 uacpi_status uacpi_kernel_pci_device_open(uacpi_pci_address address, uacpi_handle* out_handle) {
   if (out_handle == nullptr || address.device >= 32 || address.function >= 8) [[unlikely]] {
     return UACPI_STATUS_INVALID_ARGUMENT;
@@ -935,8 +923,8 @@ uacpi_status uacpi_kernel_pci_write32(uacpi_handle device, uacpi_size off, uacpi
 uacpi_u64 uacpi_kernel_get_nanoseconds_since_boot() { return sys::time::now(); }
 
 void uacpi_kernel_stall(uacpi_u8 usec) {
-  const std::uint64_t start = sys::time::now();
-  const std::uint64_t duration = static_cast<std::uint64_t>(usec) * ONE_US;
+  std::uint64_t start = sys::time::now();
+  std::uint64_t duration = static_cast<std::uint64_t>(usec) * ONE_US;
   while (sys::time::now() - start < duration) {
     asm volatile("pause" ::: "memory");
   }
@@ -948,7 +936,7 @@ void uacpi_kernel_sleep(uacpi_u64 msec) {
     return;
   }
 
-  const auto ns = maths::checked_mul<std::uint64_t>(msec, ONE_MS);
+  auto ns = maths::checked_mul<std::uint64_t>(msec, ONE_MS);
   (void)sys::time::sleep_for(ns.value_or(~0ul));  // sleep for 584.55 years if msec overflows
 }
 
@@ -1049,7 +1037,7 @@ uacpi_status uacpi_kernel_install_interrupt_handler(uacpi_u32 irq, uacpi_interru
     return UACPI_STATUS_OUT_OF_MEMORY;
   }
 
-  const ResolvedSci sci = resolve_sci_gsi(irq);
+  ResolvedSci sci = resolve_sci_gsi(irq);
   auto* binding = new (mem) IrqBinding{};
   binding->gsi = sci.gsi;
   binding->handler = handler;
@@ -1057,7 +1045,7 @@ uacpi_status uacpi_kernel_install_interrupt_handler(uacpi_u32 irq, uacpi_interru
   binding->irq_disable_depth = &g_state.irq_disable_depth;
   binding->active_irqs = &g_state.active_irqs;
 
-  const auto destroy_binding = [&]() noexcept {
+  auto destroy_binding = [&]() noexcept {
     binding->teardown();
     binding->~IrqBinding();
     rt::heap::free(binding);

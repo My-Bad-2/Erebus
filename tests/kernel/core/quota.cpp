@@ -1,27 +1,13 @@
 // Quotas on what user code can have the kernel hold: how charges come and go, the objects that
 // carry them, and the processes that share them.
-#include "memory/quota.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <cstddef>
-#include <math/maths.hpp>
-#include <utility>
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "../sched/support.hpp"
-#include "core/cspace.hpp"
-#include "core/ipc/driver_caps.hpp"
-#include "core/ipc/endpoint.hpp"
-#include "core/ipc/notification.hpp"
-#include "core/ipc/object_cap.hpp"
-#include "hal/fpu.hpp"
-#include "ktest.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm.hpp"
-#include "memory/vmm/vma/vm_object.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "proc/process.hpp"
-#include "sched/thread.hpp"
-#include "utils/rcu/rcu.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -61,7 +47,7 @@ constexpr std::size_t shared_object_bytes(std::size_t pages) noexcept {
 }  // namespace
 
 KTEST(Quota, charges_stop_at_the_limit_and_come_back) {
-  const QuotaRef quota = QuotaRef::adopt(Quota::create(1000));
+  QuotaRef quota = QuotaRef::adopt(Quota::create(1000));
   KREQUIRE(quota.get() != nullptr);
   Quota& q = *quota.get();
 
@@ -75,12 +61,12 @@ KTEST(Quota, charges_stop_at_the_limit_and_come_back) {
   KEXPECT_EQ(q.used(), 0u);
 
   // So big that adding it would wrap around is past the limit too.
-  KEXPECT(q.charge(~std::size_t{0}).error() == Error::QuotaExceeded);
+  KEXPECT(q.charge(~0ul).error() == Error::QuotaExceeded);
   KEXPECT_EQ(q.used(), 0u);
 }
 
 KTEST(Quota, a_charge_holds_its_bytes_until_it_goes) {
-  const QuotaRef quota = QuotaRef::adopt(Quota::create(PAGE_SIZE));
+  QuotaRef quota = QuotaRef::adopt(Quota::create(PAGE_SIZE));
   KREQUIRE(quota.get() != nullptr);
   Quota& q = *quota.get();
 
@@ -98,7 +84,7 @@ KTEST(Quota, a_charge_holds_its_bytes_until_it_goes) {
     KEXPECT_EQ(q.used(), 100u);
 
     // Moving it moves the bytes, and the one moved from has nothing left to give back.
-    const QuotaCharge moved = std::move(*charge);
+    QuotaCharge moved = std::move(*charge);
     KEXPECT_EQ(moved.bytes(), 100u);
     KEXPECT_EQ(charge->bytes(), 0u);
     KEXPECT(charge->quota() == nullptr);
@@ -109,15 +95,15 @@ KTEST(Quota, a_charge_holds_its_bytes_until_it_goes) {
   KEXPECT(QuotaCharge::take(&q, PAGE_SIZE + 1).error() == Error::QuotaExceeded);
 
   // The kernel's own objects count against nothing, so nothing refuses them.
-  auto unlimited = QuotaCharge::take(nullptr, ~std::size_t{0});
+  auto unlimited = QuotaCharge::take(nullptr, ~0ul);
   KREQUIRE(unlimited.has_value());
   KEXPECT(unlimited->quota() == nullptr);
-  KEXPECT(unlimited->grow(~std::size_t{0}).has_value());
+  KEXPECT(unlimited->grow(~0ul).has_value());
 }
 
 KTEST(Quota, objects_count_until_they_are_gone) {
   constexpr std::size_t NOTIFICATIONS = 3;
-  const QuotaRef quota = QuotaRef::adopt(
+  QuotaRef quota = QuotaRef::adopt(
       Quota::create(sizeof(ipc::Endpoint) + NOTIFICATIONS * sizeof(ipc::Notification)));
   KREQUIRE(quota.get() != nullptr);
   Quota& q = *quota.get();
@@ -138,7 +124,7 @@ KTEST(Quota, objects_count_until_they_are_gone) {
   KEXPECT_EQ(q.used(), sizeof(ipc::Endpoint) + NOTIFICATIONS * sizeof(ipc::Notification));
 
   // What the kernel makes for itself counts against nothing.
-  const auto own = made(ipc::Notification::create());
+  auto own = made(ipc::Notification::create());
   KEXPECT(own->charged_to() == nullptr);
 
   // A capability keeps an object, and so its charge, after the reference it was made with is gone.
@@ -157,8 +143,7 @@ KTEST(Quota, objects_count_until_they_are_gone) {
 }
 
 KTEST(Quota, a_cspace_pays_for_its_table_as_it_grows) {
-  const QuotaRef quota =
-      QuotaRef::adopt(Quota::create(sizeof(ipc::CSpace) + sizeof(ipc::CapTableNode)));
+  QuotaRef quota = QuotaRef::adopt(Quota::create(sizeof(ipc::CSpace) + sizeof(ipc::CapTableNode)));
   KREQUIRE(quota.get() != nullptr);
   Quota& q = *quota.get();
 
@@ -167,10 +152,10 @@ KTEST(Quota, a_cspace_pays_for_its_table_as_it_grows) {
   KEXPECT_EQ(q.used(), sizeof(ipc::CSpace));
 
   // The first node takes the rest. Its slot 0 is never handed out, as that would be the null ID.
-  const auto object = made(ipc::Notification::create());
+  auto object = made(ipc::Notification::create());
   std::array<ipc::CapId, ipc::CSpace::SLOTS_PER_NODE - 1> ids{};
   for (ipc::CapId& id : ids) {
-    const auto inserted = cspace->insert(*object, CapRights::All);
+    auto inserted = cspace->insert(*object, CapRights::All);
     KREQUIRE(inserted.has_value());
     id = *inserted;
   }
@@ -189,7 +174,7 @@ KTEST(Quota, a_cspace_pays_for_its_table_as_it_grows) {
 
 KTEST(Quota, shared_memory_counts_every_page_while_anything_can_reach_it) {
   constexpr CapRights GROW = CapRights::Write | CapRights::Manage;
-  const QuotaRef quota = QuotaRef::adopt(Quota::create(64 * PAGE_SIZE));
+  QuotaRef quota = QuotaRef::adopt(Quota::create(64 * PAGE_SIZE));
   KREQUIRE(quota.get() != nullptr);
   Quota& q = *quota.get();
 
@@ -235,7 +220,7 @@ KTEST(Quota, a_tree_of_processes_shares_one) {
   KEXPECT(second->process().quota() != nullptr && second->process().quota() != tree);
 
   // Kept past the processes, to see that everything they were charged comes back.
-  const QuotaRef keep = QuotaRef::share(tree);
+  QuotaRef keep = QuotaRef::share(tree);
 
   // A process another one makes is in its tree, and spends the same quota.
   auto child = made(ipc::ProcessCap::create("quota-child", &first->process()));
@@ -247,7 +232,7 @@ KTEST(Quota, a_tree_of_processes_shares_one) {
   KEXPECT(child->cspace().charged_to() == tree);
   KEXPECT(child->charged_to() == tree);
 
-  const proc::ProcessId child_pid = child->pid();
+  proc::ProcessId child_pid = child->pid();
   KEXPECT(child->terminate(MANAGE, 0).has_value());
   KEXPECT(first->process().wait_child(child_pid).has_value());
   KEXPECT(first->terminate(MANAGE, 0).has_value());
@@ -262,10 +247,10 @@ KTEST(Quota, a_tree_of_processes_shares_one) {
 }
 
 KTEST(Quota, a_charge_counts_against_every_quota_above_too) {
-  const QuotaRef parent = QuotaRef::adopt(Quota::create(1000));
+  QuotaRef parent = QuotaRef::adopt(Quota::create(1000));
   KREQUIRE(parent.get() != nullptr);
-  const QuotaRef left = QuotaRef::adopt(Quota::create(800, parent.get()));
-  const QuotaRef right = QuotaRef::adopt(Quota::create(800, parent.get()));
+  QuotaRef left = QuotaRef::adopt(Quota::create(800, parent.get()));
+  QuotaRef right = QuotaRef::adopt(Quota::create(800, parent.get()));
   KREQUIRE(left.get() != nullptr && right.get() != nullptr);
   KEXPECT(left.get()->parent() == parent.get());
 
@@ -290,12 +275,12 @@ KTEST(Quota, a_charge_counts_against_every_quota_above_too) {
 KTEST(Quota, every_tree_is_under_a_root_sized_by_memory) {
   Quota* root = Quota::root();
   KREQUIRE(root != nullptr);
-  const std::size_t total = memory::pmm::total_bytes();
+  std::size_t total = memory::pmm::total_bytes();
   KEXPECT_EQ(root->limit(), Quota::root_limit_for(total));
   KEXPECT(root->parent() == nullptr);
   KEXPECT(Quota::tree_limit_for(total) < root->limit());
 
-  const QuotaRef tree = QuotaRef::adopt(Quota::create_tree());
+  QuotaRef tree = QuotaRef::adopt(Quota::create_tree());
   KREQUIRE(tree.get() != nullptr);
   KEXPECT_EQ(tree.get()->limit(), Quota::tree_limit_for(total));
   KEXPECT(tree.get()->parent() == root);
@@ -303,9 +288,9 @@ KTEST(Quota, every_tree_is_under_a_root_sized_by_memory) {
   // Objects of other tests may still be on their way out, which only ever lowers what the root
   // counts. So a charge big enough to tell apart from that, and ranges rather than equalities.
   constexpr std::size_t CHARGE = std::size_t{64} << 20;
-  const std::size_t before = root->used();
+  std::size_t before = root->used();
   KEXPECT(tree.get()->charge(CHARGE).has_value());
-  const std::size_t during = root->used();
+  std::size_t during = root->used();
   KEXPECT(during <= before + CHARGE);
   KEXPECT(during >= before + CHARGE / 2);
 
@@ -314,8 +299,8 @@ KTEST(Quota, every_tree_is_under_a_root_sized_by_memory) {
 }
 
 KTEST(Quota, anonymous_memory_counts_what_it_may_come_to) {
-  const QuotaRef quota = QuotaRef::adopt(Quota::create(64 * PAGE_SIZE));
-  const QuotaRef other = QuotaRef::adopt(Quota::create(64 * PAGE_SIZE));
+  QuotaRef quota = QuotaRef::adopt(Quota::create(64 * PAGE_SIZE));
+  QuotaRef other = QuotaRef::adopt(Quota::create(64 * PAGE_SIZE));
   KREQUIRE(quota.get() != nullptr && other.get() != nullptr);
   Quota& q = *quota.get();
 
@@ -337,10 +322,10 @@ KTEST(Quota, anonymous_memory_counts_what_it_may_come_to) {
   KEXPECT_EQ(q.used(), 24 * PAGE_SIZE);
 
   // A stack counts what it has, and what it grows by when it does.
-  const auto stack = space->alloc(2 * PAGE_SIZE, USER_RW | AccessFlags::Stack);
+  auto stack = space->alloc(2 * PAGE_SIZE, USER_RW | AccessFlags::Stack);
   KREQUIRE(stack.has_value());
   KEXPECT_EQ(q.used(), 26 * PAGE_SIZE);
-  const VirtualAddress below = *stack - static_cast<VirtualAddress::OffsetType>(PAGE_SIZE);
+  VirtualAddress below = *stack - static_cast<VirtualAddress::OffsetType>(PAGE_SIZE);
   KEXPECT(space->handle_page_fault(below, AccessFlags::Write).has_value());
   KEXPECT_EQ(q.used(), 27 * PAGE_SIZE);
 
@@ -362,13 +347,13 @@ KTEST(Quota, anonymous_memory_counts_what_it_may_come_to) {
 }
 
 KTEST(Quota, a_process_and_its_threads_count_against_their_tree) {
-  const auto created = proc::Process::create("quota-threads");
+  auto created = proc::Process::create("quota-threads");
   KREQUIRE(created.has_value());
   proc::Process& process = **created;
   Quota* tree = process.quota();
   KREQUIRE(tree != nullptr);
   KEXPECT(process.address_space()->quota() == tree);
-  const QuotaRef keep = QuotaRef::share(tree);
+  QuotaRef keep = QuotaRef::share(tree);
 
   constexpr std::size_t FOOTPRINT =
       sizeof(proc::Process) + sizeof(memory::vmm::AddressSpace) + PAGE_SIZE;
@@ -376,20 +361,20 @@ KTEST(Quota, a_process_and_its_threads_count_against_their_tree) {
 
   // Made and never started, so it never gets to ring 3. The kernel's part of it counts against the
   // tree, and so does all of its user stack, as memory of the address space.
-  const sched::UserThreadCreateOptions opts{};
-  const auto thread =
+  sched::UserThreadCreateOptions opts{};
+  auto thread =
       sched::Thread::create_user("quota-thread", &process, VirtualAddress{0x400000}, 0, opts);
   KREQUIRE(thread.has_value());
-  const std::size_t kernel_part = sizeof(sched::Thread) +
-                                  klib::maths::align_up(opts.kernel_stack_size, PAGE_SIZE) +
-                                  hw::fpu::area_size(false);
-  const std::size_t user_stack = klib::maths::align_up(opts.user_stack_size, PAGE_SIZE);
+  std::size_t kernel_part = sizeof(sched::Thread) +
+                            klib::maths::align_up(opts.kernel_stack_size, PAGE_SIZE) +
+                            hw::fpu::area_size(false);
+  std::size_t user_stack = klib::maths::align_up(opts.user_stack_size, PAGE_SIZE);
   KEXPECT_EQ(tree->used(), FOOTPRINT + kernel_part + user_stack);
 
   KEXPECT(sched::Thread::destroy(*thread).has_value());
   KEXPECT_EQ(tree->used(), FOOTPRINT);
 
-  const proc::ProcessId pid = process.pid();
+  proc::ProcessId pid = process.pid();
   process.exit(0);
   KEXPECT(proc::kernel_process()->wait_child(pid).has_value());
   KEXPECT(settles_to(*tree, 0));

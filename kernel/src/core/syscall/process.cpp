@@ -1,12 +1,26 @@
-#include "proc/process.hpp"
+module erebus.kernel;
 
-#include <algorithm>
-#include <array>
-#include <time/chrono.hpp>
-
-#include "core/ipc/object_cap.hpp"
-#include "hal/user.hpp"
-#include "handlers.hpp"
+import erebus.base;
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_syscall_handlers;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::syscall::handlers {
 namespace {
@@ -24,14 +38,14 @@ namespace {
 }  // namespace
 
 std::int64_t proc_create(const Frame& frame) noexcept {
-  const auto parent_id = frame.cap_arg<2>();
-  const auto cspace = caller_cspace();
-  if (const Error error = first_error(parent_id, cspace); error != Error::Success) [[unlikely]] {
+  auto parent_id = frame.cap_arg<2>();
+  auto cspace = caller_cspace();
+  if (Error error = first_error(parent_id, cspace); error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
 
   std::array<char, proc::Process::MAX_NAME_LEN> buffer{};
-  const auto name = copy_string_from_user(frame.address<0>(), frame.arg<1>(), buffer);
+  auto name = copy_string_from_user(frame.address<0>(), frame.arg<1>(), buffer);
   if (!name) [[unlikely]] {
     return encode_error(name.error());
   }
@@ -51,12 +65,12 @@ std::int64_t proc_create(const Frame& frame) noexcept {
     parent = &held_parent.object->process();
   }
 
-  const auto child = ipc::ProcessCap::create(*name, parent);
+  auto child = ipc::ProcessCap::create(*name, parent);
   if (!child) [[unlikely]] {
     return encode_error(child.error());
   }
 
-  const auto id = (*cspace)->insert(**child, ipc::CapRights::All);
+  auto id = (*cspace)->insert(**child, ipc::CapRights::All);
   if (!id) [[unlikely]] {
     (*child)->process().discard();
   }
@@ -65,13 +79,13 @@ std::int64_t proc_create(const Frame& frame) noexcept {
 }
 
 std::int64_t proc_fork(const Frame& frame) noexcept {
-  const auto cspace = caller_cspace();
+  auto cspace = caller_cspace();
   if (!cspace) [[unlikely]] {
     return encode_error(cspace.error());
   }
 
   std::array<char, proc::Process::MAX_NAME_LEN> buffer{};
-  const auto name = copy_string_from_user(frame.address<0>(), frame.arg<1>(), buffer);
+  auto name = copy_string_from_user(frame.address<0>(), frame.arg<1>(), buffer);
   if (!name) [[unlikely]] {
     return encode_error(name.error());
   }
@@ -82,7 +96,7 @@ std::int64_t proc_fork(const Frame& frame) noexcept {
   }
 
   // The child has no fault endpoint until ThreadConfigure gives it one.
-  const auto child = ipc::ProcessCap::fork_from(*self, *name, frame.address<2>(), frame.arg<3>());
+  auto child = ipc::ProcessCap::fork_from(*self, *name, frame.address<2>(), frame.arg<3>());
   if (!child) [[unlikely]] {
     return encode_error(child.error());
   }
@@ -92,13 +106,13 @@ std::int64_t proc_fork(const Frame& frame) noexcept {
 
 // Returns twice; see proc_fork_here in docs/syscalls.md for what the child gets.
 std::int64_t proc_fork_here(const Frame& frame) noexcept {
-  const auto ctx = caller_context();
+  auto ctx = caller_context();
   if (!ctx) [[unlikely]] {
     return encode_error(ctx.error());
   }
 
   std::array<char, proc::Process::MAX_NAME_LEN> buffer{};
-  const auto name = copy_string_from_user(frame.address<0>(), frame.arg<1>(), buffer);
+  auto name = copy_string_from_user(frame.address<0>(), frame.arg<1>(), buffer);
   if (!name) [[unlikely]] {
     return encode_error(name.error());
   }
@@ -121,12 +135,12 @@ std::int64_t proc_fork_here(const Frame& frame) noexcept {
   at.regs.rcx = from.rip;
   at.regs.r11 = from.rflags;
 
-  const auto child = ipc::ProcessCap::fork_here(*self, *name, at, **ctx);
+  auto child = ipc::ProcessCap::fork_here(*self, *name, at, **ctx);
   if (!child) [[unlikely]] {
     return encode_error(child.error());
   }
 
-  const auto id = hand_over(*(*ctx)->cspace(), *child);
+  auto id = hand_over(*(*ctx)->cspace(), *child);
   if (!id) [[unlikely]] {
     return encode_error(id.error());
   }
@@ -136,12 +150,12 @@ std::int64_t proc_fork_here(const Frame& frame) noexcept {
 }
 
 std::int64_t proc_exit(const Frame& frame) noexcept {
-  const auto proc_id = frame.cap_arg<0>();
+  auto proc_id = frame.cap_arg<0>();
   if (!proc_id) [[unlikely]] {
     return encode_error(proc_id.error());
   }
 
-  const auto status = static_cast<int>(frame.arg<1>());
+  auto status = static_cast<int>(frame.arg<1>());
   if (proc_id->is_null()) [[likely]] {
     proc::Process* self = proc::current_process();
     if (self == nullptr || self == proc::kernel_process()) [[unlikely]] {
@@ -158,14 +172,14 @@ std::int64_t proc_exit(const Frame& frame) noexcept {
 }
 
 std::int64_t proc_wait(const Frame& frame) noexcept {
-  const auto proc_id = frame.cap_arg<0>();
+  auto proc_id = frame.cap_arg<0>();
   if (!proc_id || frame.arg<1>() > 0xFFFFFFFFull) [[unlikely]] {
     return encode_error(!proc_id ? proc_id.error() : Error::InvalidArgument);
   }
 
-  const auto target = static_cast<proc::ProcessId>(frame.arg<1>());
-  const std::uint64_t timeout = frame.arg<2>();
-  const memory::VirtualAddress status_at = frame.address<3>();
+  auto target = static_cast<proc::ProcessId>(frame.arg<1>());
+  std::uint64_t timeout = frame.arg<2>();
+  memory::VirtualAddress status_at = frame.address<3>();
 
   // Checked first: once a child is collected, it cannot be waited for again.
   if (!status_at.is_null() && !hw::user::is_user_range(status_at, sizeof(int))) [[unlikely]] {
@@ -184,7 +198,7 @@ std::int64_t proc_wait(const Frame& frame) noexcept {
     collected = timeout == 0 ? self->wait_child(target, &status)
                              : self->wait_child_for(target, nanoseconds(timeout), &status);
   } else {
-    const auto process = acquire_cap<ipc::ProcessCap>(*proc_id);
+    auto process = acquire_cap<ipc::ProcessCap>(*proc_id);
     if (!process) [[unlikely]] {
       return encode_error(process.error());
     }
@@ -202,7 +216,7 @@ std::int64_t proc_wait(const Frame& frame) noexcept {
   }
 
   if (!status_at.is_null()) {
-    if (const auto copied = copy_to_user(status_at, status); !copied) [[unlikely]] {
+    if (auto copied = copy_to_user(status_at, status); !copied) [[unlikely]] {
       return encode_error(copied.error());
     }
   }
@@ -211,7 +225,7 @@ std::int64_t proc_wait(const Frame& frame) noexcept {
 }
 
 std::int64_t proc_id(const Frame& frame) noexcept {
-  const auto proc_cap = frame.cap_arg<0>();
+  auto proc_cap = frame.cap_arg<0>();
   if (!proc_cap) [[unlikely]] {
     return encode_error(proc_cap.error());
   }
@@ -230,17 +244,17 @@ std::int64_t proc_id(const Frame& frame) noexcept {
 }
 
 std::int64_t proc_grant(const Frame& frame) noexcept {
-  const auto proc_id = frame.cap_arg<0>();
-  const auto cap_id = frame.cap_arg<1>();
-  const auto mask = rights_arg(frame.arg<2>());
-  const auto cspace = caller_cspace();
+  auto proc_id = frame.cap_arg<0>();
+  auto cap_id = frame.cap_arg<1>();
+  auto mask = rights_arg(frame.arg<2>());
+  auto cspace = caller_cspace();
 
-  const Error error = first_error(proc_id, cap_id, mask, cspace);
+  Error error = first_error(proc_id, cap_id, mask, cspace);
   if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
 
-  const auto process = (*cspace)->acquire<ipc::ProcessCap>(*proc_id);
+  auto process = (*cspace)->acquire<ipc::ProcessCap>(*proc_id);
   if (!process) [[unlikely]] {
     return encode_error(process.error());
   }

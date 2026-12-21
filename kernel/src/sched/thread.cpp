@@ -1,23 +1,26 @@
-#include "sched/thread.hpp"
+module;
 
-#include <math/maths.hpp>
-#include <memory>
+#include <macros/assert.hpp>
+#include <macros/static_call.hpp>
 
-#include "crypto/random.hpp"
-#include "drivers/clock.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/user.hpp"
-#include "memory/heap.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm.hpp"
-#include "memory/shrinker.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "proc/process.hpp"
-#include "sched/scheduler.hpp"
-#include "utils/assert.hpp"
-#include "utils/lock.hpp"
-#include "utils/logger.hpp"
-#include "utils/rcu/rcu.hpp"
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :percpu;
+import :pmm;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::sched {
 namespace {
@@ -33,7 +36,7 @@ class StackCache {
   static constexpr std::size_t STACK_PAGES = DEFAULT_KSTACK_SIZE / memory::PAGE_SIZE;
 
   [[nodiscard]] bool put(memory::VirtualAddress base) noexcept {
-    const std::uint32_t node = node_of(base);
+    std::uint32_t node = node_of(base);
 
     utils::IrqSaveGuard guard{m_lock};
     if (m_count == CAPACITY) {
@@ -51,7 +54,7 @@ class StackCache {
     }
 
     std::uint32_t pick = m_count - 1;
-    const std::uint32_t home = hw::percpu::numa_node_id();
+    std::uint32_t home = hw::percpu::numa_node_id();
     for (std::uint32_t i = m_count; i-- > 0;) {
       if (m_entries[i].node == home) {
         pick = i;
@@ -59,7 +62,7 @@ class StackCache {
       }
     }
 
-    const memory::VirtualAddress base = m_entries[pick].base;
+    memory::VirtualAddress base = m_entries[pick].base;
     m_entries[pick] = m_entries[--m_count];
     m_reused.fetch_add(1, std::memory_order_relaxed);
     return base;
@@ -82,7 +85,7 @@ class StackCache {
 
     // Unmapping waits for the other CPUs, which is not for under a spinlock.
     for (std::uint32_t i = 0; i < count; ++i) {
-      if (const auto freed = memory::vmm::kernel_space()->free(going[i]); !freed) [[unlikely]] {
+      if (auto freed = memory::vmm::kernel_space()->free(going[i]); !freed) [[unlikely]] {
         utils::logger::warn("sched: leaking a cached stack: {:#x}\n",
                             std::to_underlying(freed.error()));
       }
@@ -104,7 +107,7 @@ class StackCache {
 
   // Where the memory of a stack came from, for a shrink of that node to find it.
   [[nodiscard]] static std::uint32_t node_of(memory::VirtualAddress base) noexcept {
-    const auto found = memory::vmm::kernel_space()->pagemap().translate(base);
+    auto found = memory::vmm::kernel_space()->pagemap().translate(base);
     return found ? memory::pmm::phys_to_page(found->phys_address)->get_numa_node() : 0;
   }
 
@@ -124,8 +127,8 @@ constinit memory::Shrinker g_stack_shrinker{&shrink_stacks, nullptr};
 
 [[nodiscard]] memory::heap::KmemCache* create_cache(std::size_t size,
                                                     std::size_t alignment) noexcept {
-  const auto cache = memory::heap::KmemCache::create(static_cast<std::uint32_t>(size),
-                                                     static_cast<std::uint32_t>(alignment));
+  auto cache = memory::heap::KmemCache::create(static_cast<std::uint32_t>(size),
+                                               static_cast<std::uint32_t>(alignment));
   if (!cache) {
     utils::logger::fatal("sched: cannot create a {}-byte object cache: {:#x}\n", size,
                          std::to_underlying(cache.error()));
@@ -136,7 +139,7 @@ constinit memory::Shrinker g_stack_shrinker{&shrink_stacks, nullptr};
 
 [[nodiscard]] Thread* allocate_thread() noexcept {
   KASSERT(g_thread_cache != nullptr);
-  const auto raw = g_thread_cache->alloc();
+  auto raw = g_thread_cache->alloc();
   return raw ? std::construct_at(static_cast<Thread*>(*raw)) : nullptr;
 }
 
@@ -274,13 +277,13 @@ void load_user_context(const Thread& next, hw::PerCpu* cpu) noexcept {
     cpu->pcid_manager.load(map);
   }
 
-  const std::uint64_t fs_base = next.arch_state().fs_base;
+  std::uint64_t fs_base = next.arch_state().fs_base;
   if (cpu->fs_base != fs_base) {
     hw::write::fs_base(fs_base);
     cpu->fs_base = fs_base;
   }
 
-  const std::uint64_t gs_base = next.arch_state().user_gs_base;
+  std::uint64_t gs_base = next.arch_state().user_gs_base;
   if (cpu->user_gs_base != gs_base) {
     hw::user::write_gs_base(gs_base);
     cpu->user_gs_base = gs_base;
@@ -347,7 +350,7 @@ void Thread::release_user_stack() noexcept {
   // By its top, which stays where it is when the stack grows down.
   memory::vmm::AddressSpace* space = m_process->address_space();
   if (space != nullptr) {
-    if (const auto res = space->free_containing(m_user_stack_top - 1); !res) [[unlikely]] {
+    if (auto res = space->free_containing(m_user_stack_top - 1); !res) [[unlikely]] {
       utils::logger::warn("sched: leaking the user stack of thread {}: {:#x}\n", m_tid,
                           std::to_underlying(res.error()));
     }
@@ -366,7 +369,7 @@ Thread::~Thread() noexcept {
       return;
     }
 
-    if (const auto res = memory::vmm::kernel_space()->free(m_stack_base); !res) [[unlikely]] {
+    if (auto res = memory::vmm::kernel_space()->free(m_stack_base); !res) [[unlikely]] {
       utils::logger::warn("sched: leaking the stack of thread {}: {:#x}\n", m_tid,
                           std::to_underlying(res.error()));
     }
@@ -385,7 +388,7 @@ auto Thread::create_kernel(std::string_view name, RawEntryFn entry, void* arg,
     return std::unexpected(Error::InvalidAlignment);
   }
 
-  const auto stack_size_checked = klib::maths::align_up_checked(opts.stack_size, memory::PAGE_SIZE);
+  auto stack_size_checked = klib::maths::align_up_checked(opts.stack_size, memory::PAGE_SIZE);
   if (!stack_size_checked) {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -396,13 +399,13 @@ auto Thread::create_kernel(std::string_view name, RawEntryFn entry, void* arg,
   }
 
   // The VMM would round the size up all the same. This way, the top of the stack is at the top.
-  const std::size_t stack_size = *stack_size_checked;
+  std::size_t stack_size = *stack_size_checked;
 
   memory::VirtualAddress stack_base =
       stack_size == DEFAULT_KSTACK_SIZE ? g_stacks.take() : memory::VirtualAddress{};
   if (stack_base.is_null()) {
     using memory::vmm::AccessFlags;
-    const auto stack_res = memory::vmm::kernel_space()->alloc(
+    auto stack_res = memory::vmm::kernel_space()->alloc(
         stack_size,
         AccessFlags::Read | AccessFlags::Write | AccessFlags::Stack | AccessFlags::Populate);
     if (!stack_res) {
@@ -441,8 +444,7 @@ auto Thread::create_kernel(std::string_view name, RawEntryFn entry, void* arg,
   thread->set_name(name);
 
   if (opts.allocate_amx || opts.allocate_fpu) {
-    const auto fpu_res =
-        opts.allocate_amx ? thread->request_amx_context() : thread->enable_fpu_context();
+    auto fpu_res = opts.allocate_amx ? thread->request_amx_context() : thread->enable_fpu_context();
     if (!fpu_res) {
       free_thread(thread);
       return std::unexpected(fpu_res.error());
@@ -458,8 +460,7 @@ auto Thread::create_user_half(std::string_view name, proc::Process* process,
                               std::size_t extra_charge) noexcept -> std::expected<Thread*, Error> {
   // What the kernel holds for the thread counts against its process's tree, and is refused before
   // anything is allocated. Its user stack is memory of the address space, which counts that.
-  const auto kernel_stack =
-      klib::maths::align_up_checked(opts.kernel_stack_size, memory::PAGE_SIZE);
+  auto kernel_stack = klib::maths::align_up_checked(opts.kernel_stack_size, memory::PAGE_SIZE);
   if (!kernel_stack) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -471,7 +472,7 @@ auto Thread::create_user_half(std::string_view name, proc::Process* process,
     return std::unexpected(charge.error());
   }
 
-  const ThreadCreateOptions kernel_opts{
+  ThreadCreateOptions kernel_opts{
       .stack_size = opts.kernel_stack_size,
       .priority = opts.priority,
       .preferred_cpu = opts.preferred_cpu,
@@ -483,7 +484,7 @@ auto Thread::create_user_half(std::string_view name, proc::Process* process,
       .initial_fs_base = opts.initial_fs_base,
   };
 
-  const auto created = create_kernel(name, &user_thread_start, nullptr, kernel_opts);
+  auto created = create_kernel(name, &user_thread_start, nullptr, kernel_opts);
   if (!created) {
     return created;
   }
@@ -504,12 +505,12 @@ auto Thread::create_user(std::string_view name, proc::Process* process,
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const auto stack_size = klib::maths::align_up_checked(opts.user_stack_size, memory::PAGE_SIZE);
+  auto stack_size = klib::maths::align_up_checked(opts.user_stack_size, memory::PAGE_SIZE);
   if (!stack_size) {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const auto created = create_user_half(name, process, opts, 0);
+  auto created = create_user_half(name, process, opts, 0);
   if (!created) {
     return created;
   }
@@ -517,7 +518,7 @@ auto Thread::create_user(std::string_view name, proc::Process* process,
   Thread* thread = *created;
 
   using memory::vmm::AccessFlags;
-  const auto stack = process->address_space()->alloc(
+  auto stack = process->address_space()->alloc(
       *stack_size, AccessFlags::Read | AccessFlags::Write | AccessFlags::User | AccessFlags::Stack);
   if (!stack) {
     (void)destroy(thread);
@@ -556,13 +557,13 @@ auto Thread::create_user_copy(std::string_view name, proc::Process* process,
 
   *resume = at;
 
-  const UserThreadCreateOptions opts{
+  UserThreadCreateOptions opts{
       .kernel_stack_size = original->m_stack_size,
       .priority = original->base_priority().priority_class,
       .allocate_amx = original->uses_amx(),
   };
 
-  const auto created = create_user_half(name, process, opts, sizeof(hw::user::ResumeFrame));
+  auto created = create_user_half(name, process, opts, sizeof(hw::user::ResumeFrame));
   if (!created) {
     memory::heap::kfree(resume);
     return created;
@@ -582,7 +583,7 @@ auto Thread::create_user_copy(std::string_view name, proc::Process* process,
     hw::fpu::saves(from.fpu_storage, from.xsave_mask);
     std::memcpy(to.fpu_storage, from.fpu_storage, from.fpu_buffer_size);
 
-    const bool bases_may_differ = hw::user::can_change_bases();
+    bool bases_may_differ = hw::user::can_change_bases();
     to.fs_base = bases_may_differ ? hw::read::fs_base() : from.fs_base;
     to.user_gs_base = bases_may_differ ? hw::user::read_gs_base() : from.user_gs_base;
     to.pkru = hw::user::read_pkru();
@@ -604,7 +605,7 @@ void Thread::user_thread_start(void* self) noexcept {
   // A copy of another thread carries on where that one was. The frame goes off the heap first,
   // with interrupts still on, and onto this stack, which is about to be given up for ring 3.
   hw::user::ResumeFrame* resume = std::exchange(thread->m_resume, nullptr);
-  const bool has_resume = resume != nullptr;
+  bool has_resume = resume != nullptr;
   hw::user::ResumeFrame frame{};
   if (has_resume) {
     frame = *resume;
@@ -656,7 +657,7 @@ auto Thread::adopt_boot_thread(std::uint32_t cpu_id, memory::VirtualAddress stac
   thread->m_expected_canary = generate_stack_canary();
   *thread->m_stack_base.as<volatile std::uint64_t>() = thread->m_expected_canary;
 
-  const auto now = drivers::SystemClock::now().raw_ns();
+  auto now = drivers::SystemClock::now().raw_ns();
   thread->m_stats.creation_time_ns = now;
   thread->m_stats.last_switch_in_ns = now;
   thread->m_stats.switch_count = 1;
@@ -682,11 +683,11 @@ auto Thread::destroy(Thread* thread) noexcept -> std::expected<void, Error> {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const ThreadFlags flags = thread->flags();
-  const ThreadState state = flags.get_state();
-  const bool never_ran = state == ThreadState::Created ||
-                         (state == ThreadState::Ready && thread->m_stats.switch_count == 0);
-  const bool scheduler_has_it = flags.get_on_runqueue() || flags.get_scheduled();
+  ThreadFlags flags = thread->flags();
+  ThreadState state = flags.get_state();
+  bool never_ran = state == ThreadState::Created ||
+                   (state == ThreadState::Ready && thread->m_stats.switch_count == 0);
+  bool scheduler_has_it = flags.get_on_runqueue() || flags.get_scheduled();
   if (thread == current() || (state != ThreadState::Dead && (!never_ran || scheduler_has_it))) {
     return std::unexpected(Error::InvalidState);
   }
@@ -716,13 +717,13 @@ auto Thread::enable_fpu_context() noexcept -> std::expected<void, Error> {
     return {};
   }
 
-  const auto area = g_fpu_cache->alloc();
+  auto area = g_fpu_cache->alloc();
   if (!area) {
     return std::unexpected(area.error());
   }
 
-  const std::size_t size = hw::fpu::area_size();
-  const std::uint64_t mask = hw::fpu::state_mask();
+  std::size_t size = hw::fpu::area_size();
+  std::uint64_t mask = hw::fpu::state_mask();
   std::memset(*area, 0, size);
   hw::fpu::init_area(*area, mask);
 
@@ -741,9 +742,9 @@ auto Thread::enable_fpu_context() noexcept -> std::expected<void, Error> {
 }
 
 auto Thread::request_amx_context() noexcept -> std::expected<void, Error> {
-  const auto is_unstarted = [this]() noexcept {
-    const ThreadFlags f = flags();
-    const ThreadState st = f.get_state();
+  auto is_unstarted = [this]() noexcept {
+    ThreadFlags f = flags();
+    ThreadState st = f.get_state();
     return !f.get_on_runqueue() && !f.get_scheduled() &&
            (st == ThreadState::Created || (st == ThreadState::Ready && m_stats.switch_count == 0));
   };
@@ -758,20 +759,20 @@ auto Thread::request_amx_context() noexcept -> std::expected<void, Error> {
   }
 
   // A user thread pays for the room tile data takes, on top of the area it had, if any.
-  const std::size_t added =
+  std::size_t added =
       hw::fpu::area_size(true) - (m_arch.fpu_storage != nullptr ? m_arch.fpu_buffer_size : 0);
-  if (const auto charged = m_charge.grow(added); !charged) [[unlikely]] {
+  if (auto charged = m_charge.grow(added); !charged) [[unlikely]] {
     return charged;
   }
 
-  const auto area = g_amx_fpu_cache->alloc();
+  auto area = g_amx_fpu_cache->alloc();
   if (!area) {
     m_charge.shrink(added);
     return std::unexpected(area.error());
   }
 
-  const std::size_t size = hw::fpu::area_size(true);
-  const std::uint64_t mask = hw::fpu::state_mask(true);
+  std::size_t size = hw::fpu::area_size(true);
+  std::uint64_t mask = hw::fpu::state_mask(true);
   std::memset(*area, 0, size);
 
   void* old_area;
@@ -812,14 +813,14 @@ KernelFpuSection Thread::begin_kernel_fpu() noexcept {
   KASSERT(!hw::percpu::can_sleep());
   KASSERT(!hw::percpu::in_interrupt());
 
-  const ThreadFlags before = flags();
+  ThreadFlags before = flags();
   if (before.get_in_kernel_fpu()) {
     return KernelFpuSection::Nested;
   }
 
   hw::percpu::preempt_disable();
 
-  const bool save = before.get_uses_fpu() && !before.get_is_kthread();
+  bool save = before.get_uses_fpu() && !before.get_is_kthread();
   if (save) {
     hw::fpu::saves(m_arch.fpu_storage, m_arch.xsave_mask);
     // Run kernel FPU code with default MXCSR, clean x87 stack, and zeroed upper AVX lanes
@@ -839,7 +840,7 @@ void Thread::end_kernel_fpu(KernelFpuSection section) noexcept {
 
   // What a kernel thread leaves behind only needs saving if it ever leaves the CPU, so that is
   // when it happens.
-  const bool dirty = section == KernelFpuSection::Direct && uses_fpu();
+  bool dirty = section == KernelFpuSection::Direct && uses_fpu();
   update_flags([dirty](ThreadFlags f) { return f.without_in_kernel_fpu().with_fpu_dirty(dirty); });
 
   if (section == KernelFpuSection::Saved) {
@@ -869,7 +870,7 @@ void Thread::prepare_initial_stack() noexcept {
 
 void Thread::set_name(std::string_view name) noexcept {
   m_name.fill('\0');
-  const std::size_t copy_len = (name.size() < (MAX_NAME_LEN - 1)) ? name.size() : MAX_NAME_LEN - 1;
+  std::size_t copy_len = (name.size() < (MAX_NAME_LEN - 1)) ? name.size() : MAX_NAME_LEN - 1;
   if (copy_len > 0) {
     std::memcpy(m_name.data(), name.data(), copy_len);
   }
@@ -937,7 +938,7 @@ void switch_to_locked(Thread* prev, Thread* next, SwitchReason reason, std::uint
   hw::PerCpu* cpu = hw::percpu::self();
   ArchitecturalState& prev_arch = prev->arch_state();
   const ArchitecturalState& next_arch = next->arch_state();
-  const ThreadFlags prev_flags = prev->flags();
+  ThreadFlags prev_flags = prev->flags();
 
   if (!prev_flags.get_is_kthread()) {
     save_user_state(prev_arch);
@@ -996,7 +997,7 @@ void switch_to_locked(Thread* prev, Thread* next, SwitchReason reason, std::uint
 
 void switch_to(Thread* prev, Thread* next, SwitchReason reason, std::uint64_t now_ns) noexcept {
   utils::IrqDisableGuard irq_guard{};
-  const std::uint64_t now = now_ns != 0 ? now_ns : drivers::SystemClock::now().raw_ns();
+  std::uint64_t now = now_ns != 0 ? now_ns : drivers::SystemClock::now().raw_ns();
   switch_to_locked(prev, next, reason, now);
 }
 }  // namespace kernel::sched

@@ -1,18 +1,9 @@
-#include "hal/timer/timer.hpp"
+#include <macros/ktest.hpp>
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <cstdint>
-#include <time/chrono.hpp>
-
-#include "drivers/clock.hpp"
-#include "hal/hal.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "ktest.hpp"
-#include "sched/scheduler.hpp"
-#include "utils/logger.hpp"
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -72,7 +63,7 @@ TimerAction probe_fired(Timer&, void* context) noexcept {
 
 template <typename Pred>
 [[nodiscard]] bool wait_for(Pred&& done, Duration timeout = 10_s) noexcept {
-  const TimePoint deadline = SystemClock::now() + timeout;
+  TimePoint deadline = SystemClock::now() + timeout;
   while (!done()) {
     if (SystemClock::now() > deadline) {
       return false;
@@ -86,7 +77,7 @@ template <typename Pred>
 
 // Sits out timers from earlier tests, which would otherwise show up in this one's numbers.
 void settle() noexcept {
-  const TimePoint end = SystemClock::now() + 5_ms;
+  TimePoint end = SystemClock::now() + 5_ms;
   while (SystemClock::now() < end) {
     hw::pause();
   }
@@ -105,7 +96,7 @@ Timer g_contested{};
 std::atomic<std::uint32_t> g_contested_runs{0};
 }  // namespace
 
-// ---- Fake time: what the queue decides, with nothing else going on ------------------------------
+// Fake time: what the queue decides, with nothing else going on.
 
 KTEST(TimerQueue, nothing_runs_before_its_deadline) {
   TimerQueue queue;
@@ -396,7 +387,7 @@ KTEST(TimerQueue, a_timer_stuck_in_the_past_cannot_take_over_the_cpu) {
   TimerQueue queue;
   (void)queue.add(scene.timer, at(100));
 
-  const std::uint32_t expired = queue.expire(100);
+  std::uint32_t expired = queue.expire(100);
 
   KEXPECT_EQ(expired, scene.runs);
   KEXPECT_LE(expired, 256u);
@@ -458,7 +449,7 @@ KTEST(LatencyEstimator, settles_on_what_it_measures) {
   KEXPECT_EQ(estimator.samples(), 200u);
 
   // Settled, it does not move for more of the same, though every one of them counts.
-  const std::uint64_t settled = estimator.advance_ns();
+  std::uint64_t settled = estimator.advance_ns();
   estimator.observe(4000);
   KEXPECT_EQ(estimator.advance_ns(), settled);
   KEXPECT_EQ(estimator.samples(), 201u);
@@ -478,7 +469,7 @@ KTEST(LatencyEstimator, leaves_more_room_when_latency_varies) {
 
 KTEST(LatencyEstimator, does_not_learn_from_something_else_keeping_interrupts_off) {
   LatencyEstimator estimator;
-  const std::uint64_t before = estimator.advance_ns();
+  std::uint64_t before = estimator.advance_ns();
 
   estimator.observe(LatencyEstimator::MAX_LATENCY_NS + 1);
   estimator.observe(100'000'000);
@@ -497,16 +488,15 @@ KTEST(LatencyEstimator, has_an_upper_limit) {
   KEXPECT_LE(estimator.advance_ns(), LatencyEstimator::MAX_LATENCY_NS);
 }
 
-// ---- Real hardware
-// -------------------------------------------------------------------------------
+// Real hardware.
 
 KTEST_ALL_CPUS(Timer, every_cpu_has_its_own_queue, cpu) {
   TimerQueue& queue = hw::percpu::timers();
 
   KEXPECT(&queue == &hw::percpu::cpu_area(cpu)->timers);
 
-  const auto address = reinterpret_cast<std::uintptr_t>(&queue);
-  const auto area = reinterpret_cast<std::uintptr_t>(hw::percpu::self());
+  auto address = reinterpret_cast<std::uintptr_t>(&queue);
+  auto area = reinterpret_cast<std::uintptr_t>(hw::percpu::self());
   KEXPECT_GE(address, area);
   KEXPECT_LT(address, area + sizeof(hw::PerCpu));
 }
@@ -518,9 +508,8 @@ KTEST_ALL_CPUS(Timer, never_goes_off_early_and_stays_on_its_cpu, cpu) {
     Probe probe;
     Timer timer{&probe_fired, &probe};
 
-    const TimePoint deadline =
-        SystemClock::now() +
-        Duration::nanoseconds(static_cast<std::int64_t>(1 + rng.below(200'000)));
+    TimePoint deadline = SystemClock::now() +
+                         Duration::nanoseconds(static_cast<std::int64_t>(1 + rng.below(200'000)));
     (void)timer.start_at(deadline);
 
     KREQUIRE(wait_for([&] { return probe.count.load(std::memory_order_acquire) == 1; }));
@@ -549,13 +538,13 @@ KTEST(Timer, real_timers_run_in_order) {
   } scene;
 
   std::array<Timer, 16> timers;
-  const TimePoint base = SystemClock::now() + 2_ms;
+  TimePoint base = SystemClock::now() + 2_ms;
 
   for (std::uint32_t i = 0; i < timers.size(); ++i) {
     timers[i].set_callback(
         [](Timer& timer, void* context) noexcept {
           auto* s = static_cast<Scene*>(context);
-          const std::uint64_t deadline = timer.deadline().raw_ns();
+          std::uint64_t deadline = timer.deadline().raw_ns();
           if (deadline < s->last_deadline.exchange(deadline, std::memory_order_relaxed)) {
             s->out_of_order.fetch_add(1, std::memory_order_relaxed);
           }
@@ -597,8 +586,8 @@ KTEST(Timer, the_hardware_is_only_touched_when_it_has_to_be) {
   Timer later{do_nothing};
   Timer sooner{do_nothing};
 
-  const std::uint64_t arms = queue.stats().hardware_arms;
-  const TimePoint base = SystemClock::now() + 1_s;
+  std::uint64_t arms = queue.stats().hardware_arms;
+  TimePoint base = SystemClock::now() + 1_s;
 
   (void)soon.start_at(base);
   KEXPECT_EQ(queue.stats().hardware_arms, arms + 1);
@@ -630,11 +619,11 @@ KTEST(Timer, a_long_wait_goes_in_legs_and_ends_on_time) {
   Probe probe;
   Timer timer{&probe_fired, &probe};
 
-  const std::uint64_t arms = queue.stats().hardware_arms;
-  const TimePoint deadline = SystemClock::now() + 2_ms;
+  std::uint64_t arms = queue.stats().hardware_arms;
+  TimePoint deadline = SystemClock::now() + 2_ms;
   (void)timer.start_at(deadline);
 
-  const bool fired = wait_for([&] { return probe.count.load(std::memory_order_acquire) == 1; });
+  bool fired = wait_for([&] { return probe.count.load(std::memory_order_acquire) == 1; });
   queue.limit_hardware_wait(hw::percpu::lapic().max_timer_delay_ns());
 
   KEXPECT(fired);
@@ -650,16 +639,16 @@ KTEST(Timer, can_be_started_on_another_cpu) {
     KTEST_SKIP("takes two CPUs");
   }
 
-  const std::uint32_t target = smp::online_cpus() - 1;
+  std::uint32_t target = smp::online_cpus() - 1;
 
   // That CPU is asleep, with nothing else that could wake it up.
   settle();
 
   Probe probe;
   Timer timer{&probe_fired, &probe};
-  const TimePoint deadline = SystemClock::now() + 500_us;
+  TimePoint deadline = SystemClock::now() + 500_us;
 
-  const auto started = timer.start_on(target, deadline);
+  auto started = timer.start_on(target, deadline);
   KREQUIRE(started.has_value());
   KEXPECT(!*started);
 
@@ -672,7 +661,7 @@ KTEST(Timer, can_be_started_on_another_cpu) {
 KTEST(Timer, refuses_a_cpu_that_is_not_there) {
   Timer timer{&probe_fired, nullptr};
 
-  const auto started = timer.start_on(smp::possible_cpus() + 1, SystemClock::now() + 1_ms);
+  auto started = timer.start_on(smp::possible_cpus() + 1, SystemClock::now() + 1_ms);
 
   KREQUIRE(!started.has_value());
   KEXPECT(started.error() == Error::InvalidState);
@@ -792,14 +781,14 @@ KTEST(Timer, a_periodic_timer_does_not_drift) {
               },
               &scene};
 
-  const TimePoint first = SystemClock::now() + 1_ms;
+  TimePoint first = SystemClock::now() + 1_ms;
   (void)timer.start_at(first);
 
   KEXPECT(wait_for([&] { return scene.runs.load(std::memory_order_acquire) == PERIODS; }));
   timer.cancel_sync();
 
   // Every period that went by is in here, whether it got a callback or was skipped.
-  const std::uint64_t periods = PERIODS - 1 + scene.missed.load(std::memory_order_relaxed);
+  std::uint64_t periods = PERIODS - 1 + scene.missed.load(std::memory_order_relaxed);
   KEXPECT_EQ(scene.last_deadline.load(std::memory_order_relaxed),
              first.raw_ns() + periods * static_cast<std::uint64_t>(PERIOD.to_ns()));
 }
@@ -823,7 +812,7 @@ KTEST(Timer, can_wake_a_thread) {
       },
       &scene);
 
-  const auto created = sched::Thread::spawn_kernel(
+  auto created = sched::Thread::spawn_kernel(
       "sleeper",
       +[](Scene* s) noexcept {
         s->sleeper.store(sched::current(), std::memory_order_release);
@@ -847,7 +836,7 @@ KTEST(Timer, can_wake_a_thread) {
   KREQUIRE(created.has_value());
   KEXPECT(sched::Scheduler::enqueue(*created).has_value());
 
-  const TimePoint give_up = SystemClock::now() + 10_s;
+  TimePoint give_up = SystemClock::now() + 10_s;
   while (!scene.awake.load(std::memory_order_acquire) && SystemClock::now() < give_up) {
     sched::Scheduler::yield();
     hw::pause();
@@ -865,14 +854,14 @@ KTEST(Timer, exact_timers_start_on_their_deadline) {
   static std::array<std::uint64_t, ROUNDS> normal;
   static std::array<std::uint64_t, ROUNDS> exact;
 
-  const auto measure = [](TimerPrecision precision, std::array<std::uint64_t, ROUNDS>& out) {
+  auto measure = [](TimerPrecision precision, std::array<std::uint64_t, ROUNDS>& out) {
     Rng rng{0x7E57};
 
     for (std::size_t round = 0; round < ROUNDS; ++round) {
       Probe probe;
       Timer timer{&probe_fired, &probe, precision};
 
-      const TimePoint deadline =
+      TimePoint deadline =
           SystemClock::now() +
           Duration::nanoseconds(static_cast<std::int64_t>(100'000 + rng.below(100'000)));
       (void)timer.start_at(deadline);
@@ -883,26 +872,26 @@ KTEST(Timer, exact_timers_start_on_their_deadline) {
 
       timer.cancel_sync();
 
-      const std::uint64_t fired = probe.fired_ns.load(std::memory_order_relaxed);
-      out[round] = fired >= deadline.raw_ns() ? fired - deadline.raw_ns() : ~std::uint64_t{0};
+      std::uint64_t fired = probe.fired_ns.load(std::memory_order_relaxed);
+      out[round] = fired >= deadline.raw_ns() ? fired - deadline.raw_ns() : ~0ul;
     }
   };
 
   // The first rounds are spent finding out how long interrupts take here. Earlier tests may have
   // taught the estimate all there is to know already, so what has to show is that it listened.
-  const std::uint64_t samples_before = hw::percpu::timers().latency_samples();
+  std::uint64_t samples_before = hw::percpu::timers().latency_samples();
   measure(TimerPrecision::Normal, normal);
   measure(TimerPrecision::Normal, normal);
   KEXPECT_GT(hw::percpu::timers().latency_samples(), samples_before);
 
   measure(TimerPrecision::Exact, exact);
 
-  const std::uint64_t worst_normal = *std::ranges::max_element(normal);
-  const std::uint64_t worst_exact = *std::ranges::max_element(exact);
-  const std::uint64_t median_normal = median(normal);
-  const std::uint64_t median_exact = median(exact);
-  const std::uint64_t p99_exact = exact[ROUNDS * 99 / 100];
-  const std::uint64_t p99_normal = normal[ROUNDS * 99 / 100];
+  std::uint64_t worst_normal = *std::ranges::max_element(normal);
+  std::uint64_t worst_exact = *std::ranges::max_element(exact);
+  std::uint64_t median_normal = median(normal);
+  std::uint64_t median_exact = median(exact);
+  std::uint64_t p99_exact = exact[ROUNDS * 99 / 100];
+  std::uint64_t p99_normal = normal[ROUNDS * 99 / 100];
 
   utils::logger::info("Timers: normal {} ns median, {} ns p99, {} ns worst\n", median_normal,
                       p99_normal, worst_normal);
@@ -910,8 +899,8 @@ KTEST(Timer, exact_timers_start_on_their_deadline) {
                       median_exact, p99_exact, worst_exact, hw::percpu::timers().advance_ns());
 
   // Nothing early, in either kind, which is what the marker would have shown.
-  KEXPECT_NE(worst_normal, ~std::uint64_t{0});
-  KEXPECT_NE(worst_exact, ~std::uint64_t{0});
+  KEXPECT_NE(worst_normal, ~0ul);
+  KEXPECT_NE(worst_exact, ~0ul);
 
   // A typical exact timer has to beat a typical normal one by a wide margin. The worst case is out
   // of this code's hands: on a VM, the host can take the CPU away at any moment.
@@ -929,7 +918,7 @@ TimerAction count_fired(Timer&, void* counters) noexcept {
 }
 
 void wait_out(Duration time) noexcept {
-  const TimePoint end = SystemClock::now() + time;
+  TimePoint end = SystemClock::now() + time;
   while (SystemClock::now() < end) {
     hw::pause();
   }
@@ -937,7 +926,7 @@ void wait_out(Duration time) noexcept {
 
 template <typename Pred>
 [[nodiscard]] bool wait_until_true(Pred&& done) noexcept {
-  const TimePoint deadline = SystemClock::now() + Duration::seconds(10);
+  TimePoint deadline = SystemClock::now() + Duration::seconds(10);
   while (!done()) {
     if (SystemClock::now() > deadline) {
       return false;
@@ -963,7 +952,7 @@ KTEST(TimerIdle, a_cancelled_timer_does_not_wake_an_idle_cpu) {
   KEXPECT(timer.cancel());
 
   queue.prepare_for_idle();
-  const auto before = queue.stats();
+  auto before = queue.stats();
 
   wait_out(Duration::milliseconds(3));
   KEXPECT_EQ(queue.stats().idle_wakeups, before.idle_wakeups);
@@ -996,7 +985,7 @@ KTEST(TimerIdle, the_hardware_moves_on_to_what_is_next) {
   KEXPECT(early.cancel());
 
   queue.prepare_for_idle();
-  const auto before = queue.stats();
+  auto before = queue.stats();
 
   // Nothing for the first timer's interrupt, which would find nothing to do, and the second one
   // still arrives.
@@ -1013,7 +1002,7 @@ KTEST(TimerIdle, an_armed_timer_is_left_alone) {
   TimerQueue& queue = hw::percpu::timers();
 
   (void)timer.start_after(Duration::milliseconds(1));
-  const auto before = queue.stats();
+  auto before = queue.stats();
 
   queue.prepare_for_idle();
 
@@ -1060,14 +1049,14 @@ KTEST(Timer, cancel_sync_leaves_nothing_of_a_timer_on_another_cpu) {
     KTEST_SKIP("takes a second CPU for the timer to go off on");
   }
 
-  const std::uint32_t cpu = smp::online_cpus() - 1;
+  std::uint32_t cpu = smp::online_cpus() - 1;
 
   g_abandoned.timer.set_callback(&check_for_owner, &g_abandoned);
 
   for (std::uint32_t round = 0; round < 3000; ++round) {
     g_abandoned.owned.store(true, std::memory_order_release);
 
-    const Duration delay = Duration::nanoseconds(2000 + (round % 64) * 50);
+    Duration delay = Duration::nanoseconds(2000 + (round % 64) * 50);
     KREQUIRE(g_abandoned.timer.start_on(cpu, SystemClock::now() + delay).has_value());
 
     wait_out(delay);

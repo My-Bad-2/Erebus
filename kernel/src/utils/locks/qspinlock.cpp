@@ -1,9 +1,21 @@
-#include <bit/bitfield.hpp>
+module;
 
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "utils/assert.hpp"
-#include "utils/locks/locks.hpp"
+#include <macros/assert.hpp>
+#include <macros/bitfield.hpp>
+
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_patch_irq;
+import :pagemap_detail;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::utils {
 namespace {
@@ -47,7 +59,7 @@ constexpr std::uint32_t PENDING_LOOPS = 512;
 }
 
 [[nodiscard]] McsNode* decode_tail(std::uint32_t raw) noexcept {
-  const QSpinlockWord word{raw};
+  QSpinlockWord word{raw};
   return &hw::percpu::cpu_area(word.get_tail_cpu_plus_one() - 1u)->qnodes[word.get_tail_idx()];
 }
 
@@ -81,7 +93,7 @@ void QSpinlock::slow_path_lock(std::uint32_t val) noexcept {
   // With only an owner and nobody waiting, try to become the pending waiter. It spins on the
   // lock word directly, which saves the queue node round trip for the common two-CPU case.
   if (!QSpinlockWord{val}.has_waiters()) {
-    const QSpinlockWord prev{m_val.fetch_or(PENDING_VAL, std::memory_order_acquire)};
+    QSpinlockWord prev{m_val.fetch_or(PENDING_VAL, std::memory_order_acquire)};
 
     if (!prev.has_waiters()) {
       if (prev.is_locked()) {
@@ -111,11 +123,11 @@ void QSpinlock::queue_and_lock() noexcept {
   McsNode* nodes = self->qnodes.data();
 
   // Only accessed on this CPU; an IRQ may nest and restore count before returning.
-  const std::uint32_t idx = self->qnode_count.load(std::memory_order_relaxed);
+  std::uint32_t idx = self->qnode_count.load(std::memory_order_relaxed);
   self->qnode_count.store(idx + 1u, std::memory_order_relaxed);
   std::atomic_signal_fence(std::memory_order_seq_cst);
 
-  const auto release_node = [&] {
+  auto release_node = [&] {
     std::atomic_signal_fence(std::memory_order_seq_cst);
     self->qnode_count.store(idx, std::memory_order_relaxed);
   };
@@ -131,7 +143,7 @@ void QSpinlock::queue_and_lock() noexcept {
   }
 
   McsNode* node = &nodes[idx];
-  const std::uint32_t tail = encode_tail(hw::percpu::id(), idx);
+  std::uint32_t tail = encode_tail(hw::percpu::id(), idx);
 
   node->locked.store(0, std::memory_order_relaxed);
   node->next.store(nullptr, std::memory_order_relaxed);

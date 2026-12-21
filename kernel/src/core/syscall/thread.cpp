@@ -1,13 +1,25 @@
-#include "sched/thread.hpp"
+module erebus.kernel;
 
-#include <array>
-
-#include "core/ipc/notification.hpp"
-#include "core/ipc/object_cap.hpp"
-#include "hal/smp/smp.hpp"
-#include "handlers.hpp"
-#include "proc/process.hpp"
-#include "sched/scheduler.hpp"
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_syscall_handlers;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::syscall::handlers {
 namespace {
@@ -21,12 +33,12 @@ std::expected<void, Error> configure_thread(ipc::ThreadCap& thread, ipc::CapRigh
       return std::unexpected(notification.error());
     }
 
-    const auto bound = thread.bind_notification(rights, *notification->object);
+    auto bound = thread.bind_notification(rights, *notification->object);
     if (!bound) [[unlikely]] {
       return bound;
     }
   } else {
-    const auto unbound = thread.unbind_notification(rights);
+    auto unbound = thread.unbind_notification(rights);
     if (!unbound) [[unlikely]] {
       return unbound;
     }
@@ -47,22 +59,22 @@ std::expected<void, Error> configure_thread(ipc::ThreadCap& thread, ipc::CapRigh
 }  // namespace
 
 std::int64_t thread_spawn(const Frame& frame) noexcept {
-  const auto proc_id = frame.cap_arg<0>();
-  const auto cspace = caller_cspace();
+  auto proc_id = frame.cap_arg<0>();
+  auto cspace = caller_cspace();
 
-  const Error error = first_error(proc_id, cspace);
+  Error error = first_error(proc_id, cspace);
   if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
 
   std::array<char, sched::Thread::MAX_NAME_LEN> buffer{};
-  const auto name = copy_string_from_user(frame.address<1>(), frame.arg<2>(), buffer);
+  auto name = copy_string_from_user(frame.address<1>(), frame.arg<2>(), buffer);
   if (!name) [[unlikely]] {
     return encode_error(name.error());
   }
 
-  const memory::VirtualAddress entry = frame.address<3>();
-  const std::uint64_t arg = frame.arg<4>();
+  memory::VirtualAddress entry = frame.address<3>();
+  std::uint64_t arg = frame.arg<4>();
 
   std::expected<ipc::CapRef<ipc::ThreadCap>, Error> thread = std::unexpected(Error::InvalidState);
   if (proc_id->is_null()) [[likely]] {
@@ -73,7 +85,7 @@ std::int64_t thread_spawn(const Frame& frame) noexcept {
 
     thread = ipc::ThreadCap::spawn_user(*self, *cspace, *name, entry, arg);
   } else {
-    const auto process = (*cspace)->acquire<ipc::ProcessCap>(*proc_id);
+    auto process = (*cspace)->acquire<ipc::ProcessCap>(*proc_id);
     if (!process) [[unlikely]] {
       return encode_error(process.error());
     }
@@ -85,7 +97,7 @@ std::int64_t thread_spawn(const Frame& frame) noexcept {
     return encode_error(thread.error());
   }
 
-  const auto inserted = (*cspace)->insert(**thread, ipc::CapRights::All);
+  auto inserted = (*cspace)->insert(**thread, ipc::CapRights::All);
   if (!inserted) [[unlikely]] {
     (void)(*thread)->request_exit(ipc::CapRights::Manage);
   }
@@ -94,7 +106,7 @@ std::int64_t thread_spawn(const Frame& frame) noexcept {
 }
 
 std::int64_t thread_exit(const Frame& frame) noexcept {
-  const auto thread_id = frame.cap_arg<0>();
+  auto thread_id = frame.cap_arg<0>();
   if (!thread_id) [[unlikely]] {
     return encode_error(thread_id.error());
   }
@@ -110,17 +122,17 @@ std::int64_t thread_exit(const Frame& frame) noexcept {
 }
 
 std::int64_t thread_configure(const Frame& frame) noexcept {
-  const auto target_id = frame.cap_arg<0>();
-  const auto notification_id = frame.cap_arg<1>();
-  const auto fault_id = frame.cap_arg<2>();
-  const auto cspace = caller_cspace();
+  auto target_id = frame.cap_arg<0>();
+  auto notification_id = frame.cap_arg<1>();
+  auto fault_id = frame.cap_arg<2>();
+  auto cspace = caller_cspace();
 
-  const Error error = first_error(target_id, notification_id, fault_id, cspace);
+  Error error = first_error(target_id, notification_id, fault_id, cspace);
   if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
 
-  const std::uint64_t requested_badge = frame.arg<3>();
+  std::uint64_t requested_badge = frame.arg<3>();
   ipc::Held<ipc::Endpoint> fault_endpoint{};
   std::uint64_t resolved_badge = 0;
   if (!fault_id->is_null()) {
@@ -129,7 +141,7 @@ std::int64_t thread_configure(const Frame& frame) noexcept {
       return encode_error(endpoint.error());
     }
 
-    const auto badge = resolve_badge(*endpoint, requested_badge);
+    auto badge = resolve_badge(*endpoint, requested_badge);
     if (!badge) [[unlikely]] {
       return encode_error(badge.error());
     }
@@ -164,7 +176,7 @@ std::int64_t thread_configure(const Frame& frame) noexcept {
     return encode_error(Error::InvalidArgument);
   }
 
-  const auto process = (*cspace)->acquire<ipc::ProcessCap>(*target_id);
+  auto process = (*cspace)->acquire<ipc::ProcessCap>(*target_id);
   if (!process) [[unlikely]] {
     return encode_error(process.error());
   }
@@ -185,12 +197,12 @@ std::int64_t thread_id(const Frame&) noexcept {
 std::int64_t thread_cpus(const Frame&) noexcept { return hw::smp::online_cpus(); }
 
 std::int64_t thread_stats(const Frame& frame) noexcept {
-  const auto thread_id = frame.cap_arg<0>();
+  auto thread_id = frame.cap_arg<0>();
   if (!thread_id) [[unlikely]] {
     return encode_error(thread_id.error());
   }
 
-  const memory::VirtualAddress out = frame.address<1>();
+  memory::VirtualAddress out = frame.address<1>();
 
   std::expected<sched::ThreadStats, Error> stats;
   if (thread_id->is_null()) [[likely]] {
@@ -206,9 +218,9 @@ std::int64_t thread_stats(const Frame& frame) noexcept {
 }
 
 std::int64_t thread_set_priority(const Frame& frame) noexcept {
-  const auto thread_id = frame.cap_arg<0>();
-  const auto prio = parse_user_priority(frame.arg<1>());
-  const Error error = first_error(thread_id, prio);
+  auto thread_id = frame.cap_arg<0>();
+  auto prio = parse_user_priority(frame.arg<1>());
+  Error error = first_error(thread_id, prio);
   if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }

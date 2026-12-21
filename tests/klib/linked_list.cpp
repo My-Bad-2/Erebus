@@ -1,7 +1,10 @@
-#include <containers/linked_list.hpp>
-#include <initializer_list>
+#include <macros/compiler.h>
 
-#include "ktest.hpp"
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.containers;
+import erebus.ktest;
 
 namespace ktest {
 namespace {
@@ -73,7 +76,7 @@ KTEST(SList, inserts_and_erases_after_a_position) {
   number_items();
   List list;
   list.insert_after(list.before_begin(), g_items[1]);
-  const auto it = list.insert_after(list.begin(), g_items[3]);
+  auto it = list.insert_after(list.begin(), g_items[3]);
   list.insert_after(list.begin(), g_items[2]);
   KEXPECT(holds(list, {1, 2, 3}));
   KEXPECT_EQ(it->value, 3);

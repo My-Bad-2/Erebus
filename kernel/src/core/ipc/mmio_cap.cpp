@@ -1,13 +1,29 @@
-#include <algorithm>
-#include <cstdint>
-#include <expected>
-#include <math/maths.hpp>
+module;
 
-#include "boot/boot.hpp"
-#include "core/ipc/driver_caps.hpp"
-#include "hal/smp/cpu_info.hpp"
-#include "memory/memory.hpp"
-#include "memory/vmm.hpp"
+#include <boot/limine.h>
+
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::ipc {
 namespace {
@@ -41,12 +57,12 @@ namespace {
     return true;
   }
 
-  const std::uint64_t start = base.value();
-  if (size > ~std::uint64_t{0} - start) [[unlikely]] {
+  std::uint64_t start = base.value();
+  if (size > ~0ul - start) [[unlikely]] {
     return true;
   }
 
-  const std::uint64_t end = start + size;
+  std::uint64_t end = start + size;
   for (std::uint64_t i = 0; i < memmap->entry_count; ++i) {
     const limine_memmap_entry& entry = *memmap->entries[i];
     if (entry.length == 0) {
@@ -59,7 +75,7 @@ namespace {
       case LIMINE_MEMMAP_BAD_MEMORY:
       case LIMINE_MEMMAP_EXECUTABLE_AND_MODULES:
       case LIMINE_MEMMAP_RESERVED_MAPPED: {
-        const std::uint64_t entry_end =
+        std::uint64_t entry_end =
             entry.length > ~0ul - entry.base ? ~0ul : entry.base + entry.length;
         if (start < entry_end && entry.base < end) {
           return true;
@@ -136,7 +152,7 @@ std::expected<memory::VirtualAddress, Error> MmioRegion::map_into(
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const std::size_t bytes = length == 0 ? m_size - offset : length;
+  std::size_t bytes = length == 0 ? m_size - offset : length;
   if (bytes > m_size - offset) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
@@ -178,15 +194,15 @@ std::expected<CapRef<MmioRegion>, Error> DeviceMemory::create_region(
 
   // Reject physical ranges past what the CPU's MAXPHYADDR can address without reserved-bit faults.
   const hw::CpuInfo* cpu = hw::profile_manager.get_current();
-  const std::uint32_t bits = cpu != nullptr && cpu->phys_addr_bits() != 0
-                                 ? std::min(cpu->phys_addr_bits(), std::uint32_t{52})
-                                 : 36;
-  const std::uint64_t limit = std::uint64_t{1} << bits;
+  std::uint32_t bits = cpu != nullptr && cpu->phys_addr_bits() != 0
+                           ? std::min(cpu->phys_addr_bits(), std::uint32_t{52})
+                           : 36;
+  std::uint64_t limit = std::uint64_t{1} << bits;
   if (base.value() >= limit || size > limit - base.value()) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const std::uint64_t end = base.value() + size;
+  std::uint64_t end = base.value() + size;
   if ((base.value() < INTERRUPT_RANGE_END && INTERRUPT_RANGE_START < end) ||
       memory::vmm::is_kernel_device(base, size)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);

@@ -1,11 +1,9 @@
-#include "ramdisk/backend.hpp"
+module erebus.svc.ramdisk;
 
-#include <bit>
-#include <cstring>
-#include <math/maths.hpp>
-#include <utility>
-
-#include "sys/syscalls.hpp"
+import erebus.base;
+import erebus.libc;
+import erebus.sys;
+import std;
 
 namespace user::ramdisk {
 RamDiskBackend::RamDiskBackend(sys::CapId vmo, std::byte* data, std::size_t size_bytes,
@@ -53,22 +51,22 @@ sys::Result<RamDiskBackend> RamDiskBackend::create(std::string_view name, std::u
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const auto raw_bytes = ulib::maths::checked_mul<std::uint64_t>(block_size, block_count);
+  auto raw_bytes = ulib::maths::checked_mul<std::uint64_t>(block_size, block_count);
   if (!raw_bytes) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const auto vmo_bytes = ulib::maths::align_up_checked<std::size_t>(*raw_bytes, sys::PAGE_SIZE);
+  auto vmo_bytes = ulib::maths::align_up_checked<std::size_t>(*raw_bytes, sys::PAGE_SIZE);
   if (!vmo_bytes) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const auto vmo = sys::cap::create_vmo(*vmo_bytes);
+  auto vmo = sys::cap::create_vmo(*vmo_bytes);
   if (!vmo) [[unlikely]] {
     return std::unexpected(vmo.error());
   }
 
-  const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite);
+  auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite);
   if (!mapped) [[unlikely]] {
     (void)sys::cap::remove(sys::NULL_CAP, *vmo);
     return std::unexpected(mapped.error());
@@ -100,8 +98,8 @@ sys::Result<std::uint32_t> RamDiskBackend::execute(const blk_server::IoRequest& 
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const std::size_t byte_off = req.lba * m_info.block_size;
-  const std::size_t byte_len = static_cast<std::size_t>(req.block_count) * m_info.block_size;
+  std::size_t byte_off = req.lba * m_info.block_size;
+  std::size_t byte_len = static_cast<std::size_t>(req.block_count) * m_info.block_size;
 
   switch (req.op) {
     case rt::blk::IoOp::Read:

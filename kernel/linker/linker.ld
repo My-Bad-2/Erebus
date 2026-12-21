@@ -68,7 +68,7 @@ SECTIONS {
         *(.got .got.plt)
     } :rodata
 
-    /* The test kernel's registered tests (tests/framework/ktest.hpp); empty in the release build. */
+    /* The test kernel's registered tests (erebus.ktest); empty in the release build. */
     .ktest : {
         . = ALIGN(8);
         PROVIDE_HIDDEN(__ktest_cases_start = .);

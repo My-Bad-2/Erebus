@@ -1,10 +1,24 @@
-#include "core/cap.hpp"
+module erebus.kernel;
 
-#include <atomic>
-
-#include "core/cspace.hpp"
-#include "sched/workqueue.hpp"
-#include "utils/rcu/rcu.hpp"
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::ipc {
 namespace {

@@ -1,23 +1,19 @@
 // The Memory family from user code: anonymous memory, shared objects, and what the kernel says
 // about memory and quotas.
-#include <array>
-#include <atomic>
-#include <cstddef>
-#include <cstdint>
-#include <span>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "ktest.hpp"
-#include "rt/thread.hpp"
-#include "support.hpp"
-#include "sys/invoker.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.sys;
+import erebus.rt;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
 constexpr std::size_t PAGE = 4096;
 
 [[nodiscard]] bool all_zero(std::span<const std::byte> bytes) noexcept {
-  for (const std::byte b : bytes) {
+  for (std::byte b : bytes) {
     if (b != std::byte{0}) {
       return false;
     }
@@ -51,10 +47,10 @@ void copy_until_told(void* context) noexcept {
 
 KTEST(Memory, allocate_gives_zeroed_memory_that_can_be_written) {
   constexpr std::size_t SIZE = 3 * PAGE;
-  const auto memory = sys::mem::allocate(SIZE);
+  auto memory = sys::mem::allocate(SIZE);
   KREQUIRE_OK(memory);
 
-  const std::span<std::byte> bytes = bytes_at(*memory, SIZE);
+  std::span<std::byte> bytes = bytes_at(*memory, SIZE);
   KEXPECT(all_zero(bytes));
   for (std::size_t i = 0; i < bytes.size(); ++i) {
     bytes[i] = static_cast<std::byte>(i * 13);
@@ -68,8 +64,8 @@ KTEST(Memory, allocate_gives_zeroed_memory_that_can_be_written) {
 }
 
 KTEST(Memory, populated_memory_is_there_at_once) {
-  const auto memory = sys::mem::allocate(
-      PAGE, sys::AccessFlags::ReadWrite | sys::AccessFlags::Populate, sys::PageSize::Default);
+  auto memory = sys::mem::allocate(PAGE, sys::AccessFlags::ReadWrite | sys::AccessFlags::Populate,
+                                   sys::PageSize::Default);
   KREQUIRE_OK(memory);
   KEXPECT(all_zero(bytes_at(*memory, PAGE)));
   KEXPECT_OK(sys::mem::unmap(*memory));
@@ -88,7 +84,7 @@ KTEST(Memory, allocate_refuses_what_it_does_not_know) {
 }
 
 KTEST(Memory, a_hint_on_memory_already_there_is_refused) {
-  const auto memory = sys::mem::allocate(PAGE);
+  auto memory = sys::mem::allocate(PAGE);
   KREQUIRE_OK(memory);
   KEXPECT_ERROR(
       sys::mem::allocate(PAGE, sys::AccessFlags::ReadWrite, sys::PageSize::Size4K, *memory),
@@ -96,7 +92,7 @@ KTEST(Memory, a_hint_on_memory_already_there_is_refused) {
   KEXPECT_OK(sys::mem::unmap(*memory));
 
   // Free again, so the same hint is fine.
-  const auto again =
+  auto again =
       sys::mem::allocate(PAGE, sys::AccessFlags::ReadWrite, sys::PageSize::Size4K, *memory);
   KEXPECT_OK(again);
   KEXPECT_EQ(again.value_or(nullptr), *memory);
@@ -107,7 +103,7 @@ KTEST(Memory, a_hint_on_memory_already_there_is_refused) {
 
 // Write goes, and comes back. A child that writes in between faults.
 KTEST(Memory, protect_takes_permissions_away_and_gives_them_back) {
-  const auto memory = sys::mem::allocate(PAGE);
+  auto memory = sys::mem::allocate(PAGE);
   KREQUIRE_OK(memory);
   auto* word = static_cast<volatile std::uint64_t*>(*memory);
   *word = 1;
@@ -115,7 +111,7 @@ KTEST(Memory, protect_takes_permissions_away_and_gives_them_back) {
   KREQUIRE_OK(sys::mem::protect(*memory, PAGE, sys::AccessFlags::Read));
   KEXPECT_EQ(*word, 1u);
 
-  const auto status = in_child("read-only", [word] {
+  auto status = in_child("read-only", [word] {
     *word = 2;
     return 0;
   });
@@ -132,7 +128,7 @@ KTEST(Memory, protect_takes_permissions_away_and_gives_them_back) {
 }
 
 KTEST(Memory, info_adds_up) {
-  const auto info = sys::mem::info();
+  auto info = sys::mem::info();
   KREQUIRE_OK(info);
   KEXPECT_GT(info->total_bytes, 0u);
   KEXPECT_LE(info->free_bytes, info->total_bytes);
@@ -154,22 +150,22 @@ KTEST(Memory, info_adds_up) {
 KTEST(Memory, allocations_count_against_the_quota) {
   constexpr std::size_t SIZE = 16 << 20;
   constexpr std::size_t MARGIN = 1 << 20;
-  const auto before = sys::mem::info();
+  auto before = sys::mem::info();
   KREQUIRE_OK(before);
 
   // Not touched, so nothing but the commitment can account for the difference.
-  const auto memory = sys::mem::allocate(SIZE);
+  auto memory = sys::mem::allocate(SIZE);
   KREQUIRE_OK(memory);
-  const auto during = sys::mem::info();
+  auto during = sys::mem::info();
   KREQUIRE_OK(during);
   KEXPECT_GE(during->quota_used + MARGIN, before->quota_used + SIZE);
   KEXPECT_OK(sys::mem::unmap(*memory));
 
   // Measured again, as the unmap gave the charge back.
-  const auto after = sys::mem::info();
+  auto after = sys::mem::info();
   KREQUIRE_OK(after);
-  const std::size_t too_much = (after->quota_available & ~(PAGE - 1)) + 64 * MARGIN;
-  const auto refused = sys::mem::allocate(too_much);
+  std::size_t too_much = (after->quota_available & ~(PAGE - 1)) + 64 * MARGIN;
+  auto refused = sys::mem::allocate(too_much);
   KEXPECT_ERROR(refused, sys::Error::QuotaExceeded);
   if (refused) {
     (void)sys::mem::unmap(*refused);  // so that the tests after this one still have a quota
@@ -177,11 +173,11 @@ KTEST(Memory, allocations_count_against_the_quota) {
 }
 
 KTEST(Memory, a_shared_object_shows_the_same_pages_wherever_it_is_mapped) {
-  const auto object = sys::cap::create_vmo(2 * PAGE);
+  auto object = sys::cap::create_vmo(2 * PAGE);
   KREQUIRE_OK(object);
 
-  const auto first = sys::mem::map_object(*object);
-  const auto second = sys::mem::map_object(*object);
+  auto first = sys::mem::map_object(*object);
+  auto second = sys::mem::map_object(*object);
   KREQUIRE_OK(first);
   KREQUIRE_OK(second);
   KEXPECT_NE(*first, *second);
@@ -194,10 +190,10 @@ KTEST(Memory, a_shared_object_shows_the_same_pages_wherever_it_is_mapped) {
   KEXPECT_EQ(other[PAGE / sizeof(std::uint64_t)], 0x2222u);
 
   // A slice of the second page alone, read-only.
-  const auto slice = sys::mem::derive_object(*object, 1, 1, sys::CapRights::Read);
+  auto slice = sys::mem::derive_object(*object, 1, 1, sys::CapRights::Read);
   KREQUIRE_OK(slice);
   KEXPECT_ERROR(sys::mem::map_object(*slice), sys::Error::AccessDenied);
-  const auto view = sys::mem::map_object(*slice, sys::AccessFlags::Read);
+  auto view = sys::mem::map_object(*slice, sys::AccessFlags::Read);
   KREQUIRE_OK(view);
   KEXPECT_EQ(*static_cast<volatile std::uint64_t*>(*view), 0x2222u);
   KEXPECT_ERROR(sys::mem::derive_object(*object, 2, 1), sys::Error::OutOfBounds);
@@ -205,13 +201,12 @@ KTEST(Memory, a_shared_object_shows_the_same_pages_wherever_it_is_mapped) {
   // Physical addresses, for devices: page-aligned, and not for a page past the end. They take
   // Manage, which mapping does not: neither the read-only slice nor a copy that may only map the
   // object gets them.
-  const auto physical = sys::mem::translate_object(*object, 0);
+  auto physical = sys::mem::translate_object(*object, 0);
   KEXPECT_OK(physical);
   KEXPECT_EQ(physical.value_or(1) % PAGE, 0u);
   KEXPECT_ERROR(sys::mem::translate_object(*object, 2), sys::Error::OutOfBounds);
   KEXPECT_ERROR(sys::mem::translate_object(*slice, 0), sys::Error::AccessDenied);
-  const auto mapper =
-      sys::cap::copy(sys::NULL_CAP, *object, sys::NULL_CAP, sys::CapRights::ReadWrite);
+  auto mapper = sys::cap::copy(sys::NULL_CAP, *object, sys::NULL_CAP, sys::CapRights::ReadWrite);
   KREQUIRE_OK(mapper);
   KEXPECT_ERROR(sys::mem::translate_object(*mapper, 0), sys::Error::AccessDenied);
   KEXPECT_OK(sys::cap::remove(sys::NULL_CAP, *mapper));
@@ -247,7 +242,7 @@ KTEST(Memory, a_page_unmapped_under_a_copy_is_never_written_after_it_is_gone) {
   constexpr std::uint64_t LIMIT_NS = 2'000'000'000;
   constexpr auto POPULATED = sys::AccessFlags::ReadWrite | sys::AccessFlags::Populate;
 
-  const auto first = sys::mem::allocate(PAGE, POPULATED);
+  auto first = sys::mem::allocate(PAGE, POPULATED);
   KREQUIRE_OK(first);
   void* target = *first;
 
@@ -257,11 +252,11 @@ KTEST(Memory, a_page_unmapped_under_a_copy_is_never_written_after_it_is_gone) {
   while (race.copies.load() == 0) {
     sys::thread::yield();
   }
-  const std::uint64_t copies_before = race.copies.load();
+  std::uint64_t copies_before = race.copies.load();
 
   int dirty = 0;
   std::array<void*, KEPT> kept{};
-  const auto look_at = [&dirty](void*& page) {
+  auto look_at = [&dirty](void*& page) {
     if (page != nullptr) {
       dirty += all_zero(bytes_at(page, PAGE)) ? 0 : 1;
       (void)sys::mem::unmap(page);
@@ -269,8 +264,8 @@ KTEST(Memory, a_page_unmapped_under_a_copy_is_never_written_after_it_is_gone) {
     }
   };
 
-  const std::uint64_t give_up = sys::time::now() + LIMIT_NS;
-  const auto enough = [&](int round) {
+  std::uint64_t give_up = sys::time::now() + LIMIT_NS;
+  auto enough = [&](int round) {
     return round >= ROUNDS &&
            (race.copies.load() - copies_before >= MIN_COPIES || sys::time::now() >= give_up);
   };
@@ -278,7 +273,7 @@ KTEST(Memory, a_page_unmapped_under_a_copy_is_never_written_after_it_is_gone) {
   for (int round = 0; !enough(round); ++round) {
     (void)sys::mem::unmap(target);
 
-    const auto fresh = sys::mem::allocate(PAGE, POPULATED);
+    auto fresh = sys::mem::allocate(PAGE, POPULATED);
     if (!fresh) {
       break;
     }
@@ -292,7 +287,7 @@ KTEST(Memory, a_page_unmapped_under_a_copy_is_never_written_after_it_is_gone) {
     sys::thread::yield();
   }
 
-  const std::uint64_t copies_during = race.copies.load() - copies_before;
+  std::uint64_t copies_during = race.copies.load() - copies_before;
   race.stop.store(true);
   KEXPECT_OK(copier->join());
   for (void*& page : kept) {

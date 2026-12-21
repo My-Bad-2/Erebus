@@ -1,14 +1,12 @@
 // The Ipc family from user code: notifications, and messages between threads and processes,
 // short ones in registers and long ones through each thread's IPC buffer.
-#include <array>
-#include <atomic>
-#include <cstdint>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "ktest.hpp"
-#include "rt/io_ring.hpp"
-#include "rt/thread.hpp"
-#include "support.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.sys;
+import erebus.rt;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -32,14 +30,14 @@ struct Server {
 
 void receive_one(void* context) noexcept {
   auto& server = *static_cast<Server*>(context);
-  const auto message = sys::ipc::recv(server.endpoint);
+  auto message = sys::ipc::recv(server.endpoint);
   if (!message) {
     server.error = message.error();
     return;
   }
 
   server.received = *message;
-  const std::size_t length = message->tag.get_length();
+  std::size_t length = message->tag.get_length();
   const sys::IpcBuffer* buffer = sys::ipc::default_buffer();
   for (std::size_t i = 0; i < length; ++i) {
     server.words[i] = i < sys::MsgTag::MAX_INLINE_WORDS
@@ -63,7 +61,7 @@ void answer_calls(void* context) noexcept {
     answer.words[5] = request->badge;
 
     if (round + 1 == server.rounds) {
-      if (const auto replied = sys::ipc::reply(answer); !replied) {
+      if (auto replied = sys::ipc::reply(answer); !replied) {
         server.error = replied.error();
       }
       return;
@@ -79,9 +77,9 @@ void answer_calls(void* context) noexcept {
 }  // namespace
 
 KTEST(Notification, poll_takes_every_bit_at_once_and_leaves_none) {
-  const auto notification = sys::cap::create_notification();
+  auto notification = sys::cap::create_notification();
   KREQUIRE_OK(notification);
-  const auto badged = sys::cap::mint(NULL_CAP, *notification, NULL_CAP, sys::CapRights::Write, 0x8);
+  auto badged = sys::cap::mint(NULL_CAP, *notification, NULL_CAP, sys::CapRights::Write, 0x8);
   KREQUIRE_OK(badged);
 
   KEXPECT_EQ(sys::ipc::poll(*notification).value_or(1), 0u);
@@ -100,7 +98,7 @@ KTEST(Notification, poll_takes_every_bit_at_once_and_leaves_none) {
 }
 
 KTEST(Notification, wait_sleeps_until_a_signal_comes) {
-  const auto notification = sys::cap::create_notification();
+  auto notification = sys::cap::create_notification();
   KREQUIRE_OK(notification);
 
   struct Waiter {
@@ -129,27 +127,27 @@ KTEST(Notification, wait_sleeps_until_a_signal_comes) {
 }
 
 KTEST(Endpoint, nothing_waits_with_try_and_nobody_there) {
-  const auto endpoint = sys::cap::create_endpoint();
+  auto endpoint = sys::cap::create_endpoint();
   KREQUIRE_OK(endpoint);
 
   KEXPECT_ERROR(sys::ipc::try_send(*endpoint, Message{LABEL}), Error::WouldBlock);
   KEXPECT_ERROR(sys::ipc::try_recv(*endpoint), Error::WouldBlock);
 
   // Without Write, nothing goes in; without Read, nothing comes out.
-  const auto receiver = sys::cap::copy(NULL_CAP, *endpoint, NULL_CAP, sys::CapRights::Read);
-  const auto sender = sys::cap::copy(NULL_CAP, *endpoint, NULL_CAP, sys::CapRights::Write);
+  auto receiver = sys::cap::copy(NULL_CAP, *endpoint, NULL_CAP, sys::CapRights::Read);
+  auto sender = sys::cap::copy(NULL_CAP, *endpoint, NULL_CAP, sys::CapRights::Write);
   KREQUIRE_OK(receiver);
   KREQUIRE_OK(sender);
   KEXPECT_ERROR(sys::ipc::try_send(*receiver, Message{LABEL}), Error::AccessDenied);
   KEXPECT_ERROR(sys::ipc::try_recv(*sender), Error::AccessDenied);
 
-  for (const CapId id : {*sender, *receiver, *endpoint}) {
+  for (CapId id : {*sender, *receiver, *endpoint}) {
     KEXPECT_OK(sys::cap::remove(NULL_CAP, id));
   }
 }
 
 KTEST(Endpoint, six_words_go_across_in_registers) {
-  const auto endpoint = sys::cap::create_endpoint();
+  auto endpoint = sys::cap::create_endpoint();
   KREQUIRE_OK(endpoint);
 
   Server server{.endpoint = *endpoint};
@@ -174,7 +172,7 @@ KTEST(Endpoint, six_words_go_across_in_registers) {
 // Words past the sixth come out of the sender's IPC buffer and into the receiver's, which are
 // different threads' and so different buffers.
 KTEST(Endpoint, long_messages_go_through_each_threads_buffer) {
-  const auto endpoint = sys::cap::create_endpoint();
+  auto endpoint = sys::cap::create_endpoint();
   KREQUIRE_OK(endpoint);
 
   Server server{.endpoint = *endpoint};
@@ -195,7 +193,7 @@ KTEST(Endpoint, long_messages_go_through_each_threads_buffer) {
   KEXPECT_BYTES_EQ(std::span{server.words}, std::span{words});
 
   // More than fits is refused before anything is sent.
-  const std::array<std::uint64_t, sys::MsgTag::MAX_TOTAL_WORDS + 1> too_many{};
+  std::array<std::uint64_t, sys::MsgTag::MAX_TOTAL_WORDS + 1> too_many{};
   KEXPECT_ERROR(sys::ipc::send_extended(*endpoint, LABEL, too_many), Error::InvalidArgument);
 
   KEXPECT_OK(sys::cap::remove(NULL_CAP, *endpoint));
@@ -203,8 +201,8 @@ KTEST(Endpoint, long_messages_go_through_each_threads_buffer) {
 
 // A capability sent along lands in the receiver's CSpace, under an ID of its own there.
 KTEST(Endpoint, capabilities_go_along_with_a_message) {
-  const auto endpoint = sys::cap::create_endpoint();
-  const auto notification = sys::cap::create_notification();
+  auto endpoint = sys::cap::create_endpoint();
+  auto notification = sys::cap::create_notification();
   KREQUIRE_OK(endpoint);
   KREQUIRE_OK(notification);
 
@@ -212,7 +210,7 @@ KTEST(Endpoint, capabilities_go_along_with_a_message) {
   auto thread = rt::Thread::spawn("server", &receive_one, &server);
   KREQUIRE_OK(thread);
 
-  const sys::CapTransfer transfer{
+  sys::CapTransfer transfer{
       .src_cap = *notification, .rights_mask = sys::CapRights::Write, .new_badge = 0x40};
   KEXPECT_OK(sys::ipc::send_extended(*endpoint, LABEL, std::array<std::uint64_t, 1>{7},
                                      std::span{&transfer, 1}));
@@ -229,16 +227,15 @@ KTEST(Endpoint, capabilities_go_along_with_a_message) {
   KEXPECT_EQ(sys::ipc::poll(*notification).value_or(0), 0x40u);
   KEXPECT_ERROR(sys::ipc::poll(server.received_cap), Error::AccessDenied);
 
-  for (const CapId id : {server.received_cap, *notification, *endpoint}) {
+  for (CapId id : {server.received_cap, *notification, *endpoint}) {
     KEXPECT_OK(sys::cap::remove(NULL_CAP, id));
   }
 }
 
 KTEST(Endpoint, call_and_reply_make_a_round_trip_with_the_callers_badge) {
-  const auto endpoint = sys::cap::create_endpoint();
+  auto endpoint = sys::cap::create_endpoint();
   KREQUIRE_OK(endpoint);
-  const auto client =
-      sys::cap::mint(NULL_CAP, *endpoint, NULL_CAP, sys::CapRights::ClientCall, 0x77);
+  auto client = sys::cap::mint(NULL_CAP, *endpoint, NULL_CAP, sys::CapRights::ClientCall, 0x77);
   KREQUIRE_OK(client);
 
   Server server{.endpoint = *endpoint, .rounds = 3};
@@ -246,7 +243,7 @@ KTEST(Endpoint, call_and_reply_make_a_round_trip_with_the_callers_badge) {
   KREQUIRE_OK(thread);
 
   for (std::uint64_t round = 0; round < 3; ++round) {
-    const auto answer = sys::ipc::call(*client, Message{LABEL, round, 1, 2, 3, 4});
+    auto answer = sys::ipc::call(*client, Message{LABEL, round, 1, 2, 3, 4});
     KREQUIRE_OK(answer);
     KEXPECT_EQ(answer->tag.get_label(), LABEL + 1);
     KEXPECT_EQ(answer->words[0], round + 1);
@@ -262,7 +259,7 @@ KTEST(Endpoint, call_and_reply_make_a_round_trip_with_the_callers_badge) {
 
 // The right to answer can be kept as a capability, and used after the server went on.
 KTEST(Endpoint, a_saved_reply_answers_later) {
-  const auto endpoint = sys::cap::create_endpoint();
+  auto endpoint = sys::cap::create_endpoint();
   KREQUIRE_OK(endpoint);
 
   struct Saver {
@@ -312,18 +309,18 @@ KTEST(Endpoint, a_saved_reply_answers_later) {
 
 // A forked child has the endpoint under the same ID, so it can call this process.
 KTEST(Endpoint, messages_go_between_processes) {
-  const auto endpoint = sys::cap::create_endpoint();
+  auto endpoint = sys::cap::create_endpoint();
   KREQUIRE_OK(endpoint);
 
-  const auto forked = sys::proc::fork_here("caller");
+  auto forked = sys::proc::fork_here("caller");
   KREQUIRE_OK(forked);
   if (forked->is_child()) {
-    const auto answer = sys::ipc::call(*endpoint, Message{LABEL, 20});
+    auto answer = sys::ipc::call(*endpoint, Message{LABEL, 20});
     (void)sys::proc::exit(answer ? static_cast<int>(answer->words[0]) : -100);
     __builtin_trap();
   }
 
-  const auto request = sys::ipc::recv(*endpoint);
+  auto request = sys::ipc::recv(*endpoint);
   KEXPECT_OK(request);
   KEXPECT_EQ(request ? request->words[0] : 0, 20u);
   KEXPECT_OK(sys::ipc::reply(Message{LABEL, 21}));
@@ -338,12 +335,12 @@ KTEST(Endpoint, messages_go_between_processes) {
 KTEST(Ipc, io_ring_round_trip_and_rejects_corrupted_peer_indices) {
   using Layout = rt::IoRingLayout<std::uint64_t, std::uint64_t, 16>;
 
-  const auto vmo = sys::cap::create_vmo(sizeof(Layout));
-  const auto driver_bell = sys::cap::create_notification();
-  const auto client_bell = sys::cap::create_notification();
+  auto vmo = sys::cap::create_vmo(sizeof(Layout));
+  auto driver_bell = sys::cap::create_notification();
+  auto client_bell = sys::cap::create_notification();
   KREQUIRE(vmo && driver_bell && client_bell);
 
-  const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite);
+  auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite);
   KREQUIRE_OK(mapped);
   auto* layout = new (*mapped) Layout{};
 
@@ -362,7 +359,7 @@ KTEST(Ipc, io_ring_round_trip_and_rejects_corrupted_peer_indices) {
         std::uint64_t req = 0;
         while (drv.next_request(req) && req != 0) {
           while (true) {
-            const auto pushed = drv.complete(req * 3);
+            auto pushed = drv.complete(req * 3);
             if (!pushed || *pushed) {
               break;
             }
@@ -376,7 +373,7 @@ KTEST(Ipc, io_ring_round_trip_and_rejects_corrupted_peer_indices) {
   rt::IoRingClient<std::uint64_t, std::uint64_t, 16> client{layout, *driver_bell, *client_bell};
   for (std::uint64_t i = 1; i <= 64; ++i) {
     while (true) {
-      const auto sent = client.submit(i, /*ring=*/(i % 4) == 0);
+      auto sent = client.submit(i, /*ring=*/(i % 4) == 0);
       KREQUIRE_OK(sent);
       if (*sent) {
         break;
@@ -412,13 +409,13 @@ KTEST(Ipc, io_ring_round_trip_and_rejects_corrupted_peer_indices) {
 }
 
 KTEST(Ipc, notification_wait_timeout) {
-  const auto notif = sys::cap::create_notification();
+  auto notif = sys::cap::create_notification();
   KREQUIRE_OK(notif);
 
   KEXPECT_ERROR(sys::ipc::wait(*notif, 5'000'000ull), sys::Error::Timeout);
 
   KREQUIRE_OK(sys::ipc::signal(*notif));
-  const auto bits = sys::ipc::wait(*notif, 50'000'000ull);
+  auto bits = sys::ipc::wait(*notif, 50'000'000ull);
   KREQUIRE_OK(bits);
   KEXPECT(*bits != 0u);
 

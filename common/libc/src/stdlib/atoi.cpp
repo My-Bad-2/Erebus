@@ -1,7 +1,7 @@
 #include <cctype>
-#include <concepts>
 #include <cstdlib>
-#include <type_traits>
+
+import std;
 
 namespace {
 template <std::signed_integral T>
@@ -22,7 +22,7 @@ template <std::signed_integral T>
   U res = 0;
 
   while (true) {
-    const auto d = static_cast<unsigned>(static_cast<unsigned char>(*str)) - '0';
+    auto d = static_cast<unsigned>(static_cast<unsigned char>(*str)) - '0';
     if (d >= 10) {
       break;
     }

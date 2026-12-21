@@ -1,11 +1,10 @@
-#include "orbis_srv/backend.hpp"
+module erebus.svc.orbis;
 
-#include <algorithm>
-#include <cstring>
-#include <limits>
-
-#include "rt/log.hpp"
-#include "rt/vfs/path.hpp"
+import erebus.libc;
+import erebus.orbis;
+import erebus.rt;
+import erebus.vfs_server;
+import std;
 
 namespace user::orbis_srv {
 using rt::vfs::DirEntry;
@@ -101,7 +100,7 @@ sys::Result<std::uint64_t> Backend::resolve_path(std::uint64_t dir_node_id,
 
   std::uint64_t cur = to_ino(dir_node_id);
   if (rel_path == "/") {
-    const auto st = m_vol.stat(cur);
+    auto st = m_vol.stat(cur);
     if (!st) {
       return std::unexpected(to_sys_error(st.error()));
     }
@@ -115,10 +114,9 @@ sys::Result<std::uint64_t> Backend::resolve_path(std::uint64_t dir_node_id,
 
   std::size_t pos = 1;
   while (pos < rel_path.size()) {
-    const std::size_t slash = rel_path.find('/', pos);
-    const std::string_view comp = (slash == std::string_view::npos)
-                                      ? rel_path.substr(pos)
-                                      : rel_path.substr(pos, slash - pos);
+    std::size_t slash = rel_path.find('/', pos);
+    std::string_view comp = (slash == std::string_view::npos) ? rel_path.substr(pos)
+                                                              : rel_path.substr(pos, slash - pos);
 
     auto next = m_vol.lookup(cur, comp);
     if (!next) {
@@ -194,7 +192,7 @@ sys::Result<vfs_server::BackendOpenResult> Backend::open(std::uint64_t dir_node_
       return std::unexpected(sys::Error::InvalidState);
     }
 
-    const std::uint64_t ino = to_ino(dir_node_id);
+    std::uint64_t ino = to_ino(dir_node_id);
     auto st = m_vol.stat(ino);
     if (!st) {
       return std::unexpected(to_sys_error(st.error()));
@@ -298,8 +296,8 @@ sys::Result<vfs_server::BackendOpenResult> Backend::open(std::uint64_t dir_node_
 }
 
 void Backend::close(std::uint64_t node_id) noexcept {
-  const std::uint64_t ino = to_ino(node_id);
-  if (const auto res = m_vol.close_inode(ino); !res) [[unlikely]] {
+  std::uint64_t ino = to_ino(node_id);
+  if (auto res = m_vol.close_inode(ino); !res) [[unlikely]] {
     rt::log::warn("close_inode({}) failed (fs_err={})", ino, static_cast<unsigned>(res.error()));
   }
 }
@@ -348,7 +346,7 @@ sys::Result<std::size_t> Backend::write(std::uint64_t node_id, std::uint64_t off
     return std::unexpected(sys::Error::AccessDenied);
   }
 
-  const std::uint64_t ino = to_ino(node_id);
+  std::uint64_t ino = to_ino(node_id);
   if (rt::vfs::has_flag(flags, IoFlags::Append)) {
     auto st = m_vol.stat(ino);
     if (!st) {
@@ -388,7 +386,7 @@ sys::Result<void> Backend::truncate(std::uint64_t node_id, std::uint64_t new_siz
 sys::Result<vfs_server::ReadDirBatch> Backend::readdir(std::uint64_t dir_node_id,
                                                        std::uint64_t cursor,
                                                        std::span<DirEntry> out) noexcept {
-  const std::uint64_t ino = to_ino(dir_node_id);
+  std::uint64_t ino = to_ino(dir_node_id);
   vfs_server::ReadDirBatch batch{
       .next_cursor = cursor,
       .count = 0,
@@ -406,7 +404,7 @@ sys::Result<vfs_server::ReadDirBatch> Backend::readdir(std::uint64_t dir_node_id
     dst.node_id = ent.ino;
     dst.kind = to_node_kind(ent.file_type);
 
-    const std::size_t n = std::min(ent.name.size(), rt::vfs::MAX_NAME);
+    std::size_t n = std::min(ent.name.size(), rt::vfs::MAX_NAME);
     dst.name_len = static_cast<std::uint8_t>(n);
     if (n != 0) {
       std::memcpy(dst.name.data(), ent.name.data(), n);

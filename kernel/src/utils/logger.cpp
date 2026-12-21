@@ -1,7 +1,15 @@
-#include "utils/logger.hpp"
+module erebus.kernel;
 
-#include "drivers/uart.hpp"
-#include "utils/assert.hpp"
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::utils::logger {
 namespace {
@@ -79,10 +87,3 @@ void write_console(std::string_view msg, bool urgent) noexcept {
   }
 }
 }  // namespace kernel::utils::logger
-
-namespace kernel::utils {
-void assertion_failed(const char* condition, std::source_location where) noexcept {
-  logger::fatal("Assertion failed: {} ({}:{} in {})\n", condition, where.file_name(), where.line(),
-                where.function_name());
-}
-}  // namespace kernel::utils

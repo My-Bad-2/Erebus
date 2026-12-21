@@ -1,11 +1,24 @@
+module erebus.kernel;
+
+import erebus.libc;
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
+
 // Kernel copies to and from an address space, page by page, each page a fault-path reader so no
 // unmap or fork can pull it away mid-copy. See docs/memory.md.
-#include <algorithm>
-#include <cstring>
-
-#include "memory/pmm.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/rcu/rcu.hpp"
 
 namespace kernel::memory::vmm {
 namespace {
@@ -28,7 +41,7 @@ auto AddressSpace::reach_locked(VMArea* vma, VirtualAddress addr, AccessFlags ac
 
   auto found = m_pagemap.translate(addr);
   if (!found || !allows(*found, access)) {
-    if (const auto faulted = resolve_vma_fault_locked(vma, addr, access); !faulted) {
+    if (auto faulted = resolve_vma_fault_locked(vma, addr, access); !faulted) {
       return std::unexpected(faulted.error());
     }
 
@@ -50,18 +63,18 @@ template <typename Use>
 auto AddressSpace::with_page(VirtualAddress addr, AccessFlags access, Use&& use) noexcept
     -> std::expected<void, Error> {
   // The copy is in a read section on either path, as a page fault is: a frame that moves to
-  // another one waits out every copy that may have found it before it is let go (rmap.hpp).
-  const auto reach_and_use = [&](VMArea* vma) -> std::expected<void, Error> {
-    const utils::rcu::ReadGuard rcu;
+  // another one waits out every copy that may have found it before it is let go.
+  auto reach_and_use = [&](VMArea* vma) -> std::expected<void, Error> {
+    utils::rcu::ReadGuard rcu;
     return reach_locked(vma, addr, access).transform([&](std::byte* page) { use(page); });
   };
 
-  const auto once = [&]() -> std::expected<void, Error> {
+  auto once = [&]() -> std::expected<void, Error> {
     // Twice at most: an address in no VMA may be right below a stack, which the second time round
     // has grown over it.
     for (int attempt = 0; attempt < 2; ++attempt) {
       {
-        const utils::rcu::ReadGuard rcu;
+        utils::rcu::ReadGuard rcu;
         if (m_fast_faults.load(std::memory_order_acquire)) [[likely]] {
           if (VMArea* vma = find_vma(addr)) [[likely]] {
             return reach_and_use(vma);
@@ -70,7 +83,7 @@ auto AddressSpace::with_page(VirtualAddress addr, AccessFlags access, Use&& use)
       }
 
       {
-        const utils::SharedPreemptGuard shared_guard(m_as_lock);
+        utils::SharedPreemptGuard shared_guard(m_as_lock);
         open_fast_faults();
         if (VMArea* vma = find_vma(addr)) {
           return reach_and_use(vma);
@@ -80,7 +93,7 @@ auto AddressSpace::with_page(VirtualAddress addr, AccessFlags access, Use&& use)
       // Growing a stack takes a writer, which cannot be had in here. handle_page_fault() says no
       // for anything that is not right below one.
       if (attempt == 0) {
-        if (const auto grown = handle_page_fault(addr, access); !grown) {
+        if (auto grown = handle_page_fault(addr, access); !grown) {
           return grown;
         }
       }
@@ -92,7 +105,7 @@ auto AddressSpace::with_page(VirtualAddress addr, AccessFlags access, Use&& use)
   // A page on its way to another frame is there again shortly, outside any read section, which
   // is what the move waits for.
   while (true) {
-    const auto copied = once();
+    auto copied = once();
     if (copied || copied.error() != Error::WouldBlock) {
       return copied;
     }
@@ -109,13 +122,11 @@ std::expected<void, Error> AddressSpace::write_bytes(VirtualAddress dest,
 
   std::size_t done = 0;
   while (done < bytes.size()) {
-    const VirtualAddress at = dest + static_cast<VirtualAddress::OffsetType>(done);
-    const std::size_t piece =
-        std::min(PAGE_SIZE - (at.value() & (PAGE_SIZE - 1)), bytes.size() - done);
+    VirtualAddress at = dest + static_cast<VirtualAddress::OffsetType>(done);
+    std::size_t piece = std::min(PAGE_SIZE - (at.value() & (PAGE_SIZE - 1)), bytes.size() - done);
 
-    const auto copied = with_page(at, AccessFlags::Write, [&](std::byte* to) {
-      std::memcpy(to, bytes.data() + done, piece);
-    });
+    auto copied = with_page(at, AccessFlags::Write,
+                            [&](std::byte* to) { std::memcpy(to, bytes.data() + done, piece); });
 
     if (!copied) {
       return copied;
@@ -135,11 +146,10 @@ std::expected<void, Error> AddressSpace::read_bytes(VirtualAddress src,
 
   std::size_t done = 0;
   while (done < out.size()) {
-    const VirtualAddress at = src + static_cast<VirtualAddress::OffsetType>(done);
-    const std::size_t piece =
-        std::min(PAGE_SIZE - (at.value() & (PAGE_SIZE - 1)), out.size() - done);
+    VirtualAddress at = src + static_cast<VirtualAddress::OffsetType>(done);
+    std::size_t piece = std::min(PAGE_SIZE - (at.value() & (PAGE_SIZE - 1)), out.size() - done);
 
-    const auto copied = with_page(at, AccessFlags::Read, [&](const std::byte* from) {
+    auto copied = with_page(at, AccessFlags::Read, [&](const std::byte* from) {
       std::memcpy(out.data() + done, from, piece);
     });
 

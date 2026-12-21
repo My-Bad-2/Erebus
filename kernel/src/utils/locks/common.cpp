@@ -1,5 +1,18 @@
-#include "hal/hal.hpp"
-#include "utils/locks/locks.hpp"
+module;
+
+#include <macros/static_call.hpp>
+
+module erebus.kernel;
+
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::utils {
 namespace {
@@ -34,13 +47,13 @@ void wait_pause(std::atomic<std::uint32_t>*, std::uint32_t) noexcept { hw::pause
 
 // Backoff proportional to how many tickets are ahead of us (hw::tpause takes a relative delay).
 void wait_time_tpause(std::uint32_t distance) noexcept {
-  const std::uint64_t delta =
+  std::uint64_t delta =
       static_cast<std::uint64_t>(std::min(distance, MAX_BACKOFF_DISTANCE)) * BASE_WAIT_TSC;
   hw::tpause(LIGHT_SLEEP, delta);
 }
 
 void wait_time_pause(std::uint32_t distance) noexcept {
-  const std::uint32_t clamped = std::min(distance, MAX_BACKOFF_DISTANCE);
+  std::uint32_t clamped = std::min(distance, MAX_BACKOFF_DISTANCE);
   for (std::uint32_t delay = clamped * BASE_PAUSE_LOOPS; delay > 0; --delay) {
     hw::pause();
   }

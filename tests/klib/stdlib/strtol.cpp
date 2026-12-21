@@ -1,7 +1,8 @@
 #include <cstdlib>
-#include <limits>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
+import std;
+import erebus.ktest;
 
 namespace ktest {
 KTEST(Strtol, parses_sign_and_stops_after_the_digits) {

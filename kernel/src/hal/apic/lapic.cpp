@@ -1,10 +1,20 @@
-#include "hal/apic/lapic.hpp"
+module;
 
-#include <algorithm>
-#include <array>
+#include <macros/static_call.hpp>
 
-#include "hal/smp/cpu_info.hpp"
-#include "hal/smp/percpu.hpp"
+module erebus.kernel;
+
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :pagemap_detail;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::hw::apic {
 namespace detail {
@@ -23,7 +33,7 @@ struct LapicOps {
     constexpr std::uint32_t icr_low = std::to_underlying(Reg::IcrLow);
     constexpr std::uint32_t icr_high = std::to_underlying(Reg::IcrHigh);
 
-    const RFlags flags = irq::save();
+    RFlags flags = irq::save();
 
     while (IcrSchema{self->m_mmio.read<std::uint32_t>(icr_low)}.get_delivery_status()) {
       pause();
@@ -54,7 +64,7 @@ struct LapicOps {
   }
 
   static void set_timer_oneshot(const Lapic* self, std::uint64_t, std::uint64_t delay_ns) noexcept {
-    const std::uint64_t count = self->m_bus_scaler.ns_to_ticks(delay_ns) + 1;
+    std::uint64_t count = self->m_bus_scaler.ns_to_ticks(delay_ns) + 1;
     self->write(Reg::TimerInitCnt, Raw32Schema{static_cast<std::uint32_t>(
                                        std::min<std::uint64_t>(count, Lapic::MAX_TIMER_COUNT))});
   }
@@ -86,7 +96,7 @@ DEFINE_STATIC_CALL(lapic_set_timer, detail::LapicOps::set_timer_oneshot);
 DEFINE_STATIC_CALL(lapic_stop_timer, detail::LapicOps::stop_timer_oneshot);
 
 std::uint64_t Lapic::calibrate_bus_frequency() const noexcept {
-  const std::uint64_t cached = s_calibrated_bus_hz.load(std::memory_order_acquire);
+  std::uint64_t cached = s_calibrated_bus_hz.load(std::memory_order_acquire);
   if (cached != 0) {
     return cached;
   }
@@ -94,7 +104,7 @@ std::uint64_t Lapic::calibrate_bus_frequency() const noexcept {
   std::uint64_t bus_hz = drivers::SystemClock::cached_apic_bus_hz();
 
   // Direct measurement against SystemClock.
-  const std::uint64_t sys_hz = drivers::SystemClock::scaler().freq_hz;
+  std::uint64_t sys_hz = drivers::SystemClock::scaler().freq_hz;
   if (bus_hz == 0 && sys_hz != 0) {
     using namespace klib::literals;
 
@@ -103,15 +113,15 @@ std::uint64_t Lapic::calibrate_bus_frequency() const noexcept {
 
     // Measure over 3 x 1ms windows against SystemClock::raw_ticks()
     constexpr auto sample_time = (1_ms).to_ns();
-    const auto window_ticks =
+    auto window_ticks =
         std::max<std::uint64_t>(1, drivers::SystemClock::scaler().ns_to_ticks(sample_time));
 
     std::array<std::uint64_t, 3> samples{};
     for (std::uint64_t& sample : samples) {
       write(Reg::TimerInitCnt, Raw32Schema{0xFFFF'FFFFu});
 
-      const std::uint64_t sys_start = drivers::SystemClock::raw_ticks();
-      const std::uint32_t apic_start = get_timer_current_count();
+      std::uint64_t sys_start = drivers::SystemClock::raw_ticks();
+      std::uint32_t apic_start = get_timer_current_count();
 
       std::uint64_t sys_end = sys_start;
       while ((sys_end - sys_start) < window_ticks) {
@@ -119,15 +129,15 @@ std::uint64_t Lapic::calibrate_bus_frequency() const noexcept {
         sys_end = drivers::SystemClock::raw_ticks();
       }
 
-      const std::uint32_t apic_end = get_timer_current_count();
-      const std::uint64_t elapsed = sys_end - sys_start;
+      std::uint32_t apic_end = get_timer_current_count();
+      std::uint64_t elapsed = sys_end - sys_start;
 
       if (apic_start <= apic_end || elapsed == 0) [[unlikely]] {
         sample = 0;
         continue;
       }
 
-      const auto numer = static_cast<__uint128_t>(apic_start - apic_end) * sys_hz;
+      auto numer = static_cast<__uint128_t>(apic_start - apic_end) * sys_hz;
       sample = static_cast<std::uint64_t>((numer + elapsed / 2) / elapsed);
     }
 
@@ -156,7 +166,7 @@ void Lapic::initialize(memory::VirtualAddress mmio_base, bool prefer_x2apic) noe
 
   if (cpu->vendor() == Vendor::Intel && cpu->has<Feature::MCA>()) {
     constexpr std::uint32_t IA32_MCG_CAP = 0x179;
-    const std::uint64_t mcg_cap = read::msr(IA32_MCG_CAP);
+    std::uint64_t mcg_cap = read::msr(IA32_MCG_CAP);
     m_caps.has_cmci = (mcg_cap & (1ull << 10)) != 0;
   }
 
@@ -189,7 +199,7 @@ void Lapic::initialize(memory::VirtualAddress mmio_base, bool prefer_x2apic) noe
     m_logical_id = 0;
   }
 
-  const auto ver = read<VersionSchema>(Reg::Version);
+  auto ver = read<VersionSchema>(Reg::Version);
   m_caps.max_lvt_entry = ver.get_max_lvt_entry();
   m_caps.has_directed_eoi = ver.get_has_directed_eoi();
   if (m_caps.has_amd_ext_apic && ver.get_has_ext_apic_space()) {
@@ -224,7 +234,7 @@ void Lapic::initialize(memory::VirtualAddress mmio_base, bool prefer_x2apic) noe
                        drivers::SystemClock::backend() == drivers::ClockBackend::InvariantTsc;
 
   if (!m_use_tsc_deadline) {
-    const std::uint64_t bus_hz = calibrate_bus_frequency();
+    std::uint64_t bus_hz = calibrate_bus_frequency();
     if (bus_hz != 0) {
       m_bus_scaler = drivers::FrequencyScaler{bus_hz};
     }
@@ -234,13 +244,13 @@ void Lapic::initialize(memory::VirtualAddress mmio_base, bool prefer_x2apic) noe
 
   if (apic_base.get_bsp()) {
     using Ops = detail::LapicOps;
-    const bool is_x2apic = (m_mode == ApicMode::x2APIC);
+    bool is_x2apic = (m_mode == ApicMode::x2APIC);
 
     auto select_op = [](auto target, bool cond, auto on_true, auto on_false) {
       return patch::make_patch_op(target, cond ? on_true : on_false);
     };
 
-    const std::array ops{
+    std::array ops{
         select_op(&lapic_eoi, is_x2apic, &Ops::eoi_x2apic, &Ops::eoi_xapic),
         select_op(&lapic_dispatch_icr, is_x2apic, &Ops::dispatch_icr_x2apic,
                   &Ops::dispatch_icr_xapic),

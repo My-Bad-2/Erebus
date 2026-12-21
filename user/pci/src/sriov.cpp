@@ -1,9 +1,8 @@
-#include "pci/sriov.hpp"
+module erebus.svc.pci;
 
-#include <cstdint>
-#include <time/chrono.hpp>
-
-#include "sys/syscalls.hpp"
+import erebus.base;
+import erebus.sys;
+import std;
 
 namespace user::pci {
 namespace {
@@ -38,10 +37,10 @@ sys::Result<void> configure_sriov(const EcamSpace& ecam, Bdf pf_bdf, const Devic
   }
 
   out_vf_bdfs.clear();
-  const std::uint16_t ctrl_reg = caps.sriov.offset + SRIOV_CTRL_OFFSET;
-  const std::uint16_t num_reg = caps.sriov.offset + SRIOV_NUM_VFS_OFFSET;
+  std::uint16_t ctrl_reg = caps.sriov.offset + SRIOV_CTRL_OFFSET;
+  std::uint16_t num_reg = caps.sriov.offset + SRIOV_NUM_VFS_OFFSET;
 
-  const auto cleanup_hw = [&]() noexcept {
+  auto cleanup_hw = [&]() noexcept {
     (void)ecam.modify<std::uint16_t>(pf_bdf, ctrl_reg, [](std::uint16_t v) {
       return static_cast<std::uint16_t>(v & ~(SRIOV_CTRL_VFE | SRIOV_CTRL_VF_MSE));
     });
@@ -63,7 +62,7 @@ sys::Result<void> configure_sriov(const EcamSpace& ecam, Bdf pf_bdf, const Devic
   }
 
   // Ensure 4 KiB System Page Size is supported and configured before enabling VFs.
-  const auto supp_pg = ecam.read<std::uint32_t>(pf_bdf, caps.sriov.offset + SRIOV_SUPP_PAGE_SIZES);
+  auto supp_pg = ecam.read<std::uint32_t>(pf_bdf, caps.sriov.offset + SRIOV_SUPP_PAGE_SIZES);
   if (!supp_pg || (*supp_pg & SRIOV_PAGE_4K_BIT) == 0) [[unlikely]] {
     return std::unexpected(sys::Error::NotImplemented);
   }
@@ -81,7 +80,7 @@ sys::Result<void> configure_sriov(const EcamSpace& ecam, Bdf pf_bdf, const Devic
 
   bool has_vf_bars = false;
   for (std::uint16_t b = 0; b < 6; ++b) {
-    const auto bar_val = ecam.read<std::uint32_t>(
+    auto bar_val = ecam.read<std::uint32_t>(
         pf_bdf, static_cast<std::uint16_t>(caps.sriov.offset + SRIOV_VF_BAR0 + b * 4u));
     if (bar_val && (*bar_val & ~0xFu) != 0) {
       has_vf_bars = true;
@@ -89,7 +88,7 @@ sys::Result<void> configure_sriov(const EcamSpace& ecam, Bdf pf_bdf, const Devic
     }
   }
 
-  const bool use_ari = caps.ari.present();
+  bool use_ari = caps.ari.present();
   res = ecam.modify<std::uint16_t>(pf_bdf, ctrl_reg, [use_ari, has_vf_bars](std::uint16_t v) {
     v |= SRIOV_CTRL_VFE;
     if (has_vf_bars) v |= SRIOV_CTRL_VF_MSE;
@@ -113,9 +112,9 @@ sys::Result<void> configure_sriov(const EcamSpace& ecam, Bdf pf_bdf, const Devic
     return std::unexpected(sys::Error::InvalidState);
   }
 
-  const std::uint32_t pf_rid = (std::uint32_t{pf_bdf.bus} << 8) | pf_bdf.ari_function();
+  std::uint32_t pf_rid = (std::uint32_t{pf_bdf.bus} << 8) | pf_bdf.ari_function();
   for (std::uint16_t i = 0; i < num_vfs; ++i) {
-    const std::uint32_t vf_rid = pf_rid + *vf_off + std::uint32_t{i} * *vf_stride;
+    std::uint32_t vf_rid = pf_rid + *vf_off + std::uint32_t{i} * *vf_stride;
     if (vf_rid > 0xFFFF) [[unlikely]] {
       out_vf_bdfs.clear();
       cleanup_hw();

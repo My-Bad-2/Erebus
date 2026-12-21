@@ -1,10 +1,26 @@
-#include <expected>
-#include <math/maths.hpp>
-#include <utility>
+module erebus.kernel;
 
-#include "core/ipc/driver_caps.hpp"
-#include "driver_caps_internal.hpp"
-#include "hal/hal.hpp"
+import erebus.base;
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_driver_caps;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::ipc {
 SharedVmObject::SharedVmObject(memory::vmm::VMObject* object, std::size_t first_page,
@@ -16,15 +32,15 @@ SharedVmObject::~SharedVmObject() noexcept { m_object->drop_ref(); }
 std::expected<CapRef<SharedVmObject>, Error> SharedVmObject::create(std::size_t size,
                                                                     memory::vmm::PageSize page_size,
                                                                     memory::Quota* quota) noexcept {
-  const std::size_t page_bytes = memory::vmm::get_page_bytes(page_size);
-  if (size == 0 || size > ~std::size_t{0} - page_bytes) [[unlikely]] {
+  std::size_t page_bytes = memory::vmm::get_page_bytes(page_size);
+  if (size == 0 || size > ~0ul - page_bytes) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
   // Charge before allocation so an over-quota process cannot transiently hold memory.
-  const std::size_t pages = klib::maths::align_up(size, page_bytes) / page_bytes;
-  const std::size_t committed = pages * page_bytes;
-  if (committed > ~std::size_t{0} - sizeof(memory::vmm::VMObject)) [[unlikely]] {
+  std::size_t pages = klib::maths::align_up(size, page_bytes) / page_bytes;
+  std::size_t committed = pages * page_bytes;
+  if (committed > ~0ul - sizeof(memory::vmm::VMObject)) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
@@ -51,7 +67,7 @@ std::expected<CapRef<SharedVmObject>, Error> SharedVmObject::create(std::size_t 
 std::expected<CapRef<SharedVmObject>, Error> SharedVmObject::wrap(memory::vmm::VMObject& object,
                                                                   std::size_t first_page,
                                                                   std::size_t pages) noexcept {
-  if (pages == 0 || first_page > ~std::size_t{0} - pages) [[unlikely]] {
+  if (pages == 0 || first_page > ~0ul - pages) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
@@ -71,7 +87,7 @@ std::expected<CapRef<SharedVmObject>, Error> SharedVmObject::derive(
     return std::unexpected(Error::AccessDenied);
   }
 
-  const std::size_t window = this->pages();
+  std::size_t window = this->pages();
   if (pages == 0 || first_page >= window || pages > window - first_page) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
@@ -95,23 +111,23 @@ std::expected<void, Error> SharedVmObject::resize(CapRights rights, std::size_t 
     return std::unexpected(Error::InvalidState);
   }
 
-  if (m_first_page > ~std::size_t{0} - pages) [[unlikely]] {
+  if (m_first_page > ~0ul - pages) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const std::size_t page_bytes = memory::vmm::get_page_bytes(m_object->page_size());
+  std::size_t page_bytes = memory::vmm::get_page_bytes(m_object->page_size());
   std::size_t current = m_pages.load(std::memory_order_acquire);
   while (true) {
     if (pages <= current) [[unlikely]] {
       return std::unexpected(Error::InvalidArgument);
     }
 
-    const std::size_t added = pages - current;
-    if (added > ~std::size_t{0} / page_bytes) [[unlikely]] {
+    std::size_t added = pages - current;
+    if (added > ~0ul / page_bytes) [[unlikely]] {
       return std::unexpected(Error::InvalidArgument);
     }
 
-    if (const auto charged = m_object->commit_more(added * page_bytes); !charged) [[unlikely]] {
+    if (auto charged = m_object->commit_more(added * page_bytes); !charged) [[unlikely]] {
       return charged;
     }
 
@@ -139,18 +155,18 @@ std::expected<memory::VirtualAddress, Error> SharedVmObject::map_into(
     return std::unexpected(Error::AccessDenied);
   }
 
-  const std::size_t window = this->pages();
+  std::size_t window = this->pages();
   if (first_page >= window) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const std::size_t count = pages == 0 ? window - first_page : pages;
+  std::size_t count = pages == 0 ? window - first_page : pages;
   if (count > window - first_page) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const std::size_t page_bytes = memory::vmm::get_page_bytes(m_object->page_size());
-  const auto bytes = pages_to_bytes(count, page_bytes);
+  std::size_t page_bytes = memory::vmm::get_page_bytes(m_object->page_size());
+  auto bytes = pages_to_bytes(count, page_bytes);
   if (!bytes) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
@@ -172,7 +188,7 @@ std::expected<memory::PhysicalAddress, Error> SharedVmObject::translate(
 
   m_object->pin();
   while (true) {
-    const auto found = m_object->get_page(m_first_page + page);
+    auto found = m_object->get_page(m_first_page + page);
     if (found || found.error() != Error::WouldBlock) {
       return found;
     }

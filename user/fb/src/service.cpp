@@ -1,12 +1,12 @@
-#include "fb/service.hpp"
+module;
 
-#include <array>
 #include <cstddef>
-#include <math/maths.hpp>
-#include <new>
 
-#include "fb/dirty.hpp"
-#include "sys/syscalls.hpp"
+module erebus.svc.fb;
+
+import erebus.base;
+import erebus.sys;
+import std;
 
 namespace user::fb {
 namespace {
@@ -40,7 +40,7 @@ FbService::SurfaceSlot* FbService::find_surface_locked(std::uint32_t id) noexcep
 
 std::uint32_t FbService::alloc_surface_id_locked() noexcept {
   for (;;) {
-    const std::uint32_t id = m_next_id++;
+    std::uint32_t id = m_next_id++;
     if (m_next_id == 0) {
       m_next_id = 1;
     }
@@ -83,7 +83,7 @@ FbService::~FbService() noexcept {
 }
 
 Reply FbService::handle(const Reader& req) noexcept {
-  const auto op = static_cast<Op>(req.label());
+  auto op = static_cast<Op>(req.label());
   if (op != Op::AttachSurface) {
     req.release_caps(0);
   }
@@ -110,7 +110,7 @@ Reply FbService::handle(const Reader& req) noexcept {
 
 Reply FbService::handle_get_info() const noexcept {
   const DisplayInfo& d = m_backend.info();
-  const InfoReply reply{
+  InfoReply reply{
       .width = d.width,
       .height = d.height,
       .pitch = d.pitch,
@@ -130,18 +130,18 @@ Reply FbService::handle_get_info() const noexcept {
 }
 
 Reply FbService::handle_attach(const Reader& req) noexcept {
-  const auto body = req.read<AttachReq>();
+  auto body = req.read<AttachReq>();
   if (!body || req.cap_count() < 1) [[unlikely]] {
     req.release_caps(0);
     return Reply::error(sys::Error::InvalidArgument);
   }
 
-  const sys::CapId vmo = req.cap(0);
+  sys::CapId vmo = req.cap(0);
   req.release_caps(1);  // Drop any unexpected extra caps
 
   const DisplayInfo& d = m_backend.info();
-  const auto min_pitch = ulib::maths::checked_mul(body->width, 4u);
-  const auto needed =
+  auto min_pitch = ulib::maths::checked_mul(body->width, 4u);
+  auto needed =
       min_pitch ? ulib::maths::checked_mul<std::uint64_t>(body->pitch, body->height) : std::nullopt;
 
   if (vmo.is_null() || body->width == 0 || body->height == 0 || body->width > d.width ||
@@ -158,8 +158,8 @@ Reply FbService::handle_attach(const Reader& req) noexcept {
   }
 
   // Map read-only. Even if the client passed extra rights, fb never writes to a client surface.
-  const std::size_t needed_pages = ulib::maths::div_round_up<std::size_t>(*needed, 0x1000u);
-  const auto mapped = sys::mem::map_object(vmo, sys::AccessFlags::Read, 0, needed_pages);
+  std::size_t needed_pages = ulib::maths::div_round_up<std::size_t>(*needed, 0x1000u);
+  auto mapped = sys::mem::map_object(vmo, sys::AccessFlags::Read, 0, needed_pages);
 
   if (!mapped) [[unlikely]] {
     delete slot;
@@ -189,7 +189,7 @@ Reply FbService::handle_attach(const Reader& req) noexcept {
 }
 
 Reply FbService::handle_detach(const Reader& req) noexcept {
-  const auto body = req.read<SurfaceIdReq>();
+  auto body = req.read<SurfaceIdReq>();
   if (!body || body->surface_id == 0) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
@@ -234,14 +234,14 @@ Reply FbService::handle_present(const Reader& req) noexcept {
   };
   static_assert(offsetof(PresentReq, rects) == sizeof(PresentHeader));
 
-  const auto hdr = req.read<PresentHeader>();
+  auto hdr = req.read<PresentHeader>();
   if (!hdr || hdr->surface_id == 0 || hdr->rect_count > rt::fb::MAX_INLINE_RECTS) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
 
   std::array<rt::fb::DirtyRect, rt::fb::MAX_INLINE_RECTS> raw_rects{};
   if (hdr->rect_count > 0) {
-    const std::size_t rect_bytes = hdr->rect_count * sizeof(rt::fb::DirtyRect);
+    std::size_t rect_bytes = hdr->rect_count * sizeof(rt::fb::DirtyRect);
     if (!req.read_bytes({reinterpret_cast<std::byte*>(raw_rects.data()), rect_bytes},
                         sizeof(PresentHeader))) [[unlikely]] {
       return Reply::error(sys::Error::InvalidArgument);
@@ -268,9 +268,8 @@ Reply FbService::handle_present(const Reader& req) noexcept {
 
   sys::Result<void> res{};
   if (hdr->rect_count <= 1) {
-    const Rect single = hdr->rect_count == 0
-                            ? Rect{.x = 0, .y = 0, .w = view.width, .h = view.height}
-                            : raw_rects[0].clip(view.width, view.height);
+    Rect single = hdr->rect_count == 0 ? Rect{.x = 0, .y = 0, .w = view.width, .h = view.height}
+                                       : raw_rects[0].clip(view.width, view.height);
 
     rt::LockGuard guard{m_present_lock};
     if (!m_console_suppressed && m_console.set_active != nullptr) {
@@ -324,7 +323,7 @@ Reply FbService::handle_console_write(const Reader& req) const noexcept {
   };
   static_assert(offsetof(ConsoleWriteReq, data) == sizeof(WriteHeader));
 
-  const auto hdr = req.read<WriteHeader>();
+  auto hdr = req.read<WriteHeader>();
   if (!hdr || hdr->len > rt::fb::MAX_CONSOLE_CHUNK) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
@@ -355,7 +354,7 @@ Reply FbService::handle_release_owner(const Reader& req) noexcept {
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  const auto body = req.read<OwnerReq>();
+  auto body = req.read<OwnerReq>();
   if (!body || body->owner_badge == 0) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }

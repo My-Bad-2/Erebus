@@ -1,7 +1,7 @@
 #include <uacpi/kernel_api.h>
 
-#include "boot/boot.hpp"
-#include "utils/logger.hpp"
+import std;
+import erebus.kernel;
 
 using namespace kernel;
 
@@ -11,8 +11,8 @@ uacpi_status uacpi_kernel_get_rsdp(uacpi_phys_addr* out_rsdp_address) {
     return UACPI_STATUS_NOT_FOUND;
   }
 
-  const auto addr = reinterpret_cast<std::uintptr_t>(rsdp->address);
-  const std::uintptr_t hhdm = boot::hhdm_request.response->offset;
+  auto addr = reinterpret_cast<std::uintptr_t>(rsdp->address);
+  std::uintptr_t hhdm = boot::hhdm_request.response->offset;
   *out_rsdp_address = addr >= hhdm ? addr - hhdm : addr;
   return UACPI_STATUS_OK;
 }

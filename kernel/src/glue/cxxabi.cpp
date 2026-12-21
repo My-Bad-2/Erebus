@@ -1,10 +1,9 @@
-#include <exception>
-
-#include "utils/logger.hpp"
+import std;
+import erebus.kernel;
 
 using namespace kernel::utils;
 extern "C" {
-[[noreturn]] void abort() noexcept { logger::fatal("abort() called.\n"); }
+__attribute__((__noreturn__)) void abort() noexcept { logger::fatal("abort() called.\n"); }
 
 [[noreturn]] void __assert_fail(const char* assertion, const char* file, unsigned int line,
                                 const char* function) noexcept {

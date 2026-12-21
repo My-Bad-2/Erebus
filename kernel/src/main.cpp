@@ -1,35 +1,12 @@
-#include <containers/vector.hpp>
-#include <expected>
-#include <math/maths.hpp>
-#include <span>
-
-#include "boot/boot.hpp"
-#include "core/cap.hpp"
-#include "core/cspace.hpp"
-#include "core/ipc/driver_caps.hpp"
-#include "core/ipc/object_cap.hpp"
-#include "core/syscall/abi.hpp"
-#include "crypto/random.hpp"
-#include "drivers/acpi.hpp"
-#include "drivers/clock.hpp"
-#include "drivers/pci.hpp"
-#include "hal/hal.hpp"
-#include "hal/iommu/iommu.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm/daemon.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "patch/static_call.hpp"
-#include "proc/elf.hpp"
-#include "proc/process.hpp"
-#include "sched/reaper.hpp"
-#include "sched/scheduler.hpp"
-#include "sched/workqueue.hpp"
-#include "utils/logger.hpp"
+#include <boot/limine.h>
+import std;
+import erebus.base;
+import erebus.containers;
+import erebus.libc;
+import erebus.kernel;
 
 #ifdef EREBUS_KERNEL_TESTS
-#include "ktest.hpp"
+import erebus.ktest.kernel;
 #endif
 
 namespace kernel {
@@ -65,12 +42,12 @@ struct EdidDimensionsMm {
   }
 
   // Detailed Timing Descriptor 1 at bytes 54..71: non-zero pixel clock indicates a valid timing.
-  const std::uint16_t pixel_clock =
+  std::uint16_t pixel_clock =
       static_cast<std::uint16_t>(edid[54]) | (static_cast<std::uint16_t>(edid[55]) << 8);
   if (pixel_clock != 0) {
-    const std::uint16_t w_mm =
+    std::uint16_t w_mm =
         static_cast<std::uint16_t>(edid[66]) | (static_cast<std::uint16_t>(edid[68] & 0xF0) << 4);
-    const std::uint16_t h_mm =
+    std::uint16_t h_mm =
         static_cast<std::uint16_t>(edid[67]) | (static_cast<std::uint16_t>(edid[68] & 0x0F) << 8);
     if (w_mm != 0 && h_mm != 0) {
       return {.width_mm = w_mm, .height_mm = h_mm};
@@ -104,26 +81,26 @@ std::expected<void, Error> populate_framebuffer(
     return {};
   }
 
-  const std::uint64_t min_pitch = fb.width * (fb.bpp / 8);
+  std::uint64_t min_pitch = fb.width * (fb.bpp / 8);
   if (fb.pitch < min_pitch || fb.width > ~0u || fb.height > ~0u || fb.pitch > ~0u) [[unlikely]] {
     return {};
   }
 
-  const auto raw_bytes = klib::maths::checked_mul<std::uint64_t>(fb.pitch, fb.height);
+  auto raw_bytes = klib::maths::checked_mul<std::uint64_t>(fb.pitch, fb.height);
   if (!raw_bytes || *raw_bytes == 0) [[unlikely]] {
     return {};
   }
 
-  const auto addr = reinterpret_cast<std::uintptr_t>(fb.address);
-  const std::uintptr_t hhdm = boot::hhdm_request.response->offset;
-  const std::uint64_t phys_raw = addr >= hhdm ? addr - hhdm : addr;
-  const std::uint64_t phys_aligned = klib::maths::align_down(phys_raw, memory::PAGE_SIZE);
-  const std::uint64_t page_offset = phys_raw - phys_aligned;
+  auto addr = reinterpret_cast<std::uintptr_t>(fb.address);
+  std::uintptr_t hhdm = boot::hhdm_request.response->offset;
+  std::uint64_t phys_raw = addr >= hhdm ? addr - hhdm : addr;
+  std::uint64_t phys_aligned = klib::maths::align_down(phys_raw, memory::PAGE_SIZE);
+  std::uint64_t page_offset = phys_raw - phys_aligned;
 
-  const auto span_bytes = klib::maths::checked_add(page_offset, *raw_bytes);
-  const auto mapped_bytes =
+  auto span_bytes = klib::maths::checked_add(page_offset, *raw_bytes);
+  auto mapped_bytes =
       span_bytes ? klib::maths::align_up_checked(*span_bytes, memory::PAGE_SIZE) : std::nullopt;
-  if (!mapped_bytes || *mapped_bytes > ~std::uint32_t{0}) [[unlikely]] {
+  if (!mapped_bytes || *mapped_bytes > ~0u) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
@@ -137,7 +114,7 @@ std::expected<void, Error> populate_framebuffer(
 
   constexpr auto FB_RIGHTS = core::ipc::CapRights::Read | core::ipc::CapRights::Write |
                              core::ipc::CapRights::Mint | core::ipc::CapRights::Revoke;
-  const auto cap_id = cspace.insert(**region, FB_RIGHTS);
+  auto cap_id = cspace.insert(**region, FB_RIGHTS);
   if (!cap_id) [[unlikely]] {
     return std::unexpected(cap_id.error());
   }
@@ -199,16 +176,16 @@ std::expected<core::ipc::CapRef<core::ipc::SharedVmObject>, Error> make_initrd_v
 
   const auto* src = static_cast<const std::byte*>(file.address);
   memory::vmm::VMObject* object = (*vmo)->vm_object();
-  const std::size_t pages = (*vmo)->pages();
+  std::size_t pages = (*vmo)->pages();
 
   for (std::size_t page = 0; page < pages; ++page) {
-    const auto phys = object->get_page(page);
+    auto phys = object->get_page(page);
     if (!phys) [[unlikely]] {
       return std::unexpected(phys.error());
     }
 
-    const std::size_t offset = page * memory::PAGE_SIZE;
-    const std::size_t chunk = std::min(memory::PAGE_SIZE, file.size - offset);
+    std::size_t offset = page * memory::PAGE_SIZE;
+    std::size_t chunk = std::min(memory::PAGE_SIZE, file.size - offset);
     auto* dest = memory::DirectMap::as<std::byte>(*phys);
     std::memcpy(dest, src + offset, chunk);
     if (chunk < memory::PAGE_SIZE) {
@@ -222,16 +199,15 @@ std::expected<core::ipc::CapRef<core::ipc::SharedVmObject>, Error> make_initrd_v
 // give_ipc_context(), plus the root task's boot information page (BootInfo), whose address goes
 // in RDI. See docs/boot.md.
 std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexcept {
-  if (const auto given = give_ipc_context(thread, nullptr); !given) [[unlikely]] {
+  if (auto given = give_ipc_context(thread, nullptr); !given) [[unlikely]] {
     return given;
   }
 
   using core::syscall::BootInfo;
   core::ipc::CSpace* cspace = thread.ipc_context()->cspace();
-  const auto give =
-      [&](const auto& made,
-          core::ipc::CapRights rights =
-              core::ipc::CapRights::DriverFull) -> std::expected<core::ipc::CapId, Error> {
+  auto give = [&](const auto& made,
+                  core::ipc::CapRights rights =
+                      core::ipc::CapRights::DriverFull) -> std::expected<core::ipc::CapId, Error> {
     return made.and_then([&](const auto& object) { return cspace->insert(*object, rights); });
   };
 
@@ -241,7 +217,7 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
   info.cpu_count = hw::smp::possible_cpus();
 
   if (hw::iommu::status().dma_remapping) {
-    const auto iommu = give(core::ipc::IommuControl::create());
+    auto iommu = give(core::ipc::IommuControl::create());
     if (!iommu) [[unlikely]] {
       return std::unexpected(iommu.error());
     }
@@ -249,13 +225,13 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
     info.iommu = *iommu;
   }
 
-  const auto irq_control = give(core::ipc::IrqControl::create());
-  const auto device_memory = give(core::ipc::DeviceMemory::create());
-  const auto io_port = give(core::ipc::IoPort::create(0, core::ipc::IoPort::MAX_PORTS));
+  auto irq_control = give(core::ipc::IrqControl::create());
+  auto device_memory = give(core::ipc::DeviceMemory::create());
+  auto io_port = give(core::ipc::IoPort::create(0, core::ipc::IoPort::MAX_PORTS));
   if (!irq_control || !device_memory || !io_port) [[unlikely]] {
-    const Error err = !irq_control     ? irq_control.error()
-                      : !device_memory ? device_memory.error()
-                                       : io_port.error();
+    Error err = !irq_control     ? irq_control.error()
+                : !device_memory ? device_memory.error()
+                                 : io_port.error();
     return std::unexpected(err);
   }
 
@@ -265,28 +241,27 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
 
   const auto* rsdp = boot::rsdp_request.response;
   if (rsdp != nullptr && rsdp->address != nullptr && boot::hhdm_request.response != nullptr) {
-    const auto addr = reinterpret_cast<std::uintptr_t>(rsdp->address);
-    const std::uintptr_t hhdm = boot::hhdm_request.response->offset;
+    auto addr = reinterpret_cast<std::uintptr_t>(rsdp->address);
+    std::uintptr_t hhdm = boot::hhdm_request.response->offset;
     info.rsdp_phys = addr >= hhdm ? addr - hhdm : addr;
   }
 
-  const auto fb_res = populate_framebuffer(*cspace, info.framebuffer);
+  auto fb_res = populate_framebuffer(*cspace, info.framebuffer);
   if (!fb_res) [[unlikely]] {
     return fb_res;
   }
 
   const auto* modules = boot::module_request.response;
-  const std::span mods = (modules && modules->modules)
-                             ? std::span{modules->modules, modules->module_count}
-                             : std::span<limine_file*>{};
+  std::span mods = (modules && modules->modules)
+                       ? std::span{modules->modules, modules->module_count}
+                       : std::span<limine_file*>{};
 
   const limine_file* initrd_file = (mods.size() >= 2) ? mods[1] : nullptr;
   if (initrd_file && initrd_file->address && initrd_file->size > 0) {
     constexpr auto INITRD_RIGHTS =
         core::ipc::CapRights::Read | core::ipc::CapRights::Mint | core::ipc::CapRights::Revoke;
 
-    const auto initrd =
-        give(make_initrd_vmo(*initrd_file, thread.process()->quota()), INITRD_RIGHTS);
+    auto initrd = give(make_initrd_vmo(*initrd_file, thread.process()->quota()), INITRD_RIGHTS);
     if (!initrd) [[unlikely]] {
       return std::unexpected(initrd.error());
     }
@@ -298,14 +273,14 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
   // As many pieces as there are: every window the MCFG lists, cut around what the kernel keeps.
   klib::Vector<drivers::pci::ConfigPiece> pieces;
   klib::Vector<BootInfo::PciConfig> entries;
-  const std::size_t count = drivers::pci::user_config({});
+  std::size_t count = drivers::pci::user_config({});
   if (!pieces.resize(count) || !entries.reserve(count)) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
 
   (void)drivers::pci::user_config(pieces.view());
   for (const drivers::pci::ConfigPiece& piece : pieces.view()) {
-    const auto mmio = give(core::ipc::MmioRegion::create(piece.base, piece.bytes));
+    auto mmio = give(core::ipc::MmioRegion::create(piece.base, piece.bytes));
     if (!mmio) [[unlikely]] {
       return std::unexpected(mmio.error());
     }
@@ -318,10 +293,9 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
                                                 .bytes = piece.bytes});
   }
 
-  const auto pci_bytes = klib::maths::checked_mul(count, sizeof(BootInfo::PciConfig));
-  const auto bytes =
-      pci_bytes ? klib::maths::checked_add(sizeof(BootInfo), *pci_bytes) : std::nullopt;
-  if (!bytes || *bytes > ~std::uint32_t{0}) [[unlikely]] {
+  auto pci_bytes = klib::maths::checked_mul(count, sizeof(BootInfo::PciConfig));
+  auto bytes = pci_bytes ? klib::maths::checked_add(sizeof(BootInfo), *pci_bytes) : std::nullopt;
+  if (!bytes || *bytes > ~0u) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
 
@@ -332,12 +306,12 @@ std::expected<void, Error> give_root_context(sched::Thread& thread, void*) noexc
   // Written, then made read-only: it is what the kernel said, not something to change.
   using memory::vmm::AccessFlags;
   memory::vmm::AddressSpace* space = thread.process()->address_space();
-  const auto mapped = klib::maths::align_up_checked(*bytes, memory::PAGE_SIZE);
+  auto mapped = klib::maths::align_up_checked(*bytes, memory::PAGE_SIZE);
   if (!mapped) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
 
-  const auto at = space->alloc(*mapped, AccessFlags::Read | AccessFlags::Write | AccessFlags::User);
+  auto at = space->alloc(*mapped, AccessFlags::Read | AccessFlags::Write | AccessFlags::User);
   if (!at) [[unlikely]] {
     return std::unexpected(at.error());
   }
@@ -365,15 +339,15 @@ proc::Process* start_root_task() noexcept {
   }
 
   const limine_file& file = *modules->modules[0];
-  const std::span image{static_cast<const std::byte*>(file.address), file.size};
+  std::span image{static_cast<const std::byte*>(file.address), file.size};
 
-  const sched::UserThreadCreateOptions opts{
+  sched::UserThreadCreateOptions opts{
       .priority = sched::PriorityClass::Normal,
       .preferred_cpu = hw::percpu::id(),
       .pinned = true,
   };
 
-  const auto spawned =
+  auto spawned =
       proc::elf::spawn_from_elf("root_task", image, 0, opts, nullptr, &give_root_context, nullptr);
   if (!spawned) {
     utils::logger::fatal("init: cannot start the root task from {}: {:#x}\n", file.path,
@@ -388,7 +362,7 @@ proc::Process* start_root_task() noexcept {
 }  // namespace
 
 [[noreturn]] void kmain(void* stack) {
-  const memory::VirtualAddress bsp_stack{stack};
+  memory::VirtualAddress bsp_stack{stack};
 
 #ifdef EREBUS_KERNEL_TESTS
   // The test kernel keeps the APs for its multi-CPU tests.
@@ -448,7 +422,7 @@ extern "C" [[noreturn]] void _start() noexcept {
   drivers::SystemClock::patch_static_calls();
   crypto::random::patch_static_calls();
 
-  const auto bsp_rsp = memory::vmm::kernel_space()->alloc(
+  auto bsp_rsp = memory::vmm::kernel_space()->alloc(
       KSTACK_SIZE, memory::vmm::AccessFlags::Read | memory::vmm::AccessFlags::Write |
                        memory::vmm::AccessFlags::Stack | memory::vmm::AccessFlags::Populate);
   if (!bsp_rsp) {
@@ -456,7 +430,7 @@ extern "C" [[noreturn]] void _start() noexcept {
                          std::to_underlying(bsp_rsp.error()));
   }
 
-  const memory::VirtualAddress stack = *bsp_rsp + KSTACK_SIZE;
+  memory::VirtualAddress stack = *bsp_rsp + KSTACK_SIZE;
   hw::execute_on_new_stack(stack.value(), stack.as<void>(), kmain);
   // WARNING: Don't add anything here. The kernel has jumped to kmain() and will
   // continue executing from there.

@@ -1,7 +1,10 @@
 #include <cstring>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.ktest;
 
 #include "buffers.hpp"
-#include "ktest.hpp"
 
 namespace ktest::strings {
 namespace {
@@ -9,7 +12,7 @@ alignas(64) std::uint8_t g_buffer[BUFFER_BYTES];
 }  // namespace
 
 KTEST(Memchr, finds_the_first_match_at_every_position) {
-  for (const std::size_t count : SIZES) {
+  for (std::size_t count : SIZES) {
     for (std::size_t align = 0; align < 8; ++align) {
       std::uint8_t* base = g_buffer + align;
 

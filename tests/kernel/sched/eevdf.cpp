@@ -1,12 +1,11 @@
 // EEVDF on its own, on fake time: every test here is a CPU simulated by hand, so what they check
 // is the policy, with no timer or second CPU to blur it.
-#include "sched/eevdf.hpp"
+#include <macros/ktest.hpp>
 
-#include <algorithm>
-#include <array>
-#include <cstdint>
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
-#include "ktest.hpp"
 #include "support.hpp"
 
 namespace kernel::testing {
@@ -69,7 +68,7 @@ KTEST(Eevdf, a_heavier_entity_ages_more_slowly) {
     std::uint64_t aged;
   };
 
-  for (const Case test :
+  for (Case test :
        {Case{NICE_0_WEIGHT, 4000}, Case{4 * NICE_0_WEIGHT, 1000}, Case{NICE_0_WEIGHT / 4, 16000}}) {
     EevdfQueue queue;
     Entity entity;
@@ -78,7 +77,7 @@ KTEST(Eevdf, a_heavier_entity_ages_more_slowly) {
     queue.enqueue(entity);
     queue.set_current(entity);
 
-    const std::uint64_t before = entity.vruntime();
+    std::uint64_t before = entity.vruntime();
     (void)queue.charge(4000);
     KEXPECT_EQ(entity.vruntime() - before, test.aged);
 
@@ -116,7 +115,7 @@ KTEST(Eevdf, equal_weights_get_equal_time) {
   }
 
   // Nobody gets ahead of the others by more than a slice or so.
-  for (const std::uint64_t time : received) {
+  for (std::uint64_t time : received) {
     KEXPECT_LE(distance(time, 1000 * (SLICE / 4)), static_cast<std::int64_t>(2 * SLICE));
   }
 
@@ -143,9 +142,9 @@ KTEST(Eevdf, time_goes_by_weight) {
     received[static_cast<std::size_t>(ran - entities.data())] += SLICE / 4;
   }
 
-  const std::uint64_t total_time = STEPS * (SLICE / 4);
+  std::uint64_t total_time = STEPS * (SLICE / 4);
   for (std::size_t i = 0; i < entities.size(); ++i) {
-    const std::uint64_t fair_share = total_time / total_weight * WEIGHTS[i];
+    std::uint64_t fair_share = total_time / total_weight * WEIGHTS[i];
     KEXPECT_LE(distance(received[i], fair_share), static_cast<std::int64_t>(8 * SLICE));
   }
 
@@ -171,7 +170,7 @@ KTEST(Eevdf, a_slice_of_any_length_gets_the_same_share) {
     received[static_cast<std::size_t>(ran - entities.data())] += MIN_SLICE_NS;
   }
 
-  for (const std::uint64_t time : received) {
+  for (std::uint64_t time : received) {
     KEXPECT_LE(distance(time, 8000 * MIN_SLICE_NS), static_cast<std::int64_t>(8 * SLICE));
   }
 
@@ -321,7 +320,7 @@ KTEST(Eevdf, a_new_entity_starts_with_what_is_fair) {
     (void)run_for(queue, SLICE / 2);
   }
 
-  const std::uint64_t before = queue.virtual_time();
+  std::uint64_t before = queue.virtual_time();
   queue.enqueue(entities[2]);
 
   KEXPECT_EQ(entities[2].vruntime(), before);
@@ -344,7 +343,7 @@ KTEST(Eevdf, leaving_does_not_wipe_out_a_debt) {
   (void)queue.charge(SLICE);
   queue.retire_current();
 
-  const std::int64_t lag = entities[0].vlag();
+  std::int64_t lag = entities[0].vlag();
   KEXPECT_LT(lag, 0);
 
   for (std::uint32_t step = 0; step < 50; ++step) {
@@ -353,7 +352,7 @@ KTEST(Eevdf, leaving_does_not_wipe_out_a_debt) {
 
   queue.requeue_current();
 
-  const std::uint64_t now = queue.virtual_time();
+  std::uint64_t now = queue.virtual_time();
   queue.enqueue(entities[0]);
 
   // Still behind by what it left with, so it does not get to go first for having been away.
@@ -376,7 +375,7 @@ KTEST(Eevdf, leaving_does_not_earn_anything_either) {
   (void)queue.charge(SLICE);
   queue.dequeue(entities[0]);
 
-  const std::int64_t lag = entities[0].vlag();
+  std::int64_t lag = entities[0].vlag();
   KEXPECT_GT(lag, 0);
 
   // However long it stays away, it comes back with that much, and no more.
@@ -415,7 +414,7 @@ KTEST(Eevdf, time_does_not_start_over_on_an_empty_queue) {
   queue.enqueue(first);
   queue.set_current(first);
   (void)queue.charge(100 * SLICE);
-  const std::uint64_t reached = queue.virtual_time();
+  std::uint64_t reached = queue.virtual_time();
   queue.retire_current();
 
   KEXPECT_EQ(queue.total_weight(), 0u);
@@ -432,7 +431,7 @@ KTEST(Eevdf, a_used_up_slice_means_a_new_deadline) {
   queue.enqueue(entity);
   queue.set_current(entity);
 
-  const std::uint64_t deadline = entity.vdeadline();
+  std::uint64_t deadline = entity.vdeadline();
 
   KEXPECT(!queue.charge(SLICE - 1));
   KEXPECT_EQ(entity.vdeadline(), deadline);
@@ -578,9 +577,9 @@ KTEST(Eevdf, changing_the_weight_keeps_what_an_entity_is_owed) {
   }
 
   Entity& behind = *std::ranges::min_element(entities, {}, &Entity::vruntime);
-  const std::uint64_t virtual_time = queue.virtual_time();
-  const auto lag = static_cast<std::int64_t>(virtual_time - behind.vruntime());
-  const std::uint64_t left = behind.vdeadline() - behind.vruntime();
+  std::uint64_t virtual_time = queue.virtual_time();
+  auto lag = static_cast<std::int64_t>(virtual_time - behind.vruntime());
+  std::uint64_t left = behind.vdeadline() - behind.vruntime();
 
   KREQUIRE_GT(lag, 0);
 
@@ -611,7 +610,7 @@ KTEST(Eevdf, the_running_entity_can_change_its_weight) {
   queue.set_current(running);
   (void)queue.charge(SLICE / 2);
 
-  const std::uint64_t left = queue.slice_left_ns();
+  std::uint64_t left = queue.slice_left_ns();
   queue.reweight(running, NICE_0_WEIGHT * 8);
 
   KEXPECT_EQ(running.weight(), NICE_0_WEIGHT * 8);
@@ -620,7 +619,7 @@ KTEST(Eevdf, the_running_entity_can_change_its_weight) {
   KEXPECT(queue.is_consistent());
 
   // Eight times the weight ages at an eighth of the speed, which is what it should do from here.
-  const std::uint64_t before = running.vruntime();
+  std::uint64_t before = running.vruntime();
   (void)queue.charge(8 * 1024);
   KEXPECT_EQ(running.vruntime() - before, 1024ull);
 
@@ -713,7 +712,7 @@ KTEST(Eevdf, survives_random_changes_of_weight) {
     (void)run_for(queue, 1 + rng.below(SLICE));
 
     Entity& someone = entities[rng.below(COUNT)];
-    const auto weight = static_cast<std::uint32_t>(1 + rng.below(70'000));
+    auto weight = static_cast<std::uint32_t>(1 + rng.below(70'000));
 
     if (someone.is_queued() || &someone == queue.current()) {
       queue.reweight(someone, weight);
@@ -749,7 +748,7 @@ KTEST(Eevdf, an_entity_off_the_queue_keeps_what_it_is_owed_too) {
   (void)queue.charge(SLICE);
   queue.retire_current();
 
-  const std::int64_t lag = leaver.vlag();
+  std::int64_t lag = leaver.vlag();
   KEXPECT_LT(lag, 0);
 
   leaver.set_weight(NICE_0_WEIGHT * 2);

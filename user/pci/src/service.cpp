@@ -1,16 +1,9 @@
-#include "pci/service.hpp"
+module erebus.svc.pci;
 
-#include <cstddef>
-#include <cstdint>
-#include <erebus/pci_regs.hpp>
-#include <new>
-#include <span>
-
-#include "pci/power.hpp"
-#include "pci/regs.hpp"
-#include "pci/sriov.hpp"
-#include "rt/log.hpp"
-#include "sys/syscalls.hpp"
+import erebus.api;
+import erebus.rt;
+import erebus.sys;
+import std;
 
 namespace user::pci {
 namespace {
@@ -20,7 +13,7 @@ namespace {
     return false;
   }
 
-  const auto cmd_raw = ecam.read<std::uint16_t>(dev.bdf, reg::COMMAND);
+  auto cmd_raw = ecam.read<std::uint16_t>(dev.bdf, reg::COMMAND);
   return cmd_raw && CommandReg{*cmd_raw}.get_memory_space();
 }
 }  // namespace
@@ -52,12 +45,12 @@ PciService::~PciService() noexcept {
 }
 
 sys::Result<void> PciService::init() noexcept {
-  const std::size_t count = m_topo.devices().size();
+  std::size_t count = m_topo.devices().size();
   if (!m_slots.reserve(count)) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfMemory);
   }
 
-  const auto devs = m_topo.devices();
+  auto devs = m_topo.devices();
   for (std::size_t i = 0; i < count; ++i) {
     Slot* slot = new (std::nothrow_t{}) Slot{};
     if (slot == nullptr || !m_slots.push_back(slot)) [[unlikely]] {
@@ -141,7 +134,7 @@ bool PciService::is_write_allowed(const DeviceDescriptor& dev, std::uint16_t off
     if (vc.length >= 4 && offset >= static_cast<std::uint16_t>(vc.offset + 3) &&
         std::uint32_t{offset} + width <= std::uint32_t{vc.offset} + vc.length) {
       if (dev.vendor_id == VIRTIO_VENDOR_ID) {
-        const auto cfg_type = m_ecam.read<std::uint8_t>(dev.bdf, vc.offset + 3);
+        auto cfg_type = m_ecam.read<std::uint8_t>(dev.bdf, vc.offset + 3);
         if (cfg_type && *cfg_type == VIRTIO_PCI_CAP_PCI_CFG) {
           return false;
         }
@@ -182,7 +175,7 @@ rt::rpc::Reply PciService::handle_raw_config(const rt::rpc::Request& req) const 
 
   switch (static_cast<Op>(req.label())) {
     case Op::RawConfigRead: {
-      const auto args = req.read<RawConfigReq>();
+      auto args = req.read<RawConfigReq>();
       if (!args || args->device >= 32 || args->function >= 8 ||
           (args->width != 1 && args->width != 2 && args->width != 4) ||
           args->offset > CONFIG_SPACE_BYTES - args->width ||
@@ -190,7 +183,7 @@ rt::rpc::Reply PciService::handle_raw_config(const rt::rpc::Request& req) const 
         return rt::rpc::Reply::error(sys::Error::InvalidArgument);
       }
 
-      const Bdf bdf{
+      Bdf bdf{
           .segment = args->segment,
           .bus = args->bus,
           .device = args->device,
@@ -225,7 +218,7 @@ rt::rpc::Reply PciService::handle_raw_config(const rt::rpc::Request& req) const 
     }
 
     case Op::RawConfigWrite: {
-      const auto args = req.read<RawConfigReq>();
+      auto args = req.read<RawConfigReq>();
       if (!args || args->device >= 32 || args->function >= 8 ||
           (args->width != 1 && args->width != 2 && args->width != 4) ||
           args->offset > CONFIG_SPACE_BYTES - args->width ||
@@ -233,7 +226,7 @@ rt::rpc::Reply PciService::handle_raw_config(const rt::rpc::Request& req) const 
         return rt::rpc::Reply::error(sys::Error::InvalidArgument);
       }
 
-      const Bdf bdf{
+      Bdf bdf{
           .segment = args->segment,
           .bus = args->bus,
           .device = args->device,
@@ -264,12 +257,12 @@ rt::rpc::Reply PciService::handle_discovery(const rt::rpc::Request& req) noexcep
 
   switch (static_cast<Op>(req.label())) {
     case Op::Count: {
-      const CountReply reply{.count = static_cast<std::uint32_t>(m_slots.size())};
+      CountReply reply{.count = static_cast<std::uint32_t>(m_slots.size())};
       return rt::rpc::Reply::ok(reply);
     }
 
     case Op::GetByIndex: {
-      const auto args = req.read<IndexReq>();
+      auto args = req.read<IndexReq>();
       if (!args || args->index >= m_slots.size()) {
         return rt::rpc::Reply::error(sys::Error::OutOfBounds);
       }
@@ -283,7 +276,7 @@ rt::rpc::Reply PciService::handle_discovery(const rt::rpc::Request& req) noexcep
         return rt::rpc::Reply::error(args.error());
       }
 
-      const DeviceFilter filter{
+      DeviceFilter filter{
           .vendor_id = args->vendor_id,
           .device_id = args->device_id,
           .class_code = args->class_code,
@@ -291,10 +284,10 @@ rt::rpc::Reply PciService::handle_discovery(const rt::rpc::Request& req) noexcep
           .prog_if = args->prog_if,
       };
 
-      const auto devs = m_topo.devices();
+      auto devs = m_topo.devices();
       for (std::size_t i = args->start_index; i < devs.size(); ++i) {
         if (filter.matches(devs[i])) {
-          const FindReply reply{.index = static_cast<std::uint32_t>(i), .info = describe(i)};
+          FindReply reply{.index = static_cast<std::uint32_t>(i), .info = describe(i)};
           return rt::rpc::Reply::ok(reply);
         }
       }
@@ -308,7 +301,7 @@ rt::rpc::Reply PciService::handle_discovery(const rt::rpc::Request& req) noexcep
         return rt::rpc::Reply::error(args.error());
       }
 
-      const auto devs = m_topo.devices();
+      auto devs = m_topo.devices();
       for (std::size_t i = 0; i < devs.size(); ++i) {
         if (devs[i].bdf.packed() != args->bdf) {
           continue;
@@ -335,7 +328,7 @@ rt::rpc::Reply PciService::handle_discovery(const rt::rpc::Request& req) noexcep
 
         slot.owner_badge = req.badge();
         slot.claimed.store(true, std::memory_order_release);
-        const std::uint64_t badge = make_badge(i, slot.generation.load(std::memory_order_relaxed));
+        std::uint64_t badge = make_badge(i, slot.generation.load(std::memory_order_relaxed));
         return rt::rpc::Reply::ok_cap(m_endpoint, sys::CapRights::ClientCall, badge);
       }
 
@@ -347,7 +340,7 @@ rt::rpc::Reply PciService::handle_discovery(const rt::rpc::Request& req) noexcep
         return rt::rpc::Reply::error(sys::Error::AccessDenied);
       }
 
-      const auto args = req.read<rt::rpc::OwnerReq>();
+      auto args = req.read<rt::rpc::OwnerReq>();
       if (!args || args->owner_badge == 0) {
         return rt::rpc::Reply::error(sys::Error::InvalidArgument);
       }
@@ -389,7 +382,7 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
 
   const DeviceDescriptor& dev = m_topo.devices()[idx];
   Slot& slot = *m_slots[idx];
-  const bool is_host_bridge = (dev.class_code == 0x06 && dev.subclass == 0x00);
+  bool is_host_bridge = (dev.class_code == 0x06 && dev.subclass == 0x00);
 
   slot.lock.lock();
   if (!slot.claimed.load(std::memory_order_relaxed) ||
@@ -411,8 +404,8 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
         return rt::rpc::Reply::error(args.error());
       }
 
-      const auto phys_range = DeviceBarRegions::requested_phys_pages(
-          dev.bars, args->bar_index, args->sub_offset, args->sub_length);
+      auto phys_range = DeviceBarRegions::requested_phys_pages(dev.bars, args->bar_index,
+                                                               args->sub_offset, args->sub_length);
       if (!phys_range) {
         slot.lock.unlock();
         return rt::rpc::Reply::error(phys_range.error());
@@ -423,20 +416,20 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
         return rt::rpc::Reply::error(sys::Error::SecurityViolation);
       }
 
-      const auto bar = slot.bars.acquire(m_device_memory, dev.bars, dev.caps.msix, args->bar_index,
-                                         args->sub_offset, args->sub_length, args->want_wc != 0);
+      auto bar = slot.bars.acquire(m_device_memory, dev.bars, dev.caps.msix, args->bar_index,
+                                   args->sub_offset, args->sub_length, args->want_wc != 0);
       slot.lock.unlock();
       if (!bar) {
         return rt::rpc::Reply::error(bar.error());
       }
 
-      const sys::CapTransfer xfer{
+      sys::CapTransfer xfer{
           .src_cap = bar->mmio,
           .rights_mask = sys::CapRights::ReadWrite,
           .move = 1,
       };
 
-      const BarReply reply{
+      BarReply reply{
           .offset = bar->offset,
           .size = bar->size,
           .write_combining = bar->write_combining ? std::uint8_t{1} : std::uint8_t{0},
@@ -457,7 +450,7 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
         return rt::rpc::Reply::error(args.error());
       }
 
-      const DomainRequest dreq{
+      DomainRequest dreq{
           .first_stage = args->first_stage != 0,
           .enable_ats = args->enable_ats != 0,
           .pasid = args->pasid,
@@ -475,7 +468,7 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
         return rt::rpc::Reply::error(dom.error());
       }
 
-      const sys::CapTransfer xfer{
+      sys::CapTransfer xfer{
           .src_cap = *dom,
           .rights_mask = sys::CapRights::ReadWrite | sys::CapRights::Manage,
           .move = 1,
@@ -491,7 +484,7 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
         return rt::rpc::Reply::error(sys::Error::AccessDenied);
       }
 
-      const auto args = req.read<BusMasterReq>();
+      auto args = req.read<BusMasterReq>();
       if (!args) {
         slot.lock.unlock();
         return rt::rpc::Reply::error(args.error());
@@ -528,7 +521,7 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
         return rt::rpc::Reply::error(irq.error());
       }
 
-      const sys::CapTransfer xfer{
+      sys::CapTransfer xfer{
           .src_cap = *irq,
           .rights_mask = sys::CapRights::Read | sys::CapRights::Manage,
           .move = 1,
@@ -552,7 +545,7 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
         return rt::rpc::Reply::error(irq.error());
       }
 
-      const sys::CapTransfer xfer{
+      sys::CapTransfer xfer{
           .src_cap = *irq,
           .rights_mask = sys::CapRights::Read | sys::CapRights::Manage,
           .move = 1,
@@ -568,15 +561,15 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
         return rt::rpc::Reply::error(args.error());
       }
 
-      const SwizzledIntx swizzled = m_topo.swizzle_intx(dev);
+      SwizzledIntx swizzled = m_topo.swizzle_intx(dev);
       if (swizzled.root_pin < 1 || swizzled.root_pin > 4) {
         slot.lock.unlock();
         return rt::rpc::Reply::error(sys::Error::AccessDenied);
       }
 
       slot.lock.unlock();
-      const auto routed = m_acpi_irq.route(swizzled.root_device.segment, swizzled.root_device.bus,
-                                           swizzled.root_device.device, swizzled.root_pin);
+      auto routed = m_acpi_irq.route(swizzled.root_device.segment, swizzled.root_device.bus,
+                                     swizzled.root_device.device, swizzled.root_pin);
       if (!routed || routed->gsi != args->gsi ||
           std::to_underlying(routed->gsi_flags()) != args->flags) {
         return rt::rpc::Reply::error(routed ? sys::Error::AccessDenied : routed.error());
@@ -596,7 +589,7 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
         return rt::rpc::Reply::error(irq.error());
       }
 
-      const sys::CapTransfer xfer{
+      sys::CapTransfer xfer{
           .src_cap = *irq,
           .rights_mask = sys::CapRights::Read | sys::CapRights::Manage,
           .move = 1,
@@ -645,7 +638,7 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
       }
 
       const VendorCap& vc = dev.caps.vendor_caps[args->index];
-      const VendorCapReply reply{.offset = vc.offset, .length = vc.length};
+      VendorCapReply reply{.offset = vc.offset, .length = vc.length};
       slot.lock.unlock();
       return rt::rpc::Reply::ok(reply);
     }
@@ -815,15 +808,15 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
         return rt::rpc::Reply::error(args.error());
       }
 
-      const auto res = set_mrrs(m_ecam, dev.bdf, dev.caps, args->bytes);
+      auto res = set_mrrs(m_ecam, dev.bdf, dev.caps, args->bytes);
       slot.lock.unlock();
       return res ? rt::rpc::Reply::ok() : rt::rpc::Reply::error(res.error());
     }
 
     case Op::SwizzleIntx: {
-      const SwizzledIntx sw = m_topo.swizzle_intx(dev);
+      SwizzledIntx sw = m_topo.swizzle_intx(dev);
       slot.lock.unlock();
-      const SwizzleIntxReply reply{.root_bdf = sw.root_device.packed(), .root_pin = sw.root_pin};
+      SwizzleIntxReply reply{.root_bdf = sw.root_device.packed(), .root_pin = sw.root_pin};
       return rt::rpc::Reply::ok(reply);
     }
 
@@ -846,26 +839,26 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
         return rt::rpc::Reply::error(res.error());
       }
 
-      const CountReply reply{.count = static_cast<std::uint32_t>(vf_bdfs.size())};
+      CountReply reply{.count = static_cast<std::uint32_t>(vf_bdfs.size())};
       return rt::rpc::Reply::ok(reply);
     }
 
     case Op::EnableIntx: {
-      const auto args = req.read<IntxReq>();
+      auto args = req.read<IntxReq>();
       if (!args) {
         slot.lock.unlock();
         return rt::rpc::Reply::error(sys::Error::InvalidArgument);
       }
 
-      const SwizzledIntx swizzled = m_topo.swizzle_intx(dev);
+      SwizzledIntx swizzled = m_topo.swizzle_intx(dev);
       slot.lock.unlock();
       if (swizzled.root_pin < 1 || swizzled.root_pin > 4) {
         return rt::rpc::Reply::error(sys::Error::NotFound);
       }
 
       // Unlocked IPC to "acpi" so a concurrent worker can serve AML RawConfigRead callbacks.
-      const auto routed = m_acpi_irq.route(swizzled.root_device.segment, swizzled.root_device.bus,
-                                           swizzled.root_device.device, swizzled.root_pin);
+      auto routed = m_acpi_irq.route(swizzled.root_device.segment, swizzled.root_device.bus,
+                                     swizzled.root_device.device, swizzled.root_pin);
       if (!routed) {
         return rt::rpc::Reply::error(routed.error());
       }
@@ -877,14 +870,14 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
         return rt::rpc::Reply::error(sys::Error::InvalidState);
       }
 
-      const auto irq_cap = slot.irq.alloc_gsi(m_ecam, dev.bdf, m_irq_control, dev.caps, routed->gsi,
-                                              args->cpu, routed->gsi_flags());
+      auto irq_cap = slot.irq.alloc_gsi(m_ecam, dev.bdf, m_irq_control, dev.caps, routed->gsi,
+                                        args->cpu, routed->gsi_flags());
       slot.lock.unlock();
       if (!irq_cap) {
         return rt::rpc::Reply::error(irq_cap.error());
       }
 
-      const IntxReply reply{
+      IntxReply reply{
           .gsi = routed->gsi,
           .level_triggered = routed->level_triggered,
           .active_low = routed->active_low,
@@ -892,7 +885,7 @@ rt::rpc::Reply PciService::handle_device(std::size_t idx, std::uint32_t expected
           .pin = swizzled.root_pin,
       };
 
-      const sys::CapTransfer xfer{
+      sys::CapTransfer xfer{
           .src_cap = *irq_cap,
           .rights_mask = sys::CapRights::Read | sys::CapRights::Manage,
           .move = 1,
@@ -912,9 +905,8 @@ rt::rpc::Reply PciService::handle(const rt::rpc::Request& req) noexcept {
     return handle_discovery(req);
   }
 
-  const std::size_t raw_idx = req.badge() & DEVICE_INDEX_MASK;
-  const auto gen =
-      static_cast<std::uint32_t>((req.badge() & ~DEVICE_BADGE_BIT) >> DEVICE_INDEX_BITS);
+  std::size_t raw_idx = req.badge() & DEVICE_INDEX_MASK;
+  auto gen = static_cast<std::uint32_t>((req.badge() & ~DEVICE_BADGE_BIT) >> DEVICE_INDEX_BITS);
   if (raw_idx == 0 || raw_idx > m_slots.size()) {
     req.release_caps(0);
     return rt::rpc::Reply::error(sys::Error::AccessDenied);

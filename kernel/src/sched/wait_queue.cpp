@@ -1,8 +1,21 @@
-#include "sched/wait_queue.hpp"
+module;
 
-#include "hal/hal.hpp"
-#include "hal/smp/percpu.hpp"
-#include "utils/assert.hpp"
+#include <macros/assert.hpp>
+
+module erebus.kernel;
+
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :pagemap_detail;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::sched {
 void WaitQueue::link_locked(Waiter& waiter) noexcept {

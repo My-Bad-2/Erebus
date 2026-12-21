@@ -1,10 +1,8 @@
-#include "root/fault_monitor.hpp"
+module erebus.svc.root;
 
-#include <cstdint>
-
-#include "rt/log.hpp"
-#include "rt/rpc.hpp"
-#include "sys/syscalls.hpp"
+import erebus.rt;
+import erebus.sys;
+import std;
 
 namespace user::root {
 void run_fault_monitor(sys::CapId fault_endpoint) noexcept {
@@ -12,9 +10,9 @@ void run_fault_monitor(sys::CapId fault_endpoint) noexcept {
   (void)server.run([](const rt::rpc::Request& req) noexcept -> rt::rpc::Reply {
     req.release_caps(0);
 
-    const std::uint64_t badge = req.badge();
-    const std::uint64_t rip = req.word(2);
-    const std::uint64_t tid = req.word(3);
+    std::uint64_t badge = req.badge();
+    std::uint64_t rip = req.word(2);
+    std::uint64_t tid = req.word(3);
 
     switch (static_cast<sys::FaultLabel>(req.label())) {
       case sys::FaultLabel::PageFault:

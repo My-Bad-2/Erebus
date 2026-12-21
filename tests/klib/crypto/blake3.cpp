@@ -1,7 +1,12 @@
-#include <crypto/blake3.hpp>
+#include <macros/compiler.h>
+
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.crypto;
+import erebus.ktest;
 
 #include "hex.hpp"
-#include "ktest.hpp"
 
 // Official BLAKE3 test vectors (input[i] = i % 251).
 namespace ktest::crypto {
@@ -18,7 +23,7 @@ std::byte g_pattern[4096];
 }
 
 [[nodiscard]] Blake3::Key ref_key() noexcept {
-  const auto seq = counting(Blake3::KEY_BYTES);
+  auto seq = counting(Blake3::KEY_BYTES);
   Blake3::Key key{};
   for (std::size_t i = 0; i < key.size(); ++i) {
     key[i] = seq[i];
@@ -53,7 +58,7 @@ KTEST(Blake3, handles_chunk_boundaries) {
 }
 
 KTEST(Blake3, xof_and_seek_match) {
-  const auto data = pattern(4096);
+  auto data = pattern(4096);
   KEXPECT_STREQ(digest(data, 64),
                 "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969"
                 "0289e9409ddb1b99768eafe1623da896faf7e1114bebeadc1be30829b6f8af70");
@@ -66,7 +71,7 @@ KTEST(Blake3, xof_and_seek_match) {
 }
 
 KTEST(Blake3, keyed_and_derive_key_modes) {
-  const auto key = ref_key();
+  auto key = ref_key();
   std::byte out[32]{};
 
   Blake3::hash_keyed(out, {}, key);
@@ -80,8 +85,8 @@ KTEST(Blake3, keyed_and_derive_key_modes) {
 }
 
 KTEST(Blake3, streaming_matches_one_shot_across_splits) {
-  const auto data = pattern(2500);
-  const Hex expected = digest(data);
+  auto data = pattern(2500);
+  Hex expected = digest(data);
 
   for (std::size_t split = 0; split <= data.size(); split += 97) {
     Blake3 state;

@@ -1,18 +1,12 @@
 // Which CPUs are close to which. Everything that depends on the machine is on made-up tables here,
 // so that a laptop can test what a two-socket server with big and small cores would do, and the
 // last few tests check that what the machine this runs on says adds up.
-#include "sched/balance.hpp"
+#include <macros/ktest.hpp>
 
-#include <algorithm>
-#include <array>
-#include <cstdint>
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "ktest.hpp"
-#include "sched/numa_domain.hpp"
-#include "sched/scheduler.hpp"
-#include "sched/sleep.hpp"
 #include "support.hpp"
 
 namespace kernel::testing {
@@ -125,18 +119,18 @@ static_assert(sched::is_less_busy(3, FULL_CAPACITY, 2, FULL_CAPACITY / 2));
 static_assert(!sched::is_less_busy(2, FULL_CAPACITY, 2, FULL_CAPACITY));
 
 KTEST(Topology, shifts_of_a_simple_machine) {
-  const std::array levels{
+  std::array levels{
       TopologyInfo{.level_type = TopoLevel::SMT, .logical_processors = 2, .id_shift = 1},
       TopologyInfo{.level_type = TopoLevel::Core, .logical_processors = 16, .id_shift = 5},
   };
-  const std::array caches{
+  std::array caches{
       CacheInfo{.level = 1, .type = CacheType::Data, .threads_sharing = 2},
       CacheInfo{.level = 1, .type = CacheType::Instruction, .threads_sharing = 2},
       CacheInfo{.level = 2, .type = CacheType::Unified, .threads_sharing = 2},
       CacheInfo{.level = 3, .type = CacheType::Unified, .threads_sharing = 16},
   };
 
-  const SharingShifts shifts = sched::sharing_shifts(levels, caches);
+  SharingShifts shifts = sched::sharing_shifts(levels, caches);
 
   KEXPECT_EQ(shifts.core, 1u);
   KEXPECT_EQ(shifts.cluster, 1u);
@@ -146,16 +140,16 @@ KTEST(Topology, shifts_of_a_simple_machine) {
 
 // An AMD part with several caches to a package, and Intel small cores sharing an L2.
 KTEST(Topology, a_cache_can_be_shared_by_less_than_a_package) {
-  const std::array levels{
+  std::array levels{
       TopologyInfo{.level_type = TopoLevel::SMT, .logical_processors = 2, .id_shift = 1},
       TopologyInfo{.level_type = TopoLevel::Core, .logical_processors = 32, .id_shift = 6},
   };
-  const std::array caches{
+  std::array caches{
       CacheInfo{.level = 2, .type = CacheType::Unified, .threads_sharing = 8},
       CacheInfo{.level = 3, .type = CacheType::Unified, .threads_sharing = 16},
   };
 
-  const SharingShifts shifts = sched::sharing_shifts(levels, caches);
+  SharingShifts shifts = sched::sharing_shifts(levels, caches);
 
   KEXPECT_EQ(shifts.cluster, 3u);
   KEXPECT_EQ(shifts.cache, 4u);
@@ -163,17 +157,17 @@ KTEST(Topology, a_cache_can_be_shared_by_less_than_a_package) {
 }
 
 KTEST(Topology, a_module_counts_as_a_cluster) {
-  const std::array levels{
+  std::array levels{
       TopologyInfo{.level_type = TopoLevel::SMT, .logical_processors = 2, .id_shift = 1},
       TopologyInfo{.level_type = TopoLevel::Module, .logical_processors = 8, .id_shift = 3},
       TopologyInfo{.level_type = TopoLevel::Core, .logical_processors = 16, .id_shift = 5},
   };
-  const std::array caches{
+  std::array caches{
       CacheInfo{.level = 2, .type = CacheType::Unified, .threads_sharing = 2},
       CacheInfo{.level = 3, .type = CacheType::Unified, .threads_sharing = 32},
   };
 
-  const SharingShifts shifts = sched::sharing_shifts(levels, caches);
+  SharingShifts shifts = sched::sharing_shifts(levels, caches);
 
   KEXPECT_EQ(shifts.cluster, 3u);
   KEXPECT_EQ(shifts.cache, 5u);
@@ -182,25 +176,25 @@ KTEST(Topology, a_module_counts_as_a_cluster) {
 // There are parts that share an instruction cache more widely than their data caches. Nothing a
 // thread would lose by moving depends on that one.
 KTEST(Topology, instruction_caches_do_not_count) {
-  const std::array levels{
+  std::array levels{
       TopologyInfo{.level_type = TopoLevel::SMT, .logical_processors = 2, .id_shift = 1},
       TopologyInfo{.level_type = TopoLevel::Core, .logical_processors = 16, .id_shift = 5},
   };
-  const std::array caches{
+  std::array caches{
       CacheInfo{.level = 2, .type = CacheType::Unified, .threads_sharing = 2},
       CacheInfo{.level = 2, .type = CacheType::Instruction, .threads_sharing = 8},
       CacheInfo{.level = 3, .type = CacheType::Unified, .threads_sharing = 16},
       CacheInfo{.level = 4, .type = CacheType::Instruction, .threads_sharing = 32},
   };
 
-  const SharingShifts shifts = sched::sharing_shifts(levels, caches);
+  SharingShifts shifts = sched::sharing_shifts(levels, caches);
 
   KEXPECT_EQ(shifts.cluster, 1u);
   KEXPECT_EQ(shifts.cache, 4u);
 }
 
 KTEST(Topology, what_a_cpu_does_not_say_is_as_wide_as_it_can_be) {
-  const SharingShifts nothing = sched::sharing_shifts({}, {});
+  SharingShifts nothing = sched::sharing_shifts({}, {});
 
   KEXPECT_EQ(nothing.core, 0u);
   KEXPECT_EQ(nothing.cluster, 0u);
@@ -210,16 +204,16 @@ KTEST(Topology, what_a_cpu_does_not_say_is_as_wide_as_it_can_be) {
 
 // Hypervisors make up CPUID, and not always the same story in every leaf.
 KTEST(Topology, the_groups_stay_nested_whatever_a_cpu_says) {
-  const std::array levels{
+  std::array levels{
       TopologyInfo{.level_type = TopoLevel::SMT, .logical_processors = 2, .id_shift = 2},
       TopologyInfo{.level_type = TopoLevel::Core, .logical_processors = 8, .id_shift = 3},
   };
-  const std::array caches{
+  std::array caches{
       CacheInfo{.level = 2, .type = CacheType::Unified, .threads_sharing = 1},
       CacheInfo{.level = 3, .type = CacheType::Unified, .threads_sharing = 256},
   };
 
-  const SharingShifts shifts = sched::sharing_shifts(levels, caches);
+  SharingShifts shifts = sched::sharing_shifts(levels, caches);
 
   KEXPECT_LE(shifts.core, shifts.cluster);
   KEXPECT_LE(shifts.cluster, shifts.cache);
@@ -239,8 +233,8 @@ KTEST(NumaDomainGroups, every_cpu_knows_its_groups) {
 // The default for tables that do not mention these levels is one group, which should work out.
 KTEST(NumaDomainGroups, levels_nobody_mentions_are_one_group) {
   NumaDomain domain;
-  const std::array<CpuPlacement, 2> cpus{CpuPlacement{.cpu = 0, .core = 0},
-                                         CpuPlacement{.cpu = 1, .core = 1}};
+  std::array<CpuPlacement, 2> cpus{CpuPlacement{.cpu = 0, .core = 0},
+                                   CpuPlacement{.cpu = 1, .core = 1}};
 
   KREQUIRE(domain.initialize(0, cpus, {}).has_value());
 
@@ -253,7 +247,7 @@ KTEST(NumaDomainGroups, levels_nobody_mentions_are_one_group) {
 // Numbers a CPU reports can start over in every package, or line up across two of them.
 KTEST(NumaDomainGroups, ids_only_have_to_be_unique_within_what_is_above_them) {
   NumaDomain domain;
-  const std::array<CpuPlacement, 4> cpus{
+  std::array<CpuPlacement, 4> cpus{
       CpuPlacement{.cpu = 0, .core = 0, .cache = 0, .package = 0},
       CpuPlacement{.cpu = 1, .core = 1, .cache = 0, .package = 0},
       CpuPlacement{.cpu = 2, .core = 1, .cache = 0, .package = 1},
@@ -278,7 +272,7 @@ KTEST(NumaDomainGroups, stealing_goes_for_the_closest_cpu_first) {
     machine->set_overloaded(slot, slot != 5);
   }
 
-  const Visits visits = visits_from(machine.domain(), 5);
+  Visits visits = visits_from(machine.domain(), 5);
 
   KREQUIRE_EQ(visits.count, CPUS - 1);
 
@@ -309,8 +303,8 @@ KTEST(NumaDomainGroups, stealing_goes_around_from_where_the_cpu_is) {
   }
 
   // Both from the same cache, and they should not start at the same victim.
-  const Visits from_low = visits_from(machine.domain(), 0);
-  const Visits from_high = visits_from(machine.domain(), 13);
+  Visits from_low = visits_from(machine.domain(), 0);
+  Visits from_high = visits_from(machine.domain(), 13);
 
   KEXPECT_EQ(from_low.cpus[0], cpu_in_slot(8));
   KEXPECT_EQ(from_high.cpus[0], cpu_in_slot(12));
@@ -336,8 +330,8 @@ KTEST(NumaDomainGroups, nobody_gets_looked_at_twice) {
     machine->set_overloaded(slot, true);
   }
 
-  for (const std::uint32_t slot : {0u, 7u, 8u, 31u}) {
-    const Visits visits = visits_from(machine.domain(), slot);
+  for (std::uint32_t slot : {0u, 7u, 8u, 31u}) {
+    Visits visits = visits_from(machine.domain(), slot);
     KEXPECT_EQ(visits.count, CPUS - 1);
 
     std::uint64_t seen = 0;
@@ -449,9 +443,8 @@ KTEST(MachineTopology, groups_are_nested_and_cover_the_node) {
     for (std::uint32_t slot = 0; slot < domain.cpu_count(); ++slot) {
       SlotSpan inner{slot, 1};
 
-      for (const Sharing level :
-           {Sharing::Core, Sharing::Cluster, Sharing::Cache, Sharing::Package}) {
-        const SlotSpan group = domain.group_of(slot, level);
+      for (Sharing level : {Sharing::Core, Sharing::Cluster, Sharing::Cache, Sharing::Package}) {
+        SlotSpan group = domain.group_of(slot, level);
 
         KEXPECT(group.contains(slot));
         KEXPECT_LE(group.first, inner.first);
@@ -553,12 +546,11 @@ KTEST(MachineTopology, a_thread_wakes_up_near_where_it_ran) {
     return thread != nullptr && thread->state() == sched::ThreadState::Sleeping;
   }));
 
-  const std::uint32_t cpu = traveller.cpu_before.load();
+  std::uint32_t cpu = traveller.cpu_before.load();
   const smp::CpuEntry& entry = smp::entry(cpu);
   const NumaDomain& domain = sched::Scheduler::numa_domain(entry.numa_node);
-  const SlotSpan cache = domain.group_of(entry.node_slot, Sharing::Cache);
-  const bool fits =
-      cache.count >= 2 && cache.count != domain.cpu_count() && cpu != hw::percpu::id();
+  SlotSpan cache = domain.group_of(entry.node_slot, Sharing::Cache);
+  bool fits = cache.count >= 2 && cache.count != domain.cpu_count() && cpu != hw::percpu::id();
 
   // Taken by the time it wakes up, so it has to go somewhere else, and the rest are all idle.
   Spinner spinner{.time = klib::Duration::milliseconds(20)};
@@ -577,7 +569,7 @@ KTEST(MachineTopology, a_thread_wakes_up_near_where_it_ran) {
 
   KEXPECT(support::wait_for([&] { return spinner.done.load(std::memory_order_acquire); }));
 
-  const std::uint32_t landed = traveller.cpu_after.load();
+  std::uint32_t landed = traveller.cpu_after.load();
   KEXPECT_NE(landed, NumaDomain::NO_CPU);
   KEXPECT(smp::entry(landed).numa_node != entry.numa_node ||
           cache.contains(smp::entry(landed).node_slot));
@@ -594,7 +586,7 @@ struct Runner {
 // Never keeps the CPU the test runs on to itself: the test would not get it back to say stop.
 void run_and_report(Runner* runner) noexcept {
   while (!runner->stop.load(std::memory_order_acquire)) {
-    const std::uint32_t cpu = hw::percpu::id();
+    std::uint32_t cpu = hw::percpu::id();
     runner->cpu.store(cpu, std::memory_order_release);
 
     if (cpu == 0) {
@@ -628,22 +620,22 @@ KTEST(MachineTopology, work_spills_over_to_another_cache) {
   KREQUIRE(support::wait_for(
       [&] { return runner.cpu.load(std::memory_order_acquire) != NumaDomain::NO_CPU; }));
 
-  const std::uint32_t cpu = runner.cpu.load();
+  std::uint32_t cpu = runner.cpu.load();
   const smp::CpuEntry& entry = smp::entry(cpu);
   const NumaDomain& domain = sched::Scheduler::numa_domain(entry.numa_node);
-  const SlotSpan cache = domain.group_of(entry.node_slot, Sharing::Cache);
+  SlotSpan cache = domain.group_of(entry.node_slot, Sharing::Cache);
 
   // Slots count within a node.
-  const auto in_cache = [&](std::uint32_t other) {
+  auto in_cache = [&](std::uint32_t other) {
     const smp::CpuEntry& at = smp::entry(other);
     return at.numa_node == entry.numa_node && cache.contains(at.node_slot);
   };
 
   // The CPU running the test isn't idle, and its idle thread only takes work from its idle loop.
   // Another CPU of the node, outside the cache, has to be there to take the runner.
-  const std::uint32_t here = hw::percpu::id();
-  const bool here_in_node = smp::entry(here).numa_node == entry.numa_node;
-  const std::uint32_t idle_outside =
+  std::uint32_t here = hw::percpu::id();
+  bool here_in_node = smp::entry(here).numa_node == entry.numa_node;
+  std::uint32_t idle_outside =
       in_cache(here) ? 0 : domain.cpu_count() - cache.count - (here_in_node ? 1 : 0);
   if (cache.count > MAX_SPINNERS || idle_outside == 0) {
     runner.stop.store(true, std::memory_order_release);
@@ -701,7 +693,7 @@ KTEST(MachineTopology, work_spills_over_to_another_cache) {
 }
 
 KTEST(MachineTopology, what_cpuid_says_is_in_order) {
-  const SharingShifts shifts = sched::sharing_shifts(*hw::percpu::self()->info);
+  SharingShifts shifts = sched::sharing_shifts(*hw::percpu::self()->info);
 
   KEXPECT_LE(shifts.core, shifts.cluster);
   KEXPECT_LE(shifts.cluster, shifts.cache);

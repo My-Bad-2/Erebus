@@ -1,9 +1,6 @@
 // Hex helpers for the crypto tests.
 #pragma once
 
-#include <cstddef>
-#include <span>
-#include <string_view>
 
 namespace ktest::crypto {
 // Hex of `bytes` into `out`, terminated; long enough for a 64-byte digest and then some.
@@ -13,7 +10,7 @@ struct Hex {
   explicit Hex(std::span<const std::byte> bytes) noexcept {
     constexpr char digits[] = "0123456789abcdef";
     std::size_t at = 0;
-    for (const std::byte b : bytes.first(bytes.size() < 256 ? bytes.size() : 256)) {
+    for (std::byte b : bytes.first(bytes.size() < 256 ? bytes.size() : 256)) {
       text[at++] = digits[std::to_integer<unsigned>(b) >> 4];
       text[at++] = digits[std::to_integer<unsigned>(b) & 0xF];
     }

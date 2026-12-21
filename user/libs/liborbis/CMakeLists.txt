@@ -1,22 +1,13 @@
-set(orbis_headers
-    include/orbis/block_cache.hpp
-    include/orbis/bplus_tree.hpp
-    include/orbis/concepts.hpp
-    include/orbis/extent_map.hpp
-    include/orbis/format.hpp
-    include/orbis/volume.hpp
-    include/orbis/volume_types.hpp
-    include/orbis/detail/volume_extents.hpp
-    include/orbis/detail/volume_meta.hpp
-    include/orbis/detail/volume_snapshots.hpp
-    include/orbis/detail/volume_wal.hpp
-)
+file(GLOB_RECURSE orbis_modules CONFIGURE_DEPENDS "interface/*.cppm")
 
-add_library(liborbis INTERFACE)
+add_library(liborbis STATIC)
 add_library(erebus::liborbis ALIAS liborbis)
-
-target_sources(liborbis INTERFACE FILE_SET HEADERS BASE_DIRS include FILES ${orbis_headers})
-set_target_properties(liborbis PROPERTIES CXX_MODULE_STD OFF)
-target_link_libraries(liborbis INTERFACE erebus::base erebus::containers erebus::ucrypto)
+target_sources(liborbis PUBLIC FILE_SET CXX_MODULES BASE_DIRS interface FILES ${orbis_modules})
+set_target_properties(liborbis PROPERTIES OUTPUT_NAME orbis)
+target_link_libraries(
+  liborbis
+  PRIVATE erebus::user_abi erebus::warnings
+  PUBLIC erebus::ubase erebus::ucontainers erebus::ucrypto
+)
 
 erebus_code_quality(liborbis)

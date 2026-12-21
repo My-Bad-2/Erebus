@@ -5,13 +5,7 @@
 /// All of it has to run inside a utils::FpuGuard: the kernel is built not to touch these.
 #pragma once
 
-#include <array>
-#include <cstdint>
 
-#include "hal/fpu.hpp"
-#include "hal/hal.hpp"
-#include "hal/smp/percpu.hpp"
-#include "ktest.hpp"
 
 namespace kernel::testing {
 /// @brief The widest vector registers the kernel enabled.
@@ -22,7 +16,7 @@ enum class VectorWidth : std::uint8_t { Xmm, Ymm, Zmm };
     return VectorWidth::Xmm;
   }
 
-  const hw::XCR0 xcr0 = hw::read::xcr0();
+  hw::XCR0 xcr0 = hw::read::xcr0();
   if (xcr0.get_zmm_hi256()) {
     return VectorWidth::Zmm;
   }
@@ -45,9 +39,9 @@ struct alignas(64) RegisterFile {
 
 /// @brief Different values in every register the CPU has, different for every @p seed.
 [[nodiscard]] inline RegisterFile make_pattern(std::uint64_t seed) noexcept {
-  const VectorWidth width = vector_width();
-  const std::size_t registers = width == VectorWidth::Zmm ? 32 : 16;
-  const std::size_t words = width == VectorWidth::Zmm ? 8 : (width == VectorWidth::Ymm ? 4 : 2);
+  VectorWidth width = vector_width();
+  std::size_t registers = width == VectorWidth::Zmm ? 32 : 16;
+  std::size_t words = width == VectorWidth::Zmm ? 8 : (width == VectorWidth::Ymm ? 4 : 2);
 
   RegisterFile file{};
   Rng rng{seed};
@@ -65,7 +59,7 @@ struct alignas(64) RegisterFile {
   }
 
   // The rounding control of both, which is harmless to change and has to come back like the rest.
-  const auto rounding = static_cast<std::uint32_t>(seed & 3);
+  auto rounding = static_cast<std::uint32_t>(seed & 3);
   file.mxcsr |= rounding << 13;
   file.fcw = static_cast<std::uint16_t>(file.fcw | (rounding << 10));
   return file;

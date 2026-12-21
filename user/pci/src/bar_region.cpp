@@ -1,9 +1,8 @@
-#include "pci/bar_region.hpp"
+module erebus.svc.pci;
 
-#include <cstdint>
-#include <math/maths.hpp>
-
-#include "sys/syscalls.hpp"
+import erebus.base;
+import erebus.sys;
+import std;
 
 namespace user::pci {
 namespace {
@@ -26,8 +25,8 @@ struct PageRange {
     return {};
   }
 
-  const std::uint64_t start = ulib::maths::align_down(page_offset + offset, PAGE_SIZE);
-  const std::uint64_t end = ulib::maths::align_up(page_offset + offset + bytes, PAGE_SIZE);
+  std::uint64_t start = ulib::maths::align_down(page_offset + offset, PAGE_SIZE);
+  std::uint64_t end = ulib::maths::align_up(page_offset + offset + bytes, PAGE_SIZE);
   return {.start = start, .end = end};
 }
 }  // namespace
@@ -80,25 +79,25 @@ sys::Result<DeviceBarRegions::PhysRange> DeviceBarRegions::requested_phys_pages(
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const std::uint64_t req_len = (sub_length == 0) ? (bar.size - sub_offset) : sub_length;
+  std::uint64_t req_len = (sub_length == 0) ? (bar.size - sub_offset) : sub_length;
   if (req_len == 0) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const std::uint64_t page_base = ulib::maths::align_down(bar.base, PAGE_SIZE);
-  const std::uint64_t bar_page_off = bar.base - page_base;
-  const auto req_start_abs = ulib::maths::checked_add(bar_page_off, sub_offset);
-  const auto req_end_abs = req_start_abs ? ulib::maths::checked_add(*req_start_abs, req_len)
-                                         : std::optional<std::uint64_t>{};
-  const auto req_page_end = req_end_abs ? ulib::maths::align_up_checked(*req_end_abs, PAGE_SIZE)
-                                        : std::optional<std::uint64_t>{};
+  std::uint64_t page_base = ulib::maths::align_down(bar.base, PAGE_SIZE);
+  std::uint64_t bar_page_off = bar.base - page_base;
+  auto req_start_abs = ulib::maths::checked_add(bar_page_off, sub_offset);
+  auto req_end_abs = req_start_abs ? ulib::maths::checked_add(*req_start_abs, req_len)
+                                   : std::optional<std::uint64_t>{};
+  auto req_page_end = req_end_abs ? ulib::maths::align_up_checked(*req_end_abs, PAGE_SIZE)
+                                  : std::optional<std::uint64_t>{};
   if (!req_page_end) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const std::uint64_t req_page_start = ulib::maths::align_down(*req_start_abs, PAGE_SIZE);
-  const auto phys_start = ulib::maths::checked_add(page_base, req_page_start);
-  const auto phys_end = ulib::maths::checked_add(page_base, *req_page_end);
+  std::uint64_t req_page_start = ulib::maths::align_down(*req_start_abs, PAGE_SIZE);
+  auto phys_start = ulib::maths::checked_add(page_base, req_page_start);
+  auto phys_end = ulib::maths::checked_add(page_base, *req_page_end);
   if (!phys_start || !phys_end) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
@@ -123,44 +122,43 @@ sys::Result<GrantedBar> DeviceBarRegions::acquire(sys::CapId device_memory, cons
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const std::uint64_t req_len = (sub_length == 0) ? (bar.size - sub_offset) : sub_length;
+  std::uint64_t req_len = (sub_length == 0) ? (bar.size - sub_offset) : sub_length;
   if (req_len == 0) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const std::uint64_t page_base = ulib::maths::align_down(bar.base, PAGE_SIZE);
-  const std::uint64_t bar_page_off = bar.base - page_base;
-  const auto bar_end_abs = ulib::maths::checked_add(bar_page_off, bar.size);
-  const auto total_mapped = bar_end_abs ? ulib::maths::align_up_checked(*bar_end_abs, PAGE_SIZE)
-                                        : std::optional<std::uint64_t>{};
+  std::uint64_t page_base = ulib::maths::align_down(bar.base, PAGE_SIZE);
+  std::uint64_t bar_page_off = bar.base - page_base;
+  auto bar_end_abs = ulib::maths::checked_add(bar_page_off, bar.size);
+  auto total_mapped = bar_end_abs ? ulib::maths::align_up_checked(*bar_end_abs, PAGE_SIZE)
+                                  : std::optional<std::uint64_t>{};
   if (!total_mapped) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
   // Compute the page-aligned requested window inside the BAR's root MmioRegion.
-  const std::uint64_t req_start_abs = bar_page_off + sub_offset;
-  const std::uint64_t req_page_start = ulib::maths::align_down(req_start_abs, PAGE_SIZE);
-  const auto req_end_abs = ulib::maths::checked_add(req_start_abs, req_len);
-  const auto req_page_end = req_end_abs ? ulib::maths::align_up_checked(*req_end_abs, PAGE_SIZE)
-                                        : std::optional<std::uint64_t>{};
+  std::uint64_t req_start_abs = bar_page_off + sub_offset;
+  std::uint64_t req_page_start = ulib::maths::align_down(req_start_abs, PAGE_SIZE);
+  auto req_end_abs = ulib::maths::checked_add(req_start_abs, req_len);
+  auto req_page_end = req_end_abs ? ulib::maths::align_up_checked(*req_end_abs, PAGE_SIZE)
+                                  : std::optional<std::uint64_t>{};
   if (!req_page_end) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const PageRange req_pages{.start = req_page_start, .end = *req_page_end};
+  PageRange req_pages{.start = req_page_start, .end = *req_page_end};
 
   // Protect MSI-X Table and PBA pages from untrusted driver writes.
   if (bar.contains_msix(bar_index, msix)) {
     if (msix.table_bir == bar_index) {
-      const PageRange tbl =
-          msix_forbidden_range(bar_page_off, msix.table_offset, msix.table_bytes());
+      PageRange tbl = msix_forbidden_range(bar_page_off, msix.table_offset, msix.table_bytes());
       if (req_pages.overlaps(tbl)) [[unlikely]] {
         return std::unexpected(sys::Error::SecurityViolation);
       }
     }
 
     if (msix.pba_bir == bar_index) {
-      const PageRange pba = msix_forbidden_range(bar_page_off, msix.pba_offset, msix.pba_bytes());
+      PageRange pba = msix_forbidden_range(bar_page_off, msix.pba_offset, msix.pba_bytes());
       if (req_pages.overlaps(pba)) [[unlikely]] {
         return std::unexpected(sys::Error::SecurityViolation);
       }
@@ -168,8 +166,8 @@ sys::Result<GrantedBar> DeviceBarRegions::acquire(sys::CapId device_memory, cons
   }
 
   // Only allow WriteCombining on prefetchable BARs, and keep PAT attributes consistent per BAR.
-  const bool use_wc = want_wc && bar.prefetchable;
-  const auto cache = use_wc ? sys::CacheMode::WriteCombining : sys::CacheMode::Uncacheable;
+  bool use_wc = want_wc && bar.prefetchable;
+  auto cache = use_wc ? sys::CacheMode::WriteCombining : sys::CacheMode::Uncacheable;
   if (m_cache_modes[bar_index] && *m_cache_modes[bar_index] != cache) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidState);
   }
@@ -185,7 +183,7 @@ sys::Result<GrantedBar> DeviceBarRegions::acquire(sys::CapId device_memory, cons
     m_cache_modes[bar_index] = cache;
   }
 
-  const auto derived =
+  auto derived =
       sys::dev::mmio_derive(m_roots[bar_index], req_page_start, *req_page_end - req_page_start,
                             cache, sys::CapRights::ReadWrite);
   if (!derived) [[unlikely]] {

@@ -1,15 +1,11 @@
-#include "bench.hpp"
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include <atomic>
-#include <containers/vector.hpp>
-#include <cstdint>
-
-#include "ktest.hpp"
-#include "rt/heap.hpp"
-#include "rt/sync.hpp"
-#include "rt/thread.hpp"
-#include "support.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.containers;
+import erebus.sys;
+import erebus.rt;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -133,7 +129,7 @@ KTEST(BenchUser, ipc_round_trip) {
   auto srv2 = rt::Thread::spawn("bench-srv-cap", ipc_echo_server, &ctx);
   KREQUIRE_OK(srv2);
   bench::report("user.ipc_call_reply_recv_1cap", 8, 128, [&] {
-    const sys::CapTransfer xfer{.src_cap = *gift, .rights_mask = sys::CapRights::ReadWrite};
+    sys::CapTransfer xfer{.src_cap = *gift, .rights_mask = sys::CapRights::ReadWrite};
     if (auto r = sys::ipc::call_extended(*ep, 0x42, {}, {&xfer, 1})) {
       sys::IpcBuffer* buf = sys::ipc::default_buffer();
       for (std::uint8_t i = 0; i < buf->received_cap_count; ++i) {
@@ -151,31 +147,31 @@ KTEST(BenchUser, ipc_round_trip) {
 
 KTEST_ALL_CPUS(BenchUser, sync_contended, thread) {
   sync_cpus();
-  const std::uint64_t s0 = bench::rdtsc_ordered();
+  std::uint64_t s0 = bench::rdtsc_ordered();
   for (std::uint32_t i = 0; i < 2000; ++i) {
     g_user_spin.lock();
     g_shared_val++;
     g_user_spin.unlock();
   }
-  const std::uint64_t s1 = bench::rdtsc_ordered();
+  std::uint64_t s1 = bench::rdtsc_ordered();
   sync_cpus();
   if (thread == 0) {
-    const std::uint64_t cyc10 = ((s1 - s0) * 10 + 1000) / 2000;
+    std::uint64_t cyc10 = ((s1 - s0) * 10 + 1000) / 2000;
     ktest::detail::print("bench {:<40} {}.{} cyc/op (2000 iters, {} threads)\n",
                          "user.spinlock_contended", cyc10 / 10, cyc10 % 10, cpu_count());
   }
 
   sync_cpus();
-  const std::uint64_t m0 = bench::rdtsc_ordered();
+  std::uint64_t m0 = bench::rdtsc_ordered();
   for (std::uint32_t i = 0; i < 2000; ++i) {
     g_user_mutex.lock();
     g_shared_val++;
     g_user_mutex.unlock();
   }
-  const std::uint64_t m1 = bench::rdtsc_ordered();
+  std::uint64_t m1 = bench::rdtsc_ordered();
   sync_cpus();
   if (thread == 0) {
-    const std::uint64_t cyc10 = ((m1 - m0) * 10 + 1000) / 2000;
+    std::uint64_t cyc10 = ((m1 - m0) * 10 + 1000) / 2000;
     ktest::detail::print("bench {:<40} {}.{} cyc/op (2000 iters, {} threads)\n",
                          "user.mutex_contended", cyc10 / 10, cyc10 % 10, cpu_count());
   }

@@ -1,13 +1,10 @@
-#include "dma/dma.hpp"
+module erebus.dma;
 
-#include <atomic>
-#include <cstring>
-#include <math/maths.hpp>
-#include <new>
-#include <utility>
-
-#include "rt/sync.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.base;
+import erebus.libc;
+import erebus.rt;
+import erebus.sys;
 
 namespace user::dma {
 using sys::PAGE_SIZE;
@@ -48,7 +45,7 @@ struct DmaState {
     for (std::size_t i = 0; i < free_iovas.size(); ++i) {
       IovaRange& r = free_iovas[i];
       if (r.size >= size) {
-        const std::uint64_t addr = r.base;
+        std::uint64_t addr = r.base;
         if (r.size == size) {
           free_iovas[i] = free_iovas.back();
           free_iovas.pop_back();
@@ -61,12 +58,12 @@ struct DmaState {
       }
     }
 
-    const auto end = ulib::maths::checked_add(next_iova, static_cast<std::uint64_t>(size));
+    auto end = ulib::maths::checked_add(next_iova, static_cast<std::uint64_t>(size));
     if (!end) [[unlikely]] {
       return std::unexpected(sys::Error::OutOfMemory);
     }
 
-    const std::uint64_t addr = next_iova;
+    std::uint64_t addr = next_iova;
     next_iova = *end;
     return addr;
   }
@@ -202,7 +199,7 @@ void ExternalDmaMapping::release() noexcept {
   if (m_state != nullptr) {
     if (!m_state->domain.is_null() && m_iova_base != 0) {
       (void)sys::dev::domain_unmap(m_state->domain, m_iova_base);
-      const std::size_t bytes = m_page_count * PAGE_SIZE;
+      std::size_t bytes = m_page_count * PAGE_SIZE;
       rt::LockGuard guard{m_state->lock};
       m_state->free_iova_locked(m_iova_base, bytes);
     }
@@ -252,7 +249,7 @@ sys::Result<DmaContext> DmaContext::create(const rt::pci::DeviceHandle& dev,
 
   std::size_t quota = UNLIMITED_QUOTA;
   if (pool_quota_bytes != UNLIMITED_QUOTA) {
-    const auto aligned_quota = ulib::maths::align_up_checked(pool_quota_bytes, PAGE_SIZE);
+    auto aligned_quota = ulib::maths::align_up_checked(pool_quota_bytes, PAGE_SIZE);
     if (!aligned_quota) [[unlikely]] {
       return std::unexpected(sys::Error::OutOfBounds);
     }
@@ -261,7 +258,7 @@ sys::Result<DmaContext> DmaContext::create(const rt::pci::DeviceHandle& dev,
   }
 
   sys::CapId domain = sys::NULL_CAP;
-  const auto dom_res = dev.setup_dma();
+  auto dom_res = dev.setup_dma();
   if (dom_res) {
     domain = *dom_res;
   } else if (dom_res.error() != sys::Error::NotImplemented) [[unlikely]] {
@@ -288,7 +285,7 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const auto aligned = ulib::maths::align_up_checked(size_bytes, PAGE_SIZE);
+  auto aligned = ulib::maths::align_up_checked(size_bytes, PAGE_SIZE);
   if (!aligned) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
@@ -296,14 +293,14 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
   std::uint64_t reserved_iova = 0;
   {
     rt::LockGuard guard{m_state->lock};
-    const auto new_total = ulib::maths::checked_add(m_state->allocated_bytes, *aligned);
+    auto new_total = ulib::maths::checked_add(m_state->allocated_bytes, *aligned);
     if (!new_total || (m_state->quota_bytes != UNLIMITED_QUOTA &&
                        *new_total > m_state->quota_bytes)) [[unlikely]] {
       return std::unexpected(sys::Error::OutOfMemory);
     }
 
     if (!m_state->domain.is_null()) {
-      const auto iova = m_state->alloc_iova_locked(*aligned);
+      auto iova = m_state->alloc_iova_locked(*aligned);
       if (!iova) [[unlikely]] {
         return std::unexpected(iova.error());
       }
@@ -314,7 +311,7 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
     m_state->allocated_bytes = *new_total;
   }
 
-  const auto rollback = [&]() noexcept {
+  auto rollback = [&]() noexcept {
     rt::LockGuard guard{m_state->lock};
     m_state->allocated_bytes -= *aligned;
     if (reserved_iova != 0) {
@@ -322,14 +319,14 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
     }
   };
 
-  const auto vmo = sys::cap::create_vmo(*aligned);
+  auto vmo = sys::cap::create_vmo(*aligned);
   if (!vmo) [[unlikely]] {
     rollback();
     return std::unexpected(vmo.error());
   }
 
-  const std::size_t pages = *aligned / PAGE_SIZE;
-  const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, pages);
+  std::size_t pages = *aligned / PAGE_SIZE;
+  auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, pages);
   if (!mapped) [[unlikely]] {
     (void)sys::cap::remove(sys::NULL_CAP, *vmo);
     rollback();
@@ -343,7 +340,7 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
   std::uint64_t first_addr = 0;
 
   if (!m_state->domain.is_null()) {
-    const auto dmap = sys::dev::domain_map(m_state->domain, *vmo, 0, pages, reserved_iova, true);
+    auto dmap = sys::dev::domain_map(m_state->domain, *vmo, 0, pages, reserved_iova, true);
     if (!dmap) [[unlikely]] {
       (void)sys::mem::unmap(virt);
       (void)sys::cap::remove(sys::NULL_CAP, *vmo);
@@ -351,7 +348,7 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
       return std::unexpected(dmap.error());
     }
 
-    const sys::DmaSegment seg{.phys_addr = reserved_iova, .size_bytes = *aligned};
+    sys::DmaSegment seg{.phys_addr = reserved_iova, .size_bytes = *aligned};
     if (!segs.push_back(seg)) [[unlikely]] {
       (void)sys::dev::domain_unmap(m_state->domain, reserved_iova);
       (void)sys::mem::unmap(virt);
@@ -363,7 +360,7 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
     first_addr = reserved_iova;
   } else {
     for (std::size_t p = 0; p < pages; ++p) {
-      const auto phys = sys::mem::translate_object(*vmo, p);
+      auto phys = sys::mem::translate_object(*vmo, p);
       if (!phys) [[unlikely]] {
         (void)sys::mem::unmap(virt);
         (void)sys::cap::remove(sys::NULL_CAP, *vmo);
@@ -379,7 +376,7 @@ sys::Result<DmaBuffer> DmaContext::alloc(std::size_t size_bytes,
         }
       }
 
-      const sys::DmaSegment dma_seg{.phys_addr = *phys, .size_bytes = PAGE_SIZE};
+      sys::DmaSegment dma_seg{.phys_addr = *phys, .size_bytes = PAGE_SIZE};
       if (!segs.push_back(dma_seg)) [[unlikely]] {
         (void)sys::mem::unmap(virt);
         (void)sys::cap::remove(sys::NULL_CAP, *vmo);
@@ -403,7 +400,7 @@ sys::Result<ExternalDmaMapping> DmaContext::map_external(
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const auto bytes = ulib::maths::checked_mul<std::size_t>(page_count, PAGE_SIZE);
+  auto bytes = ulib::maths::checked_mul<std::size_t>(page_count, PAGE_SIZE);
   if (!bytes) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
@@ -412,7 +409,7 @@ sys::Result<ExternalDmaMapping> DmaContext::map_external(
     std::uint64_t iova = 0;
     {
       rt::LockGuard guard{m_state->lock};
-      const auto alloc_res = m_state->alloc_iova_locked(*bytes);
+      auto alloc_res = m_state->alloc_iova_locked(*bytes);
       if (!alloc_res) [[unlikely]] {
         return std::unexpected(alloc_res.error());
       }
@@ -420,7 +417,7 @@ sys::Result<ExternalDmaMapping> DmaContext::map_external(
       iova = *alloc_res;
     }
 
-    const auto dmap =
+    auto dmap =
         sys::dev::domain_map(m_state->domain, vmo, first_page, page_count, iova, device_writable);
     if (!dmap) [[unlikely]] {
       rt::LockGuard guard{m_state->lock};
@@ -440,7 +437,7 @@ sys::Result<ExternalDmaMapping> DmaContext::map_external(
     auto phys = sys::mem::translate_object(vmo, first_page + p);
     if (!phys && phys.error() == sys::Error::NotFound && !fault_span.empty()) {
       // Fault in a lazily allocated page via the driver's mapping, then retry once.
-      const std::size_t span_off = (p == 0) ? 0 : (p * PAGE_SIZE - fault_page_offset);
+      std::size_t span_off = (p == 0) ? 0 : (p * PAGE_SIZE - fault_page_offset);
       if (span_off < fault_span.size()) {
         auto* touch = reinterpret_cast<volatile std::byte*>(fault_span.data() + span_off);
         if (device_writable) {
@@ -501,12 +498,12 @@ void MmioWindow::release() noexcept {
 sys::Result<MmioWindow> MmioWindow::map_bar(const rt::pci::DeviceHandle& dev,
                                             std::uint8_t bar_index, std::uint64_t sub_offset,
                                             std::uint64_t sub_length, bool want_wc) noexcept {
-  const auto bar = dev.get_bar(bar_index, sub_offset, sub_length, want_wc);
+  auto bar = dev.get_bar(bar_index, sub_offset, sub_length, want_wc);
   if (!bar) [[unlikely]] {
     return std::unexpected(bar.error());
   }
 
-  const auto mapped = sys::dev::mmio_map(bar->mmio);
+  auto mapped = sys::dev::mmio_map(bar->mmio);
   if (!mapped) [[unlikely]] {
     (void)sys::cap::remove(sys::NULL_CAP, bar->mmio);
     return std::unexpected(mapped.error());

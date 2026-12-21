@@ -1,8 +1,20 @@
-#include "sched/semaphore.hpp"
+module;
 
-#include <algorithm>
+#include <macros/assert.hpp>
 
-#include "utils/assert.hpp"
+module erebus.kernel;
+
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::sched {
 bool Semaphore::try_acquire() noexcept {
@@ -40,7 +52,7 @@ bool Semaphore::try_acquire_for(klib::Duration timeout) noexcept {
     return true;
   }
 
-  const bool acquired = m_waiters.wait_for(timeout, [this] { return try_acquire(); });
+  bool acquired = m_waiters.wait_for(timeout, [this] { return try_acquire(); });
   pass_on();
   return acquired;
 }
@@ -49,7 +61,7 @@ void Semaphore::release(std::ptrdiff_t count) noexcept {
   KASSERT(count > 0);
 
   m_count.fetch_add(count, std::memory_order_release);
-  const auto wakes = static_cast<std::uint32_t>(std::min<std::ptrdiff_t>(count, WaitQueue::ALL));
+  auto wakes = static_cast<std::uint32_t>(std::min<std::ptrdiff_t>(count, WaitQueue::ALL));
   (void)m_waiters.wake(wakes);
 }
 }  // namespace kernel::sched

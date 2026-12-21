@@ -1,8 +1,19 @@
-#include "hal/hal.hpp"
+module;
 
-#include "hal/msr.hpp"
-#include "hal/smp/cpu_info.hpp"
-#include "hal/smp/ipi.hpp"
+#include <macros/static_call.hpp>
+
+module erebus.kernel;
+
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::hw {
 namespace {
@@ -39,10 +50,10 @@ template <CacheFlushMode Mode>
     return;
   }
 
-  const std::size_t line = g_clflush_size;
+  std::size_t line = g_clflush_size;
 
-  const auto start = reinterpret_cast<std::uintptr_t>(addr);
-  const auto end = start + size;
+  auto start = reinterpret_cast<std::uintptr_t>(addr);
+  auto end = start + size;
   if (end < start) {
     return;
   }
@@ -107,8 +118,8 @@ void tpause(std::uint32_t state, std::uint64_t delay) noexcept {
   asm volatile("rdtsc" : "=a"(low), "=d"(high) : : "memory");
   auto target_tsc =
       ((static_cast<std::uint64_t>(high) << 32) | static_cast<std::uint64_t>(low)) + delay;
-  const auto target_hi = static_cast<std::uint32_t>(target_tsc >> 32);
-  const auto target_lo = static_cast<std::uint32_t>(target_tsc & 0xFFFFFFFF);
+  auto target_hi = static_cast<std::uint32_t>(target_tsc >> 32);
+  auto target_lo = static_cast<std::uint32_t>(target_tsc & 0xFFFFFFFF);
 
   asm volatile("tpause %2" : : "a"(target_lo), "d"(target_hi), "r"(state & 1u) : "cc", "memory");
 }
@@ -190,7 +201,7 @@ REGISTER_STATIC_CALL_ALT(fs_base, wrfsbase, Feature::FSGSBASE);
 void initialize() noexcept {
   const CpuInfo* cpu = profile_manager.get_current();
   g_fsgsbase = cpu->has<Feature::FSGSBASE>();
-  if (const std::size_t cl = cpu->clflush_size(); cl != 0) {
+  if (std::size_t cl = cpu->clflush_size(); cl != 0) {
     g_clflush_size = cl;
   }
   initialize_secondary();
@@ -205,7 +216,7 @@ void initialize_secondary() noexcept {
 void patch_static_calls() noexcept {
   const CpuInfo* cpu = profile_manager.get_current();
   if (!cpu->has<Feature::RDTSCP>() && cpu->vendor() == Vendor::Intel) {
-    const std::array ops{patch::make_patch_op(&read_tsc, &detail::read_tsc_lfence)};
+    std::array ops{patch::make_patch_op(&read_tsc, &detail::read_tsc_lfence)};
     (void)patch::StaticCallPatcher::patch(ops);
   }
 }

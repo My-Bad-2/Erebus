@@ -1,7 +1,10 @@
 #include <cstring>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.ktest;
 
 #include "buffers.hpp"
-#include "ktest.hpp"
 
 namespace ktest::strings {
 namespace {
@@ -13,7 +16,7 @@ alignas(64) std::uint8_t g_expected[BUFFER_BYTES];
 KTEST(Memcpy, copies_every_size_between_any_alignments) {
   fill_pattern(g_src, BUFFER_BYTES, 1);
 
-  for (const std::size_t count : SIZES) {
+  for (std::size_t count : SIZES) {
     for (std::size_t dest_align = 0; dest_align < 8; ++dest_align) {
       for (std::size_t src_align = 0; src_align < 8; ++src_align) {
         fill(g_dest, BUFFER_BYTES, SENTINEL);

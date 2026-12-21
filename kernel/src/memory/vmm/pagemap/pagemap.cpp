@@ -1,8 +1,24 @@
-#include "memory/vmm/pagemap/pagemap.hpp"
+module;
 
-#include "memory/pmm.hpp"
-#include "memory/vmm/pagemap/tlb.hpp"
-#include "utils/logger.hpp"
+#include <macros/bitfield.hpp>
+
+module erebus.kernel;
+
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::vmm {
 namespace {
@@ -45,7 +61,7 @@ void free_table_recursive(PhysicalAddress table_phys, std::uint8_t lvl, std::uin
   if (lvl > 1) {
     const auto* table = DirectMap::phys_to_virt(table_phys).as<PageTableEntry>();
     for (std::uint32_t i = first; i < last; ++i) {
-      const PTEntry entry = table[i].load(std::memory_order_relaxed);
+      PTEntry entry = table[i].load(std::memory_order_relaxed);
       if (entry.get_present() && !entry.get_huge()) {
         free_table_recursive(PhysicalAddress::from_pfn(entry.get_pfn_4k()),
                              static_cast<std::uint8_t>(lvl - 1));
@@ -92,8 +108,8 @@ AccessFlags PageMap::extract_flags(const PTEntry& s) noexcept {
 }
 
 CacheMode PageMap::extract_cache(const PTEntry& s, bool is_huge) noexcept {
-  const bool pat = is_huge ? s.get_pat_large() : s.get_pat_4k();
-  const std::uint32_t index = (pat ? 4u : 0u) | (s.get_pcd() ? 2u : 0u) | (s.get_pwt() ? 1u : 0u);
+  bool pat = is_huge ? s.get_pat_large() : s.get_pat_4k();
+  std::uint32_t index = (pat ? 4u : 0u) | (s.get_pcd() ? 2u : 0u) | (s.get_pwt() ? 1u : 0u);
   return PAT_INDEX_TO_MODE[index];
 }
 
@@ -104,7 +120,7 @@ AccessFlags PageMap::leaf_flags(VirtualAddress virt, AccessFlags flags) noexcept
 }
 
 bool PageMap::is_valid_range(VirtualAddress virt, std::size_t size_bytes) const noexcept {
-  const unsigned va_bits = 12u + 9u * m_lvls;
+  unsigned va_bits = 12u + 9u * m_lvls;
   if (!virt.is_canonical(va_bits)) [[unlikely]] {
     return false;
   }
@@ -113,7 +129,7 @@ bool PageMap::is_valid_range(VirtualAddress virt, std::size_t size_bytes) const 
     return true;
   }
 
-  const auto end_incl = virt.checked_add(size_bytes - 1u);
+  auto end_incl = virt.checked_add(size_bytes - 1u);
   if (!end_incl || !end_incl->is_canonical(va_bits)) [[unlikely]] {
     return false;
   }
@@ -128,7 +144,7 @@ PageMap::PageMap() noexcept
     return;
   }
 
-  const auto root_res = pmm::alloc_pages_zeroed(pmm::PageMobility::Unmovable, 0);
+  auto root_res = pmm::alloc_pages_zeroed(pmm::PageMobility::Unmovable, 0);
   if (!root_res) [[unlikely]] {
     return;  // has_root() says so
   }
@@ -150,7 +166,7 @@ PageMap::PageMap() noexcept
   // This is the kernel map. Populate the whole upper half now (1 MiB of tables) so that no new
   // top-level entry ever has to be added after other address spaces copied the half.
   for (std::uint32_t i = KERNEL_HALF_START; i < MAX_PAGE_ENTRIES; ++i) {
-    const auto table = pmm::alloc_pages_zeroed(pmm::PageMobility::Unmovable, 0);
+    auto table = pmm::alloc_pages_zeroed(pmm::PageMobility::Unmovable, 0);
     if (!table) [[unlikely]] {
       // Back to no map at all, for the caller to report (memory::vmm::initialize()).
       for (std::uint32_t j = KERNEL_HALF_START; j < i; ++j) {
@@ -204,7 +220,7 @@ void early_initialize_hw() noexcept {
   f.tce = info->has<hw::Feature::TCE>();
 
   if (f.invlpgb) {
-    const auto ext8 = info->query(0x80000008, 0);
+    auto ext8 = info->query(0x80000008, 0);
     f.invlpgb_max_count = static_cast<std::uint16_t>(ext8.edx & 0xFFFFu);
   }
 

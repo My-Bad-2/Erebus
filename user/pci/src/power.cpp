@@ -1,11 +1,8 @@
-#include "pci/power.hpp"
+module erebus.svc.pci;
 
-#include <array>
-#include <cstddef>
-#include <cstdint>
-#include <time/chrono.hpp>
-
-#include "sys/syscalls.hpp"
+import erebus.base;
+import erebus.sys;
+import std;
 
 namespace user::pci {
 namespace {
@@ -72,14 +69,13 @@ constexpr std::uint16_t PCIE_DEVCTL_MRRS_MASK = 0x7u << PCIE_DEVCTL_MRRS_SHIFT;
 [[nodiscard]] bool bridge_has_carved_descendants(const EcamSpace& ecam,
                                                  const DeviceDescriptor& bridge) noexcept {
   for (std::uint16_t bus = bridge.secondary_bus; bus <= bridge.subordinate_bus; ++bus) {
-    const auto b = static_cast<std::uint8_t>(bus);
+    auto b = static_cast<std::uint8_t>(bus);
     for (std::uint8_t dev = 0; dev < 32; ++dev) {
       if (!ecam.has_function(Bdf{bridge.bdf.segment, b, dev, 0})) {
         return true;
       }
 
-      const auto hdr =
-          ecam.read<std::uint8_t>(Bdf{bridge.bdf.segment, b, dev, 0}, reg::HEADER_TYPE);
+      auto hdr = ecam.read<std::uint8_t>(Bdf{bridge.bdf.segment, b, dev, 0}, reg::HEADER_TYPE);
       if (hdr && is_multifunction(*hdr)) {
         for (std::uint8_t fn = 1; fn < 8; ++fn) {
           if (!ecam.has_function(Bdf{bridge.bdf.segment, b, dev, fn})) {
@@ -104,10 +100,10 @@ constexpr std::uint16_t PCIE_DEVCTL_MRRS_MASK = 0x7u << PCIE_DEVCTL_MRRS_SHIFT;
 
   // Also ensure no kernel-carved or unenumerated hardware sits behind the same bridge.
   for (std::uint16_t bus = bridge.secondary_bus; bus <= bridge.subordinate_bus; ++bus) {
-    const auto b = static_cast<std::uint8_t>(bus);
+    auto b = static_cast<std::uint8_t>(bus);
     for (std::uint8_t dev = 0; dev < 32; ++dev) {
       for (std::uint8_t fn = 0; fn < 8; ++fn) {
-        const Bdf probe{bridge.bdf.segment, b, dev, fn};
+        Bdf probe{bridge.bdf.segment, b, dev, fn};
         if (probe == target) {
           continue;
         }
@@ -117,7 +113,7 @@ constexpr std::uint16_t PCIE_DEVCTL_MRRS_MASK = 0x7u << PCIE_DEVCTL_MRRS_SHIFT;
         }
 
         if (fn == 0) {
-          const auto vid = ecam.read<std::uint16_t>(probe, reg::VENDOR_ID);
+          auto vid = ecam.read<std::uint16_t>(probe, reg::VENDOR_ID);
           if (!vid || *vid == INVALID_VENDOR_ID || *vid == 0) {
             break;
           }
@@ -125,7 +121,7 @@ constexpr std::uint16_t PCIE_DEVCTL_MRRS_MASK = 0x7u << PCIE_DEVCTL_MRRS_SHIFT;
           return false;
         }
 
-        const auto vid = ecam.read<std::uint16_t>(probe, reg::VENDOR_ID);
+        auto vid = ecam.read<std::uint16_t>(probe, reg::VENDOR_ID);
         if (vid && *vid != INVALID_VENDOR_ID && *vid != 0) {
           return false;
         }
@@ -158,11 +154,11 @@ struct SavedConfigState {
   SavedConfigState s{};
   s.bar_count = (kind == HeaderKind::Endpoint) ? 6 : 2;
   for (std::size_t i = 0; i < s.bar_count; ++i) {
-    const std::uint16_t reg_off = reg::BAR0 + i * sizeof(std::uint32_t);
+    std::uint16_t reg_off = reg::BAR0 + i * sizeof(std::uint32_t);
     s.bars[i] = ecam.read<std::uint32_t>(bdf, reg_off).value_or(0);
   }
 
-  const std::uint16_t rom_reg =
+  std::uint16_t rom_reg =
       (kind == HeaderKind::Endpoint) ? PCI_EXP_ROM_BAR_TYPE0 : PCI_EXP_ROM_BAR_TYPE1;
   s.rom_bar = ecam.read<std::uint32_t>(bdf, rom_reg).value_or(0);
   s.command = ecam.read<std::uint16_t>(bdf, reg::COMMAND).value_or(0);
@@ -194,11 +190,11 @@ struct SavedConfigState {
 void restore_config_state(const EcamSpace& ecam, Bdf bdf, HeaderKind kind,
                           const DeviceCapabilities& caps, const SavedConfigState& s) noexcept {
   for (std::size_t i = 0; i < s.bar_count; ++i) {
-    const std::uint16_t reg_off = reg::BAR0 + i * sizeof(std::uint32_t);
+    std::uint16_t reg_off = reg::BAR0 + i * sizeof(std::uint32_t);
     (void)ecam.write<std::uint32_t>(bdf, reg_off, s.bars[i]);
   }
 
-  const std::uint16_t rom_reg =
+  std::uint16_t rom_reg =
       (kind == HeaderKind::Endpoint) ? PCI_EXP_ROM_BAR_TYPE0 : PCI_EXP_ROM_BAR_TYPE1;
   (void)ecam.write<std::uint32_t>(bdf, rom_reg, s.rom_bar);
   (void)ecam.write<std::uint8_t>(bdf, reg::CACHE_LINE_SIZE, s.cache_line);
@@ -240,9 +236,9 @@ void drain_pending_transactions(const EcamSpace& ecam, Bdf bdf,
     return;
   }
 
-  const std::uint16_t devsts_reg = caps.pcie.offset + PCIE_DEVSTS_OFFSET;
+  std::uint16_t devsts_reg = caps.pcie.offset + PCIE_DEVSTS_OFFSET;
   for (int i = 0; i < 100; ++i) {
-    const auto sts = ecam.read<std::uint16_t>(bdf, devsts_reg).value_or(0);
+    auto sts = ecam.read<std::uint16_t>(bdf, devsts_reg).value_or(0);
     if ((sts & PCIE_DEVSTS_TRANSACTIONS_PENDING) == 0) {
       break;
     }
@@ -253,7 +249,7 @@ void drain_pending_transactions(const EcamSpace& ecam, Bdf bdf,
 
 [[nodiscard]] bool wait_crs_ready(const EcamSpace& ecam, Bdf bdf) noexcept {
   for (int i = 0; i < 100; ++i) {
-    const auto vid = ecam.read<std::uint16_t>(bdf, reg::VENDOR_ID);
+    auto vid = ecam.read<std::uint16_t>(bdf, reg::VENDOR_ID);
     if (vid && *vid != INVALID_VENDOR_ID && *vid != 0x0001 && *vid != 0x0000) {
       return true;
     }
@@ -314,13 +310,13 @@ sys::Result<void> set_power_state(const EcamSpace& ecam, Bdf bdf, const DeviceCa
     return std::unexpected(sys::Error::NotImplemented);
   }
 
-  const std::uint16_t pmcsr_reg = caps.pm.offset + PMCSR_OFFSET;
-  const auto cur_raw = ecam.read<std::uint16_t>(bdf, pmcsr_reg);
+  std::uint16_t pmcsr_reg = caps.pm.offset + PMCSR_OFFSET;
+  auto cur_raw = ecam.read<std::uint16_t>(bdf, pmcsr_reg);
   if (!cur_raw) [[unlikely]] {
     return std::unexpected(cur_raw.error());
   }
 
-  const auto cur_state = static_cast<PowerState>(*cur_raw & PMCSR_STATE_MASK);
+  auto cur_state = static_cast<PowerState>(*cur_raw & PMCSR_STATE_MASK);
   if (cur_state == target) {
     return {};
   }
@@ -330,8 +326,8 @@ sys::Result<void> set_power_state(const EcamSpace& ecam, Bdf bdf, const DeviceCa
   }
 
   // If leaving D3hot without No_Soft_Reset, hardware resets device config to defaults on D0 entry.
-  const bool d3_resets_config = (cur_state == PowerState::D3Hot && target == PowerState::D0 &&
-                                 (*cur_raw & PMCSR_NO_SOFT_RESET) == 0);
+  bool d3_resets_config = (cur_state == PowerState::D3Hot && target == PowerState::D0 &&
+                           (*cur_raw & PMCSR_NO_SOFT_RESET) == 0);
   SavedConfigState saved{};
   auto kind = HeaderKind::Endpoint;
   if (d3_resets_config) {
@@ -340,10 +336,10 @@ sys::Result<void> set_power_state(const EcamSpace& ecam, Bdf bdf, const DeviceCa
   }
 
   // Preserve PME_STATUS (RW1C) by clearing bit 15 when writing, and set the new state.
-  const auto next = static_cast<std::uint16_t>((*cur_raw & ~(PMCSR_STATE_MASK | PMCSR_PME_STATUS)) |
-                                               std::to_underlying(target));
+  auto next = static_cast<std::uint16_t>((*cur_raw & ~(PMCSR_STATE_MASK | PMCSR_PME_STATUS)) |
+                                         std::to_underlying(target));
 
-  const auto res = ecam.write<std::uint16_t>(bdf, pmcsr_reg, next);
+  auto res = ecam.write<std::uint16_t>(bdf, pmcsr_reg, next);
   if (!res) [[unlikely]] {
     return res;
   }
@@ -372,11 +368,11 @@ sys::Result<void> reset_flr(const EcamSpace& ecam, Bdf bdf, HeaderKind kind,
     return std::unexpected(sys::Error::NotImplemented);
   }
 
-  const SavedConfigState saved = save_config_state(ecam, bdf, kind, caps);
+  SavedConfigState saved = save_config_state(ecam, bdf, kind, caps);
 
   // Quiesce DMA and interrupts.
-  const auto quiet = CommandReg{saved.command}.without_bus_master().with_interrupt_disable();
-  const auto res = ecam.write<std::uint16_t>(bdf, reg::COMMAND, quiet.raw());
+  auto quiet = CommandReg{saved.command}.without_bus_master().with_interrupt_disable();
+  auto res = ecam.write<std::uint16_t>(bdf, reg::COMMAND, quiet.raw());
   if (!res) [[unlikely]] {
     return res;
   }
@@ -384,8 +380,8 @@ sys::Result<void> reset_flr(const EcamSpace& ecam, Bdf bdf, HeaderKind kind,
   drain_pending_transactions(ecam, bdf, caps);
 
   // Trigger FLR and wait the PCIe-mandated 100 ms recovery period.
-  const std::uint16_t devctl_reg = caps.pcie.offset + PCIE_DEVCTL_OFFSET;
-  const auto result = ecam.modify<std::uint16_t>(bdf, devctl_reg, [](std::uint16_t v) {
+  std::uint16_t devctl_reg = caps.pcie.offset + PCIE_DEVCTL_OFFSET;
+  auto result = ecam.modify<std::uint16_t>(bdf, devctl_reg, [](std::uint16_t v) {
     return static_cast<std::uint16_t>(v | PCIE_DEVCTL_INITIATE_FLR);
   });
 
@@ -419,8 +415,8 @@ namespace {
     return std::unexpected(sys::Error::NotImplemented);
   }
 
-  const std::uint16_t pmcsr_reg = caps.pm.offset + PMCSR_OFFSET;
-  const auto cur_raw = ecam.read<std::uint16_t>(bdf, pmcsr_reg);
+  std::uint16_t pmcsr_reg = caps.pm.offset + PMCSR_OFFSET;
+  auto cur_raw = ecam.read<std::uint16_t>(bdf, pmcsr_reg);
   if (!cur_raw) [[unlikely]] {
     return std::unexpected(cur_raw.error());
   }
@@ -429,28 +425,27 @@ namespace {
     return std::unexpected(sys::Error::NotImplemented);
   }
 
-  const SavedConfigState saved = save_config_state(ecam, bdf, kind, caps);
-  const auto quiet = CommandReg{saved.command}.without_bus_master().with_interrupt_disable();
-  if (const auto res = ecam.write<std::uint16_t>(bdf, reg::COMMAND, quiet.raw()); !res)
-      [[unlikely]] {
+  SavedConfigState saved = save_config_state(ecam, bdf, kind, caps);
+  auto quiet = CommandReg{saved.command}.without_bus_master().with_interrupt_disable();
+  if (auto res = ecam.write<std::uint16_t>(bdf, reg::COMMAND, quiet.raw()); !res) [[unlikely]] {
     return res;
   }
 
   drain_pending_transactions(ecam, bdf, caps);
 
-  const auto write_state = [&](PowerState state) noexcept {
-    const auto val = static_cast<std::uint16_t>(
-        (*cur_raw & ~(PMCSR_STATE_MASK | PMCSR_PME_STATUS)) | std::to_underlying(state));
+  auto write_state = [&](PowerState state) noexcept {
+    auto val = static_cast<std::uint16_t>((*cur_raw & ~(PMCSR_STATE_MASK | PMCSR_PME_STATUS)) |
+                                          std::to_underlying(state));
     return ecam.write<std::uint16_t>(bdf, pmcsr_reg, val);
   };
 
-  if (const auto res = write_state(PowerState::D3Hot); !res) [[unlikely]] {
+  if (auto res = write_state(PowerState::D3Hot); !res) [[unlikely]] {
     return res;
   }
 
   (void)sys::time::sleep_for(10 * ONE_MS);
 
-  if (const auto res = write_state(PowerState::D0); !res) [[unlikely]] {
+  if (auto res = write_state(PowerState::D0); !res) [[unlikely]] {
     return res;
   }
 
@@ -473,10 +468,10 @@ sys::Result<void> reset_device(const EcamSpace& ecam, const Topology& topo,
 
   // Fallback 1: Secondary Bus Reset on parent Type 1 bridge if `dev` is its sole descendant.
   const DeviceDescriptor* bridge = dev.has_parent_bridge ? topo.find(dev.parent_bridge) : nullptr;
-  const bool is_pci_bridge = bridge != nullptr && bridge->kind() == HeaderKind::PciBridge;
+  bool is_pci_bridge = bridge != nullptr && bridge->kind() == HeaderKind::PciBridge;
   if (!is_pci_bridge || !is_sole_child_of_bridge(ecam, topo, *bridge, dev.bdf)) [[unlikely]] {
     // Fallback 2: PCI PM D3hot -> D0 soft reset when No_Soft_Reset == 0.
-    const auto pm_res = reset_pm_d3hot(ecam, dev.bdf, dev.kind(), dev.caps);
+    auto pm_res = reset_pm_d3hot(ecam, dev.bdf, dev.kind(), dev.caps);
     if (pm_res || pm_res.error() != sys::Error::NotImplemented) {
       return pm_res;
     }
@@ -484,7 +479,7 @@ sys::Result<void> reset_device(const EcamSpace& ecam, const Topology& topo,
     return std::unexpected(is_pci_bridge ? sys::Error::InvalidState : sys::Error::NotImplemented);
   }
 
-  const SavedConfigState saved = save_config_state(ecam, dev.bdf, dev.kind(), dev.caps);
+  SavedConfigState saved = save_config_state(ecam, dev.bdf, dev.kind(), dev.caps);
 
   (void)ecam.write<std::uint16_t>(
       dev.bdf, reg::COMMAND,
@@ -514,14 +509,14 @@ sys::Result<void> reset_device(const EcamSpace& ecam, const Topology& topo,
   (void)sys::time::sleep_for(100 * ONE_MS);
 
   if (bridge->caps.pcie.present()) {
-    const auto lnkcap =
+    auto lnkcap =
         ecam.read<std::uint32_t>(bridge->bdf, bridge->caps.pcie.offset + PCIE_LNKCAP_OFFSET)
             .value_or(0);
 
     if ((lnkcap & PCIE_LNKCAP_DLL_ACTIVE_REP) != 0) {
-      const std::uint16_t lnksts_reg = bridge->caps.pcie.offset + PCIE_LNKSTS_OFFSET;
+      std::uint16_t lnksts_reg = bridge->caps.pcie.offset + PCIE_LNKSTS_OFFSET;
       for (int i = 0; i < 1000; ++i) {
-        const auto lnksts = ecam.read<std::uint16_t>(bridge->bdf, lnksts_reg).value_or(0);
+        auto lnksts = ecam.read<std::uint16_t>(bridge->bdf, lnksts_reg).value_or(0);
         if ((lnksts & PCIE_LNKSTS_DLL_ACTIVE) != 0) {
           break;
         }
@@ -548,8 +543,7 @@ sys::Result<void> reset_device(const EcamSpace& ecam, const Topology& topo,
 }
 
 void tune_pcie_tree(const EcamSpace& ecam, const Topology& topo) noexcept {
-  const auto is_descendant_of = [&](const DeviceDescriptor& candidate,
-                                    Bdf root_bdf) noexcept -> bool {
+  auto is_descendant_of = [&](const DeviceDescriptor& candidate, Bdf root_bdf) noexcept -> bool {
     const DeviceDescriptor* cur = &candidate;
     for (int depth = 0; depth < 32; ++depth) {
       if (cur->bdf == root_bdf) {
@@ -594,7 +588,7 @@ void tune_pcie_tree(const EcamSpace& ecam, const Topology& topo) noexcept {
 
       if (d.kind() == HeaderKind::PciBridge) {
         if (d.caps.pcie.present()) {
-          const auto sltcap =
+          auto sltcap =
               ecam.read<std::uint32_t>(d.bdf, d.caps.pcie.offset + PCIE_SLTCAP_OFFSET).value_or(0);
           if ((sltcap & PCIE_SLTCAP_HOTPLUG_CAP) != 0) {
             subtree_mps = 128;
@@ -607,7 +601,7 @@ void tune_pcie_tree(const EcamSpace& ecam, const Topology& topo) noexcept {
       }
     }
 
-    const std::uint8_t mps_code = encode_payload_size(subtree_mps);
+    std::uint8_t mps_code = encode_payload_size(subtree_mps);
     if (mps_code == 0xFF) {
       continue;
     }
@@ -617,7 +611,7 @@ void tune_pcie_tree(const EcamSpace& ecam, const Topology& topo) noexcept {
         continue;
       }
 
-      const std::uint16_t devctl = d.caps.pcie.offset + PCIE_DEVCTL_OFFSET;
+      std::uint16_t devctl = d.caps.pcie.offset + PCIE_DEVCTL_OFFSET;
       (void)ecam.modify<std::uint16_t>(d.bdf, devctl, [mps_code](std::uint16_t v) {
         std::uint16_t val = (v & ~PCIE_DEVCTL_MPS_MASK);
         val |= std::uint16_t{mps_code} << PCIE_DEVCTL_MPS_SHIFT;
@@ -634,12 +628,12 @@ sys::Result<void> set_mrrs(const EcamSpace& ecam, Bdf bdf, const DeviceCapabilit
     return std::unexpected(sys::Error::NotImplemented);
   }
 
-  const std::uint8_t code = encode_payload_size(bytes);
+  std::uint8_t code = encode_payload_size(bytes);
   if (code == 0xFF) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const std::uint16_t devctl = caps.pcie.offset + PCIE_DEVCTL_OFFSET;
+  std::uint16_t devctl = caps.pcie.offset + PCIE_DEVCTL_OFFSET;
   return ecam.modify<std::uint16_t>(bdf, devctl, [code](std::uint16_t v) {
     std::uint16_t val = v & ~PCIE_DEVCTL_MRRS_MASK;
     val |= std::uint16_t{code} << PCIE_DEVCTL_MRRS_SHIFT;

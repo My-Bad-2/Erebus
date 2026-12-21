@@ -1,13 +1,25 @@
-#include "utils/rcu/srcu.hpp"
+module;
 
-#include <algorithm>
-#include <memory>
-#include <time/chrono.hpp>
+#include <macros/assert.hpp>
 
-#include "hal/smp/smp.hpp"
-#include "memory/heap.hpp"
-#include "sched/sleep.hpp"
-#include "utils/assert.hpp"
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::utils::rcu {
 namespace {
@@ -28,7 +40,7 @@ bool SleepableDomain::initialize() noexcept {
     return true;
   }
 
-  const std::uint32_t cpus = hw::smp::possible_cpus();
+  std::uint32_t cpus = hw::smp::possible_cpus();
   auto* per_cpu = new Counters[cpus];
 
   if (per_cpu == nullptr) [[unlikely]] {
@@ -51,9 +63,9 @@ void SleepableDomain::destroy() noexcept {
 }
 
 bool SleepableDomain::has_readers(std::uint32_t generation) const noexcept {
-  const std::uint32_t g = generation & 1u;
+  std::uint32_t g = generation & 1u;
   const Counters* per_cpu = m_per_cpu.load(std::memory_order_acquire);
-  const std::uint32_t cpus = per_cpu != nullptr ? m_cpu_count : 0;
+  std::uint32_t cpus = per_cpu != nullptr ? m_cpu_count : 0;
 
   // Every unlock before any lock, with a full fence in between. See docs/synchronization.md.
   std::uint64_t unlocks = m_shared.unlocks[g].load(std::memory_order_acquire);
@@ -88,7 +100,7 @@ void SleepableDomain::synchronize() noexcept {
 
   // Readers that read the generation just before the last flip may have counted themselves in
   // after it, in the one that is not current. They go first.
-  const std::uint32_t current = m_generation.load(std::memory_order_relaxed) & 1u;
+  std::uint32_t current = m_generation.load(std::memory_order_relaxed) & 1u;
   wait_until_drained(current ^ 1u);
 
   m_generation.store(current ^ 1u, std::memory_order_relaxed);

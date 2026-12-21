@@ -1,13 +1,24 @@
-#include "core/syscall/syscall.hpp"
-#include "hal/hal.hpp"
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/interrupts/interrupts.hpp"
-#include "hal/msr.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/syscall.hpp"
-#include "hal/user.hpp"
-#include "register_asm.hpp"
-#include "sched/scheduler.hpp"
+module;
+
+#include <cstddef>
+
+#include "hal/interrupts/register_asm.hpp"
+
+module erebus.kernel;
+
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :pagemap_detail;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::hw::interrupts {
 namespace {
@@ -310,8 +321,8 @@ std::array<StubPtr, IDT_SIZE> legacy_idt_stubs =
 // way back makes sure the thread that returns is still meant to.
 void dispatch_legacy(LegacyFrame* frame) noexcept {
   user::clear_ac();
-  const Event event = translate_event(frame);
-  const bool from_user = event.cpl == EventCpl::Ring3;
+  Event event = translate_event(frame);
+  bool from_user = event.cpl == EventCpl::Ring3;
 
   InterruptManager::route_event(event);
 
@@ -338,7 +349,7 @@ void dispatch_legacy_ist(LegacyFrame* frame) noexcept {
 
 void dispatch_fred_ring0(FredFrame* frame) noexcept {
   user::clear_ac();
-  const Event event = translate_event(frame);
+  Event event = translate_event(frame);
   InterruptManager::route_event(event);
 }
 
@@ -353,7 +364,7 @@ void dispatch_fred_ring3(FredFrame* frame) noexcept {
     return;
   }
 
-  const Event event = translate_event(frame);
+  Event event = translate_event(frame);
   InterruptManager::route_event(event);
 
   if (event.category != EventClass::NMI) {

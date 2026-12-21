@@ -1,5 +1,6 @@
-#include "acpi/service.hpp"
+module;
 
+#include <string.h>
 #include <uacpi/acpi.h>
 #include <uacpi/event.h>
 #include <uacpi/namespace.h>
@@ -11,15 +12,15 @@
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
 
-#include <algorithm>
 #include <cstddef>
-#include <cstdint>
-#include <cstring>
-#include <math/maths.hpp>
-#include <string_view>
 
-#include "rt/pci.hpp"
-#include "sys/syscalls.hpp"
+module erebus.svc.acpi;
+
+import erebus.base;
+import erebus.libc;
+import erebus.rt;
+import erebus.sys;
+import std;
 
 namespace user::acpi {
 namespace {
@@ -28,7 +29,7 @@ void copy_cstr(char* dest, std::size_t dest_cap, std::string_view src) noexcept 
     return;
   }
 
-  const std::size_t n = std::min(src.size(), dest_cap - 1);
+  std::size_t n = std::min(src.size(), dest_cap - 1);
   if (n > 0) {
     std::memcpy(dest, src.data(), n);
   }
@@ -107,9 +108,9 @@ struct LinkIrqResult {
 uacpi_iteration_decision link_crs_cb(void* user, uacpi_resource* res) noexcept {
   auto* out = static_cast<LinkIrqResult*>(user);
   if (res->type == UACPI_RESOURCE_TYPE_IRQ && res->irq.num_irqs > 0) {
-    const uacpi_u8 idx =
+    uacpi_u8 idx =
         out->target_index < res->irq.num_irqs ? static_cast<uacpi_u8>(out->target_index) : 0;
-    const uacpi_u32 gsi = res->irq.irqs[idx];
+    uacpi_u32 gsi = res->irq.irqs[idx];
     if (gsi != 0) {
       out->reply.gsi = gsi;
       out->reply.level_triggered = (res->irq.triggering == UACPI_TRIGGERING_LEVEL) ? 1 : 0;
@@ -121,10 +122,10 @@ uacpi_iteration_decision link_crs_cb(void* user, uacpi_resource* res) noexcept {
   }
 
   if (res->type == UACPI_RESOURCE_TYPE_EXTENDED_IRQ && res->extended_irq.num_irqs > 0) {
-    const uacpi_u8 idx = out->target_index < res->extended_irq.num_irqs
-                             ? static_cast<uacpi_u8>(out->target_index)
-                             : 0;
-    const uacpi_u32 gsi = res->extended_irq.irqs[idx];
+    uacpi_u8 idx = out->target_index < res->extended_irq.num_irqs
+                       ? static_cast<uacpi_u8>(out->target_index)
+                       : 0;
+    uacpi_u32 gsi = res->extended_irq.irqs[idx];
     if (gsi != 0) {
       out->reply.gsi = gsi;
       out->reply.level_triggered = (res->extended_irq.triggering == UACPI_TRIGGERING_LEVEL) ? 1 : 0;
@@ -161,7 +162,7 @@ struct PrsPick {
         auto* dst = reinterpret_cast<uacpi_resource*>(p->buf);
 
         if (res->type == UACPI_RESOURCE_TYPE_IRQ && res->irq.num_irqs > 0) {
-          const uacpi_u8 idx =
+          uacpi_u8 idx =
               p->target_index < res->irq.num_irqs ? static_cast<uacpi_u8>(p->target_index) : 0;
           uacpi_u8 irq_num = res->irq.irqs[idx];
           if (irq_num == 0) {
@@ -189,9 +190,9 @@ struct PrsPick {
         }
 
         if (res->type == UACPI_RESOURCE_TYPE_EXTENDED_IRQ && res->extended_irq.num_irqs > 0) {
-          const uacpi_u8 idx = p->target_index < res->extended_irq.num_irqs
-                                   ? static_cast<uacpi_u8>(p->target_index)
-                                   : 0;
+          uacpi_u8 idx = p->target_index < res->extended_irq.num_irqs
+                             ? static_cast<uacpi_u8>(p->target_index)
+                             : 0;
           uacpi_u32 gsi = res->extended_irq.irqs[idx];
           if (gsi == 0) {
             for (uacpi_u8 i = 0; i < res->extended_irq.num_irqs; ++i) {
@@ -260,7 +261,7 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
 
   switch (res->type) {
     case UACPI_RESOURCE_TYPE_IO: {
-      const Resource resource{
+      Resource resource{
           .kind = ResourceKind::IoPort,
           .base = res->io.minimum,
           .length = res->io.length,
@@ -271,7 +272,7 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
     }
 
     case UACPI_RESOURCE_TYPE_FIXED_IO: {
-      const Resource resource{
+      Resource resource{
           .kind = ResourceKind::IoPort,
           .base = res->fixed_io.address,
           .length = res->fixed_io.length,
@@ -282,7 +283,7 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
     }
 
     case UACPI_RESOURCE_TYPE_MEMORY24: {
-      const Resource resource{
+      Resource resource{
           .kind = ResourceKind::Mmio,
           .flags = res->memory24.write_status != 0 ? std::uint8_t{1} : std::uint8_t{0},
           .base = static_cast<std::uint64_t>(res->memory24.minimum) << 8,
@@ -294,7 +295,7 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
     }
 
     case UACPI_RESOURCE_TYPE_MEMORY32: {
-      const Resource resource{
+      Resource resource{
           .kind = ResourceKind::Mmio,
           .flags = res->memory32.write_status != 0 ? std::uint8_t{1} : std::uint8_t{0},
           .base = res->memory32.minimum,
@@ -306,7 +307,7 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
     }
 
     case UACPI_RESOURCE_TYPE_FIXED_MEMORY32: {
-      const Resource resource{
+      Resource resource{
           .kind = ResourceKind::Mmio,
           .flags = res->fixed_memory32.write_status != 0 ? std::uint8_t{1} : std::uint8_t{0},
           .base = res->fixed_memory32.address,
@@ -323,9 +324,9 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
         auto base = ulib::maths::checked_add<std::uint64_t>(res->address16.minimum,
                                                             res->address16.translation_offset);
         if (base) {
-          const bool writable = res->address16.common.type == UACPI_RANGE_MEMORY &&
-                                res->address16.common.attribute.memory.write_status != 0;
-          const Resource resource{
+          bool writable = res->address16.common.type == UACPI_RANGE_MEMORY &&
+                          res->address16.common.attribute.memory.write_status != 0;
+          Resource resource{
               .kind = res->address16.common.type == UACPI_RANGE_MEMORY ? ResourceKind::Mmio
                                                                        : ResourceKind::IoPort,
               .flags = writable ? std::uint8_t{1} : std::uint8_t{0},
@@ -346,9 +347,9 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
                                                             res->address32.translation_offset);
 
         if (base) {
-          const bool writable = res->address32.common.type == UACPI_RANGE_MEMORY &&
-                                res->address32.common.attribute.memory.write_status != 0;
-          const Resource resource{
+          bool writable = res->address32.common.type == UACPI_RANGE_MEMORY &&
+                          res->address32.common.attribute.memory.write_status != 0;
+          Resource resource{
               .kind = res->address32.common.type == UACPI_RANGE_MEMORY ? ResourceKind::Mmio
                                                                        : ResourceKind::IoPort,
               .flags = writable ? std::uint8_t{1} : std::uint8_t{0},
@@ -369,9 +370,9 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
         auto base = ulib::maths::checked_add<std::uint64_t>(res->address64.minimum,
                                                             res->address64.translation_offset);
         if (base) {
-          const bool writable = res->address64.common.type == UACPI_RANGE_MEMORY &&
-                                res->address64.common.attribute.memory.write_status != 0;
-          const Resource resource{
+          bool writable = res->address64.common.type == UACPI_RANGE_MEMORY &&
+                          res->address64.common.attribute.memory.write_status != 0;
+          Resource resource{
               .kind = res->address64.common.type == UACPI_RANGE_MEMORY ? ResourceKind::Mmio
                                                                        : ResourceKind::IoPort,
               .flags = writable ? std::uint8_t{1} : std::uint8_t{0},
@@ -392,10 +393,10 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
         auto base = ulib::maths::checked_add<std::uint64_t>(
             res->address64_extended.minimum, res->address64_extended.translation_offset);
         if (base) {
-          const bool writable = res->address64_extended.common.type == UACPI_RANGE_MEMORY &&
-                                res->address64_extended.common.attribute.memory.write_status != 0;
+          bool writable = res->address64_extended.common.type == UACPI_RANGE_MEMORY &&
+                          res->address64_extended.common.attribute.memory.write_status != 0;
 
-          const Resource resource{
+          Resource resource{
               .kind = res->address64_extended.common.type == UACPI_RANGE_MEMORY
                           ? ResourceKind::Mmio
                           : ResourceKind::IoPort,
@@ -426,7 +427,7 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
           f |= 1u << 2;
         }
 
-        const Resource resource{
+        Resource resource{
             .kind = ResourceKind::Irq,
             .flags = f,
             .base = res->irq.irqs[i],
@@ -446,7 +447,7 @@ uacpi_iteration_decision collect_resource_cb(void* user, uacpi_resource* res) no
         if (res->extended_irq.polarity == UACPI_POLARITY_ACTIVE_LOW) f |= 1u << 1;
         if (res->extended_irq.sharing == UACPI_SHARED) f |= 1u << 2;
 
-        const Resource resource{
+        Resource resource{
             .kind = ResourceKind::Irq,
             .flags = f,
             .base = res->extended_irq.irqs[i],
@@ -525,8 +526,8 @@ void AcpiService::install_event_handlers() noexcept {
     ulib::Vector<uacpi_namespace_node*>* nodes;
   };
 
-  const auto install_cb = [](void* user, uacpi_namespace_node* node,
-                             uacpi_u32) noexcept -> uacpi_iteration_decision {
+  auto install_cb = [](void* user, uacpi_namespace_node* node,
+                       uacpi_u32) noexcept -> uacpi_iteration_decision {
     auto* c = static_cast<NotifyInstallCtx*>(user);
     if (uacpi_install_notify_handler(node, c->fn, c->svc) == UACPI_STATUS_OK) {
       if (!c->nodes->push_back(node)) {
@@ -608,7 +609,7 @@ void AcpiService::notify_event(std::uint64_t event_bit) noexcept {
 rt::rpc::Reply AcpiService::handle(const rt::rpc::Reader& req) noexcept {
   using rt::acpi::Op;
 
-  const auto op = static_cast<Op>(req.label());
+  auto op = static_cast<Op>(req.label());
   if (op != Op::SubscribeEvents) {
     req.release_caps(0);
   }
@@ -659,7 +660,7 @@ rt::rpc::Reply AcpiService::handle_get_info() noexcept {
 }
 
 rt::rpc::Reply AcpiService::handle_route_pci_irq(const rt::rpc::Reader& req) noexcept {
-  const auto args = req.read<rt::acpi::RouteIrqReq>();
+  auto args = req.read<rt::acpi::RouteIrqReq>();
   if (!args || args->device >= 32 || args->pin >= 4) {
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
@@ -713,7 +714,7 @@ rt::rpc::Reply AcpiService::handle_route_pci_irq(const rt::rpc::Reader& req) noe
 
   for (uacpi_size i = 0; i < prt->num_entries; ++i) {
     const uacpi_pci_routing_table_entry& e = prt->entries[i];
-    const auto entry_dev = static_cast<std::uint16_t>((e.address >> 16) & 0xFFFFu);
+    auto entry_dev = static_cast<std::uint16_t>((e.address >> 16) & 0xFFFFu);
     if (entry_dev != args->device || e.pin != args->pin) {
       continue;
     }
@@ -760,7 +761,7 @@ rt::rpc::Reply AcpiService::handle_route_pci_irq(const rt::rpc::Reader& req) noe
 }
 
 rt::rpc::Reply AcpiService::handle_list_devices(const rt::rpc::Reader& req) noexcept {
-  const auto args = req.read<rt::acpi::ListDevicesReq>();
+  auto args = req.read<rt::acpi::ListDevicesReq>();
   if (!args) {
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
@@ -772,7 +773,7 @@ rt::rpc::Reply AcpiService::handle_list_devices(const rt::rpc::Reader& req) noex
     bool found{false};
   } ctx{.target = args->index};
 
-  const auto cb = [](void* user, uacpi_namespace_node* node, uacpi_u32) noexcept {
+  auto cb = [](void* user, uacpi_namespace_node* node, uacpi_u32) noexcept {
     auto* c = static_cast<EnumCtx*>(user);
     if (c->current++ == c->target) {
       populate_device_info(node, c->info);
@@ -789,7 +790,7 @@ rt::rpc::Reply AcpiService::handle_list_devices(const rt::rpc::Reader& req) noex
 }
 
 rt::rpc::Reply AcpiService::handle_find_by_hid(const rt::rpc::Reader& req) noexcept {
-  const auto args = req.read<rt::acpi::FindByHidReq>();
+  auto args = req.read<rt::acpi::FindByHidReq>();
   if (!args || args->hid[0] == '\0' || args->hid[rt::acpi::MAX_ID_LEN - 1] != '\0') {
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
@@ -801,7 +802,7 @@ rt::rpc::Reply AcpiService::handle_find_by_hid(const rt::rpc::Reader& req) noexc
     bool found{false};
   } ctx{.target = args->index};
 
-  const auto cb = [](void* user, uacpi_namespace_node* node, uacpi_u32) noexcept {
+  auto cb = [](void* user, uacpi_namespace_node* node, uacpi_u32) noexcept {
     auto* c = static_cast<FindCtx*>(user);
     if (c->current++ == c->target) {
       populate_device_info(node, c->info);
@@ -817,13 +818,13 @@ rt::rpc::Reply AcpiService::handle_find_by_hid(const rt::rpc::Reader& req) noexc
 }
 
 rt::rpc::Reply AcpiService::handle_get_resources(const rt::rpc::Reader& req) noexcept {
-  const auto args = req.read<rt::acpi::ResourceReq>();
+  auto args = req.read<rt::acpi::ResourceReq>();
   if (!args || args->path[0] == '\0' || args->path[rt::acpi::MAX_PATH_LEN - 1] != '\0') {
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
 
   uacpi_namespace_node* node = nullptr;
-  const uacpi_status status = uacpi_namespace_node_find(uacpi_namespace_root(), args->path, &node);
+  uacpi_status status = uacpi_namespace_node_find(uacpi_namespace_root(), args->path, &node);
   if (status != UACPI_STATUS_OK || node == nullptr) {
     return rt::rpc::Reply::error(sys::Error::NotFound);
   }
@@ -845,14 +846,14 @@ rt::rpc::Reply AcpiService::handle_eval_integer(const rt::rpc::Reader& req) noex
     return rt::rpc::Reply::error(sys::Error::AccessDenied);
   }
 
-  const auto args = req.read<rt::acpi::PathReq>();
+  auto args = req.read<rt::acpi::PathReq>();
   if (!args || args->path[0] == '\0' ||
       ::strnlen(args->path, rt::acpi::MAX_PATH_LEN) >= rt::acpi::MAX_PATH_LEN) {
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
 
   uacpi_u64 val = 0;
-  const uacpi_status st = uacpi_eval_simple_integer(uacpi_namespace_root(), args->path, &val);
+  uacpi_status st = uacpi_eval_simple_integer(uacpi_namespace_root(), args->path, &val);
   if (uacpi_unlikely_error(st)) {
     return rt::rpc::Reply::error(st == UACPI_STATUS_NOT_FOUND ? sys::Error::NotFound
                                                               : sys::Error::InvalidArgument);
@@ -867,7 +868,7 @@ rt::rpc::Reply AcpiService::handle_set_power_state(const rt::rpc::Reader& req) n
   }
 
   using rt::acpi::PowerAction;
-  const auto args = req.read<rt::acpi::PowerReq>();
+  auto args = req.read<rt::acpi::PowerReq>();
   if (!args) {
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
@@ -902,7 +903,7 @@ rt::rpc::Reply AcpiService::handle_set_power_state(const rt::rpc::Reader& req) n
 }
 
 rt::rpc::Reply AcpiService::handle_get_table(const rt::rpc::Reader& req) noexcept {
-  const auto args = req.read<rt::acpi::GetTableReq>();
+  auto args = req.read<rt::acpi::GetTableReq>();
   if (!args || args->signature[0] == '\0') {
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
@@ -911,20 +912,20 @@ rt::rpc::Reply AcpiService::handle_get_table(const rt::rpc::Reader& req) noexcep
   std::memcpy(sig, args->signature, 4);
 
   uacpi_table tbl{};
-  const uacpi_status st = uacpi_table_find_nth_by_signature(sig, args->instance, &tbl);
+  uacpi_status st = uacpi_table_find_nth_by_signature(sig, args->instance, &tbl);
   if (uacpi_unlikely_error(st) || tbl.hdr == nullptr) {
     return rt::rpc::Reply::error(sys::Error::NotFound);
   }
 
-  const std::uint32_t total = tbl.hdr->length;
+  std::uint32_t total = tbl.hdr->length;
   if (args->offset > total) {
     (void)uacpi_table_unref(&tbl);
     return rt::rpc::Reply::error(sys::Error::OutOfBounds);
   }
 
   rt::acpi::GetTableReply reply{.total_length = total};
-  const std::size_t avail = total - args->offset;
-  const std::size_t chunk = std::min<std::size_t>(avail, rt::acpi::MAX_TABLE_CHUNK_BYTES);
+  std::size_t avail = total - args->offset;
+  std::size_t chunk = std::min<std::size_t>(avail, rt::acpi::MAX_TABLE_CHUNK_BYTES);
   if (chunk > 0) {
     std::memcpy(reply.data.data(), static_cast<const std::byte*>(tbl.ptr) + args->offset, chunk);
   }
@@ -936,8 +937,8 @@ rt::rpc::Reply AcpiService::handle_get_table(const rt::rpc::Reader& req) noexcep
 }
 
 rt::rpc::Reply AcpiService::handle_subscribe(const rt::rpc::Reader& req) noexcept {
-  const auto args = req.read<rt::acpi::SubscribeReq>();
-  const sys::CapId notif = req.cap(0);
+  auto args = req.read<rt::acpi::SubscribeReq>();
+  sys::CapId notif = req.cap(0);
   req.release_caps(1);
 
   if (!args || notif.is_null() ||
@@ -955,8 +956,8 @@ rt::rpc::Reply AcpiService::handle_subscribe(const rt::rpc::Reader& req) noexcep
   };
 
   if ((sub.mask & rt::acpi::EVENT_POWER_BUTTON) != 0) {
-    const auto p = sys::cap::mint(sys::NULL_CAP, notif, sys::NULL_CAP, sys::CapRights::Write,
-                                  rt::acpi::EVENT_POWER_BUTTON);
+    auto p = sys::cap::mint(sys::NULL_CAP, notif, sys::NULL_CAP, sys::CapRights::Write,
+                            rt::acpi::EVENT_POWER_BUTTON);
     if (!p) {
       (void)sys::cap::remove(sys::NULL_CAP, notif);
       return rt::rpc::Reply::error(p.error());
@@ -966,8 +967,8 @@ rt::rpc::Reply AcpiService::handle_subscribe(const rt::rpc::Reader& req) noexcep
   }
 
   if ((sub.mask & rt::acpi::EVENT_SLEEP_BUTTON) != 0) {
-    const auto s = sys::cap::mint(sys::NULL_CAP, notif, sys::NULL_CAP, sys::CapRights::Write,
-                                  rt::acpi::EVENT_SLEEP_BUTTON);
+    auto s = sys::cap::mint(sys::NULL_CAP, notif, sys::NULL_CAP, sys::CapRights::Write,
+                            rt::acpi::EVENT_SLEEP_BUTTON);
     if (!s) {
       destroy_subscriber(sub);
       (void)sys::cap::remove(sys::NULL_CAP, notif);
@@ -990,12 +991,12 @@ rt::rpc::Reply AcpiService::handle_subscribe(const rt::rpc::Reader& req) noexcep
 }
 
 rt::rpc::Reply AcpiService::handle_unsubscribe(const rt::rpc::Reader& req) noexcept {
-  const auto args = req.read<rt::acpi::SubscribeReq>();
+  auto args = req.read<rt::acpi::SubscribeReq>();
   if (!args) {
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
 
-  const std::uint64_t clear_mask = args->event_mask;
+  std::uint64_t clear_mask = args->event_mask;
   rt::LockGuard guard{m_sub_lock};
   std::size_t i = 0;
   bool removed = false;

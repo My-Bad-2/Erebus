@@ -1,25 +1,10 @@
-#include <algorithm>
-#include <array>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
-#include <optional>
-#include <string_view>
-#include <utility>
-
-#include "orbis/format.hpp"
-#include "orbis_srv/backend.hpp"
-#include "orbis_srv/transport.hpp"
-#include "rt/blk.hpp"
-#include "rt/cap.hpp"
-#include "rt/log.hpp"
-#include "rt/registry.hpp"
-#include "rt/rpc.hpp"
-#include "rt/startup.hpp"
-#include "rt/thread.hpp"
-#include "rt/vfs.hpp"
-#include "sys/syscalls.hpp"
-#include "vfs_server/server.hpp"
+import erebus.libc;
+import erebus.orbis;
+import erebus.rt;
+import erebus.svc.orbis;
+import erebus.sys;
+import erebus.vfs_server;
+import std;
 
 namespace user {
 namespace {
@@ -44,7 +29,7 @@ void server_worker(void* raw) noexcept {
 [[nodiscard]] sys::Result<rt::UniqueCap> connect_service_cap(
     std::string_view name, sys::CapId registry_ep = rt::registry::default_endpoint()) noexcept {
   if (auto* si = rt::startup_info(); si != nullptr) {
-    if (const sys::CapId cap = si->find_cap(name); !cap.is_null()) {
+    if (sys::CapId cap = si->find_cap(name); !cap.is_null()) {
       return rt::UniqueCap{cap, /*owned=*/false};
     }
   }
@@ -95,7 +80,7 @@ int main() noexcept {
     return 1;
   }
 
-  const rt::blk::ManagerClient blk_mgr{blk_mgr_cap->get()};
+  rt::blk::ManagerClient blk_mgr{blk_mgr_cap->get()};
   auto part = discover_orbis_partition(blk_mgr);
   if (!part) {
     rt::log::info("no Orbis GPT partition found; exiting");
@@ -211,7 +196,7 @@ int main() noexcept {
         rt::log::error("failed to connect to vfs: {}", sys::to_string(vfs_cap.error()));
         exit_code = 1;
       } else {
-        const rt::vfs::VfsClient vfs{vfs_cap->get()};
+        rt::vfs::VfsClient vfs{vfs_cap->get()};
         auto mid = vfs.mount(DEFAULT_MOUNT_POINT, *fs_ep, mount_flags);
         if (!mid) {
           rt::log::error("failed to mount '{}' on vfs: {}", DEFAULT_MOUNT_POINT,

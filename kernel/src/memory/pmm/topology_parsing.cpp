@@ -1,11 +1,24 @@
+module;
+
 #include <uacpi/acpi.h>
 
-#include <limits>
+module erebus.kernel;
 
-#include "drivers/acpi.hpp"
-#include "hal/smp/smp.hpp"
-#include "memory/pmm/bootstrap.hpp"
-#include "utils/logger.hpp"
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::pmm {
 namespace {
@@ -55,8 +68,8 @@ void TopologyParser::parse_srat(EarlyAllocFn alloc) noexcept {
     return;
   }
 
-  const Table srat = std::move(*srat_res);
-  const auto payload_res = srat.payload<acpi_srat>();
+  Table srat = std::move(*srat_res);
+  auto payload_res = srat.payload<acpi_srat>();
   if (!payload_res.has_value()) {
     return;
   }
@@ -83,9 +96,9 @@ void TopologyParser::parse_srat(EarlyAllocFn alloc) noexcept {
     }
   }
 
-  const auto domain_span = std::span{acpi_domains, m_domain_count};
+  auto domain_span = std::span{acpi_domains, m_domain_count};
   std::ranges::sort(domain_span);
-  const auto unique_tail = std::ranges::unique(domain_span);
+  auto unique_tail = std::ranges::unique(domain_span);
 
   m_active_nodes =
       static_cast<std::uint32_t>(std::distance(domain_span.begin(), unique_tail.begin()));
@@ -122,15 +135,15 @@ void TopologyParser::parse_slit(EarlyAllocFn alloc) noexcept {
     return;
   }
 
-  const Table slit = std::move(*slit_res);
-  const auto slit_ptr_res = slit.as<acpi_slit>();
+  Table slit = std::move(*slit_res);
+  auto slit_ptr_res = slit.as<acpi_slit>();
   if (!slit_ptr_res.has_value()) {
     return;
   }
 
   const auto* slit_ptr = *slit_ptr_res;
   // SLIT is indexed by raw ACPI proximity domain, so its size is unrelated to m_active_nodes.
-  const std::uint64_t count = slit_ptr->num_localities;
+  std::uint64_t count = slit_ptr->num_localities;
 
   std::size_t expected_matrix_size = 0;
   if (__builtin_mul_overflow(count, count, &expected_matrix_size)) {
@@ -138,7 +151,7 @@ void TopologyParser::parse_slit(EarlyAllocFn alloc) noexcept {
     return;
   }
 
-  const std::size_t payload_len = slit_ptr->hdr.length - sizeof(acpi_slit);
+  std::size_t payload_len = slit_ptr->hdr.length - sizeof(acpi_slit);
   if (payload_len < expected_matrix_size) {
     utils::logger::warn("SLIT payload length mismatch. Ignoring SLIT.\n");
     return;
@@ -158,18 +171,18 @@ void TopologyParser::parse_slit(EarlyAllocFn alloc) noexcept {
   const auto* raw_matrix = reinterpret_cast<const std::uint8_t*>(slit_ptr) + sizeof(acpi_slit);
 
   for (std::uint32_t src_acpi = 0; src_acpi < count; ++src_acpi) {
-    const std::uint32_t src_internal = get_internal_node_id(src_acpi);
+    std::uint32_t src_internal = get_internal_node_id(src_acpi);
     if (src_internal == INVALID_NODE) {
       continue;
     }
 
     for (std::uint32_t tgt_acpi = 0; tgt_acpi < count; ++tgt_acpi) {
-      const std::uint32_t tgt_internal = get_internal_node_id(tgt_acpi);
+      std::uint32_t tgt_internal = get_internal_node_id(tgt_acpi);
       if (tgt_internal == INVALID_NODE) {
         continue;
       }
 
-      const std::uint8_t raw_dist = raw_matrix[src_acpi * count + tgt_acpi];
+      std::uint8_t raw_dist = raw_matrix[src_acpi * count + tgt_acpi];
       if (raw_dist == 0xFF) {
         m_latencies[src_internal * m_active_nodes + tgt_internal] =
             std::numeric_limits<std::uint32_t>::max();
@@ -191,14 +204,14 @@ void TopologyParser::process_hmat_locality(const void* slb) const noexcept {
 
   const auto* base = static_cast<const std::uint8_t*>(slb);
 
-  const std::uint64_t num_init = loc->num_initiator_proximity_domains;
-  const std::uint64_t num_tgt = loc->num_target_proximity_domains;
+  std::uint64_t num_init = loc->num_initiator_proximity_domains;
+  std::uint64_t num_tgt = loc->num_target_proximity_domains;
 
   // Layout after the fixed header: u32 initiators[num_init], u32 targets[num_tgt],
   // u16 matrix[num_init][num_tgt]. Refuse structures whose arrays do not fit in their length.
   constexpr std::uint64_t initiators_off = sizeof(acpi_hmat_locality);
-  const std::uint64_t targets_off = initiators_off + num_init * sizeof(std::uint32_t);
-  const std::uint64_t matrix_off = targets_off + num_tgt * sizeof(std::uint32_t);
+  std::uint64_t targets_off = initiators_off + num_init * sizeof(std::uint32_t);
+  std::uint64_t matrix_off = targets_off + num_tgt * sizeof(std::uint32_t);
   std::uint64_t cells = 0;
   std::uint64_t matrix_bytes = 0;
   std::uint64_t needed = 0;
@@ -209,28 +222,28 @@ void TopologyParser::process_hmat_locality(const void* slb) const noexcept {
     return;
   }
 
-  const bool latency = is_latency(loc->data_type);
-  const bool bandwidth = is_bandwidth(loc->data_type);
+  bool latency = is_latency(loc->data_type);
+  bool bandwidth = is_bandwidth(loc->data_type);
   if (!latency && !bandwidth) {
     return;
   }
 
-  const auto initiator = [&](std::uint64_t i) {
+  auto initiator = [&](std::uint64_t i) {
     return load_unaligned<std::uint32_t>(base + initiators_off + i * sizeof(std::uint32_t));
   };
 
-  const auto target = [&](std::uint64_t t) {
+  auto target = [&](std::uint64_t t) {
     return load_unaligned<std::uint32_t>(base + targets_off + t * sizeof(std::uint32_t));
   };
 
-  const auto entry = [&](std::uint64_t i, std::uint64_t t) {
+  auto entry = [&](std::uint64_t i, std::uint64_t t) {
     return load_unaligned<std::uint16_t>(base + matrix_off +
                                          (i * num_tgt + t) * sizeof(std::uint16_t));
   };
 
   for (std::uint64_t t = 0; t < num_tgt; ++t) {
-    const std::uint32_t target_domain = target(t);
-    const std::uint32_t target_internal = get_internal_node_id(target_domain);
+    std::uint32_t target_domain = target(t);
+    std::uint32_t target_internal = get_internal_node_id(target_domain);
     if (target_internal == INVALID_NODE) {
       continue;
     }
@@ -241,7 +254,7 @@ void TopologyParser::process_hmat_locality(const void* slb) const noexcept {
         continue;
       }
 
-      const std::uint64_t raw_val = entry(i, t);
+      std::uint64_t raw_val = entry(i, t);
       if (raw_val == 0 || raw_val == 0xFFFF) {
         continue;
       }
@@ -255,11 +268,10 @@ void TopologyParser::process_hmat_locality(const void* slb) const noexcept {
 
       if (latency) {
         // Latencies are reported in picoseconds.
-        const std::uint64_t ns64 = scaled_val / 1000u;
-        const std::uint32_t lat_ns =
-            ns64 > std::numeric_limits<std::uint32_t>::max()
-                ? std::numeric_limits<std::uint32_t>::max()
-                : std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(ns64));
+        std::uint64_t ns64 = scaled_val / 1000u;
+        std::uint32_t lat_ns = ns64 > std::numeric_limits<std::uint32_t>::max()
+                                   ? std::numeric_limits<std::uint32_t>::max()
+                                   : std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(ns64));
         metrics.base_latency_ns = lat_ns;
 
         if (lat_ns < 60) {
@@ -286,15 +298,15 @@ void TopologyParser::parse_hmat() const noexcept {
     return;
   }
 
-  const Table hmat = std::move(*hmat_res);
-  const auto tbl_res = hmat.as<acpi_hmat>();
+  Table hmat = std::move(*hmat_res);
+  auto tbl_res = hmat.as<acpi_hmat>();
   if (!tbl_res.has_value()) {
     return;
   }
 
   const auto* hmat_ptr = *tbl_res;
   auto current = reinterpret_cast<const std::uint8_t*>(hmat_ptr->entries);
-  const auto end = reinterpret_cast<const std::uint8_t*>(hmat_ptr) + hmat_ptr->hdr.length;
+  auto end = reinterpret_cast<const std::uint8_t*>(hmat_ptr) + hmat_ptr->hdr.length;
 
   while (current <= end && static_cast<std::size_t>(end - current) >= sizeof(acpi_hmat_entry_hdr)) {
     const auto* hdr = reinterpret_cast<const acpi_hmat_entry_hdr*>(current);
@@ -318,8 +330,8 @@ std::uint32_t TopologyParser::estimate_max_nodes() noexcept {
     return 1u;
   }
 
-  const Table srat = std::move(*srat_res);
-  const auto payload_res = srat.payload<acpi_srat>();
+  Table srat = std::move(*srat_res);
+  auto payload_res = srat.payload<acpi_srat>();
   if (!payload_res.has_value()) {
     return 1u;
   }
@@ -355,7 +367,7 @@ void TopologyParser::parse(EarlyAllocFn alloc) noexcept {
   parse_hmat();
 
   if (m_domains && m_domain_count > 0) {
-    const std::span domains_span{m_domains, m_domain_count};
+    std::span domains_span{m_domains, m_domain_count};
 
     std::ranges::sort(domains_span,
                       [](const MemoryDomain& a, const MemoryDomain& b) { return a.base < b.base; });

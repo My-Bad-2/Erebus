@@ -1,7 +1,15 @@
-#include "hal/smp/percpu.hpp"
+module erebus.kernel;
 
-#include "hal/hal.hpp"
-#include "hal/smp/smp.hpp"
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::hw::percpu {
 namespace detail {

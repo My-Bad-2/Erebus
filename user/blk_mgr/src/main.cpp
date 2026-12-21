@@ -1,13 +1,7 @@
-#include <atomic>
-
-#include "blk_mgr/service.hpp"
-#include "rt/blk.hpp"
-#include "rt/log.hpp"
-#include "rt/registry.hpp"
-#include "rt/rpc.hpp"
-#include "rt/startup.hpp"
-#include "rt/thread.hpp"
-#include "sys/syscalls.hpp"
+import erebus.rt;
+import erebus.svc.blk_mgr;
+import erebus.sys;
+import std;
 
 namespace user {
 namespace {
@@ -20,7 +14,7 @@ struct ProbeCtx {
 void probe_worker(void* raw) noexcept {
   auto* ctx = static_cast<ProbeCtx*>(raw);
   while (ctx->running.load(std::memory_order_acquire)) {
-    const auto waited = sys::ipc::wait(ctx->notif);
+    auto waited = sys::ipc::wait(ctx->notif);
     if (!waited || !ctx->running.load(std::memory_order_acquire)) {
       break;
     }
@@ -41,7 +35,7 @@ int main() noexcept {
 
   sys::CapId ep = si->find_cap("service_ep");
   if (ep.is_null()) {
-    const auto created = sys::cap::create_endpoint();
+    auto created = sys::cap::create_endpoint();
     if (!created) {
       rt::log::error("failed to create endpoint");
       return 1;
@@ -50,7 +44,7 @@ int main() noexcept {
     ep = *created;
   }
 
-  const auto probe_notif = sys::cap::create_notification();
+  auto probe_notif = sys::cap::create_notification();
   if (!probe_notif) {
     rt::log::error("failed to create probe notification");
     (void)sys::cap::remove(sys::NULL_CAP, ep);
@@ -68,7 +62,7 @@ int main() noexcept {
     return 1;
   }
 
-  const auto pub = rt::registry::publish_service(
+  auto pub = rt::registry::publish_service(
       rt::blk::MGR_SERVICE_NAME, rt::blk::MGR_PROTOCOL_ID, ep, rt::registry::PUBLIC_SERVICE_RIGHTS,
       rt::registry::ServiceFlags::PerClientBadge | rt::registry::ServiceFlags::TrackOwner,
       std::to_underlying(rt::blk::MgrOp::ReleaseOwner));

@@ -1,13 +1,11 @@
 // What user space gets of PCI configuration space: the ECAM windows, cut around the functions the
 // kernel keeps. QEMU has a single window and, at most, one kept function, so the cutting is
 // checked here on windows and functions made up for it, past what any one machine would have.
-#include "drivers/pci.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <cstddef>
-#include <cstdint>
-
-#include "ktest.hpp"
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -55,9 +53,9 @@ KTEST(PciConfig, every_window_is_handed_out_whole_when_nothing_is_kept) {
 // A kept function's 4 KiB are left out, and nothing else: none at the start or the end of the
 // window, two side by side, one kept twice, and ones on no bus of the window change nothing.
 KTEST(PciConfig, a_kept_function_is_cut_out_and_nothing_else) {
-  const std::array<pci::EcamWindow, 1> windows{pci::EcamWindow{
+  std::array<pci::EcamWindow, 1> windows{pci::EcamWindow{
       .base = PhysicalAddress{0xB000'0000}, .segment = 0, .start_bus = 0, .end_bus = 1}};
-  const std::array<pci::Address, 7> kept{
+  std::array<pci::Address, 7> kept{
       pci::Address{.segment = 0, .bus = 0, .device = 0, .function = 0},
       pci::Address{.segment = 0, .bus = 0, .device = 1, .function = 0},
       pci::Address{.segment = 0, .bus = 0, .device = 1, .function = 1},
@@ -82,7 +80,7 @@ KTEST(PciConfig, a_kept_function_is_cut_out_and_nothing_else) {
 // A window the kernel keeps every function of leaves nothing, and one that runs backwards is not
 // a window.
 KTEST(PciConfig, nothing_is_left_of_a_window_kept_whole) {
-  const std::array<pci::EcamWindow, 2> windows{
+  std::array<pci::EcamWindow, 2> windows{
       pci::EcamWindow{
           .base = PhysicalAddress{0xE000'0000}, .segment = 2, .start_bus = 7, .end_bus = 7},
       pci::EcamWindow{

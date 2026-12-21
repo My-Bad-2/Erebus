@@ -1,9 +1,25 @@
-#include <utility>
+module erebus.kernel;
 
-#include "core/ipc/driver_caps.hpp"
-#include "core/ipc/endpoint.hpp"
-#include "core/ipc/notification.hpp"
-#include "handlers.hpp"
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_syscall_handlers;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::syscall::handlers {
 namespace {
@@ -27,11 +43,11 @@ struct Pair {
 
 [[nodiscard]] std::expected<Pair, Error> resolve_pair(const Frame& frame,
                                                       ipc::CapRights from_source) noexcept {
-  const auto own = caller_cspace();
-  const auto src_space_id = frame.cap_arg<0>();
-  const auto dst_space_id = frame.cap_arg<2>();
+  auto own = caller_cspace();
+  auto src_space_id = frame.cap_arg<0>();
+  auto dst_space_id = frame.cap_arg<2>();
 
-  const Error err = first_error(own, src_space_id, dst_space_id);
+  Error err = first_error(own, src_space_id, dst_space_id);
   if (err != Error::Success) [[unlikely]] {
     return std::unexpected(err);
   }
@@ -51,7 +67,7 @@ struct Pair {
 
 [[nodiscard]] std::expected<ipc::CapRef<ipc::CSpace>, Error> resolve_one(
     const Frame& frame, ipc::CapRights required) noexcept {
-  const auto space_id = frame.cap_arg<0>();
+  auto space_id = frame.cap_arg<0>();
   if (!space_id) [[unlikely]] {
     return std::unexpected(space_id.error());
   }
@@ -62,7 +78,7 @@ struct Pair {
 }  // namespace
 
 std::int64_t cap_create(const Frame& frame) noexcept {
-  const auto cspace = caller_cspace();
+  auto cspace = caller_cspace();
   if (!cspace) [[unlikely]] {
     return encode_error(cspace.error());
   }
@@ -80,9 +96,9 @@ std::int64_t cap_create(const Frame& frame) noexcept {
     case ipc::CapType::CSpace:
       return insert_new(**cspace, ipc::CSpace::create_charged(quota));
     case ipc::CapType::VmObject: {
-      const auto size = size_arg(frame.arg<1>());
-      const auto page_size = page_size_arg(frame.arg<2>());
-      if (const Error error = first_error(size, page_size); error != Error::Success) [[unlikely]] {
+      auto size = size_arg(frame.arg<1>());
+      auto page_size = page_size_arg(frame.arg<2>());
+      if (Error error = first_error(size, page_size); error != Error::Success) [[unlikely]] {
         return encode_error(error);
       }
 
@@ -96,9 +112,9 @@ std::int64_t cap_create(const Frame& frame) noexcept {
 }
 
 std::int64_t cap_mint(const Frame& frame) noexcept {
-  const auto src_id = frame.cap_arg<1>();
-  const auto rights = rights_arg(frame.arg<3>());
-  if (const Error error = first_error(src_id, rights); error != Error::Success) [[unlikely]] {
+  auto src_id = frame.cap_arg<1>();
+  auto rights = rights_arg(frame.arg<3>());
+  if (Error error = first_error(src_id, rights); error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
 
@@ -106,7 +122,7 @@ std::int64_t cap_mint(const Frame& frame) noexcept {
     return encode_error(Error::InvalidFlags);
   }
 
-  const auto pair = resolve_pair(frame, ipc::CapRights::Read);
+  auto pair = resolve_pair(frame, ipc::CapRights::Read);
   if (!pair) [[unlikely]] {
     return encode_error(pair.error());
   }
@@ -116,13 +132,13 @@ std::int64_t cap_mint(const Frame& frame) noexcept {
 }
 
 std::int64_t cap_copy(const Frame& frame) noexcept {
-  const auto src_id = frame.cap_arg<1>();
-  const auto mask = rights_arg(frame.arg<3>());
-  if (const Error error = first_error(src_id, mask); error != Error::Success) [[unlikely]] {
+  auto src_id = frame.cap_arg<1>();
+  auto mask = rights_arg(frame.arg<3>());
+  if (Error error = first_error(src_id, mask); error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
 
-  const auto pair = resolve_pair(frame, ipc::CapRights::Read);
+  auto pair = resolve_pair(frame, ipc::CapRights::Read);
   if (!pair) [[unlikely]] {
     return encode_error(pair.error());
   }
@@ -131,12 +147,12 @@ std::int64_t cap_copy(const Frame& frame) noexcept {
 }
 
 std::int64_t cap_move(const Frame& frame) noexcept {
-  const auto src_id = frame.cap_arg<1>();
+  auto src_id = frame.cap_arg<1>();
   if (!src_id) [[unlikely]] {
     return encode_error(src_id.error());
   }
 
-  const auto pair = resolve_pair(frame, ipc::CapRights::Write);
+  auto pair = resolve_pair(frame, ipc::CapRights::Write);
   if (!pair) [[unlikely]] {
     return encode_error(pair.error());
   }
@@ -145,7 +161,7 @@ std::int64_t cap_move(const Frame& frame) noexcept {
 }
 
 std::int64_t cap_delete(const Frame& frame) noexcept {
-  const auto target_id = frame.cap_arg<1>();
+  auto target_id = frame.cap_arg<1>();
   if (!target_id) [[unlikely]] {
     return encode_error(target_id.error());
   }
@@ -156,7 +172,7 @@ std::int64_t cap_delete(const Frame& frame) noexcept {
 }
 
 std::int64_t cap_revoke(const Frame& frame) noexcept {
-  const auto target_id = frame.cap_arg<1>();
+  auto target_id = frame.cap_arg<1>();
   if (!target_id) [[unlikely]] {
     return encode_error(target_id.error());
   }

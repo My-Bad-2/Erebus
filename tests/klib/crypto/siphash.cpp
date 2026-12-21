@@ -1,7 +1,12 @@
-#include <crypto/siphash.hpp>
+#include <macros/compiler.h>
+
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.crypto;
+import erebus.ktest;
 
 #include "hex.hpp"
-#include "ktest.hpp"
 
 // Official Aumasson & Bernstein reference test vectors (key = 00..0f, msg = 00..(len-1)).
 namespace ktest::crypto {
@@ -10,7 +15,7 @@ using KLIB_NAMESPACE::crypto::SipHash13;
 using KLIB_NAMESPACE::crypto::SipHash24;
 
 [[nodiscard]] SipHash24::Key ref_key() noexcept {
-  const auto seq = counting(SipHash24::KEY_BYTES);
+  auto seq = counting(SipHash24::KEY_BYTES);
   SipHash24::Key key{};
   for (std::size_t i = 0; i < key.size(); ++i) {
     key[i] = seq[i];
@@ -20,15 +25,15 @@ using KLIB_NAMESPACE::crypto::SipHash24;
 
 template <typename Hash>
 [[nodiscard]] Hex digest64(std::span<const std::byte> in) noexcept {
-  const auto key = ref_key();
-  const auto out = Hash::template hash<Hash::DIGEST64_BYTES>(in, key);
+  auto key = ref_key();
+  auto out = Hash::template hash<Hash::DIGEST64_BYTES>(in, key);
   return Hex{out};
 }
 
 template <typename Hash>
 [[nodiscard]] Hex digest128(std::span<const std::byte> in) noexcept {
-  const auto key = ref_key();
-  const auto out = Hash::template hash<Hash::DIGEST128_BYTES>(in, key);
+  auto key = ref_key();
+  auto out = Hash::template hash<Hash::DIGEST128_BYTES>(in, key);
   return Hex{out};
 }
 }  // namespace
@@ -41,7 +46,7 @@ KTEST(SipHash, matches_reference_2_4_64) {
   KEXPECT_STREQ(digest64<SipHash24>(counting(15)), "e545be4961ca29a1");
   KEXPECT_STREQ(digest64<SipHash24>(counting(63)), "724506eb4c328a95");
 
-  const auto key = ref_key();
+  auto key = ref_key();
   KEXPECT_EQ(SipHash24::hash64(key, counting(15)), 0xa129ca6149be45e5ul);
 }
 
@@ -59,10 +64,10 @@ KTEST(SipHash, matches_reference_1_3) {
 }
 
 KTEST(SipHash, streaming_matches_one_shot_across_all_splits) {
-  const auto key = ref_key();
-  const auto data = counting(64);
-  const std::uint64_t expected64 = SipHash24::hash64(key, data);
-  const auto expected128 = SipHash24::hash128(key, data);
+  auto key = ref_key();
+  auto data = counting(64);
+  std::uint64_t expected64 = SipHash24::hash64(key, data);
+  auto expected128 = SipHash24::hash128(key, data);
 
   for (std::size_t split = 0; split <= data.size(); ++split) {
     SipHash24 s64{key, SipHash24::OutputMode::Bits64};
@@ -78,7 +83,7 @@ KTEST(SipHash, streaming_matches_one_shot_across_all_splits) {
 }
 
 KTEST(SipHash, a_copy_finalizes_a_snapshot) {
-  const auto key = ref_key();
+  auto key = ref_key();
   SipHash24 running{key};
   running.update(bytes_of("ab"));
   SipHash24 snapshot = running;

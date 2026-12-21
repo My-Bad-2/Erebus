@@ -1,6 +1,3 @@
-[submodule "third_party/freestanding-cxx-hdrs-gnu"]
-	path = third_party/freestanding-cxx-hdrs-gnu
-	url = https://github.com/osdev0/freestanding-cxx-hdrs-gnu.git
 [submodule "third_party/uacpi"]
 	path = third_party/uacpi
 	url = https://github.com/uACPI/uACPI.git
@@ -10,3 +7,6 @@
 [submodule "third_party/freestanding-lgrt"]
 	path = third_party/freestanding-lgrt
 	url = https://github.com/osdev0/freestanding-lgrt.git
+[submodule "third_party/freestanding-libstdcxx"]
+	path = third_party/freestanding-libstdcxx
+	url = https://github.com/My-Bad-2/freestanding-libstdcxx.git

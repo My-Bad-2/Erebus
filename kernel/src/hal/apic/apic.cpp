@@ -1,9 +1,16 @@
-#include "hal/apic/apic.hpp"
+module erebus.kernel;
 
-#include <atomic>
-
-#include "hal/smp/cpu_info.hpp"
-#include "hal/smp/percpu.hpp"
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :pagemap_detail;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::hw::apic {
 namespace {
@@ -18,9 +25,9 @@ std::uint32_t max_direct_destination() noexcept {
   std::uint32_t max = g_max_destination.load(std::memory_order_relaxed);
   if (max == 0) [[unlikely]] {
     const CpuInfo* info = percpu::self()->info;
-    const bool extended = info != nullptr && info->hypervisor() == Hypervisor::Kvm &&
-                          CpuInfo::query(0x40000000).eax >= KVM_FEATURES_LEAF &&
-                          (CpuInfo::query(KVM_FEATURES_LEAF).eax & KVM_MSI_EXT_DEST_ID) != 0;
+    bool extended = info != nullptr && info->hypervisor() == Hypervisor::Kvm &&
+                    CpuInfo::query(0x40000000).eax >= KVM_FEATURES_LEAF &&
+                    (CpuInfo::query(KVM_FEATURES_LEAF).eax & KVM_MSI_EXT_DEST_ID) != 0;
     max = extended ? 0x7FFF : 0xFF;
     g_max_destination.store(max, std::memory_order_relaxed);
   }

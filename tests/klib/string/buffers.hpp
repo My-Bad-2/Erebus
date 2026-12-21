@@ -1,8 +1,6 @@
 // Buffers and reference loops shared by the klib string tests.
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
 
 namespace ktest::strings {
 inline constexpr std::size_t BUFFER_BYTES = 4096;

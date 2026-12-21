@@ -2,24 +2,17 @@
 // RPC framing/error handling, ProcessBuilder errors, and ServiceRegistry lifecycle.
 #include <elf.h>
 
-#include <array>
 #include <cstddef>
-#include <cstdint>
 #include <cstring>
-#include <span>
-#include <string_view>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "ktest.hpp"
-#include "root/registry.hpp"
-#include "rt/elf.hpp"
-#include "rt/heap.hpp"
-#include "rt/process_builder.hpp"
-#include "rt/registry.hpp"
-#include "rt/rpc.hpp"
-#include "rt/tar.hpp"
-#include "rt/thread.hpp"
-#include "support.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.sys;
+import erebus.rt;
+import erebus.proc;
+import erebus.svc.root;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -51,7 +44,7 @@ void stamp_tar_header(std::span<std::byte> hdr, std::string_view name, std::stri
 
   std::memset(hdr.data() + 148, ' ', 8);
   std::uint64_t sum = 0;
-  for (const std::byte b : hdr) {
+  for (std::byte b : hdr) {
     sum += static_cast<std::uint64_t>(b);
   }
 
@@ -63,12 +56,12 @@ void stamp_tar_header(std::span<std::byte> hdr, std::string_view name, std::stri
 KTEST(Tar, validates_headers_paths_and_rejects_truncation) {
   // Single entry header (512) + 1 data block (512) + 1 zero trailer block (512).
   std::array<std::byte, TAR_BLOCK * 3> archive{};
-  const std::string_view payload = "erebus-driver-payload";
+  std::string_view payload = "erebus-driver-payload";
   stamp_tar_header(std::span{archive}.subspan(0, TAR_BLOCK), "./pci.elf", "./boot/drivers",
                    payload.size());
   std::memcpy(archive.data() + TAR_BLOCK, payload.data(), payload.size());
 
-  const auto found = rt::tar::find_entry(archive, "boot/drivers/pci.elf");
+  auto found = rt::tar::find_entry(archive, "boot/drivers/pci.elf");
   KREQUIRE_OK(found);
   KEXPECT_EQ(found->basename(), "pci.elf");
   KEXPECT(found->is_safe_path());
@@ -84,7 +77,7 @@ KTEST(Tar, validates_headers_paths_and_rejects_truncation) {
   KEXPECT(!unsafe_prefix.is_safe_path());
 
   // Reject truncated trailing partial block.
-  const std::span truncated{archive.data(), TAR_BLOCK + 17};
+  std::span truncated{archive.data(), TAR_BLOCK + 17};
   KEXPECT(!rt::tar::for_each(truncated, [](const rt::tar::Entry&) noexcept {}));
 
   // Reject corrupted checksum.
@@ -99,7 +92,7 @@ KTEST(Tar, validates_headers_paths_and_rejects_truncation) {
 }
 
 KTEST(Elf, rejects_malformed_wx_unaligned_overlapping_and_bad_entry_images) {
-  const auto proc = sys::proc::create("elf-neg");
+  auto proc = sys::proc::create("elf-neg");
   KREQUIRE_OK(proc);
 
   struct Image {
@@ -131,7 +124,7 @@ KTEST(Elf, rejects_malformed_wx_unaligned_overlapping_and_bad_entry_images) {
   img.phdrs[0].p_memsz = 0x1000;
   img.phdrs[0].p_align = 0x1000;
 
-  const auto as_bytes = [&](const Image& raw) noexcept {
+  auto as_bytes = [&](const Image& raw) noexcept {
     return std::span{reinterpret_cast<const std::byte*>(&raw), sizeof(raw)};
   };
 
@@ -180,7 +173,7 @@ KTEST(Elf, rejects_malformed_wx_unaligned_overlapping_and_bad_entry_images) {
              sys::Error::InvalidAlignment);
 
   // Verify ProcessBuilder rejects invalid ELF cleanly.
-  const std::array<std::byte, 4> junk{};
+  std::array<std::byte, 4> junk{};
   KEXPECT_EQ(rt::ProcessBuilder::create("bad", junk).error_or(sys::Error::Success),
              sys::Error::InvalidArgument);
 
@@ -197,14 +190,14 @@ KTEST(Heap, overaligned_large_allocations_do_not_collide_with_slab_magic) {
   void* seed = rt::heap::alloc_aligned(64, 3000);
   KREQUIRE(seed != nullptr);
   auto* words = static_cast<std::uint64_t*>(seed);
-  const std::size_t count = rt::heap::usable_size(seed) / sizeof(std::uint64_t);
+  std::size_t count = rt::heap::usable_size(seed) / sizeof(std::uint64_t);
   for (std::size_t i = 0; i < count; ++i) {
     words[i] = PAGE_MAGIC;
   }
   rt::heap::free(seed);
 
   // Allocate with 256-byte alignment (places payload at +256, leaving offset 0 before LargeHeader).
-  for (const std::size_t align : {128uz, 256uz, 512uz, 1024uz}) {
+  for (std::size_t align : {128uz, 256uz, 512uz, 1024uz}) {
     void* ptr = rt::heap::alloc_aligned(align, 3000);
     KREQUIRE(ptr != nullptr);
     KEXPECT_EQ(reinterpret_cast<std::uintptr_t>(ptr) % align, 0u);
@@ -223,7 +216,7 @@ KTEST(Rpc, reader_word_bounds_and_registry_ownership) {
   buf.recv_caps[0] = sys::CapId{0x1234};
   sys::Message short_msg{0x123, 11, 22};
   short_msg.tag.set_length(2);
-  const rt::rpc::Reader reader{short_msg, &buf};
+  rt::rpc::Reader reader{short_msg, &buf};
   KEXPECT_EQ(reader.word(0), 11u);
   KEXPECT_EQ(reader.word(1), 22u);
   KEXPECT_EQ(reader.word(2), 0u);
@@ -232,20 +225,20 @@ KTEST(Rpc, reader_word_bounds_and_registry_ownership) {
   KEXPECT_EQ(reader.cap(0), sys::NULL_CAP);
 
   // Oversized cap list returns InvalidArgument rather than truncating silently.
-  const std::array<sys::CapTransfer, sys::MsgTag::MAX_EXTRA_CAPS + 1> too_many{};
-  const auto bad_reply = rt::rpc::Reply::ok(std::uint64_t{7}, too_many);
+  std::array<sys::CapTransfer, sys::MsgTag::MAX_EXTRA_CAPS + 1> too_many{};
+  auto bad_reply = rt::rpc::Reply::ok(std::uint64_t{7}, too_many);
   KEXPECT_EQ(bad_reply.stage()->tag.error(), sys::Error::InvalidArgument);
 
   // End-to-end ServiceRegistry test: publish, WaitLookup, ownership enforcement, unregister.
   auto reg_ep = sys::cap::create_endpoint();
-  const auto svc_ep = sys::cap::create_endpoint();
+  auto svc_ep = sys::cap::create_endpoint();
   KREQUIRE_OK(reg_ep);
   KREQUIRE_OK(svc_ep);
 
-  const auto owner_a = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
-                                      sys::CapRights::ClientCall | sys::CapRights::Grant, 101);
-  const auto owner_b = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
-                                      sys::CapRights::ClientCall | sys::CapRights::Grant, 202);
+  auto owner_a = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
+                                sys::CapRights::ClientCall | sys::CapRights::Grant, 101);
+  auto owner_b = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
+                                sys::CapRights::ClientCall | sys::CapRights::Grant, 202);
   KREQUIRE_OK(owner_a);
   KREQUIRE_OK(owner_b);
 
@@ -323,21 +316,20 @@ KTEST(ServiceRegistry, dynamic_protocol_badging_listing_and_trackers) {
       rt::registry::protocol_id("erebus.test.dynamic.v1");
 
   auto reg_ep = sys::cap::create_endpoint();
-  const auto svc_ep_a = sys::cap::create_endpoint();
-  const auto svc_ep_b = sys::cap::create_endpoint();
+  auto svc_ep_a = sys::cap::create_endpoint();
+  auto svc_ep_b = sys::cap::create_endpoint();
   KREQUIRE_OK(reg_ep);
   KREQUIRE_OK(svc_ep_a);
   KREQUIRE_OK(svc_ep_b);
 
-  const auto owner_a = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
-                                      sys::CapRights::ClientCall | sys::CapRights::Grant, 101);
-  const auto owner_b = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
-                                      sys::CapRights::ClientCall | sys::CapRights::Grant, 202);
-  const auto client_c = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
-                                       sys::CapRights::ClientCall | sys::CapRights::Grant, 303);
-  const auto already_badged_svc =
-      sys::cap::mint(sys::NULL_CAP, *svc_ep_a, sys::NULL_CAP,
-                     sys::CapRights::ClientCall | sys::CapRights::Mint, 77);
+  auto owner_a = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
+                                sys::CapRights::ClientCall | sys::CapRights::Grant, 101);
+  auto owner_b = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
+                                sys::CapRights::ClientCall | sys::CapRights::Grant, 202);
+  auto client_c = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
+                                 sys::CapRights::ClientCall | sys::CapRights::Grant, 303);
+  auto already_badged_svc = sys::cap::mint(sys::NULL_CAP, *svc_ep_a, sys::NULL_CAP,
+                                           sys::CapRights::ClientCall | sys::CapRights::Mint, 77);
   KREQUIRE_OK(owner_a);
   KREQUIRE_OK(owner_b);
   KREQUIRE_OK(client_c);
@@ -357,7 +349,7 @@ KTEST(ServiceRegistry, dynamic_protocol_badging_listing_and_trackers) {
         (void)sys::cap::remove(sys::NULL_CAP, reg);
         reg = sys::NULL_CAP;
       }
-      for (const sys::CapId cap : {c1, c2, c3, c4, s1, s2}) {
+      for (sys::CapId cap : {c1, c2, c3, c4, s1, s2}) {
         if (!cap.is_null()) {
           (void)sys::cap::remove(sys::NULL_CAP, cap);
         }
@@ -406,7 +398,7 @@ KTEST(ServiceRegistry, dynamic_protocol_badging_listing_and_trackers) {
   KEXPECT_OK(
       rt::registry::publish_service("svc.v1", TEST_PROTO, *svc_ep_a, sys::CapRights::ClientCall,
                                     rt::registry::ServiceFlags::PerClientBadge, 0, 1, *owner_a));
-  const auto v1_res = rt::registry::lookup_protocol(TEST_PROTO, 1, 0, *client_c);
+  auto v1_res = rt::registry::lookup_protocol(TEST_PROTO, 1, 0, *client_c);
   KREQUIRE_OK(v1_res);
   KEXPECT_EQ(v1_res->desc.name.view(), "svc.v1");
   (void)sys::cap::remove(sys::NULL_CAP, v1_res->endpoint);
@@ -427,12 +419,12 @@ KTEST(ServiceRegistry, dynamic_protocol_badging_listing_and_trackers) {
   KEXPECT_OK(
       rt::registry::publish_service("svc.v3", TEST_PROTO, *svc_ep_b, sys::CapRights::ClientCall,
                                     rt::registry::ServiceFlags::PerClientBadge, 0, 3, *owner_b));
-  const auto inst1 = rt::registry::lookup_protocol(TEST_PROTO, 2, 1, *client_c);
+  auto inst1 = rt::registry::lookup_protocol(TEST_PROTO, 2, 1, *client_c);
   KREQUIRE_OK(inst1);
   KEXPECT_EQ(inst1->desc.name.view(), "svc.v3");
   (void)sys::cap::remove(sys::NULL_CAP, inst1->endpoint);
 
-  const auto listed = rt::registry::list_services(0, TEST_PROTO, *client_c);
+  auto listed = rt::registry::list_services(0, TEST_PROTO, *client_c);
   KREQUIRE_OK(listed);
   KEXPECT_EQ(listed->total, 3u);
   KEXPECT_EQ(listed->count, 3u);
@@ -451,11 +443,11 @@ KTEST(ServiceRegistry, dynamic_protocol_badging_listing_and_trackers) {
   KEXPECT_OK(rt::registry::unpublish_owner(101, *reg_ep));
   KEXPECT_ERROR(rt::registry::lookup("svc.v1", *client_c), sys::Error::NotFound);
   KEXPECT_ERROR(rt::registry::lookup("svc.v2", *client_c), sys::Error::NotFound);
-  const auto rem_trackers = rt::registry::query_trackers(0, *reg_ep);
+  auto rem_trackers = rt::registry::query_trackers(0, *reg_ep);
   KREQUIRE_OK(rem_trackers);
   KEXPECT_EQ(rem_trackers->total, 0u);
 
-  const auto surviving = rt::registry::lookup_protocol(TEST_PROTO, 3, 0, *client_c);
+  auto surviving = rt::registry::lookup_protocol(TEST_PROTO, 3, 0, *client_c);
   KREQUIRE_OK(surviving);
   KEXPECT_EQ(surviving->desc.name.view(), "svc.v3");
   (void)sys::cap::remove(sys::NULL_CAP, surviving->endpoint);

@@ -1,11 +1,22 @@
-// Compaction: empties blocks by moving their pages elsewhere (docs/memory.md).
-#include <algorithm>
-#include <array>
-#include <atomic>
+module erebus.kernel;
 
-#include "memory/pmm.hpp"
-#include "memory/pmm/numa-node.hpp"
-#include "sched/mutex.hpp"
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
+
+// Compaction: empties blocks by moving their pages elsewhere (docs/memory.md).
 
 namespace kernel::memory::pmm {
 namespace {
@@ -28,10 +39,10 @@ struct Census {
 // where it is counts as one frame, which visit tells by comparing frames with the order.
 template <typename Visit>
 void for_each_head(std::uint64_t first, std::uint8_t order, Visit&& visit) noexcept {
-  const std::uint64_t end = first + (std::uint64_t{1} << order);
+  std::uint64_t end = first + (std::uint64_t{1} << order);
   for (std::uint64_t pfn = first; pfn < end;) {
     Page* page = pfn_to_page(pfn);
-    const Flags flags{page->flags.load(std::memory_order_acquire)};
+    Flags flags{page->flags.load(std::memory_order_acquire)};
 
     std::uint64_t frames = std::uint64_t{1} << flags.get_order();
     if (!klib::maths::is_aligned(pfn, frames) || pfn + frames > end) {
@@ -50,8 +61,8 @@ void for_each_head(std::uint64_t first, std::uint8_t order, Visit&& visit) noexc
 [[nodiscard]] Census take_census(std::uint64_t first, std::uint8_t order) noexcept {
   Census census;
   for_each_head(first, order, [&](const Page& page, Flags flags, std::uint64_t frames) {
-    const PageState state = flags.get_state();
-    const bool movable = flags.get_mobility() == PageMobility::Movable;
+    PageState state = flags.get_state();
+    bool movable = flags.get_mobility() == PageMobility::Movable;
     if (state == PageState::Free || state == PageState::Isolated ||
         (page.get_ref() == 0 && movable)) {
       // Free, or will be once the CPU caches are drained.
@@ -115,7 +126,7 @@ class Evacuation {
     auto failed = Error::Success;
     for (std::size_t i = 0; i < batch.count; ++i) {
       Page& page = *batch.pages[i];
-      const std::uint8_t order = page.get_order();
+      std::uint8_t order = page.get_order();
 
       // A page that moved leaves our reference as the frame's last. Taking it to zero, rather
       // than storing zero, leaves the frame alone if someone scanning it has one for a moment too.
@@ -130,7 +141,7 @@ class Evacuation {
       free_pages(batch.frames[i], order);
 
       // NotFound and WouldBlock say the frame changed, or is moving already: the next round sees.
-      const Error result = batch.results[i];
+      Error result = batch.results[i];
       if (failed == Error::Success && result != Error::Success && result != Error::NotFound &&
           result != Error::WouldBlock) {
         failed = result;
@@ -148,14 +159,14 @@ class Evacuation {
       return Error::Success;  // Freed just now: a drain away from isolated.
     }
 
-    const Flags now{page.flags.load(std::memory_order_acquire)};
-    const std::uint8_t order = now.get_order();
+    Flags now{page.flags.load(std::memory_order_acquire)};
+    std::uint8_t order = now.get_order();
     if (order > m_order || !now.get_object() || now.get_mobility() != PageMobility::Movable) {
       free_pages(page_to_phys(&page), order <= m_order ? order : 0);
       return order > m_order ? Error::InvalidState : Error::Success;
     }
 
-    const std::size_t bytes = PAGE_SIZE << order;
+    std::size_t bytes = PAGE_SIZE << order;
     auto failed = Error::Success;
     if (batch.count == MIGRATION_BATCH || batch.bytes + bytes > MIGRATION_BATCH_BYTES) {
       failed = move(batch);
@@ -236,7 +247,7 @@ class Evacuation {
 
     Batch batch;
     for_each_head(m_first, m_order, [&](Page& page, Flags flags, std::uint64_t frames) {
-      const PageState state = flags.get_state();
+      PageState state = flags.get_state();
       if (failed != Error::Success || state == PageState::Free || state == PageState::Isolated) {
         return;  // Free ones that came along since are isolated next round.
       }
@@ -249,7 +260,7 @@ class Evacuation {
         return;
       }
 
-      const bool head = is_head(flags, frames);
+      bool head = is_head(flags, frames);
       if (!head || !flags.get_object() || flags.get_mobility() != PageMobility::Movable) {
         // Kernel memory, or an allocation larger than the block. A descriptor in the middle of a
         // change looks like that too, but it would not stay that way for long.
@@ -261,7 +272,7 @@ class Evacuation {
     });
 
     // What is left in the batch moves, whatever happened: it holds references to give back.
-    if (const Error last = move(batch); failed == Error::Success) {
+    if (Error last = move(batch); failed == Error::Success) {
       failed = last;
     }
 
@@ -279,7 +290,7 @@ void set_migrator(Migrator migrator) noexcept {
 }
 
 std::expected<void, Error> evacuate_block(PhysicalAddress block, std::uint8_t order) noexcept {
-  const Migrator migrator = g_migrator.load(std::memory_order_acquire);
+  Migrator migrator = g_migrator.load(std::memory_order_acquire);
   if (migrator == nullptr) [[unlikely]] {
     return std::unexpected(Error::NotImplemented);
   }
@@ -288,19 +299,19 @@ std::expected<void, Error> evacuate_block(PhysicalAddress block, std::uint8_t or
     return std::unexpected(Error::InvalidAlignment);
   }
 
-  const std::uint64_t first = block.value() / PAGE_SIZE;
-  const std::uint64_t last = first + (std::uint64_t{1} << order) - 1;
+  std::uint64_t first = block.value() / PAGE_SIZE;
+  std::uint64_t last = first + (std::uint64_t{1} << order) - 1;
   if (!pfn_valid(first) || !pfn_valid(last)) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const std::uint32_t node_id = pfn_to_page(first)->get_numa_node();
+  std::uint32_t node_id = pfn_to_page(first)->get_numa_node();
   if (node_id >= g_router.get_active_nodes() || pfn_to_page(last)->get_numa_node() != node_id)
       [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const utils::NakedGuard guard{g_evacuation_lock};
+  utils::NakedGuard guard{g_evacuation_lock};
   Evacuation evacuation{first, order, g_router.get_node(node_id), migrator};
 
   for (int round = 0; round < EVACUATION_ROUNDS; ++round) {
@@ -308,7 +319,7 @@ std::expected<void, Error> evacuate_block(PhysicalAddress block, std::uint8_t or
     // allocator offers to move a page to.
     (void)drain_cpu_caches(node_id);
 
-    const auto done = evacuation.round();
+    auto done = evacuation.round();
     if (!done) {
       return std::unexpected(done.error());
     }
@@ -333,13 +344,13 @@ bool compact(std::uint32_t node_id, std::uint8_t order) noexcept {
   }
 
   std::array<std::uint64_t, MAX_CANDIDATES> candidates{};
-  const std::size_t found = zone.compaction_candidates(order, candidates);
+  std::size_t found = zone.compaction_candidates(order, candidates);
 
   // The fewest pages to move first. Blocks with something stuck in them are no use at all.
   std::array<std::pair<std::uint64_t, std::uint64_t>, MAX_CANDIDATES> ranked{};
   std::size_t usable = 0;
   for (std::size_t i = 0; i < found; ++i) {
-    if (const Census census = take_census(candidates[i], order); !census.stuck) {
+    if (Census census = take_census(candidates[i], order); !census.stuck) {
       ranked[usable++] = {census.movable, candidates[i]};
     }
   }

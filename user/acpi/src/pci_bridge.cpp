@@ -1,11 +1,14 @@
-#include "acpi/pci_bridge.hpp"
+module;
 
-#include <math/maths.hpp>
+#include <uacpi/status.h>
+#include <uacpi/types.h>
 
-#include "rt/pci.hpp"
-#include "rt/registry.hpp"
-#include "rt/runtime.hpp"
-#include "sys/syscalls.hpp"
+module erebus.svc.acpi;
+
+import erebus.base;
+import erebus.rt;
+import erebus.sys;
+import std;
 
 namespace user::acpi {
 PciBridge::~PciBridge() noexcept {
@@ -69,7 +72,7 @@ uacpi_status PciBridge::read_cb(void* ctx, uacpi_pci_address addr, std::size_t o
     return UACPI_STATUS_INVALID_ARGUMENT;
   }
 
-  const sys::CapId ep = static_cast<PciBridge*>(ctx)->ensure_endpoint();
+  sys::CapId ep = static_cast<PciBridge*>(ctx)->ensure_endpoint();
   if (ep.is_null()) [[unlikely]] {
     return UACPI_STATUS_NOT_FOUND;
   }
@@ -97,12 +100,12 @@ uacpi_status PciBridge::write_cb(void* ctx, uacpi_pci_address addr, std::size_t 
     return UACPI_STATUS_INVALID_ARGUMENT;
   }
 
-  const sys::CapId ep = static_cast<PciBridge*>(ctx)->ensure_endpoint();
+  sys::CapId ep = static_cast<PciBridge*>(ctx)->ensure_endpoint();
   if (ep.is_null()) [[unlikely]] {
     return UACPI_STATUS_NOT_FOUND;
   }
 
-  const auto res =
+  auto res =
       rt::pci::Client{ep}.raw_config_write(addr.segment, addr.bus, addr.device, addr.function,
                                            static_cast<std::uint16_t>(offset), width, value);
   if (!res) {

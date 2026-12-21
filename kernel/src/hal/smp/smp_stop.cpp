@@ -1,12 +1,17 @@
-#include <atomic>
-#include <cstdint>
-#include <time/chrono.hpp>
+module erebus.kernel;
 
-#include "hal/apic/lapic.hpp"
-#include "hal/hal.hpp"
-#include "hal/smp/percpu.hpp"
-#include "internal.hpp"
-#include "utils/logger.hpp"
+import erebus.base;
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :priv_smp;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::hw::smp {
 namespace {
@@ -39,7 +44,7 @@ void stop_other_cpus() noexcept {
     return;
   }
 
-  const std::uint32_t me = percpu::id();
+  std::uint32_t me = percpu::id();
   std::uint32_t expected = INVALID_CPU;
   if (!g_stopper.compare_exchange_strong(expected, me, std::memory_order_acq_rel)) {
     if (expected == me) {
@@ -75,12 +80,12 @@ void stop_other_cpus() noexcept {
 }
 
 bool handle_stop_nmi() noexcept {
-  const std::uint32_t stopper = g_stopper.load(std::memory_order_acquire);
+  std::uint32_t stopper = g_stopper.load(std::memory_order_acquire);
   if (stopper == INVALID_CPU || !g_cpus) {
     return false;
   }
 
-  const std::uint32_t me = percpu::id();
+  std::uint32_t me = percpu::id();
   if (stopper == me) {
     return false;
   }
@@ -88,11 +93,3 @@ bool handle_stop_nmi() noexcept {
   park_stopped(me);
 }
 }  // namespace kernel::hw::smp
-
-namespace kernel::hw {
-void panic_halt() noexcept {
-  irq::disable();
-  smp::stop_other_cpus();
-  dead_loop();
-}
-}  // namespace kernel::hw

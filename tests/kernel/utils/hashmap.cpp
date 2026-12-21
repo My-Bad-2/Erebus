@@ -1,5 +1,8 @@
-#include "ktest.hpp"
-#include "utils/containers.hpp"
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -21,8 +24,8 @@ KTEST(FastHashMap, agrees_with_a_model_on_random_operations) {
   std::size_t count = 0;
 
   for (std::uint32_t round = 0; round < 200000; ++round) {
-    const std::uint64_t i = rng.below(KEYS);
-    const std::uint64_t key = key_of(i);
+    std::uint64_t i = rng.below(KEYS);
+    std::uint64_t key = key_of(i);
 
     switch (rng.below(3)) {
       case 0:
@@ -46,7 +49,7 @@ KTEST(FastHashMap, agrees_with_a_model_on_random_operations) {
   std::size_t visited = 0;
   bool matches = true;
   map.for_each([&](std::uint64_t key, std::uint64_t* object) {
-    const std::uint64_t i = (key >> 12) - 1;
+    std::uint64_t i = (key >> 12) - 1;
     matches = matches && i < KEYS && g_present[i] && object == &g_objects[i];
     ++visited;
   });

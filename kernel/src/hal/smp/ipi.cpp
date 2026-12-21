@@ -1,17 +1,21 @@
-#include "hal/smp/ipi.hpp"
+module erebus.kernel;
 
-#include <array>
-#include <atomic>
-#include <bit>
-#include <memory>
-
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "memory/heap.hpp"
-#include "sched/scheduler.hpp"
-#include "utils/lock.hpp"
-#include "utils/logger.hpp"
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::hw::ipi {
 namespace {
@@ -62,7 +66,7 @@ Inbox* g_inboxes = nullptr;
 // Runs everything waiting in box. Owner only, with interrupts disabled.
 void drain(Inbox& box) noexcept {
   while (true) {
-    const std::uint64_t pos = box.head;
+    std::uint64_t pos = box.head;
     Slot& slot = box.slots[pos % INBOX_SLOTS];
 
     // Either empty, or a sender has claimed the slot and is still filling it.
@@ -93,8 +97,8 @@ void post(std::uint32_t target, Request* req) noexcept {
 
   while (true) {
     Slot& slot = box.slots[pos % INBOX_SLOTS];
-    const std::uint64_t seq = slot.seq.load(std::memory_order_acquire);
-    const auto lag = static_cast<std::int64_t>(seq - pos);
+    std::uint64_t seq = slot.seq.load(std::memory_order_acquire);
+    auto lag = static_cast<std::int64_t>(seq - pos);
 
     if (lag == 0) {
       if (box.tail.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
@@ -139,7 +143,7 @@ class Kicker {
       return;
     }
 
-    const std::uint32_t cluster = e.logical_dest >> 16;
+    std::uint32_t cluster = e.logical_dest >> 16;
     if (cluster != m_cluster) {
       flush();
       m_cluster = cluster;
@@ -199,7 +203,7 @@ std::uint32_t dispatch(Selector select, const void* ctx, Function fn, void* arg,
 
   {
     utils::IrqDisableGuard guard;
-    const std::uint32_t me = percpu::id();
+    std::uint32_t me = percpu::id();
 
     req = wait == Wait::Yes ? &local : claim_async(me);
     req->fn = fn;
@@ -208,7 +212,7 @@ std::uint32_t dispatch(Selector select, const void* ctx, Function fn, void* arg,
 
     // With every CPU online and targeted, one "all but self" IPI does the job. It goes out after
     // all the posts, so the per-target flags can be skipped.
-    const bool broadcast = select == nullptr && smp::all_online();
+    bool broadcast = select == nullptr && smp::all_online();
     Kicker kicker;
 
     smp::for_each_online([&](std::uint32_t cpu) {
@@ -275,7 +279,7 @@ std::expected<void, Error> call(std::uint32_t cpu, Function fn, void* arg, Wait 
   Request* req;
   {
     utils::IrqDisableGuard guard;
-    const std::uint32_t me = percpu::id();
+    std::uint32_t me = percpu::id();
 
     if (cpu == me) {
       fn(arg);
@@ -338,7 +342,7 @@ void poll() noexcept {
 }
 
 void initialize() noexcept {
-  const std::uint32_t cpus = smp::possible_cpus();
+  std::uint32_t cpus = smp::possible_cpus();
 
   auto* boxes = static_cast<Inbox*>(memory::heap::kmalloc(sizeof(Inbox) * cpus, alignof(Inbox)));
   if (!boxes) {

@@ -1,10 +1,9 @@
-#include <array>
-#include <atomic>
-#include <containers/ring_buffer.hpp>
-#include <new>
+#include <macros/ktest.hpp>
 
-#include "hal/hal.hpp"
-#include "ktest.hpp"
+import std;
+import erebus.containers;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -62,7 +61,7 @@ KTEST(RingDeque, wraps_around_many_times) {
 
 KTEST(RingDeque, moves_in_bulk) {
   klib::RingDeque<int, 8> deque;
-  const std::array<int, 10> in{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  std::array<int, 10> in{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
   KEXPECT_EQ(deque.push_back_bulk(in), 8u);
 
   std::array<int, 5> out{};
@@ -142,7 +141,7 @@ KTEST_ALL_CPUS(RingBuffer, keeps_each_producers_order_across_cpus, cpu) {
         continue;
       }
 
-      const std::uint32_t producer = value / PER_PRODUCER;
+      std::uint32_t producer = value / PER_PRODUCER;
       in_order = in_order && producer < cpu_count() && value % PER_PRODUCER == next[producer];
       next[producer < cpu_count() ? producer : 0] = value % PER_PRODUCER + 1;
       ++received;

@@ -1,15 +1,28 @@
-#include "hal/apic/ioapic.hpp"
+module;
 
-#include <algorithm>
-#include <limits>
-#include <memory>
+#include <uacpi/acpi.h>
 
-#include "drivers/acpi.hpp"
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/iommu/iommu.hpp"
-#include "memory/heap.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/logger.hpp"
+module erebus.kernel;
+
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::hw::apic {
 namespace {
@@ -67,13 +80,13 @@ IoApicController& IoApicController::operator=(IoApicController&& other) noexcept
 
 void IoApicController::configure_gsi(std::uint32_t gsi, RedirectionEntryLow low,
                                      RedirectionEntryHigh high) const noexcept {
-  const std::uint32_t pin = gsi - m_gsi_base;
-  const ShadowEntry entry{low, high};
+  std::uint32_t pin = gsi - m_gsi_base;
+  ShadowEntry entry{low, high};
 
   utils::IrqSaveGuard guard{m_lock};
 
-  const auto prev = ShadowEntry::unpack(m_shadow_table[pin].load(std::memory_order_relaxed));
-  const auto offset = static_cast<std::uint8_t>(RedirTableBase + (pin * RedirEntryStride));
+  auto prev = ShadowEntry::unpack(m_shadow_table[pin].load(std::memory_order_relaxed));
+  auto offset = static_cast<std::uint8_t>(RedirTableBase + (pin * RedirEntryStride));
 
   // Mask first if currently unmasked so high/low never tear mid-update.
   if (!prev.low().get_mask()) {
@@ -88,13 +101,13 @@ void IoApicController::configure_gsi(std::uint32_t gsi, RedirectionEntryLow low,
 std::uint64_t IoApicController::configure_gsi_and_exchange_remapped(
     std::uint32_t gsi, RedirectionEntryLow low, RedirectionEntryHigh high,
     std::uint64_t handle) const noexcept {
-  const std::uint32_t pin = gsi - m_gsi_base;
-  const ShadowEntry entry{low, high};
+  std::uint32_t pin = gsi - m_gsi_base;
+  ShadowEntry entry{low, high};
 
   utils::IrqSaveGuard guard{m_lock};
 
-  const auto prev = ShadowEntry::unpack(m_shadow_table[pin].load(std::memory_order_relaxed));
-  const auto offset = static_cast<std::uint8_t>(RedirTableBase + (pin * RedirEntryStride));
+  auto prev = ShadowEntry::unpack(m_shadow_table[pin].load(std::memory_order_relaxed));
+  auto offset = static_cast<std::uint8_t>(RedirTableBase + (pin * RedirEntryStride));
 
   if (!prev.low().get_mask()) {
     write_indirect_unsafe(offset, prev.low().with_mask(true).raw());
@@ -126,7 +139,7 @@ void IoApicController::send_eoi(std::uint8_t delivered, std::uint8_t entry_vecto
     }
 
     // Masked and edge-triggered, the pin drops Remote IRR; then it is what it was.
-    const auto offset = static_cast<std::uint8_t>(RedirTableBase + (pin * RedirEntryStride));
+    auto offset = static_cast<std::uint8_t>(RedirTableBase + (pin * RedirEntryStride));
     RedirectionEntryLow edge = low.with_mask(true).with_trigger_mode(TriggerMode::Edge);
     write_indirect_unsafe(offset, edge.raw());
     write_indirect_unsafe(offset, low.raw());
@@ -134,7 +147,7 @@ void IoApicController::send_eoi(std::uint8_t delivered, std::uint8_t entry_vecto
 }
 
 void IoApicController::set_mask(std::uint32_t gsi, bool mask) const noexcept {
-  const std::uint32_t pin = gsi - m_gsi_base;
+  std::uint32_t pin = gsi - m_gsi_base;
   utils::IrqSaveGuard guard{m_lock};
 
   auto entry = ShadowEntry::unpack(m_shadow_table[pin].load(std::memory_order_relaxed));
@@ -148,7 +161,7 @@ void IoApicController::set_mask(std::uint32_t gsi, bool mask) const noexcept {
   entry.set_low(low.raw());
   m_shadow_table[pin].store(entry.pack(), std::memory_order_release);
 
-  const auto reg_offset = static_cast<std::uint8_t>(RedirTableBase + (pin * RedirEntryStride));
+  auto reg_offset = static_cast<std::uint8_t>(RedirTableBase + (pin * RedirEntryStride));
   write_indirect_unsafe(reg_offset, entry.low().raw());
 }
 
@@ -159,7 +172,7 @@ std::expected<void, Error> IoApicController::initialize(memory::VirtualAddress m
   m_gsi_base = gsi_base;
   m_id = id;
 
-  const auto ver = read_indirect<IoApicVer>(VersionReg);
+  auto ver = read_indirect<IoApicVer>(VersionReg);
   if (ver.raw() == std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(Error::HardwareError);
   }
@@ -189,7 +202,7 @@ std::expected<void, Error> IoApicController::initialize(memory::VirtualAddress m
   constexpr auto init_packed = ShadowEntry{masked_low, RedirectionEntryHigh{}}.pack();
   for (std::uint32_t pin = 0; pin < m_max_entries; ++pin) {
     // Mask hardware pin first in case firmware left it unmasked before updating high/shadow.
-    const auto offset = static_cast<std::uint8_t>(RedirTableBase + (pin * RedirEntryStride));
+    auto offset = static_cast<std::uint8_t>(RedirTableBase + (pin * RedirEntryStride));
     {
       utils::IrqSaveGuard guard{m_lock};
       write_indirect_unsafe(offset, masked_low.raw());
@@ -277,7 +290,7 @@ std::expected<void, Error> IoApicManager::register_isa_override(std::uint8_t isa
 std::expected<void, Error> IoApicManager::route_isa_irq(std::uint8_t isa_irq, std::uint8_t vector,
                                                         std::uint32_t apic_id,
                                                         bool masked) noexcept {
-  const std::uint32_t gsi = resolve_isa_to_gsi(isa_irq);
+  std::uint32_t gsi = resolve_isa_to_gsi(isa_irq);
   auto [polarity, trigger] = resolve_acpi_flags(isa_irq);
   return route_direct_gsi(gsi, vector, apic_id, polarity, trigger, masked);
 }
@@ -292,7 +305,7 @@ std::expected<void, Error> IoApicManager::route_direct_gsi(std::uint32_t gsi, st
     return std::unexpected(Error::UnmappedGSI);
   }
 
-  const bool level = trigger == TriggerMode::Level;
+  bool level = trigger == TriggerMode::Level;
   std::uint64_t old = 0;
   if (iommu::status().interrupt_remapping) {
     auto route =
@@ -307,7 +320,7 @@ std::expected<void, Error> IoApicManager::route_direct_gsi(std::uint32_t gsi, st
     }
 
     constexpr std::uint64_t MASK = 1ul << 16;
-    const std::uint64_t remapped =
+    std::uint64_t remapped =
         REMAPPED | (std::uint64_t{route->handle.unit} << 32) | route->handle.index;
     old = controller->configure_gsi_raw_and_exchange_remapped(
         gsi, route->redirection_entry | (masked ? MASK : 0), remapped);
@@ -317,16 +330,16 @@ std::expected<void, Error> IoApicManager::route_direct_gsi(std::uint32_t gsi, st
       return std::unexpected(Error::InvalidArgument);
     }
 
-    const auto low = RedirectionEntryLow{}
-                         .with_vector(vector)
-                         .with_delivery_mode(DeliveryMode::Fixed)
-                         .with_destination_mode(DestinationMode::Physical)
-                         .with_pin_polarity(polarity)
-                         .with_trigger_mode(trigger)
-                         .with_mask(masked);
-    const auto high = RedirectionEntryHigh{}
-                          .with_destination(static_cast<std::uint8_t>(apic_id))
-                          .with_extended_destination(static_cast<std::uint8_t>(apic_id >> 8));
+    auto low = RedirectionEntryLow{}
+                   .with_vector(vector)
+                   .with_delivery_mode(DeliveryMode::Fixed)
+                   .with_destination_mode(DestinationMode::Physical)
+                   .with_pin_polarity(polarity)
+                   .with_trigger_mode(trigger)
+                   .with_mask(masked);
+    auto high = RedirectionEntryHigh{}
+                    .with_destination(static_cast<std::uint8_t>(apic_id))
+                    .with_extended_destination(static_cast<std::uint8_t>(apic_id >> 8));
     old = controller->configure_gsi_and_exchange_remapped(gsi, low, high, 0);
   }
 
@@ -338,7 +351,7 @@ std::expected<void, Error> IoApicManager::route_direct_gsi(std::uint32_t gsi, st
 
   // The IOAPIC acknowledges by the vector in the entry, which an IOMMU may have made something
   // else than the one the CPU gets.
-  const auto entry_vector = static_cast<std::uint8_t>(controller->get_cached_state(gsi) & 0xFFu);
+  auto entry_vector = static_cast<std::uint8_t>(controller->get_cached_state(gsi) & 0xFFu);
   interrupts::InterruptManager::set_eoi_strategy(vector, level, controller, entry_vector);
   return {};
 }
@@ -372,7 +385,7 @@ void IoApicManager::initialize() noexcept {
   }
 
   const Table& madt = *madt_res;
-  const auto madt_hdr = madt.as<acpi_madt>();
+  auto madt_hdr = madt.as<acpi_madt>();
   if (!madt_hdr) {
     utils::logger::fatal("MADT header invalid: {}\n", madt_hdr.error());
   }

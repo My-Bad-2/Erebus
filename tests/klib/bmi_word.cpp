@@ -1,9 +1,10 @@
-#include <atomic>
-#include <bit/bmi_word.hpp>
-#include <bit>
-#include <cstdint>
+#include <macros/compiler.h>
 
-#include "ktest.hpp"
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.base;
+import erebus.ktest;
 
 namespace {
 // Shared by the CPUs of the multi-CPU test below.
@@ -85,7 +86,7 @@ KTEST_ALL_CPUS(BmiWord, hands_each_slot_out_once_under_contention, cpu) {
 
     for (std::uint32_t idx = g_word.acquire_first_free(); idx != 64;
          idx = g_word.acquire_first_free()) {
-      const std::uint64_t bit = std::uint64_t{1} << idx;
+      std::uint64_t bit = std::uint64_t{1} << idx;
       if ((g_seen.fetch_or(bit, std::memory_order_relaxed) & bit) != 0) {
         g_duplicates.fetch_add(1, std::memory_order_relaxed);
       }

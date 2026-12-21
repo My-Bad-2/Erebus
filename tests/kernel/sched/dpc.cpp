@@ -1,17 +1,11 @@
 // Deferred calls, on the real way out of real interrupts. Everything that makes them useful is
 // about the context they run in, so that is what most of these look at.
-#include "sched/dpc.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <atomic>
-#include <cstdint>
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
-#include "hal/hal.hpp"
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/timer/timer.hpp"
-#include "ktest.hpp"
 #include "support.hpp"
 
 namespace kernel::testing {
@@ -180,7 +174,7 @@ void raise_it_here(std::atomic<bool>* raised) noexcept {
 }  // namespace
 
 KTEST(Ast, flags_go_up_and_come_down) {
-  const hw::RFlags flags = hw::irq::save();
+  hw::RFlags flags = hw::irq::save();
   percpu::preempt_disable();
 
   (void)percpu::fetch_clear_ast(0xFF);
@@ -201,7 +195,7 @@ KTEST(Ast, flags_go_up_and_come_down) {
 }
 
 KTEST(Ast, pending_means_something_can_be_done_about_it) {
-  const hw::RFlags flags = hw::irq::save();
+  hw::RFlags flags = hw::irq::save();
 
   KEXPECT(!percpu::ast_pending());
 
@@ -231,7 +225,7 @@ KTEST(Dpc, runs_on_the_cpu_that_asked_for_it) {
   Dpc dpc{&report, &seen};
 
   percpu::preempt_disable();
-  const std::uint32_t cpu = percpu::id();
+  std::uint32_t cpu = percpu::id();
   KEXPECT(dpc.queue());
   percpu::preempt_enable();
 
@@ -355,7 +349,7 @@ KTEST(Dpc, cannot_keep_the_cpu_from_its_threads) {
   KEXPECT(repeater.self.queue());
 
   // The call above came back with all the rounds it was allowed, and work left over.
-  const std::uint32_t calls_at_once = repeater.calls.load();
+  std::uint32_t calls_at_once = repeater.calls.load();
   KEXPECT_LT(calls_at_once, CALLS);
 
   KEXPECT(wait_for([&] { return repeater.calls.load() == CALLS; }));

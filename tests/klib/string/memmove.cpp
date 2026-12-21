@@ -1,7 +1,10 @@
 #include <cstring>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.ktest;
 
 #include "buffers.hpp"
-#include "ktest.hpp"
 
 namespace ktest::strings {
 namespace {
@@ -27,16 +30,16 @@ KTEST(Memmove, handles_every_overlap) {
   constexpr std::size_t SRC_BASE = MOVE_BYTES / 2;
   constexpr std::size_t ALIGNS[] = {0, 1, 3, 7};
 
-  for (const std::size_t count : SIZES) {
+  for (std::size_t count : SIZES) {
     // Destination far before, just before, on, just after and far after the source.
     const long shifts[] = {-static_cast<long>(count) - 16, -static_cast<long>(count) / 2, -1, 0, 1,
                            static_cast<long>(count) / 2,   static_cast<long>(count) + 16};
 
-    for (const long shift : shifts) {
-      for (const std::size_t src_align : ALIGNS) {
-        for (const std::size_t dest_align : ALIGNS) {
-          const std::size_t src = SRC_BASE + src_align;
-          const std::size_t dest =
+    for (long shift : shifts) {
+      for (std::size_t src_align : ALIGNS) {
+        for (std::size_t dest_align : ALIGNS) {
+          std::size_t src = SRC_BASE + src_align;
+          std::size_t dest =
               static_cast<std::size_t>(static_cast<long>(SRC_BASE) + shift) + dest_align;
 
           fill_pattern(g_buffer, MOVE_BYTES, 3);

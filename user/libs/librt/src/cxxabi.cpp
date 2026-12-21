@@ -1,10 +1,6 @@
-#include <atomic>
-#include <cstdint>
-#include <exception>
-
-#include "rt/runtime.hpp"
-#include "rt/sync.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.rt;
+import erebus.sys;
 
 namespace {
 user::rt::Mutex g_guard_mutex{};
@@ -12,8 +8,6 @@ user::rt::CondVar g_guard_cv{};
 }  // namespace
 
 extern "C" {
-[[noreturn]] void abort() noexcept { user::rt::abort(); }
-
 [[noreturn]] void __assert_fail(const char* assertion, const char* file, unsigned int line,
                                 const char* function) noexcept {
   user::sys::debug::print("Assertion `{}` failed at {}:{} in {}.", assertion, file, line, function);

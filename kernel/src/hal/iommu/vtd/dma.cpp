@@ -1,12 +1,30 @@
-#include <algorithm>
-#include <bit>
-#include <math/maths.hpp>
-#include <utility>
+module;
 
-#include "internal.hpp"
-#include "memory/heap.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm.hpp"
+#include "hal/iommu/backend_macros.hpp"
+
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_vtd_iommu;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::hw::iommu::vtd {
 namespace detail {
@@ -17,9 +35,9 @@ namespace {
 }
 
 [[nodiscard]] std::uint64_t* context_entry(Unit& unit, std::uint16_t source, bool make) noexcept {
-  const std::size_t bus = source >> 8;
-  const std::size_t devfn = source & 0xFF;
-  const std::size_t half = g_scalable ? devfn >> 7 : 0;
+  std::size_t bus = source >> 8;
+  std::size_t devfn = source & 0xFF;
+  std::size_t half = g_scalable ? devfn >> 7 : 0;
   std::uint64_t*& table = unit.contexts[bus * 2 + half];
   if (table == nullptr) {
     table = make ? new_table() : nullptr;
@@ -74,7 +92,7 @@ void free_directory(const std::uint64_t* directory) noexcept {
 
 [[nodiscard]] Function* add_function(Unit& unit, std::uint16_t source) noexcept {
   if (unit.function_count == unit.function_capacity) {
-    const std::uint32_t capacity = std::max<std::uint32_t>(8, unit.function_capacity * 2);
+    std::uint32_t capacity = std::max<std::uint32_t>(8, unit.function_capacity * 2);
     auto* grown = static_cast<Function*>(
         memory::heap::kmalloc(std::size_t{capacity} * sizeof(Function), alignof(Function)));
     if (grown == nullptr) [[unlikely]] {
@@ -105,7 +123,7 @@ void invalidate_domain_iotlb(Unit& unit, const Domain& domain) noexcept {
   }
 
   for (const Attachment& attachment : domain.attached) {
-    const Stage st = stage_of(domain, attachment.options);
+    Stage st = stage_of(domain, attachment.options);
     if ((st == Stage::First || st == Stage::Nested) && unit_for(attachment.source) == &unit) {
       invalidate_pasid_iotlb(unit, domain.id, pasid_of(attachment.options));
     }
@@ -142,11 +160,11 @@ std::expected<void, Error> attach_legacy_impl(Unit& unit, Domain& domain, Source
     return std::unexpected(Error::OutOfMemory);
   }
 
-  const std::uint64_t width = g_levels - 2;
-  const std::uint64_t translation_type = domain.passthrough     ? (std::uint64_t{2} << 2)
-                                         : options.device_iotlb ? (std::uint64_t{1} << 2)
-                                                                : 0;
-  const std::uint64_t slptptr = domain.passthrough ? 0 : domain.table->root().value();
+  std::uint64_t width = g_levels - 2;
+  std::uint64_t translation_type = domain.passthrough     ? (std::uint64_t{2} << 2)
+                                   : options.device_iotlb ? (std::uint64_t{1} << 2)
+                                                          : 0;
+  std::uint64_t slptptr = domain.passthrough ? 0 : domain.table->root().value();
   entry[1] = width | (std::uint64_t{domain.id} << 8);
   __atomic_store_n(&entry[0], slptptr | translation_type | regs::PRESENT, __ATOMIC_RELEASE);
   flush(unit, entry, 16);
@@ -181,7 +199,7 @@ void detach_legacy_impl(Unit& unit, const Domain& domain, Source source,
 
 std::expected<void, Error> attach_scalable_impl(Unit& unit, Domain& domain, Source source,
                                                 const AttachOptions& options) noexcept {
-  const Stage stage = stage_of(domain, options);
+  Stage stage = stage_of(domain, options);
   if (stage == Stage::PassThrough && !unit.caps.passthrough()) [[unlikely]] {
     return std::unexpected(Error::NotImplemented);
   }
@@ -191,7 +209,7 @@ std::expected<void, Error> attach_scalable_impl(Unit& unit, Domain& domain, Sour
     return std::unexpected(Error::OutOfMemory);
   }
 
-  const bool untagged = options.pasid == NO_PASID;
+  bool untagged = options.pasid == NO_PASID;
   Function* function = function_of(unit, source.requester_id);
   if (function != nullptr &&
       ((context[0] & regs::CONTEXT_DEVICE_TLB) != 0) != options.device_iotlb) {
@@ -202,7 +220,7 @@ std::expected<void, Error> attach_scalable_impl(Unit& unit, Domain& domain, Sour
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const bool fresh = function == nullptr;
+  bool fresh = function == nullptr;
   std::uint64_t* directory = fresh ? new_table() : table_at(context[0]);
   if (directory == nullptr) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
@@ -212,7 +230,7 @@ std::expected<void, Error> attach_scalable_impl(Unit& unit, Domain& domain, Sour
     flush(unit, directory, memory::PAGE_SIZE);
   }
 
-  const std::uint32_t pasid = pasid_of(options);
+  std::uint32_t pasid = pasid_of(options);
   std::uint64_t* entry = pasid_entry(unit, directory, pasid, true);
   Error error = entry == nullptr                  ? Error::OutOfMemory
                 : (entry[0] & regs::PRESENT) != 0 ? Error::InvalidState
@@ -238,10 +256,10 @@ std::expected<void, Error> attach_scalable_impl(Unit& unit, Domain& domain, Sour
     return std::unexpected(error);
   }
 
-  const std::uint64_t root = domain.passthrough ? 0 : domain.table->root().value();
+  std::uint64_t root = domain.passthrough ? 0 : domain.table->root().value();
   entry[1] = domain.id | (unit.coherent_walks ? regs::PASID_WALKS_SNOOP : 0);
   entry[2] = stage == Stage::First ? root : stage == Stage::Nested ? options.first_stage_root : 0;
-  const std::uint64_t width = domain.passthrough ? 0 : (g_levels - 2);
+  std::uint64_t width = domain.passthrough ? 0 : (g_levels - 2);
   __atomic_store_n(&entry[0],
                    ((stage == Stage::First || domain.passthrough) ? 0 : root) |
                        (std::uint64_t{std::to_underlying(stage)} << 6) | (width << 2) |
@@ -292,7 +310,7 @@ void detach_scalable_impl(Unit& unit, const Domain& domain, Source source,
     return;
   }
 
-  const std::uint32_t pasid = pasid_of(options);
+  std::uint32_t pasid = pasid_of(options);
   std::uint64_t* directory = table_at(context[0]);
 
   std::uint64_t* entry = pasid_entry(unit, directory, pasid, false);
@@ -302,7 +320,7 @@ void detach_scalable_impl(Unit& unit, const Domain& domain, Source source,
     flush_write_buffer(unit);
     invalidate_pasid_entry(unit, domain.id, pasid);
 
-    const Stage stage = stage_of(domain, options);
+    Stage stage = stage_of(domain, options);
     if (stage == Stage::First || stage == Stage::Nested) {
       invalidate_pasid_iotlb(unit, domain.id, pasid);
     }
@@ -351,8 +369,8 @@ std::expected<void, Error> attach(Domain& domain, Source source,
     return std::unexpected(Error::NotFound);
   }
 
-  const detail::Guard domain_guard{domain.lock};
-  const detail::Guard guard{unit->lock};
+  detail::Guard domain_guard{domain.lock};
+  detail::Guard guard{unit->lock};
   return detail::attach_unit(*unit, domain, source, options);
 }
 
@@ -362,7 +380,7 @@ std::expected<void, Error> detach(Domain& domain, Source source, std::uint32_t p
     return std::unexpected(Error::NotFound);
   }
 
-  const detail::Guard domain_guard{domain.lock};
+  detail::Guard domain_guard{domain.lock};
   std::size_t at = 0;
   while (at < domain.attached.size() &&
          (domain.attached[at].source != source || domain.attached[at].options.pasid != pasid)) {
@@ -373,25 +391,25 @@ std::expected<void, Error> detach(Domain& domain, Source source, std::uint32_t p
     return std::unexpected(Error::NotFound);
   }
 
-  const AttachOptions options = domain.attached[at].options;
+  AttachOptions options = domain.attached[at].options;
   domain.attached[at] = domain.attached[domain.attached.size() - 1];
   domain.attached.pop_back();
   detail::refresh_unit_mask(domain);
 
-  const detail::Guard guard{unit->lock};
+  detail::Guard guard{unit->lock};
   detail::detach_unit(*unit, domain, source, options);
   return {};
 }
 
 void flush_domain(Domain& domain) noexcept {
-  const detail::Guard domain_guard{domain.lock};
+  detail::Guard domain_guard{domain.lock};
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     if (domain.unit_mask != 0 && (domain.unit_mask & (std::uint32_t{1} << i)) == 0) {
       continue;
     }
 
     detail::Unit& unit = detail::g_units[i];
-    const detail::Guard guard{unit.lock};
+    detail::Guard guard{unit.lock};
     detail::flush_write_buffer(unit);
     detail::invalidate_domain_iotlb(unit, domain);
     for (const Attachment& attachment : domain.attached) {
@@ -405,40 +423,40 @@ void flush_domain(Domain& domain) noexcept {
 }
 
 void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept {
-  const std::uint64_t base = klib::maths::align_down(iova, memory::PAGE_SIZE);
-  const auto span = klib::maths::checked_add<std::uint64_t>(bytes, iova - base);
+  std::uint64_t base = klib::maths::align_down(iova, memory::PAGE_SIZE);
+  auto span = klib::maths::checked_add<std::uint64_t>(bytes, iova - base);
   if (!span) {
     flush_domain(domain);
     return;
   }
 
-  const std::uint64_t pages = klib::maths::div_round_up(*span, memory::PAGE_SIZE);
+  std::uint64_t pages = klib::maths::div_round_up(*span, memory::PAGE_SIZE);
   if (pages > iommu::detail::FLUSH_RANGE_MAX_PAGES) {
     flush_domain(domain);
     return;
   }
 
-  const detail::Guard domain_guard{domain.lock};
+  detail::Guard domain_guard{domain.lock};
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     if (domain.unit_mask != 0 && (domain.unit_mask & (std::uint32_t{1} << i)) == 0) {
       continue;
     }
 
     detail::Unit& unit = detail::g_units[i];
-    const detail::Guard guard{unit.lock};
+    detail::Guard guard{unit.lock};
     detail::flush_write_buffer(unit);
 
-    const auto for_each_am = [&](auto&& emit) {
-      const std::uint32_t max_am = unit.caps.mamv();
+    auto for_each_am = [&](auto&& emit) {
+      std::uint32_t max_am = unit.caps.mamv();
       std::uint64_t cur = base;
       std::uint64_t rem = pages;
       while (rem != 0) {
-        const std::uint32_t page_align =
+        std::uint32_t page_align =
             static_cast<std::uint32_t>(std::countr_zero(cur >> memory::PAGE_SHIFT_4KB));
-        const std::uint32_t size_bits = static_cast<std::uint32_t>(std::bit_width(rem) - 1);
-        const auto am = static_cast<std::uint8_t>(std::min({max_am, page_align, size_bits}));
+        std::uint32_t size_bits = static_cast<std::uint32_t>(std::bit_width(rem) - 1);
+        auto am = static_cast<std::uint8_t>(std::min({max_am, page_align, size_bits}));
         emit(cur, am);
-        const std::uint64_t step = std::uint64_t{1} << am;
+        std::uint64_t step = std::uint64_t{1} << am;
         cur += step << memory::PAGE_SHIFT_4KB;
         rem -= step;
       }
@@ -452,10 +470,10 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
 
     if (detail::g_scalable) {
       for (const Attachment& attachment : domain.attached) {
-        const Stage st = detail::stage_of(domain, attachment.options);
+        Stage st = detail::stage_of(domain, attachment.options);
         if ((st == Stage::First || st == Stage::Nested) &&
             detail::unit_for(attachment.source) == &unit) {
-          const std::uint32_t pasid = detail::pasid_of(attachment.options);
+          std::uint32_t pasid = detail::pasid_of(attachment.options);
           for_each_am([&](std::uint64_t cur, std::uint8_t am) {
             detail::invalidate_pasid_iotlb_page(unit, domain.id, pasid, cur, am);
           });
@@ -479,7 +497,7 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
 }
 
 void after_map(Domain& domain) noexcept {
-  const detail::Guard domain_guard{domain.lock};
+  detail::Guard domain_guard{domain.lock};
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     if (domain.unit_mask != 0 && (domain.unit_mask & (std::uint32_t{1} << i)) == 0) {
       continue;
@@ -490,7 +508,7 @@ void after_map(Domain& domain) noexcept {
       continue;
     }
 
-    const detail::Guard guard{unit.lock};
+    detail::Guard guard{unit.lock};
     detail::flush_write_buffer(unit);
     if (unit.caps.caching_mode()) {
       detail::invalidate_domain_iotlb(unit, domain);

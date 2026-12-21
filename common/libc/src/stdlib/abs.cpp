@@ -1,8 +1,7 @@
 #include <cinttypes>
-#include <concepts>
-#include <cstdint>
 #include <cstdlib>
-#include <type_traits>
+
+import std;
 
 namespace {
 

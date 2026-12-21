@@ -1,21 +1,29 @@
-#include <algorithm>
-#include <bit>
-#include <cstdint>
-#include <expected>
-#include <optional>
-#include <utility>
+module;
 
-#include "core/ipc/driver_caps.hpp"
-#include "driver_caps_internal.hpp"
-#include "hal/apic/ioapic.hpp"
-#include "hal/apic/lapic.hpp"
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/iommu/iommu.hpp"
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "sched/scheduler.hpp"
-#include "utils/assert.hpp"
+#include <macros/assert.hpp>
+
+module erebus.kernel;
+
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_driver_caps;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::ipc {
 // One IOAPIC pin and everyone on it. PCI INTx lines are shared by several functions, so a pin keeps
@@ -67,7 +75,7 @@ static_assert(IrqHandler::LAST_LINE_VECTOR - IrqHandler::FIRST_LINE_VECTOR + 1 =
                                                        hw::apic::TriggerMode trigger,
                                                        hw::apic::PinPolarity polarity,
                                                        bool kernels) noexcept {
-  const utils::NakedGuard guard{g_lines_lock};
+  utils::NakedGuard guard{g_lines_lock};
 
   GsiLine* free_slot = nullptr;
   for (GsiLine& line : g_lines) {
@@ -98,7 +106,7 @@ static_assert(IrqHandler::LAST_LINE_VECTOR - IrqHandler::FIRST_LINE_VECTOR + 1 =
 
   std::uint8_t chosen = vector;
   if (chosen == 0) {
-    const std::uint32_t free_bits = ~g_line_vectors;
+    std::uint32_t free_bits = ~g_line_vectors;
     if (free_bits == 0) [[unlikely]] {
       return std::unexpected(Error::OutOfMemory);
     }
@@ -133,7 +141,7 @@ static_assert(IrqHandler::LAST_LINE_VECTOR - IrqHandler::FIRST_LINE_VECTOR + 1 =
 
 // Requires: the handler is off the line's vector and listens no more.
 void give_back_line(GsiLine& line) noexcept {
-  const utils::NakedGuard guard{g_lines_lock};
+  utils::NakedGuard guard{g_lines_lock};
   if (--line.handlers != 0) {
     return;
   }
@@ -239,7 +247,7 @@ hw::interrupts::InterruptStatus IrqHandler::on_interrupt(const hw::interrupts::E
   handler->m_count.fetch_add(1, std::memory_order_relaxed);
 
   // First interrupt through a move's new message: retire the old vectors on a worker thread.
-  const auto index = static_cast<std::uint64_t>(placement - handler->m_placements.data());
+  auto index = static_cast<std::uint64_t>(placement - handler->m_placements.data());
   std::uint64_t waiting = handler->m_finish_on.load(std::memory_order_acquire);
   if (waiting != 0 && (waiting & 0xFF) == index + 1 &&
       handler->m_finish_on.compare_exchange_strong(waiting, 0, std::memory_order_acq_rel)) {
@@ -326,7 +334,7 @@ std::expected<CapRef<IrqHandler>, Error> IrqHandler::create_gsi(
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const auto line = take_line(gsi, target_apic_id, vector, trigger, polarity, true);
+  auto line = take_line(gsi, target_apic_id, vector, trigger, polarity, true);
   if (!line) [[unlikely]] {
     return std::unexpected(line.error());
   }
@@ -347,7 +355,7 @@ std::expected<CapRef<IrqHandler>, Error> IrqHandler::create_shared_gsi(
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const auto line = take_line(gsi, hw::smp::entry(cpu).apic_id, 0, trigger, polarity, false);
+  auto line = take_line(gsi, hw::smp::entry(cpu).apic_id, 0, trigger, polarity, false);
   if (!line) [[unlikely]] {
     return std::unexpected(line.error());
   }
@@ -392,13 +400,13 @@ std::expected<CapRef<IrqHandler>, Error> IrqHandler::create_msi(hw::iommu::Sourc
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const std::uint32_t apic_id = hw::smp::entry(cpu).apic_id;
-  const bool remapping = hw::iommu::status().interrupt_remapping;
+  std::uint32_t apic_id = hw::smp::entry(cpu).apic_id;
+  bool remapping = hw::iommu::status().interrupt_remapping;
   if (!remapping && apic_id > hw::apic::max_direct_destination()) [[unlikely]] {
     return std::unexpected(Error::NotImplemented);
   }
 
-  const auto vector = InterruptManager::allocate_vectors(cpu, count);
+  auto vector = InterruptManager::allocate_vectors(cpu, count);
   if (!vector) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
@@ -406,7 +414,7 @@ std::expected<CapRef<IrqHandler>, Error> IrqHandler::create_msi(hw::iommu::Sourc
   MsiMessage message{.address = hw::apic::msi_address(apic_id), .data = *vector};
   std::optional<hw::iommu::Remapped> remapped;
   if (remapping) {
-    const auto route = hw::iommu::remap_msi(
+    auto route = hw::iommu::remap_msi(
         source, hw::iommu::Interrupt{.destination = apic_id, .vector = *vector}, count);
     if (!route) [[unlikely]] {
       InterruptManager::free_vectors(cpu, *vector, count);
@@ -456,7 +464,7 @@ std::expected<IrqHandler::MsiMessage, Error> IrqHandler::move_to(CapRights right
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const utils::NakedGuard guard{m_move_lock};
+  utils::NakedGuard guard{m_move_lock};
   if (m_leaving) [[unlikely]] {
     return std::unexpected(Error::InvalidState);
   }
@@ -465,18 +473,18 @@ std::expected<IrqHandler::MsiMessage, Error> IrqHandler::move_to(CapRights right
     return m_msi;
   }
 
-  const std::uint32_t apic_id = hw::smp::entry(cpu).apic_id;
+  std::uint32_t apic_id = hw::smp::entry(cpu).apic_id;
   if (!m_remapped && apic_id > hw::apic::max_direct_destination()) [[unlikely]] {
     return std::unexpected(Error::NotImplemented);
   }
 
-  const auto vector = InterruptManager::allocate_vectors(cpu, m_vector_count);
+  auto vector = InterruptManager::allocate_vectors(cpu, m_vector_count);
   if (!vector) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
 
-  const auto from = m_current;
-  const auto to = static_cast<std::uint8_t>(1 - from);
+  auto from = m_current;
+  auto to = static_cast<std::uint8_t>(1 - from);
   m_placements[to] = Placement{
       .handler = this,
       .cpu = cpu,
@@ -488,7 +496,7 @@ std::expected<IrqHandler::MsiMessage, Error> IrqHandler::move_to(CapRights right
   register_handler(to);
 
   if (m_remapped) {
-    const auto moved = hw::iommu::retarget(
+    auto moved = hw::iommu::retarget(
         *m_remapped, hw::iommu::Interrupt{.destination = apic_id, .vector = *vector});
     if (!moved) [[unlikely]] {
       retire(to);
@@ -510,7 +518,7 @@ std::expected<IrqHandler::MsiMessage, Error> IrqHandler::move_to(CapRights right
 
 void IrqHandler::finish_later(void* self) noexcept {
   auto* handler = static_cast<IrqHandler*>(self);
-  const utils::NakedGuard guard{handler->m_move_lock};
+  utils::NakedGuard guard{handler->m_move_lock};
   if (handler->m_leaving &&
       handler->m_finishing.load(std::memory_order_acquire) == handler->m_moves) {
     handler->retire(static_cast<std::uint8_t>(1 - handler->m_current));
@@ -523,7 +531,7 @@ std::expected<void, Error> IrqHandler::finish_move(CapRights rights) noexcept {
     return std::unexpected(Error::AccessDenied);
   }
 
-  const utils::NakedGuard guard{m_move_lock};
+  utils::NakedGuard guard{m_move_lock};
   m_finish_on.store(0, std::memory_order_release);
   if (m_leaving) {
     retire(static_cast<std::uint8_t>(1 - m_current));

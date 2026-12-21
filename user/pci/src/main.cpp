@@ -1,11 +1,7 @@
-#include "pci/ecam.hpp"
-#include "pci/power.hpp"
-#include "pci/service.hpp"
-#include "pci/topology.hpp"
-#include "rt/log.hpp"
-#include "rt/startup.hpp"
-#include "rt/thread.hpp"
-#include "sys/syscalls.hpp"
+import erebus.rt;
+import erebus.svc.pci;
+import erebus.sys;
+import std;
 
 namespace user {
 
@@ -18,7 +14,7 @@ int main() noexcept {
     return 1;
   }
 
-  const auto windows = si->pci_configs();
+  auto windows = si->pci_configs();
   if (windows.empty()) {
     rt::log::info("no ECAM windows delegated");
     return 0;
@@ -54,7 +50,7 @@ int main() noexcept {
     owns_ep = true;
   }
 
-  const sys::CapId raw_ep = si->find_cap("raw_ep");
+  sys::CapId raw_ep = si->find_cap("raw_ep");
 
   pci::PciService service{
       *ecam,
@@ -78,7 +74,7 @@ int main() noexcept {
 
   // Publish unbadged server cap with PerClientBadge + TrackOwner so ServiceRegistry mints
   // per-client badged caps and Root notifies us via ReleaseOwner on client exit.
-  const auto pub = rt::registry::publish_service(
+  auto pub = rt::registry::publish_service(
       rt::pci::SERVICE_NAME, rt::pci::PROTOCOL_ID, ep, sys::CapRights::ClientCall,
       rt::registry::ServiceFlags::PerClientBadge | rt::registry::ServiceFlags::TrackOwner,
       std::to_underlying(rt::pci::Op::ReleaseOwner));

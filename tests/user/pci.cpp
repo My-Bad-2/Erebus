@@ -3,12 +3,14 @@
 // device's registers through DeviceMemory, its MSI through IrqControl, and its DMA through a domain
 // of the IOMMU's. The device is QEMU's edu, which every test machine has; a machine without it, or
 // without an MCFG, skips what needs them.
-#include <cstddef>
-#include <cstdint>
-#include <erebus/pci_regs.hpp>
+#include <macros/bitfield.hpp>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "rt/runtime.hpp"
-#include "support.hpp"
+import std;
+import erebus.api;
+import erebus.rt;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -65,12 +67,12 @@ constexpr std::uint64_t HOST_BRIDGE = sys::dev::pci_function(0, 0, 0, 0);
 }
 
 template <typename T>
-[[nodiscard]] T read(volatile std::uint8_t* base, const std::size_t offset) noexcept {
+[[nodiscard]] T read(volatile std::uint8_t* base, std::size_t offset) noexcept {
   return *reinterpret_cast<volatile T*>(base + offset);
 }
 
 template <typename T>
-void write(volatile std::uint8_t* base, const std::size_t offset, const T value) noexcept {
+void write(volatile std::uint8_t* base, std::size_t offset, T value) noexcept {
   *reinterpret_cast<volatile T*>(base + offset) = value;
 }
 
@@ -83,12 +85,12 @@ void write(volatile std::uint8_t* base, const std::size_t offset, const T value)
   static volatile std::uint8_t** mapped = nullptr;
   static bool tried = false;
 
-  const auto pieces = boot_info().pci_config();
+  auto pieces = boot_info().pci_config();
   if (!tried) {
     tried = true;
-    const auto table = pieces.empty()
-                           ? sys::Result<void*>{nullptr}
-                           : sys::mem::allocate(pieces.size() * sizeof(volatile std::uint8_t*));
+    auto table = pieces.empty()
+                     ? sys::Result<void*>{nullptr}
+                     : sys::mem::allocate(pieces.size() * sizeof(volatile std::uint8_t*));
     mapped = static_cast<volatile std::uint8_t**>(table.value_or(nullptr));
     for (std::size_t i = 0; mapped != nullptr && i < pieces.size(); ++i) {
       mapped[i] =
@@ -103,8 +105,8 @@ void write(volatile std::uint8_t* base, const std::size_t offset, const T value)
       continue;
     }
 
-    const std::uint64_t at = (std::uint64_t{bus - piece.start_bus} << 20) |
-                             (std::uint64_t{device} << 15) | (std::uint64_t{function} << 12);
+    std::uint64_t at = (std::uint64_t{bus - piece.start_bus} << 20) |
+                       (std::uint64_t{device} << 15) | (std::uint64_t{function} << 12);
     if (at >= piece.offset && at - piece.offset < piece.bytes) {
       return mapped[i] + (at - piece.offset);
     }
@@ -148,18 +150,18 @@ struct Bar {
 
 // Memory BAR @p index, sized by the usual write of all ones with decoding off.
 [[nodiscard]] sys::Result<Bar> memory_bar(volatile std::uint8_t* config, unsigned index) noexcept {
-  const std::size_t reg = BAR0 + index * 4;
-  const auto low = read<std::uint32_t>(config, reg);
+  std::size_t reg = BAR0 + index * 4;
+  auto low = read<std::uint32_t>(config, reg);
   if ((low & 1) != 0) {
     return std::unexpected(Error::InvalidArgument);  // I/O ports.
   }
 
-  const bool wide = ((low >> 1) & 0x3) == 0x2;
-  const auto command = read<std::uint16_t>(config, COMMAND);
+  bool wide = ((low >> 1) & 0x3) == 0x2;
+  auto command = read<std::uint16_t>(config, COMMAND);
   write<std::uint16_t>(config, COMMAND, static_cast<std::uint16_t>(command & ~COMMAND_MEMORY));
 
   write<std::uint32_t>(config, reg, 0xFFFFFFFF);
-  const auto low_mask = read<std::uint32_t>(config, reg);
+  auto low_mask = read<std::uint32_t>(config, reg);
   write<std::uint32_t>(config, reg, low);
 
   std::uint64_t high = 0;
@@ -173,8 +175,8 @@ struct Bar {
 
   write<std::uint16_t>(config, COMMAND, command);
 
-  const std::uint64_t mask = (high_mask << 32) | (low_mask & ~0xFu);
-  if ((mask & ~std::uint64_t{0xF}) == 0) {
+  std::uint64_t mask = (high_mask << 32) | (low_mask & ~0xFu);
+  if ((mask & ~0xFul) == 0) {
     return std::unexpected(Error::NotFound);
   }
 
@@ -190,7 +192,7 @@ struct Bar {
   // At most 48 capabilities fit in the first 256 bytes, which bounds a list that loops.
   std::size_t at = read<std::uint8_t>(config, CAPABILITIES) & 0xFCu;
   for (int hops = 0; at != 0 && hops < 48; ++hops) {
-    const auto header = read<std::uint16_t>(config, at);
+    auto header = read<std::uint16_t>(config, at);
     if ((header & 0xFF) == CAP_MSI) {
       return at;
     }
@@ -203,13 +205,13 @@ struct Bar {
 
 // Points the function's MSI at what irq_create_msi() said, one vector, and turns INTx off.
 [[nodiscard]] bool enable_msi(volatile std::uint8_t* config, const sys::dev::Msi& msi) noexcept {
-  const std::size_t at = msi_capability(config);
+  std::size_t at = msi_capability(config);
   if (at == 0) {
     return false;
   }
 
-  const auto control = read<std::uint16_t>(config, at + 2);
-  const bool wide = (control & MSI_64BIT) != 0;
+  auto control = read<std::uint16_t>(config, at + 2);
+  bool wide = (control & MSI_64BIT) != 0;
   write<std::uint32_t>(config, at + 4, static_cast<std::uint32_t>(msi.address));
   if (wide) {
     write<std::uint32_t>(config, at + 8, static_cast<std::uint32_t>(msi.address >> 32));
@@ -225,7 +227,7 @@ struct Bar {
 }
 
 void disable_msi(volatile std::uint8_t* config) noexcept {
-  if (const std::size_t at = msi_capability(config); at != 0) {
+  if (std::size_t at = msi_capability(config); at != 0) {
     write<std::uint16_t>(
         config, at + 2,
         static_cast<std::uint16_t>(read<std::uint16_t>(config, at + 2) & ~MSI_ENABLE));
@@ -234,9 +236,9 @@ void disable_msi(volatile std::uint8_t* config) noexcept {
 
 // The bits signalled on @p notification within @p timeout_ns, or 0.
 [[nodiscard]] std::uint64_t wait_for_signal(CapId notification, std::uint64_t timeout_ns) noexcept {
-  const std::uint64_t deadline = sys::time::now() + timeout_ns;
+  std::uint64_t deadline = sys::time::now() + timeout_ns;
   while (true) {
-    const std::uint64_t bits = sys::ipc::poll(notification).value_or(0);
+    std::uint64_t bits = sys::ipc::poll(notification).value_or(0);
     if (bits != 0 || sys::time::now() >= deadline) {
       return bits;
     }
@@ -254,7 +256,7 @@ void disable_msi(volatile std::uint8_t* config) noexcept {
   write<std::uint64_t>(registers, EDU_DMA_COUNT, bytes);
   write<std::uint64_t>(registers, EDU_DMA_COMMAND, DMA_START | (to_memory ? DMA_TO_MEMORY : 0));
 
-  const std::uint64_t deadline = sys::time::now() + 2'000 * MILLISECOND;
+  std::uint64_t deadline = sys::time::now() + 2'000 * MILLISECOND;
   while ((read<std::uint64_t>(registers, EDU_DMA_COMMAND) & DMA_START) != 0) {
     if (sys::time::now() >= deadline) {
       return false;
@@ -284,10 +286,10 @@ KTEST(BootInfo, lists_what_the_root_task_gets) {
                              std::uint64_t{info->pci_config_count} * sizeof(BootInfo::PciConfig));
 
   // Pieces are whole functions, inside their window, and in order within it without overlapping.
-  const auto pieces = info->pci_config();
+  auto pieces = info->pci_config();
   for (std::size_t i = 0; i < pieces.size(); ++i) {
     const BootInfo::PciConfig& piece = pieces[i];
-    const std::uint64_t window = std::uint64_t{piece.end_bus - piece.start_bus + 1u} << 20;
+    std::uint64_t window = std::uint64_t{piece.end_bus - piece.start_bus + 1u} << 20;
     KEXPECT_NE(piece.mmio, NULL_CAP);
     KEXPECT_EQ(piece.offset % PAGE, 0u);
     KEXPECT_EQ(piece.bytes % PAGE, 0u);
@@ -355,7 +357,7 @@ KTEST(Pci, the_kernels_functions_are_left_out) {
     }
   }
 
-  const auto pieces = info.pci_config();
+  auto pieces = info.pci_config();
   for (std::size_t i = 1; i < pieces.size(); ++i) {
     const BootInfo::PciConfig& before = pieces[i - 1];
     const BootInfo::PciConfig& after = pieces[i];
@@ -376,13 +378,13 @@ KTEST(Pci, a_functions_configuration_space_can_be_handed_out_alone) {
     KTEST_SKIP("the first function of the window is the kernel's");
   }
 
-  const auto slice = sys::dev::mmio_derive(piece.mmio, 0, PAGE, sys::CacheMode::Uncacheable,
-                                           CapRights::Read | CapRights::Write);
+  auto slice = sys::dev::mmio_derive(piece.mmio, 0, PAGE, sys::CacheMode::Uncacheable,
+                                     CapRights::Read | CapRights::Write);
   KREQUIRE_OK(slice);
   KEXPECT_ERROR(sys::dev::mmio_derive(*slice, 0, PAGE), Error::AccessDenied);
   KEXPECT_ERROR(sys::dev::mmio_map(*slice, 0, 2 * PAGE), Error::OutOfBounds);
 
-  const auto mapped = sys::dev::mmio_map(*slice);
+  auto mapped = sys::dev::mmio_map(*slice);
   KREQUIRE_OK(mapped);
   KEXPECT_EQ(read<std::uint32_t>(static_cast<volatile std::uint8_t*>(*mapped), VENDOR_ID),
              read<std::uint32_t>(config(piece.segment, piece.start_bus, 0, 0), VENDOR_ID));
@@ -394,11 +396,11 @@ KTEST(Pci, a_functions_configuration_space_can_be_handed_out_alone) {
 // Device registers, but never memory, nor registers the kernel drives, nor what no CPU can
 // address.
 KTEST(DeviceMemory, keeps_ram_and_the_kernels_registers_out) {
-  const CapId device_memory = boot_info().device_memory;
+  CapId device_memory = boot_info().device_memory;
 
-  const auto object = sys::cap::create_vmo(PAGE);
+  auto object = sys::cap::create_vmo(PAGE);
   KREQUIRE_OK(object);
-  const auto ram = sys::mem::translate_object(*object, 0);
+  auto ram = sys::mem::translate_object(*object, 0);
   KREQUIRE_OK(ram);
   KEXPECT_ERROR(sys::dev::memory_create(device_memory, *ram, PAGE), Error::SecurityViolation);
 
@@ -410,12 +412,11 @@ KTEST(DeviceMemory, keeps_ram_and_the_kernels_registers_out) {
 
   KEXPECT_ERROR(sys::dev::memory_create(device_memory, 0xFEB00010, PAGE), Error::InvalidAlignment);
   KEXPECT_ERROR(sys::dev::memory_create(device_memory, 0, PAGE), Error::InvalidAlignment);
-  KEXPECT_ERROR(sys::dev::memory_create(device_memory, ~std::uint64_t{0xFFF}, 2 * PAGE),
-                Error::OutOfBounds);
+  KEXPECT_ERROR(sys::dev::memory_create(device_memory, ~0xFFFul, 2 * PAGE), Error::OutOfBounds);
   KEXPECT_ERROR(sys::dev::memory_create(device_memory, std::uint64_t{1} << 52, PAGE),
                 Error::OutOfBounds);
 
-  const auto weak = sys::cap::copy(NULL_CAP, device_memory, NULL_CAP, CapRights::Read);
+  auto weak = sys::cap::copy(NULL_CAP, device_memory, NULL_CAP, CapRights::Read);
   KREQUIRE_OK(weak);
   KEXPECT_ERROR(sys::dev::memory_create(*weak, 0xFEB00000, PAGE), Error::AccessDenied);
   KEXPECT_ERROR(sys::dev::memory_create(boot_info().irq_control, 0xFEB00000, PAGE),
@@ -439,12 +440,12 @@ KTEST(IrqControl, makes_msis_for_cpus_that_are_there) {
   KEXPECT_ERROR(sys::dev::irq_create_msi(info.irq_control, HOST_BRIDGE, 0, 64),
                 Error::InvalidArgument);
 
-  const auto weak = sys::cap::copy(NULL_CAP, info.irq_control, NULL_CAP, CapRights::Read);
+  auto weak = sys::cap::copy(NULL_CAP, info.irq_control, NULL_CAP, CapRights::Read);
   KREQUIRE_OK(weak);
   KEXPECT_ERROR(sys::dev::irq_create_msi(*weak, HOST_BRIDGE, 0), Error::AccessDenied);
 
-  const auto first = sys::dev::irq_create_msi(info.irq_control, HOST_BRIDGE, 0);
-  const auto second = sys::dev::irq_create_msi(info.irq_control, HOST_BRIDGE, info.cpu_count - 1);
+  auto first = sys::dev::irq_create_msi(info.irq_control, HOST_BRIDGE, 0);
+  auto second = sys::dev::irq_create_msi(info.irq_control, HOST_BRIDGE, info.cpu_count - 1);
   KREQUIRE_OK(first);
   KREQUIRE_OK(second);
   KEXPECT_NE(first->irq, NULL_CAP);
@@ -453,21 +454,21 @@ KTEST(IrqControl, makes_msis_for_cpus_that_are_there) {
   KEXPECT(first->address != second->address || first->data != second->data);
 
   // An MSI handler is bound and acknowledged as any other.
-  const auto notification = sys::cap::create_notification();
+  auto notification = sys::cap::create_notification();
   KREQUIRE_OK(notification);
   KEXPECT_OK(sys::dev::irq_bind(first->irq, *notification));
   KEXPECT_OK(sys::dev::irq_ack(first->irq));
   KEXPECT_OK(sys::dev::irq_unbind(first->irq));
 
   // A block of eight is bound with eight bits in a row, or without a badge to bits 0-7.
-  const auto block = sys::dev::irq_create_msi(info.irq_control, HOST_BRIDGE, 0, 8);
+  auto block = sys::dev::irq_create_msi(info.irq_control, HOST_BRIDGE, 0, 8);
   KREQUIRE_OK(block);
   KEXPECT_ERROR(sys::dev::irq_bind(block->irq, *notification, 0x1), Error::InvalidArgument);
   KEXPECT_ERROR(sys::dev::irq_bind(block->irq, *notification, 0xF0F), Error::InvalidArgument);
   KEXPECT_OK(sys::dev::irq_bind(block->irq, *notification, 0xFF00));
   KEXPECT_OK(sys::dev::irq_bind(block->irq, *notification));
 
-  for (const CapId cap : {*weak, first->irq, second->irq, block->irq, *notification}) {
+  for (CapId cap : {*weak, first->irq, second->irq, block->irq, *notification}) {
     KEXPECT_OK(sys::cap::remove(NULL_CAP, cap));
   }
 }
@@ -477,16 +478,16 @@ KTEST(IrqControl, makes_msis_for_cpus_that_are_there) {
 // kernel that knows about PCI past the ECAM windows.
 KTEST(Pci, a_driver_in_ring_3_drives_the_edu) {
   const BootInfo& info = boot_info();
-  const auto edu = find_edu();
+  auto edu = find_edu();
   if (!edu) {
     KTEST_SKIP("no edu device (-device edu)");
   }
 
-  const auto bar = memory_bar(edu->config, 0);
+  auto bar = memory_bar(edu->config, 0);
   KREQUIRE_OK(bar);
-  const auto region = sys::dev::memory_create(info.device_memory, bar->base, bar->size);
+  auto region = sys::dev::memory_create(info.device_memory, bar->base, bar->size);
   KREQUIRE_OK(region);
-  const auto mapped = sys::dev::mmio_map(*region);
+  auto mapped = sys::dev::mmio_map(*region);
   KREQUIRE_OK(mapped);
   auto* registers = static_cast<volatile std::uint8_t*>(*mapped);
   write<std::uint16_t>(edu->config, COMMAND,
@@ -500,8 +501,8 @@ KTEST(Pci, a_driver_in_ring_3_drives_the_edu) {
   // The MSI: bound first, then turned on in the function, then raised by the device.
   constexpr std::uint64_t BADGE = 0x40;
   constexpr std::uint32_t RAISED = 0x1234;
-  const auto msi = sys::dev::irq_create_msi(info.irq_control, edu->function(), 0);
-  const auto notification = sys::cap::create_notification();
+  auto msi = sys::dev::irq_create_msi(info.irq_control, edu->function(), 0);
+  auto notification = sys::cap::create_notification();
   KREQUIRE_OK(msi);
   KREQUIRE_OK(notification);
   KREQUIRE_OK(sys::dev::irq_bind(msi->irq, *notification, BADGE));
@@ -518,11 +519,11 @@ KTEST(Pci, a_driver_in_ring_3_drives_the_edu) {
   if (!info.iommu.is_null()) {
     constexpr std::uint64_t IOVA = 0x200000;
     constexpr std::uint8_t PATTERN = 0x5A;
-    const auto domain = sys::dev::domain_create(info.iommu);
-    const auto object = sys::cap::create_vmo(2 * PAGE);
+    auto domain = sys::dev::domain_create(info.iommu);
+    auto object = sys::cap::create_vmo(2 * PAGE);
     KREQUIRE_OK(domain);
     KREQUIRE_OK(object);
-    const auto memory = sys::mem::map_object(*object);
+    auto memory = sys::mem::map_object(*object);
     KREQUIRE_OK(memory);
     auto* bytes = static_cast<volatile std::uint8_t*>(*memory);
     for (std::size_t i = 0; i < PAGE; ++i) {
@@ -551,7 +552,7 @@ KTEST(Pci, a_driver_in_ring_3_drives_the_edu) {
   disable_msi(edu->config);
   KEXPECT_OK(sys::dev::irq_unbind(msi->irq));
   KEXPECT_OK(sys::mem::unmap(*mapped));
-  for (const CapId cap : {msi->irq, *notification, *region}) {
+  for (CapId cap : {msi->irq, *notification, *region}) {
     KEXPECT_OK(sys::cap::remove(NULL_CAP, cap));
   }
 }
@@ -563,16 +564,16 @@ KTEST(Pci, a_driver_in_ring_3_drives_the_edu) {
 // a vector of its own.
 KTEST(Pci, each_message_of_a_multi_message_msi_signals_its_own_bit) {
   const BootInfo& info = boot_info();
-  const auto edu = find_edu();
+  auto edu = find_edu();
   if (!edu) {
     KTEST_SKIP("no edu device (-device edu)");
   }
 
-  const auto bar = memory_bar(edu->config, 0);
+  auto bar = memory_bar(edu->config, 0);
   KREQUIRE_OK(bar);
-  const auto region = sys::dev::memory_create(info.device_memory, bar->base, bar->size);
+  auto region = sys::dev::memory_create(info.device_memory, bar->base, bar->size);
   KREQUIRE_OK(region);
-  const auto mapped = sys::dev::mmio_map(*region);
+  auto mapped = sys::dev::mmio_map(*region);
   KREQUIRE_OK(mapped);
   auto* registers = static_cast<volatile std::uint8_t*>(*mapped);
   write<std::uint16_t>(edu->config, COMMAND,
@@ -581,8 +582,8 @@ KTEST(Pci, each_message_of_a_multi_message_msi_signals_its_own_bit) {
 
   constexpr std::uint32_t MESSAGES = 4;
   constexpr std::uint64_t BADGE = 0xF0;
-  const auto msi = sys::dev::irq_create_msi(info.irq_control, edu->function(), 0, MESSAGES);
-  const auto notification = sys::cap::create_notification();
+  auto msi = sys::dev::irq_create_msi(info.irq_control, edu->function(), 0, MESSAGES);
+  auto notification = sys::cap::create_notification();
   KREQUIRE_OK(msi);
   KREQUIRE_OK(notification);
   KEXPECT_EQ(msi->data % MESSAGES, 0u);
@@ -599,7 +600,7 @@ KTEST(Pci, each_message_of_a_multi_message_msi_signals_its_own_bit) {
 
   disable_msi(edu->config);
   KEXPECT_OK(sys::mem::unmap(*mapped));
-  for (const CapId cap : {msi->irq, *notification, *region}) {
+  for (CapId cap : {msi->irq, *notification, *region}) {
     KEXPECT_OK(sys::cap::remove(NULL_CAP, cap));
   }
 }
@@ -613,16 +614,16 @@ KTEST(Pci, a_driver_moves_its_msi_to_another_cpu) {
     KTEST_SKIP("needs a second CPU");
   }
 
-  const auto edu = find_edu();
+  auto edu = find_edu();
   if (!edu) {
     KTEST_SKIP("no edu device (-device edu)");
   }
 
-  const auto bar = memory_bar(edu->config, 0);
+  auto bar = memory_bar(edu->config, 0);
   KREQUIRE_OK(bar);
-  const auto region = sys::dev::memory_create(info.device_memory, bar->base, bar->size);
+  auto region = sys::dev::memory_create(info.device_memory, bar->base, bar->size);
   KREQUIRE_OK(region);
-  const auto mapped = sys::dev::mmio_map(*region);
+  auto mapped = sys::dev::mmio_map(*region);
   KREQUIRE_OK(mapped);
   auto* registers = static_cast<volatile std::uint8_t*>(*mapped);
   write<std::uint16_t>(edu->config, COMMAND,
@@ -630,16 +631,16 @@ KTEST(Pci, a_driver_moves_its_msi_to_another_cpu) {
                                                   COMMAND_MEMORY | COMMAND_BUS_MASTER));
 
   constexpr std::uint64_t BADGE = 0x8;
-  const auto msi = sys::dev::irq_create_msi(info.irq_control, edu->function(), 0);
-  const auto notification = sys::cap::create_notification();
+  auto msi = sys::dev::irq_create_msi(info.irq_control, edu->function(), 0);
+  auto notification = sys::cap::create_notification();
   KREQUIRE_OK(msi);
   KREQUIRE_OK(notification);
   KREQUIRE_OK(sys::dev::irq_bind(msi->irq, *notification, BADGE));
   KREQUIRE(enable_msi(edu->config, *msi));
 
-  const auto raise = [&] {
+  auto raise = [&] {
     write<std::uint32_t>(registers, EDU_IRQ_RAISE, 1);
-    const std::uint64_t bits = wait_for_signal(*notification, 2'000 * MILLISECOND);
+    std::uint64_t bits = wait_for_signal(*notification, 2'000 * MILLISECOND);
     write<std::uint32_t>(registers, EDU_IRQ_ACK, read<std::uint32_t>(registers, EDU_IRQ_STATUS));
     return bits;
   };
@@ -647,11 +648,11 @@ KTEST(Pci, a_driver_moves_its_msi_to_another_cpu) {
   KEXPECT_EQ(raise(), BADGE);
 
   KEXPECT_ERROR(sys::dev::irq_move(msi->irq, info.cpu_count), Error::InvalidArgument);
-  const auto weak = sys::cap::copy(NULL_CAP, msi->irq, NULL_CAP, CapRights::Read);
+  auto weak = sys::cap::copy(NULL_CAP, msi->irq, NULL_CAP, CapRights::Read);
   KREQUIRE_OK(weak);
   KEXPECT_ERROR(sys::dev::irq_move(*weak, info.cpu_count - 1), Error::AccessDenied);
 
-  const auto moved = sys::dev::irq_move(msi->irq, info.cpu_count - 1);
+  auto moved = sys::dev::irq_move(msi->irq, info.cpu_count - 1);
   KREQUIRE_OK(moved);
   if (moved->address != msi->address || moved->data != msi->data) {
     // Half done: the function sends the old message yet, which still arrives.
@@ -664,7 +665,7 @@ KTEST(Pci, a_driver_moves_its_msi_to_another_cpu) {
 
   disable_msi(edu->config);
   KEXPECT_OK(sys::mem::unmap(*mapped));
-  for (const CapId cap : {*weak, msi->irq, *notification, *region}) {
+  for (CapId cap : {*weak, msi->irq, *notification, *region}) {
     KEXPECT_OK(sys::cap::remove(NULL_CAP, cap));
   }
 }

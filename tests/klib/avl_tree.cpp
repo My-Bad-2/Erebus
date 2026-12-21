@@ -1,8 +1,10 @@
-#include <array>
-#include <containers/avl_tree.hpp>
-#include <cstdint>
+#include <macros/compiler.h>
 
-#include "ktest.hpp"
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.containers;
+import erebus.ktest;
 
 namespace ktest {
 namespace {
@@ -37,7 +39,7 @@ void Traits::update(Item& item) noexcept {
 }  // namespace
 
 KTEST(AvlTree, starts_out_empty) {
-  const Tree tree;
+  Tree tree;
 
   KEXPECT(tree.empty());
   KEXPECT(tree.root() == nullptr);

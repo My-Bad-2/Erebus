@@ -1,19 +1,25 @@
-#include "crypto/random.hpp"
+module;
 
-#include <array>
-#include <atomic>
-#include <crypto/blake2b.hpp>
-#include <crypto/bytes.hpp>
+#include <boot/limine.h>
 
-#include "boot/boot.hpp"
-#include "drivers/clock.hpp"
-#include "hal/hal.hpp"
-#include "hal/smp/cpu_info.hpp"
-#include "hal/smp/percpu.hpp"
-#include "patch/static_call.hpp"
-#include "utils/assert.hpp"
-#include "utils/lock.hpp"
-#include "utils/logger.hpp"
+#include <macros/assert.hpp>
+#include <macros/static_call.hpp>
+
+module erebus.kernel;
+
+import erebus.crypto;
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :pagemap_detail;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::crypto::random {
 namespace {
@@ -78,11 +84,11 @@ template <typename Read>
 
 void detect_hardware() noexcept {
   const hw::CpuInfo* cpu = hw::profile_manager.get_current();
-  const bool has_rdrand = cpu->has<hw::Feature::RDRAND>();
-  const bool has_rdseed = cpu->has<hw::Feature::RDSEED>();
+  bool has_rdrand = cpu->has<hw::Feature::RDRAND>();
+  bool has_rdseed = cpu->has<hw::Feature::RDSEED>();
 
-  const bool rdrand_ok = has_rdrand && looks_random(rdrand64);
-  const bool rdseed_ok = has_rdseed && looks_random(rdseed64);
+  bool rdrand_ok = has_rdrand && looks_random(rdrand64);
+  bool rdseed_ok = has_rdseed && looks_random(rdseed64);
 
   std::uint8_t sources = 0;
   if (rdrand_ok) sources |= HW_RDRAND;
@@ -155,7 +161,7 @@ void absorb_jitter(Blake2b& pool, int rounds) noexcept {
 
   for (int round = 0; round < rounds; ++round) {
     for (std::uint64_t& sample : samples) {
-      const std::uint64_t start = hw::read_tsc();
+      std::uint64_t start = hw::read_tsc();
       std::uint64_t x = start;
       for (std::uint64_t i = 0; i < 16 + (start & 15u); ++i) {
         x = x * 6364136223846793005ul + scratch[x >> 56];
@@ -199,7 +205,7 @@ void absorb_boot_data(Blake2b& pool) noexcept {
   absorb(pool, hw::CpuInfo::query(1));
 
   if (hw::CpuInfo::query(0x8000'0000).eax >= 0x8000'0004) {
-    for (const std::uint32_t leaf : {0x8000'0002, 0x8000'0003, 0x8000'0004}) {
+    for (std::uint32_t leaf : {0x8000'0002, 0x8000'0003, 0x8000'0004}) {
       absorb(pool, hw::CpuInfo::query(leaf));
     }
   }
@@ -242,14 +248,14 @@ void reseed() noexcept {
 }
 
 void maybe_reseed() noexcept {
-  const std::uint64_t now = drivers::SystemClock::now().raw_ns();
+  std::uint64_t now = drivers::SystemClock::now().raw_ns();
   std::uint64_t due = g_next_reseed_ns.load(std::memory_order_relaxed);
   if (now < due) [[likely]] {
     return;
   }
 
   // Whoever moves the deadline does the reseed; the others carry on with the current key.
-  const auto next = now + static_cast<std::uint64_t>(RESEED_INTERVAL.to_ns());
+  auto next = now + static_cast<std::uint64_t>(RESEED_INTERVAL.to_ns());
   if (g_next_reseed_ns.compare_exchange_strong(due, next, std::memory_order_relaxed)) {
     reseed();
   }
@@ -286,7 +292,7 @@ void initialize() noexcept {
     }
     secure_zero(hardware);
 
-    const std::uint64_t first_due =
+    std::uint64_t first_due =
         drivers::SystemClock::now().raw_ns() + static_cast<std::uint64_t>(RESEED_INTERVAL.to_ns());
     g_next_reseed_ns.store(first_due, std::memory_order_relaxed);
 
@@ -339,7 +345,7 @@ void fill(std::span<std::byte> out) noexcept {
   utils::IrqDisableGuard irq_off;
   CpuRandomState& cpu = hw::percpu::self()->random;
 
-  const std::uint64_t generation = g_generation.load(std::memory_order_acquire);
+  std::uint64_t generation = g_generation.load(std::memory_order_acquire);
   if (cpu.generation != generation) [[unlikely]] {
     chacha20::Key key{};
     {
@@ -364,7 +370,7 @@ std::uint64_t below(std::uint64_t bound) noexcept {
   __uint128_t product = static_cast<__uint128_t>(get<std::uint64_t>()) * bound;
   auto low = static_cast<std::uint64_t>(product);
   if (low < bound) [[unlikely]] {
-    const std::uint64_t threshold = (std::uint64_t{0} - bound) % bound;
+    std::uint64_t threshold = (std::uint64_t{0} - bound) % bound;
     while (low < threshold) {
       product = static_cast<__uint128_t>(get<std::uint64_t>()) * bound;
       low = static_cast<std::uint64_t>(product);
@@ -378,7 +384,7 @@ bool has_hardware_seed() noexcept { return g_hw_sources.load(std::memory_order_r
 
 void patch_static_calls() noexcept {
   // Runtime looks_random() validation prevents declarative REGISTER_STATIC_CALL_ALT.
-  const std::uint8_t sources = g_hw_sources.load(std::memory_order_relaxed);
+  std::uint8_t sources = g_hw_sources.load(std::memory_order_relaxed);
   if (sources == 0) {
     return;
   }

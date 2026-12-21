@@ -1,15 +1,20 @@
-#include "patch/static_call.hpp"
+module erebus.kernel;
 
-#include <atomic>
-#include <math/maths.hpp>
-#include <span>
-
-#include "hal/hal.hpp"
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/logger.hpp"
+import erebus.base;
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :thread;
+import :vm;
+import :vma;
 
 extern "C" {
 [[gnu::visibility("hidden")]] extern const std::uint8_t __text_start[];
@@ -29,7 +34,7 @@ constexpr std::uint64_t INT3_PADDING = 0xCC'CCCCul << 40;
 constexpr std::uint64_t RETURN_TRAMPOLINE = 0xCC'CCCC'0040'1F0F'C3ul;
 constexpr std::size_t TRAMPOLINE_ALIGN = 16;
 
-[[nodiscard]] constexpr bool is_trampoline(const std::uint64_t word) noexcept {
+[[nodiscard]] constexpr bool is_trampoline(std::uint64_t word) noexcept {
   return word == RETURN_TRAMPOLINE || ((word & 0xFF) == JMP_REL32 && (word >> 40) == 0xCC'CCCC);
 }
 
@@ -62,7 +67,7 @@ std::expected<std::uint64_t, Error> encode(std::uintptr_t site, std::uintptr_t t
 
   // The displacement counts from the end of the 5-byte jump. The kernel spans far less than
   // 2 GiB, so it always fits; check anyway rather than jump somewhere else.
-  const auto rel = static_cast<std::int64_t>(target - (site + 5));
+  auto rel = static_cast<std::int64_t>(target - (site + 5));
   if (rel != static_cast<std::int32_t>(rel)) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
@@ -110,11 +115,11 @@ std::expected<void, Error> apply_ops(std::span<const PatchOp> ops,
   }
 
   // The trampolines share a few pages of .text; a writable alias of just those is enough.
-  const auto tramps_start = VirtualAddress{__static_call_tramps_start}.align_down(PAGE_SIZE);
-  const auto tramps_end = VirtualAddress{__static_call_tramps_end}.align_up(PAGE_SIZE);
+  auto tramps_start = VirtualAddress{__static_call_tramps_start}.align_down(PAGE_SIZE);
+  auto tramps_end = VirtualAddress{__static_call_tramps_end}.align_up(PAGE_SIZE);
   vmm::AddressSpace* kspace = vmm::kernel_space();
-  const auto alias = kspace->create_alias(tramps_start, tramps_end - tramps_start,
-                                          vmm::AccessFlags::Read | vmm::AccessFlags::Write);
+  auto alias = kspace->create_alias(tramps_start, tramps_end - tramps_start,
+                                    vmm::AccessFlags::Read | vmm::AccessFlags::Write);
   if (!alias) {
     g_patch_busy.store(false, std::memory_order_release);
     return std::unexpected(alias.error());
@@ -122,7 +127,7 @@ std::expected<void, Error> apply_ops(std::span<const PatchOp> ops,
 
   std::expected<void, Error> status{};
   for (const PatchOp& op : ops) {
-    const auto word = encode(op.site, op.target);
+    auto word = encode(op.site, op.target);
     if (!word) {
       status = std::unexpected(word.error());
       break;
@@ -158,24 +163,24 @@ std::expected<void, Error> StaticCallPatcher::apply_patches() noexcept {
   using namespace memory;
 
   // Two linker symbols, not one array: subtract them as integers.
-  const std::size_t table_bytes = reinterpret_cast<std::uintptr_t>(__static_call_table_end) -
-                                  reinterpret_cast<std::uintptr_t>(__static_call_table_start);
+  std::size_t table_bytes = reinterpret_cast<std::uintptr_t>(__static_call_table_end) -
+                            reinterpret_cast<std::uintptr_t>(__static_call_table_start);
   if (table_bytes % sizeof(StaticCallEntry) != 0) [[unlikely]] {
     return std::unexpected(Error::InvalidState);
   }
 
-  const std::span entries{reinterpret_cast<const StaticCallEntry*>(__static_call_table_start),
-                          table_bytes / sizeof(StaticCallEntry)};
+  std::span entries{reinterpret_cast<const StaticCallEntry*>(__static_call_table_start),
+                    table_bytes / sizeof(StaticCallEntry)};
   if (entries.empty()) {
     return {};
   }
 
   // The trampolines share a few pages of .text; a writable alias of just those is enough.
-  const auto tramps_start = VirtualAddress{__static_call_tramps_start}.align_down(PAGE_SIZE);
-  const auto tramps_end = VirtualAddress{__static_call_tramps_end}.align_up(PAGE_SIZE);
+  auto tramps_start = VirtualAddress{__static_call_tramps_start}.align_down(PAGE_SIZE);
+  auto tramps_end = VirtualAddress{__static_call_tramps_end}.align_up(PAGE_SIZE);
   vmm::AddressSpace* kspace = vmm::kernel_space();
-  const auto alias = kspace->create_alias(tramps_start, tramps_end - tramps_start,
-                                          vmm::AccessFlags::Read | vmm::AccessFlags::Write);
+  auto alias = kspace->create_alias(tramps_start, tramps_end - tramps_start,
+                                    vmm::AccessFlags::Read | vmm::AccessFlags::Write);
   if (!alias) {
     return std::unexpected(alias.error());
   }
@@ -187,7 +192,7 @@ std::expected<void, Error> StaticCallPatcher::apply_patches() noexcept {
 
   for (std::size_t i = 0; i < entries.size() && status; ++i) {
     // Each trampoline is decided once, when its first entry comes up.
-    const std::uintptr_t site = entries[i].site;
+    std::uintptr_t site = entries[i].site;
     bool seen = false;
     for (std::size_t prev = 0; prev < i && !seen; ++prev) {
       seen = entries[prev].site == site;
@@ -203,7 +208,7 @@ std::expected<void, Error> StaticCallPatcher::apply_patches() noexcept {
       continue;
     }
 
-    const auto word = encode(entry->site, entry->target);
+    auto word = encode(entry->site, entry->target);
     if (!word) {
       status = std::unexpected(word.error());
       break;

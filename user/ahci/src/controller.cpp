@@ -1,15 +1,11 @@
-#include "ahci/controller.hpp"
+module erebus.svc.ahci;
 
-#include <algorithm>
-#include <atomic>
-#include <cstring>
-#include <format/kformat.hpp>
-#include <math/maths.hpp>
-#include <time/chrono.hpp>
-#include <utility>
-
-#include "rt/log.hpp"
-#include "sys/syscalls.hpp"
+import erebus.base;
+import erebus.format;
+import erebus.libc;
+import erebus.rt;
+import erebus.sys;
+import std;
 
 namespace user::ahci {
 namespace {
@@ -37,8 +33,8 @@ template <typename Pred>
     return true;
   }
 
-  const std::uint64_t start = sys::time::now();
-  const std::uint64_t deadline = start + timeout_ns;
+  std::uint64_t start = sys::time::now();
+  std::uint64_t deadline = start + timeout_ns;
   std::uint64_t sleep_ns = (50_us).to_ns();
 
   while (true) {
@@ -61,7 +57,7 @@ template <typename Pred>
       continue;
     }
 
-    const std::uint64_t end = seg.phys_addr + seg.size_bytes - 1u;
+    std::uint64_t end = seg.phys_addr + seg.size_bytes - 1u;
     if ((end >> 32) != 0) {
       return false;
     }
@@ -114,7 +110,7 @@ AhciController::~AhciController() noexcept { release(); }
 
 void AhciController::release() noexcept {
   if (m_abar.valid()) {
-    const HbaGhcReg ghc{read_hba_raw(hba_reg::GHC)};
+    HbaGhcReg ghc{read_hba_raw(hba_reg::GHC)};
     write_hba_raw(hba_reg::GHC, ghc.without_ie().raw());
 
     for (const ActivePort& p : m_ports) {
@@ -153,7 +149,7 @@ AhciController::ActivePort* AhciController::find_port(std::uint32_t port_index) 
     return nullptr;
   }
 
-  const std::int8_t slot = m_port_slot[port_index];
+  std::int8_t slot = m_port_slot[port_index];
   if (slot < 0 || static_cast<std::size_t>(slot) >= m_ports.size()) [[unlikely]] {
     return nullptr;
   }
@@ -162,12 +158,12 @@ AhciController::ActivePort* AhciController::find_port(std::uint32_t port_index) 
 }
 
 sys::Result<void> AhciController::bios_handoff() noexcept {
-  const HbaCap2Reg cap2{read_hba_raw(hba_reg::CAP2)};
+  HbaCap2Reg cap2{read_hba_raw(hba_reg::CAP2)};
   if (!cap2.get_boh()) {
     return {};
   }
 
-  const HbaBohcReg bohc{read_hba_raw(hba_reg::BOHC)};
+  HbaBohcReg bohc{read_hba_raw(hba_reg::BOHC)};
   if (!bohc.get_bos()) {
     write_hba_raw(hba_reg::BOHC, bohc.with_oos().raw());
     return {};
@@ -181,7 +177,7 @@ sys::Result<void> AhciController::bios_handoff() noexcept {
     return {};
   }
 
-  const HbaBohcReg cur{read_hba_raw(hba_reg::BOHC)};
+  HbaBohcReg cur{read_hba_raw(hba_reg::BOHC)};
   if (cur.get_bb()) {
     if (poll_until((2_s).to_ns(), [this]() noexcept {
           return !HbaBohcReg{read_hba_raw(hba_reg::BOHC)}.get_bos();
@@ -239,7 +235,7 @@ sys::Result<void> AhciController::start_port(std::uint32_t port) noexcept {
   cmd.set_fre();
   write_port_raw(port, port_reg::CMD, cmd.raw());
 
-  if (const auto ready = wait_port_ready(port); !ready) [[unlikely]] {
+  if (auto ready = wait_port_ready(port); !ready) [[unlikely]] {
     return ready;
   }
 
@@ -267,7 +263,7 @@ void AhciController::quiesce_port(std::uint32_t port) noexcept {
 }
 
 sys::Result<void> AhciController::comreset_port(std::uint32_t port) noexcept {
-  if (const auto stopped = stop_port(port); !stopped) [[unlikely]] {
+  if (auto stopped = stop_port(port); !stopped) [[unlikely]] {
     return stopped;
   }
 
@@ -291,7 +287,7 @@ sys::Result<void> AhciController::comreset_port(std::uint32_t port) noexcept {
 }
 
 void AhciController::recover_port(ActivePort& port, bool hard_reset) noexcept {
-  const std::uint32_t p = port.index;
+  std::uint32_t p = port.index;
   write_port_raw(p, port_reg::IE, 0);
   (void)stop_port(p);
 
@@ -299,7 +295,7 @@ void AhciController::recover_port(ActivePort& port, bool hard_reset) noexcept {
   write_port_raw(p, port_reg::IS, 0xFFFF'FFFFu);
   write_hba_raw(hba_reg::IS, std::uint32_t{1} << p);
 
-  const PortTfdReg tfd{read_port_raw(p, port_reg::TFD)};
+  PortTfdReg tfd{read_port_raw(p, port_reg::TFD)};
   if (hard_reset || tfd.is_busy()) {
     (void)comreset_port(p);
   }
@@ -312,7 +308,7 @@ void AhciController::recover_port(ActivePort& port, bool hard_reset) noexcept {
 sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D& fis, bool is_write,
                                               std::span<const sys::DmaSegment> segs,
                                               std::size_t byte_len, bool use_irq) noexcept {
-  if (const auto ready = wait_port_ready(port.index); !ready) [[unlikely]] {
+  if (auto ready = wait_port_ready(port.index); !ready) [[unlikely]] {
     return ready;
   }
 
@@ -326,7 +322,7 @@ sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D&
   std::memcpy(base + OFF_CTBA, &fis, sizeof(fis));
 
   auto* prdt = reinterpret_cast<PrdtEntry*>(base + OFF_PRDT);
-  const auto prdt_count = build_prdt(std::span{prdt, MAX_PRDT}, segs, byte_len, m_s64a);
+  auto prdt_count = build_prdt(std::span{prdt, MAX_PRDT}, segs, byte_len, m_s64a);
   if (!prdt_count) [[unlikely]] {
     return std::unexpected(prdt_count.error());
   }
@@ -338,7 +334,7 @@ sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D&
   hdr[0].prdbc = 0;
 
   // Clear stale interrupt status before issuing slot 0.
-  if (const std::uint32_t stale = read_port_raw(port.index, port_reg::IS); stale != 0) {
+  if (std::uint32_t stale = read_port_raw(port.index, port_reg::IS); stale != 0) {
     write_port_raw(port.index, port_reg::IS, stale);
   }
 
@@ -347,20 +343,20 @@ sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D&
   std::atomic_thread_fence(std::memory_order_release);
   write_port_raw(port.index, port_reg::CI, 1u);
 
-  const std::uint64_t deadline = sys::time::now() + CMD_TIMEOUT_NS;
+  std::uint64_t deadline = sys::time::now() + CMD_TIMEOUT_NS;
   std::uint64_t sleep_ns = (50_us).to_ns();
   std::uint32_t spin_iters = 0;
   constexpr std::uint32_t FAST_SPIN_ITERS = 64;
 
   while (true) {
-    const std::uint32_t ci = read_port_raw(port.index, port_reg::CI);
-    const PortIsReg pxis{read_port_raw(port.index, port_reg::IS)};
-    const bool fatal = pxis.has_fatal_error();
+    std::uint32_t ci = read_port_raw(port.index, port_reg::CI);
+    PortIsReg pxis{read_port_raw(port.index, port_reg::IS)};
+    bool fatal = pxis.has_fatal_error();
 
     if ((ci & 1u) == 0 || fatal) {
       std::atomic_thread_fence(std::memory_order_acquire);
 
-      const std::uint32_t final_is = pxis.raw() | read_port_raw(port.index, port_reg::IS);
+      std::uint32_t final_is = pxis.raw() | read_port_raw(port.index, port_reg::IS);
       if (final_is != 0) {
         write_port_raw(port.index, port_reg::IS, final_is);
       }
@@ -371,7 +367,7 @@ sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D&
         (void)sys::dev::irq_ack(m_irq);
       }
 
-      const PortTfdReg tfd{read_port_raw(port.index, port_reg::TFD)};
+      PortTfdReg tfd{read_port_raw(port.index, port_reg::TFD)};
       if (fatal || tfd.get_err()) [[unlikely]] {
         recover_port(port, fatal);
         return std::unexpected(sys::Error::HardwareError);
@@ -392,7 +388,7 @@ sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D&
     }
 
     if (use_irq && !m_irq_notif.is_null()) {
-      const auto waited = sys::ipc::wait(m_irq_notif, deadline - now);
+      auto waited = sys::ipc::wait(m_irq_notif, deadline - now);
       if (!waited) [[unlikely]] {
         if (waited.error() == sys::Error::Timeout) {
           break;
@@ -401,14 +397,14 @@ sys::Result<void> AhciController::issue_slot0(ActivePort& port, const FisRegH2D&
         return std::unexpected(waited.error());
       }
 
-      const std::uint32_t cur_ci = read_port_raw(port.index, port_reg::CI);
-      const PortIsReg cur_is{read_port_raw(port.index, port_reg::IS)};
+      std::uint32_t cur_ci = read_port_raw(port.index, port_reg::CI);
+      PortIsReg cur_is{read_port_raw(port.index, port_reg::IS)};
       if ((cur_ci & 1u) == 0 || cur_is.has_fatal_error()) {
         continue;
       }
 
       // Spurious/shared IRQ or non-fatal status while slot 0 is still active.
-      const std::uint32_t clearable = cur_is.raw() & ~PortIsReg::FATAL_ERR_MASK;
+      std::uint32_t clearable = cur_is.raw() & ~PortIsReg::FATAL_ERR_MASK;
       if (clearable != 0) {
         write_port_raw(port.index, port_reg::IS, clearable);
       }
@@ -472,12 +468,12 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
     return std::unexpected(sys::Error::NotFound);
   }
 
-  const std::uint32_t sig = read_port_raw(port, port_reg::SIG);
+  std::uint32_t sig = read_port_raw(port, port_reg::SIG);
   if (sig != SATA_SIG_ATA) {
     return std::unexpected(sys::Error::NotFound);
   }
 
-  const auto stopped = stop_port(port);
+  auto stopped = stop_port(port);
   if (!stopped) [[unlikely]] {
     return stopped;
   }
@@ -487,9 +483,9 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
     return std::unexpected(meta.error());
   }
 
-  const std::uint64_t clb = meta->device_addr() + OFF_CLB;
-  const std::uint64_t fb = meta->device_addr() + OFF_FB;
-  const std::uint64_t ctba = meta->device_addr() + OFF_CTBA;
+  std::uint64_t clb = meta->device_addr() + OFF_CLB;
+  std::uint64_t fb = meta->device_addr() + OFF_FB;
+  std::uint64_t ctba = meta->device_addr() + OFF_CTBA;
   if (!m_s64a && (((clb + 1023) >> 32) != 0 || ((fb + 255) >> 32) != 0 ||
                   ((ctba + OFF_PRDT - OFF_CTBA + MAX_PRDT * sizeof(PrdtEntry) - 1) >> 32) != 0))
       [[unlikely]] {
@@ -529,25 +525,25 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
     fre_cmd.set_fre();
     write_port_raw(port, port_reg::CMD, fre_cmd.raw());
 
-    if (const auto ready = wait_port_ready(port); !ready) [[unlikely]] {
+    if (auto ready = wait_port_ready(port); !ready) [[unlikely]] {
       (void)stop_port(port);
       return ready;
     }
   }
 
-  const std::uint32_t sig2 = read_port_raw(port, port_reg::SIG);
+  std::uint32_t sig2 = read_port_raw(port, port_reg::SIG);
   if (sig2 != SATA_SIG_ATA) {
     (void)stop_port(port);
     return std::unexpected(sys::Error::NotFound);
   }
 
-  const auto started = start_port(port);
+  auto started = start_port(port);
   if (!started) {
     if (started.error() != sys::Error::Timeout || !comreset_port(port)) [[unlikely]] {
       return started;
     }
 
-    const auto restarted = start_port(port);
+    auto restarted = start_port(port);
     if (!restarted) [[unlikely]] {
       return restarted;
     }
@@ -561,8 +557,7 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
 
   // IDENTIFY DEVICE (0xEC) into the first 512 B of m_bounce_buf (polled, before GHC.IE).
   std::memset(m_bounce_buf.virt(), 0, 512);
-  const auto res =
-      issue_slot0(active, FisRegH2D::identify(), false, m_bounce_buf.segments(), 512, false);
+  auto res = issue_slot0(active, FisRegH2D::identify(), false, m_bounce_buf.segments(), 512, false);
   if (!res) [[unlikely]] {
     write_port_raw(port, port_reg::IE, 0);
     (void)stop_port(port);
@@ -572,7 +567,7 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
   std::array<std::uint16_t, 256> ident_words{};
   std::memcpy(ident_words.data(), m_bounce_buf.virt(), sizeof(ident_words));
 
-  const auto ident = parse_identify(ident_words);
+  auto ident = parse_identify(ident_words);
   if (!ident) [[unlikely]] {
     write_port_raw(port, port_reg::IE, 0);
     (void)stop_port(port);
@@ -602,11 +597,11 @@ sys::Result<void> AhciController::probe_port(std::uint32_t port,
   };
 
   char name_buf[rt::blk::MAX_NAME_LEN]{};
-  const std::size_t len = ulib::kprint(name_buf, sizeof(name_buf) - 1, "sata{}", disk_counter);
+  std::size_t len = ulib::kprint(name_buf, sizeof(name_buf) - 1, "sata{}", disk_counter);
   name_buf[len] = '\0';
   active.dev_info.set_name({name_buf, len});
 
-  const PortInfo info{
+  PortInfo info{
       .port_index = port,
       .dev_info = active.dev_info,
       .model = ident->model,
@@ -644,14 +639,14 @@ sys::Result<AhciController> AhciController::create(rt::pci::DeviceHandle dev,
   }
 
   // Enable Memory Space first; defer Bus Master until IOMMU domain attachment completes.
-  if (const auto mm = dev.enable_bus_master(false, true); !mm) [[unlikely]] {
+  if (auto mm = dev.enable_bus_master(false, true); !mm) [[unlikely]] {
     return std::unexpected(mm.error());
   }
 
   AhciController out{};
   out.m_dev = std::move(dev);
 
-  const std::uint64_t map_len = std::min<std::uint64_t>(pci_info.bars[5].size, ABAR_MAX_WINDOW);
+  std::uint64_t map_len = std::min<std::uint64_t>(pci_info.bars[5].size, ABAR_MAX_WINDOW);
   auto abar = dma::MmioWindow::map_bar(out.m_dev, 5, 0, map_len);
   if (!abar) [[unlikely]] {
     return std::unexpected(abar.error());
@@ -665,11 +660,11 @@ sys::Result<AhciController> AhciController::create(rt::pci::DeviceHandle dev,
   // BIOS/OS handoff and enable AHCI mode with global IRQ masked.
   (void)out.bios_handoff();
 
-  const HbaGhcReg ghc{out.read_hba_raw(hba_reg::GHC)};
+  HbaGhcReg ghc{out.read_hba_raw(hba_reg::GHC)};
   out.write_hba_raw(hba_reg::GHC, ghc.with_ae().without_ie().raw());
 
-  const HbaCapReg cap{out.read_hba_raw(hba_reg::CAP)};
-  const std::uint32_t pi = out.read_hba_raw(hba_reg::PI);
+  HbaCapReg cap{out.read_hba_raw(hba_reg::CAP)};
+  std::uint32_t pi = out.read_hba_raw(hba_reg::PI);
   out.m_s64a = cap.get_s64a();
   out.m_sss = cap.get_sss();
   out.m_cmd_slots = cap.cmd_slots();
@@ -706,7 +701,7 @@ sys::Result<AhciController> AhciController::create(rt::pci::DeviceHandle dev,
   out.m_bounce_buf = std::move(*bounce);
 
   // Enable PCI Bus Mastering only after ports are idle and IOMMU domain is active.
-  if (const auto bm = out.m_dev.enable_bus_master(true, true); !bm) [[unlikely]] {
+  if (auto bm = out.m_dev.enable_bus_master(true, true); !bm) [[unlikely]] {
     return std::unexpected(bm.error());
   }
 
@@ -729,32 +724,32 @@ sys::Result<AhciController> AhciController::create(rt::pci::DeviceHandle dev,
 
   // Configure IRQ (MSI-X -> MSI -> INTx fallback) and enable GHC.IE.
   if (pci_info.msix_vectors > 0) {
-    if (const auto irq = out.m_dev.alloc_msix(0, 0)) {
+    if (auto irq = out.m_dev.alloc_msix(0, 0)) {
       out.m_irq = *irq;
     }
   }
 
   if (out.m_irq.is_null() && pci_info.msi_vectors > 0) {
-    if (const auto irq = out.m_dev.alloc_msi(0, 1)) {
+    if (auto irq = out.m_dev.alloc_msi(0, 1)) {
       out.m_irq = *irq;
     }
   }
 
   if (out.m_irq.is_null()) {
-    if (const auto intx = out.m_dev.enable_intx(0)) {
+    if (auto intx = out.m_dev.enable_intx(0)) {
       out.m_irq = intx->irq_handler;
       out.m_irq_is_level = (intx->info.level_triggered != 0);
     }
   }
 
   if (!out.m_irq.is_null()) {
-    const auto notif = sys::cap::create_notification();
+    auto notif = sys::cap::create_notification();
     if (!notif) [[unlikely]] {
       return std::unexpected(notif.error());
     }
     out.m_irq_notif = *notif;
 
-    const auto bound = sys::dev::irq_bind(out.m_irq, out.m_irq_notif, 1);
+    auto bound = sys::dev::irq_bind(out.m_irq, out.m_irq_notif, 1);
     if (!bound) [[unlikely]] {
       return std::unexpected(bound.error());
     }
@@ -764,7 +759,7 @@ sys::Result<AhciController> AhciController::create(rt::pci::DeviceHandle dev,
     }
     out.write_hba_raw(hba_reg::IS, 0xFFFF'FFFFu);
 
-    const HbaGhcReg cur_ghc{out.read_hba_raw(hba_reg::GHC)};
+    HbaGhcReg cur_ghc{out.read_hba_raw(hba_reg::GHC)};
     out.write_hba_raw(hba_reg::GHC, cur_ghc.with_ie().raw());
   }
 
@@ -778,7 +773,7 @@ sys::Result<std::uint32_t> AhciController::execute_io(std::uint32_t port_index,
     return std::unexpected(sys::Error::NotFound);
   }
 
-  const bool use_irq = !m_irq.is_null();
+  bool use_irq = !m_irq.is_null();
 
   if (req.op == rt::blk::IoOp::Flush) {
     if (!port->supports_flush && !port->supports_flush_ext) {
@@ -789,7 +784,7 @@ sys::Result<std::uint32_t> AhciController::execute_io(std::uint32_t port_index,
         .transform([] { return std::uint32_t{0}; });
   }
 
-  const std::uint64_t total_blocks = port->dev_info.block_count;
+  std::uint64_t total_blocks = port->dev_info.block_count;
   if (req.op == rt::blk::IoOp::Discard) {
     if (!port->supports_trim) {
       return std::unexpected(sys::Error::NotImplemented);
@@ -803,19 +798,19 @@ sys::Result<std::uint32_t> AhciController::execute_io(std::uint32_t port_index,
       return std::unexpected(sys::Error::OutOfBounds);
     }
 
-    const std::span<std::byte> bounce_span{m_bounce_buf.virt(), BOUNCE_BYTES};
+    std::span<std::byte> bounce_span{m_bounce_buf.virt(), BOUNCE_BYTES};
     std::uint32_t done_blocks = 0;
     while (done_blocks < req.block_count) {
-      const TrimFillResult filled = fill_dsm_trim_ranges(
+      TrimFillResult filled = fill_dsm_trim_ranges(
           req.lba + done_blocks, req.block_count - done_blocks, bounce_span, port->max_dsm_blocks);
       if (filled.blocks_packed == 0) [[unlikely]] {
         return std::unexpected(sys::Error::InvalidState);
       }
 
-      const std::size_t payload_bytes =
+      std::size_t payload_bytes =
           static_cast<std::size_t>(filled.range_blocks_512b) * DSM_SECTOR_BYTES;
-      const auto res = issue_slot0(*port, FisRegH2D::dsm_trim(filled.range_blocks_512b), true,
-                                   m_bounce_buf.segments(), payload_bytes, use_irq);
+      auto res = issue_slot0(*port, FisRegH2D::dsm_trim(filled.range_blocks_512b), true,
+                             m_bounce_buf.segments(), payload_bytes, use_irq);
       if (!res) [[unlikely]] {
         return std::unexpected(res.error());
       }
@@ -838,45 +833,44 @@ sys::Result<std::uint32_t> AhciController::execute_io(std::uint32_t port_index,
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const std::uint64_t lba_cap = port->lba48 ? LBA48_MAX_LBA : LBA28_MAX_LBA;
+  std::uint64_t lba_cap = port->lba48 ? LBA48_MAX_LBA : LBA28_MAX_LBA;
   if (req.lba >= lba_cap || req.block_count > lba_cap - req.lba) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const std::uint32_t block_size = port->dev_info.block_size;
-  const auto total_bytes = ulib::maths::checked_mul<std::size_t>(req.block_count, block_size);
+  std::uint32_t block_size = port->dev_info.block_size;
+  auto total_bytes = ulib::maths::checked_mul<std::size_t>(req.block_count, block_size);
   if (!total_bytes || *total_bytes > req.data.size()) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const std::uint32_t ata_max_blocks = port->lba48 ? LBA48_MAX_SECTORS : LBA28_MAX_SECTORS;
-  const std::uint32_t max_blocks_per_cmd = std::min<std::uint32_t>(
+  std::uint32_t ata_max_blocks = port->lba48 ? LBA48_MAX_SECTORS : LBA28_MAX_SECTORS;
+  std::uint32_t max_blocks_per_cmd = std::min<std::uint32_t>(
       static_cast<std::uint32_t>(BOUNCE_BYTES / block_size), ata_max_blocks);
   if (max_blocks_per_cmd == 0) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const bool is_write = (req.op == rt::blk::IoOp::Write);
-  const bool fua = is_write && rt::blk::has_flag(req.flags, rt::blk::IoFlags::Fua);
+  bool is_write = (req.op == rt::blk::IoOp::Write);
+  bool fua = is_write && rt::blk::has_flag(req.flags, rt::blk::IoFlags::Fua);
   if (fua && !port->supports_flush && !port->supports_flush_ext) [[unlikely]] {
     return std::unexpected(sys::Error::NotImplemented);
   }
 
   std::uint32_t done_blocks = 0;
   while (done_blocks < req.block_count) {
-    const std::uint32_t chunk_blocks = std::min(max_blocks_per_cmd, req.block_count - done_blocks);
-    const std::size_t chunk_bytes = static_cast<std::size_t>(chunk_blocks) * block_size;
-    const std::size_t byte_off = static_cast<std::size_t>(done_blocks) * block_size;
-    const std::uint64_t lba = req.lba + done_blocks;
+    std::uint32_t chunk_blocks = std::min(max_blocks_per_cmd, req.block_count - done_blocks);
+    std::size_t chunk_bytes = static_cast<std::size_t>(chunk_blocks) * block_size;
+    std::size_t byte_off = static_cast<std::size_t>(done_blocks) * block_size;
+    std::uint64_t lba = req.lba + done_blocks;
 
     if (is_write) {
       std::memcpy(m_bounce_buf.virt(), req.data.data() + byte_off, chunk_bytes);
     }
 
-    const FisRegH2D fis =
+    FisRegH2D fis =
         FisRegH2D::dma_rw(is_write, lba, static_cast<std::uint16_t>(chunk_blocks), port->lba48);
-    const auto res =
-        issue_slot0(*port, fis, is_write, m_bounce_buf.segments(), chunk_bytes, use_irq);
+    auto res = issue_slot0(*port, fis, is_write, m_bounce_buf.segments(), chunk_bytes, use_irq);
     if (!res) [[unlikely]] {
       return std::unexpected(res.error());
     }

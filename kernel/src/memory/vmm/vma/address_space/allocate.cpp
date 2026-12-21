@@ -1,7 +1,20 @@
-#include "hal/smp/percpu.hpp"
-#include "memory/vmm/rmap.hpp"
-#include "memory/vmm/vma/vm_object.hpp"
-#include "memory/vmm/vma/vma.hpp"
+module erebus.kernel;
+
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::vmm {
 namespace {
@@ -35,26 +48,26 @@ auto AddressSpace::alloc(std::size_t size_bytes, AccessFlags access, CacheMode c
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const std::size_t bytes_per_page = get_page_bytes(page_size);
-  const auto aligned_opt = klib::maths::align_up_checked(size_bytes, bytes_per_page);
+  std::size_t bytes_per_page = get_page_bytes(page_size);
+  auto aligned_opt = klib::maths::align_up_checked(size_bytes, bytes_per_page);
   if (!aligned_opt) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const std::size_t aligned_size = *aligned_opt;
+  std::size_t aligned_size = *aligned_opt;
 
   if (hint && !hint.is_aligned(bytes_per_page)) {
     return std::unexpected(Error::InvalidAlignment);
   }
 
-  const auto hint_end = hint ? hint.checked_add(aligned_size) : std::optional<VirtualAddress>{};
+  auto hint_end = hint ? hint.checked_add(aligned_size) : std::optional<VirtualAddress>{};
   if (hint && !hint_end) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
   // All the range may come to hold counts from the start, before anything is allocated for it.
   // Device memory holds no pages of its own.
-  const bool is_wired = type == VMAType::HardwareMMIO || has_flag(access, AccessFlags::Mmio);
+  bool is_wired = type == VMAType::HardwareMMIO || has_flag(access, AccessFlags::Mmio);
   auto commit = QuotaCharge::take(is_wired ? nullptr : m_quota.get(), aligned_size);
   if (!commit) [[unlikely]] {
     return std::unexpected(commit.error());
@@ -62,16 +75,16 @@ auto AddressSpace::alloc(std::size_t size_bytes, AccessFlags access, CacheMode c
 
   // Object pages are indexed from the start of the VMA, and a stack grows down. Leave enough
   // indices below the initial range for it to reach its maximum size.
-  const bool is_stack = has_flag(access, AccessFlags::Stack);
-  const std::size_t headroom_pages = is_stack ? MAX_STACK_BYTES / bytes_per_page : 0;
+  bool is_stack = has_flag(access, AccessFlags::Stack);
+  std::size_t headroom_pages = is_stack ? MAX_STACK_BYTES / bytes_per_page : 0;
 
   // A user stack also gets the addresses it may grow into, as nothing else placed there could
   // ever move out of its way. Kernel stacks are not meant to grow at all.
-  const std::size_t growth_gap =
+  std::size_t growth_gap =
       is_stack && has_flag(access, AccessFlags::User) && aligned_size < MAX_STACK_BYTES
           ? MAX_STACK_BYTES - aligned_size
           : 0;
-  const auto total_gap_size = klib::maths::checked_add(aligned_size, growth_gap);
+  auto total_gap_size = klib::maths::checked_add(aligned_size, growth_gap);
   if (!total_gap_size) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -128,17 +141,17 @@ auto AddressSpace::alloc(std::size_t size_bytes, AccessFlags access, CacheMode c
   link_vma(vma);
 
   if (has_flag(access, AccessFlags::Populate)) {
-    const AccessFlags fault_type =
+    AccessFlags fault_type =
         has_flag(access, AccessFlags::Write) ? AccessFlags::Write : AccessFlags::Read;
 
     for (std::size_t i = 0; i < aligned_size; i += bytes_per_page) {
-      const auto fault_res = resolve_vma_fault_waiting(
+      auto fault_res = resolve_vma_fault_waiting(
           vma, addr + static_cast<VirtualAddress::OffsetType>(i), fault_type);
       if (!fault_res) [[unlikely]] {
         [[maybe_unused]] auto _ = m_pagemap.unmap_range(addr, i);
         obj->detach(vma);
         unlink_vma(vma);
-        [[maybe_unused]] const bool erased = m_vma_tree.erase(addr.value());
+        [[maybe_unused]] bool erased = m_vma_tree.erase(addr.value());
         obj->drop_ref();
         release_vma(vma);
         return std::unexpected(fault_res.error());
@@ -191,9 +204,9 @@ std::expected<void, Error> AddressSpace::free_containing(VirtualAddress addr) no
 }
 
 void AddressSpace::release_vma_locked(VMArea* vma) noexcept {
-  const VirtualAddress addr = vma->start;
+  VirtualAddress addr = vma->start;
   unlink_vma(vma);
-  [[maybe_unused]] const bool erased = m_vma_tree.erase(addr.value());
+  [[maybe_unused]] bool erased = m_vma_tree.erase(addr.value());
 
   // unmap_range() flushes the TLBs first. Only then does the VMA leave the object's list, so a
   // walker that can't find it can't leave a translation behind.
@@ -219,28 +232,28 @@ std::expected<VirtualAddress, Error> AddressSpace::realloc(VirtualAddress old_ad
     return std::unexpected(Error::InvalidState);
   }
 
-  const std::size_t bytes_per_page = vma->page_bytes();
-  const auto new_aligned_opt = klib::maths::align_up_checked(new_size, bytes_per_page);
+  std::size_t bytes_per_page = vma->page_bytes();
+  auto new_aligned_opt = klib::maths::align_up_checked(new_size, bytes_per_page);
   if (!new_aligned_opt) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const std::size_t new_aligned = *new_aligned_opt;
-  const std::size_t old_size = vma->size_bytes();
+  std::size_t new_aligned = *new_aligned_opt;
+  std::size_t old_size = vma->size_bytes();
 
   if (new_aligned <= old_size) {
     return old_addr;
   }
 
-  const std::size_t needed_pages = vma->object_offset + new_aligned / bytes_per_page;
-  const auto grow_end = vma->start.checked_add(new_aligned);
+  std::size_t needed_pages = vma->object_offset + new_aligned / bytes_per_page;
+  auto grow_end = vma->start.checked_add(new_aligned);
   if (!grow_end) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
   // What the object may come to hold grows with it, and counts against what it did before.
-  const std::size_t added = new_aligned - old_size;
-  if (const auto charged = vma->vm_object->commit_more(added); !charged) [[unlikely]] {
+  std::size_t added = new_aligned - old_size;
+  if (auto charged = vma->vm_object->commit_more(added); !charged) [[unlikely]] {
     return std::unexpected(charged.error());
   }
 
@@ -250,7 +263,7 @@ std::expected<VirtualAddress, Error> AddressSpace::realloc(VirtualAddress old_ad
     return old_addr;
   }
 
-  const VirtualAddress new_addr = find_free_gap(new_aligned, bytes_per_page);
+  VirtualAddress new_addr = find_free_gap(new_aligned, bytes_per_page);
   if (!new_addr || !new_addr.checked_add(new_aligned)) [[unlikely]] {
     vma->vm_object->commit_less(added);
     return std::unexpected(Error::OutOfMemory);
@@ -267,7 +280,7 @@ std::expected<VirtualAddress, Error> AddressSpace::realloc(VirtualAddress old_ad
   [[maybe_unused]] auto _ = m_pagemap.unmap_range(old_addr, old_size);
 
   unlink_vma(vma);
-  [[maybe_unused]] const bool erased = m_vma_tree.erase(old_addr.value());
+  [[maybe_unused]] bool erased = m_vma_tree.erase(old_addr.value());
 
   vma->vm_object->move_mapping(vma, new_addr,
                                new_addr + static_cast<VirtualAddress::OffsetType>(new_aligned),
@@ -292,18 +305,18 @@ auto AddressSpace::map_object(VMObject* existing_obj, std::size_t size_bytes,
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const std::size_t bytes_per_page = get_page_bytes(page_size);
-  const auto aligned_opt = klib::maths::align_up_checked(size_bytes, bytes_per_page);
+  std::size_t bytes_per_page = get_page_bytes(page_size);
+  auto aligned_opt = klib::maths::align_up_checked(size_bytes, bytes_per_page);
   if (!aligned_opt) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const std::size_t aligned_size = *aligned_opt;
+  std::size_t aligned_size = *aligned_opt;
   if (hint && !hint.is_aligned(bytes_per_page)) {
     return std::unexpected(Error::InvalidAlignment);
   }
 
-  const auto hint_end = hint ? hint.checked_add(aligned_size) : std::optional<VirtualAddress>{};
+  auto hint_end = hint ? hint.checked_add(aligned_size) : std::optional<VirtualAddress>{};
   if (hint && !hint_end) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -322,7 +335,7 @@ auto AddressSpace::map_object(VMObject* existing_obj, std::size_t size_bytes,
     return std::unexpected(hint ? Error::AlreadyMapped : Error::OutOfMemory);
   }
 
-  const AccessFlags final_access = access | AccessFlags::Shared;
+  AccessFlags final_access = access | AccessFlags::Shared;
   init_vma(this, vma, addr, aligned_size, final_access, cache, page_size, type,
            NUMAPolicy::FirstTouch, pkey);
   vma->flags.set_is_wired(type == VMAType::HardwareMMIO ||
@@ -349,13 +362,13 @@ auto AddressSpace::map_mmio(PhysicalAddress phys_base, std::size_t size_bytes, A
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const std::size_t bytes_per_page = get_page_bytes(page_size);
-  const auto aligned_opt = klib::maths::align_up_checked(size_bytes, bytes_per_page);
+  std::size_t bytes_per_page = get_page_bytes(page_size);
+  auto aligned_opt = klib::maths::align_up_checked(size_bytes, bytes_per_page);
   if (!aligned_opt) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const std::size_t aligned_size = *aligned_opt;
+  std::size_t aligned_size = *aligned_opt;
   if (!phys_base.is_aligned(bytes_per_page) || (hint && !hint.is_aligned(bytes_per_page))) {
     return std::unexpected(Error::InvalidAlignment);
   }
@@ -364,7 +377,7 @@ auto AddressSpace::map_mmio(PhysicalAddress phys_base, std::size_t size_bytes, A
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const auto hint_end = hint ? hint.checked_add(aligned_size) : std::optional<VirtualAddress>{};
+  auto hint_end = hint ? hint.checked_add(aligned_size) : std::optional<VirtualAddress>{};
   if (hint && !hint_end) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -378,9 +391,9 @@ auto AddressSpace::map_mmio(PhysicalAddress phys_base, std::size_t size_bytes, A
 
   // Promote 2 MiB VA alignment when a 4KiB MMIO mapping can cover atleast one aligned 2 MiB frame;
   // fallback to 4 KiB alignment if the virtual address space is fragmented.
-  const std::size_t phys_2m_head = phys_base.align_up(PAGE_SIZE_2MB) - phys_base;
-  const bool can_use_2m = page_size == PageSize::Size4K && aligned_size >= phys_2m_head &&
-                          (aligned_size - phys_2m_head) >= PAGE_SIZE_2MB;
+  std::size_t phys_2m_head = phys_base.align_up(PAGE_SIZE_2MB) - phys_base;
+  bool can_use_2m = page_size == PageSize::Size4K && aligned_size >= phys_2m_head &&
+                    (aligned_size - phys_2m_head) >= PAGE_SIZE_2MB;
 
   VirtualAddress addr = hint;
   if (hint) {
@@ -403,17 +416,17 @@ auto AddressSpace::map_mmio(PhysicalAddress phys_base, std::size_t size_bytes, A
     }
   }
 
-  const AccessFlags final_access = access | AccessFlags::Mmio;
+  AccessFlags final_access = access | AccessFlags::Mmio;
   init_vma(this, vma, addr, aligned_size, final_access, cache, page_size, VMAType::HardwareMMIO,
            NUMAPolicy::StrictLocal, pkey);
   vma->flags.set_is_wired(true);
 
   std::size_t mapped = 0;
   while (mapped < aligned_size) {
-    const std::size_t remaining = aligned_size - mapped;
-    const VirtualAddress::OffsetType offset = mapped;
-    const VirtualAddress curr_virt = addr + offset;
-    const PhysicalAddress curr_phys = phys_base + offset;
+    std::size_t remaining = aligned_size - mapped;
+    VirtualAddress::OffsetType offset = mapped;
+    VirtualAddress curr_virt = addr + offset;
+    PhysicalAddress curr_phys = phys_base + offset;
 
     PageSize step = page_size;
     if (page_size == PageSize::Size4K && remaining >= PAGE_SIZE_2MB &&
@@ -460,7 +473,7 @@ auto AddressSpace::create_alias(VirtualAddress src_addr, std::size_t size_bytes,
 
   WriteGuard guard{*this};
 
-  const VirtualAddress alias_addr = find_free_gap(size_bytes, PAGE_SIZE);
+  VirtualAddress alias_addr = find_free_gap(size_bytes, PAGE_SIZE);
   if (!alias_addr) [[unlikely]] {
     release_vma(vma);
     return std::unexpected(Error::OutOfMemory);
@@ -470,10 +483,10 @@ auto AddressSpace::create_alias(VirtualAddress src_addr, std::size_t size_bytes,
            VMAType::Anonymous, NUMAPolicy::FirstTouch, 0);
   vma->flags.set_is_wired(true);
 
-  const bool wants_write = has_flag(alias_flags, AccessFlags::Write);
+  bool wants_write = has_flag(alias_flags, AccessFlags::Write);
   std::size_t mapped_bytes = 0;
 
-  const auto fail = [&](Error err) -> std::expected<VirtualAddress, Error> {
+  auto fail = [&](Error err) -> std::expected<VirtualAddress, Error> {
     [[maybe_unused]] auto _ = m_pagemap.unmap_range(alias_addr, mapped_bytes);
     release_vma(vma);
     return std::unexpected(err);
@@ -481,14 +494,14 @@ auto AddressSpace::create_alias(VirtualAddress src_addr, std::size_t size_bytes,
 
   // The translation of at, faulted in if need be, its frame kept in place from then on: the alias
   // reaches it behind the object's back. One that went stale meanwhile is looked up again.
-  const auto reach = [&](VirtualAddress at) -> std::expected<TranslationResult, Error> {
+  auto reach = [&](VirtualAddress at) -> std::expected<TranslationResult, Error> {
     while (true) {
       auto trans = m_pagemap.translate(at);
       VMArea* src_vma = find_vma(at);
 
       // A writable alias of copy-on-write memory must see the private copy, or writes through it
       // would land in a shared page.
-      const bool needs_cow_break =
+      bool needs_cow_break =
           trans && wants_write &&
           (has_flag(trans->flags, AccessFlags::CopyOnWrite) ||
            (src_vma && has_flag(src_vma->flags.get_access(), AccessFlags::CopyOnWrite)));
@@ -497,14 +510,14 @@ auto AddressSpace::create_alias(VirtualAddress src_addr, std::size_t size_bytes,
           return std::unexpected(Error::NotMapped);
         }
 
-        const bool src_writable = has_flag(src_vma->flags.get_access(), AccessFlags::Write);
+        bool src_writable = has_flag(src_vma->flags.get_access(), AccessFlags::Write);
         if (needs_cow_break && !src_writable) {
           return std::unexpected(Error::AccessDenied);
         }
 
-        const AccessFlags fault_type =
+        AccessFlags fault_type =
             (wants_write && src_writable) ? AccessFlags::Write : AccessFlags::Read;
-        if (const auto fault_res = resolve_vma_fault_waiting(src_vma, at, fault_type); !fault_res) {
+        if (auto fault_res = resolve_vma_fault_waiting(src_vma, at, fault_type); !fault_res) {
           return std::unexpected(fault_res.error());
         }
 
@@ -513,19 +526,18 @@ auto AddressSpace::create_alias(VirtualAddress src_addr, std::size_t size_bytes,
 
       // NotFound: no reference to take, or no longer its object's page (it moved, or the allocator
       // never handed it out).
-      const std::size_t pin_bytes = (src_vma && src_vma->vm_object)
-                                        ? src_vma->page_bytes()
-                                        : get_page_bytes(trans->mapped_size);
-      const PhysicalAddress head = trans->phys_address.align_down(pin_bytes);
-      const auto pinned = rmap::pin(head);
+      std::size_t pin_bytes = (src_vma && src_vma->vm_object) ? src_vma->page_bytes()
+                                                              : get_page_bytes(trans->mapped_size);
+      PhysicalAddress head = trans->phys_address.align_down(pin_bytes);
+      auto pinned = rmap::pin(head);
       if (!pinned && pinned.error() != Error::WouldBlock && pinned.error() != Error::NotFound)
           [[unlikely]] {
         return std::unexpected(pinned.error());
       }
 
-      if (const auto again = m_pagemap.translate(at);
-          again && again->phys_address == trans->phys_address &&
-          (pinned || pinned.error() == Error::NotFound)) {
+      if (auto again = m_pagemap.translate(at); again &&
+                                                again->phys_address == trans->phys_address &&
+                                                (pinned || pinned.error() == Error::NotFound)) {
         return *again;
       }
 
@@ -534,7 +546,7 @@ auto AddressSpace::create_alias(VirtualAddress src_addr, std::size_t size_bytes,
   };
 
   for (std::size_t i = 0; i < size_bytes; i += PAGE_SIZE) {
-    const auto trans = reach(src_addr + static_cast<VirtualAddress::OffsetType>(i));
+    auto trans = reach(src_addr + static_cast<VirtualAddress::OffsetType>(i));
     if (!trans) {
       return fail(trans.error());
     }

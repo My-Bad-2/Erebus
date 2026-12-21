@@ -1,10 +1,13 @@
-#include "crypto/siphash.hpp"
+module;
 
-#include <algorithm>
-#include <bit>
+#include <macros/compiler.h>
+
 #include <cassert>
-#include <cstring>
-#include <utility>
+
+module erebus.crypto;
+
+import std;
+import erebus.libc;
 
 namespace KLIB_NAMESPACE::crypto {
 namespace {
@@ -227,7 +230,7 @@ template <std::size_t C, std::size_t D>
 void SipHash<C, D>::finalize(std::span<std::byte> out) noexcept {
   if (m_mode == OutputMode::Bits128) {
     Digest128 digest = finalize128();
-    const std::size_t n = std::min(out.size(), DIGEST128_BYTES);
+    std::size_t n = std::min(out.size(), DIGEST128_BYTES);
     if (n != 0) {
       std::memcpy(out.data(), digest.data(), n);
     }
@@ -236,7 +239,7 @@ void SipHash<C, D>::finalize(std::span<std::byte> out) noexcept {
   } else {
     Digest64 digest{};
     store_le64(digest, finalize64());
-    const std::size_t n = std::min(out.size(), DIGEST64_BYTES);
+    std::size_t n = std::min(out.size(), DIGEST64_BYTES);
     if (n != 0) {
       std::memcpy(out.data(), digest.data(), n);
     }
@@ -263,16 +266,16 @@ std::uint64_t SipHash<C, D>::hash64(std::uint64_t k0, std::uint64_t k1,
   std::uint64_t c = IV[2] ^ k0;
   std::uint64_t d = IV[3] ^ k1;
 
-  const std::uint64_t total_len = in.size();
+  std::uint64_t total_len = in.size();
   while (in.size() >= BLOCK_BYTES) {
-    const std::uint64_t m = load_le64(in.template first<BLOCK_BYTES>());
+    std::uint64_t m = load_le64(in.template first<BLOCK_BYTES>());
     d ^= m;
     run_rounds<C>(a, b, c, d);
     a ^= m;
     in = in.subspan(BLOCK_BYTES);
   }
 
-  const std::uint64_t block = pack_tail_block(in, total_len);
+  std::uint64_t block = pack_tail_block(in, total_len);
   d ^= block;
   run_rounds<C>(a, b, c, d);
   a ^= block;
@@ -292,27 +295,27 @@ typename SipHash<C, D>::Digest128 SipHash<C, D>::hash128(std::uint64_t k0, std::
   std::uint64_t c = IV[2] ^ k0;
   std::uint64_t d = IV[3] ^ k1;
 
-  const std::uint64_t total_len = in.size();
+  std::uint64_t total_len = in.size();
   while (in.size() >= BLOCK_BYTES) {
-    const std::uint64_t m = load_le64(in.template first<BLOCK_BYTES>());
+    std::uint64_t m = load_le64(in.template first<BLOCK_BYTES>());
     d ^= m;
     run_rounds<C>(a, b, c, d);
     a ^= m;
     in = in.subspan(BLOCK_BYTES);
   }
 
-  const std::uint64_t block = pack_tail_block(in, total_len);
+  std::uint64_t block = pack_tail_block(in, total_len);
   d ^= block;
   run_rounds<C>(a, b, c, d);
   a ^= block;
 
   c ^= 0xEE;
   run_rounds<D>(a, b, c, d);
-  const std::uint64_t h0 = a ^ b ^ c ^ d;
+  std::uint64_t h0 = a ^ b ^ c ^ d;
 
   b ^= 0xDD;
   run_rounds<D>(a, b, c, d);
-  const std::uint64_t h1 = a ^ b ^ c ^ d;
+  std::uint64_t h1 = a ^ b ^ c ^ d;
 
   Digest128 out{};
   store_le64(std::span{out}.template first<8>(), h0);

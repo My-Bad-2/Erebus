@@ -1,16 +1,10 @@
 // A run queue that belongs to no CPU, filled with threads that never run: the decisions it takes,
 // with nothing else going on. No other CPU can see these queues, so the lock is left alone.
-#include "sched/runqueue.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <cstddef>
-#include <cstdint>
-#include <expected>
-
-#include "hal/smp/percpu.hpp"
-#include "ktest.hpp"
-#include "sched/numa_domain.hpp"
-#include "sched/thread.hpp"
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -38,7 +32,7 @@ class Fixture {
   RunQueue queue;
 
   explicit Fixture(NumaDomain* domain = nullptr) noexcept {
-    const auto idle =
+    auto idle =
         Thread::create_kernel("rq-idle", &do_nothing, nullptr, {.priority = PriorityClass::Idle});
     m_idle = idle ? *idle : nullptr;
     queue.initialize(0, domain, 0, m_idle);
@@ -57,7 +51,7 @@ class Fixture {
   [[nodiscard]] Thread* idle() const noexcept { return m_idle; }
 
   [[nodiscard]] Thread* make(const ThreadCreateOptions& opts = {}) noexcept {
-    const auto created = Thread::create_kernel("rq", &do_nothing, nullptr, opts);
+    auto created = Thread::create_kernel("rq", &do_nothing, nullptr, opts);
     if (!created) {
       return nullptr;
     }
@@ -301,7 +295,7 @@ KTEST(RunQueue, a_thread_caught_on_its_way_to_blocking_stays_runnable) {
   // It announced the block, and then an interrupt took the CPU away before it got to schedule().
   // Taking that for the real thing would lose it if the wakeup has already been and gone.
   blocking->set_state(ThreadState::Blocked);
-  const std::uint64_t weight = fixture.queue.fair().total_weight();
+  std::uint64_t weight = fixture.queue.fair().total_weight();
   (void)fixture.queue.pick_next_locked(*blocking, PickMode::Preempted);
 
   KEXPECT_EQ(fixture.queue.fair().total_weight(), weight);
@@ -411,7 +405,7 @@ KTEST(RunQueue, destroying_a_queued_thread_is_refused) {
 
   fixture.queue.enqueue_locked(*thread);
 
-  const auto destroyed = Thread::destroy(thread);
+  auto destroyed = Thread::destroy(thread);
   KREQUIRE(!destroyed.has_value());
   KEXPECT(destroyed.error() == Error::InvalidState);
 }
@@ -559,7 +553,7 @@ KTEST(RunQueue, a_stolen_thread_keeps_what_it_is_owed) {
 
   // Has not had its turn yet, so it is owed time.
   KEXPECT(from.queue.try_steal(1, 0) == owed);
-  const std::int64_t lag = owed->vlag();
+  std::int64_t lag = owed->vlag();
   KEXPECT_GT(lag, 0);
 
   // The other queue is at a very different virtual time, and has someone to compare it with.
@@ -572,7 +566,7 @@ KTEST(RunQueue, a_stolen_thread_keeps_what_it_is_owed) {
   KEXPECT(to.queue.fair().is_eligible(*owed));
   KEXPECT(to.queue.remove_locked(*owed));
 
-  const std::int64_t difference = owed->vlag() - lag;
+  std::int64_t difference = owed->vlag() - lag;
   KEXPECT_LE(difference, 2);
   KEXPECT_GE(difference, -2);
 
@@ -585,7 +579,7 @@ KTEST(RunQueue, a_stolen_thread_keeps_what_it_is_owed) {
 // Nobody claimed this CPU, it found its own work, so nobody else can tell that it is taken.
 KTEST(RunQueue, a_cpu_stops_being_idle_when_it_starts_to_run_something) {
   NumaDomain domain;
-  const std::array<CpuPlacement, 1> cpus{CpuPlacement{.cpu = 42, .core = 0}};
+  std::array<CpuPlacement, 1> cpus{CpuPlacement{.cpu = 42, .core = 0}};
   KREQUIRE(domain.initialize(0, cpus, {}).has_value());
 
   {
@@ -606,10 +600,10 @@ KTEST(RunQueue, a_cpu_stops_being_idle_when_it_starts_to_run_something) {
 
 KTEST(RunQueue, tells_the_domain_when_it_has_work_to_spare) {
   NumaDomain domain;
-  const std::array<CpuPlacement, 1> cpus{CpuPlacement{.cpu = 42, .core = 0}};
+  std::array<CpuPlacement, 1> cpus{CpuPlacement{.cpu = 42, .core = 0}};
   KREQUIRE(domain.initialize(0, cpus, {}).has_value());
 
-  const auto overloaded = [&domain] {
+  auto overloaded = [&domain] {
     bool found = false;
     domain.for_each_overloaded(0, [&found](std::uint32_t) {
       found = true;
@@ -727,7 +721,7 @@ KTEST(RunQueue, a_running_fair_thread_can_become_real_time) {
   KREQUIRE(fixture.run_next(*fixture.idle()) == thread);
   (void)fixture.queue.enqueue_locked(*other);
 
-  const std::uint32_t spare_before = fixture.queue.spare();
+  std::uint32_t spare_before = fixture.queue.spare();
   fixture.queue.set_priority_locked(*thread, Priority::of(PriorityClass::RealTime));
 
   KEXPECT(fixture.queue.fair().current() == nullptr);

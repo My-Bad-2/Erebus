@@ -1,10 +1,10 @@
 // The Arch and Debug families from user code.
-#include <array>
-#include <cstdint>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "ktest.hpp"
-#include "support.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.sys;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -32,12 +32,12 @@ constexpr std::uintptr_t NOT_CANONICAL = 0x0000'8000'0000'0000;
 
 // Each participant keeps its own GS base, however often the threads change places on the CPUs.
 KTEST_ALL_CPUS(Arch, each_thread_has_a_gs_base_of_its_own, cpu) {
-  const auto mine = reinterpret_cast<void*>(0x4000'0000 + (std::uintptr_t{cpu} << 20));
+  auto mine = reinterpret_cast<void*>(0x4000'0000 + (std::uintptr_t{cpu} << 20));
   KREQUIRE_OK(sys::arch::set_gs_base(mine));
 
   for (int round = 0; round < 50; ++round) {
     sys::thread::yield();
-    const auto now = sys::arch::get_gs_base();
+    auto now = sys::arch::get_gs_base();
     KREQUIRE_OK(now);
     KREQUIRE_EQ(*now, mine);
   }
@@ -47,7 +47,7 @@ KTEST_ALL_CPUS(Arch, each_thread_has_a_gs_base_of_its_own, cpu) {
 }
 
 KTEST(Arch, bases_outside_user_space_are_refused) {
-  for (const std::uintptr_t base : {KERNEL_HALF, NOT_CANONICAL}) {
+  for (std::uintptr_t base : {KERNEL_HALF, NOT_CANONICAL}) {
     KEXPECT_ERROR(sys::arch::set_gs_base(reinterpret_cast<void*>(base)),
                   sys::Error::InvalidArgument);
     KEXPECT_ERROR(sys::arch::set_fs_base(reinterpret_cast<void*>(base)),
@@ -61,7 +61,7 @@ KTEST(Arch, bases_outside_user_space_are_refused) {
 }
 
 KTEST(Arch, amx_is_only_there_on_a_cpu_that_has_it) {
-  const auto enabled = sys::arch::enable_amx();
+  auto enabled = sys::arch::enable_amx();
   if (!cpu_has_amx()) {
     KEXPECT_ERROR(enabled, sys::Error::NotImplemented);
   } else if (!enabled) {

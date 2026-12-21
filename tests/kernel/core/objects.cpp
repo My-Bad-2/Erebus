@@ -1,30 +1,15 @@
 // The objects drivers, threads and processes are handed as capabilities: interrupts, registers,
 // DMA buffers, shared memory, threads and processes, and the limits each of them keeps.
-#include <array>
-#include <atomic>
-#include <cstdint>
-#include <optional>
-#include <time/chrono.hpp>
+#include <boot/limine.h>
+
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "../sched/support.hpp"
-#include "core/cspace.hpp"
-#include "core/ipc/driver_caps.hpp"
-#include "core/ipc/endpoint.hpp"
-#include "core/ipc/notification.hpp"
-#include "core/ipc/object_cap.hpp"
-#include "drivers/pci.hpp"
-#include "hal/apic/apic.hpp"
-#include "hal/apic/lapic.hpp"
-#include "hal/hal.hpp"
-#include "hal/iommu/iommu.hpp"
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "ktest.hpp"
-#include "memory/heap.hpp"
-#include "memory/memory.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "sched/sleep.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -86,7 +71,7 @@ KTEST(IrqHandler, an_interrupt_arrives_as_a_signal) {
   KEXPECT(handler->set_notification(CapRights::Manage, *notification, 8).has_value());
 
   hw::percpu::lapic().send_self_ipi(IRQ_TEST_VECTOR);
-  const auto bits = notification->wait_for(Duration::seconds(2));
+  auto bits = notification->wait_for(Duration::seconds(2));
   KEXPECT(bits && *bits == 8);
   KEXPECT_EQ(handler->irq_count(), 1u);
   KEXPECT(handler->acknowledge(CapRights::Manage).has_value());
@@ -108,7 +93,7 @@ KTEST(IrqHandler, an_interrupt_arrives_as_a_signal) {
 KTEST(MmioRegion, maps_registers_and_never_ram) {
   void* ram = memory::heap::kmalloc(PAGE_SIZE, PAGE_SIZE);
   KREQUIRE(ram != nullptr);
-  const auto ram_phys =
+  auto ram_phys =
       memory::DirectMap::virt_to_phys(VirtualAddress{reinterpret_cast<std::uintptr_t>(ram)});
   KREQUIRE(ram_phys.has_value());
   KEXPECT(ipc::MmioRegion::create(*ram_phys, PAGE_SIZE).error() == Error::SecurityViolation);
@@ -116,10 +101,10 @@ KTEST(MmioRegion, maps_registers_and_never_ram) {
 
   KEXPECT(ipc::MmioRegion::create(PhysicalAddress{0xFEE00010}, PAGE_SIZE).error() ==
           Error::InvalidAlignment);
-  KEXPECT(ipc::MmioRegion::create(PhysicalAddress{~std::uint64_t{0xFFF}}, 2 * PAGE_SIZE).error() ==
+  KEXPECT(ipc::MmioRegion::create(PhysicalAddress{~0xFFFul}, 2 * PAGE_SIZE).error() ==
           Error::OutOfBounds);
 
-  const PhysicalAddress lapic = lapic_base();
+  PhysicalAddress lapic = lapic_base();
   auto region = made(ipc::MmioRegion::create(lapic, PAGE_SIZE));
   KREQUIRE(region);
 
@@ -129,8 +114,7 @@ KTEST(MmioRegion, maps_registers_and_never_ram) {
           Error::OutOfBounds);
   KEXPECT(region->derive(CapRights::Mint, PAGE_SIZE, PAGE_SIZE, region->cache()).error() ==
           Error::OutOfBounds);
-  KEXPECT(region->derive(CapRights::Mint, 0, ~std::size_t{0}, region->cache()).error() ==
-          Error::OutOfBounds);
+  KEXPECT(region->derive(CapRights::Mint, 0, ~0ul, region->cache()).error() == Error::OutOfBounds);
 
   auto* space = new memory::vmm::AddressSpace(USER_BASE);
   KEXPECT(region->map_into(*space, CapRights::Write).error() == Error::AccessDenied);
@@ -138,9 +122,9 @@ KTEST(MmioRegion, maps_registers_and_never_ram) {
           Error::OutOfBounds);
   KEXPECT(region->map_into(*space, CapRights::Read, PAGE_SIZE).error() == Error::OutOfBounds);
 
-  const auto mapped = region->map_into(*space, CapRights::Read);
+  auto mapped = region->map_into(*space, CapRights::Read);
   KREQUIRE(mapped.has_value());
-  const auto found = space->pagemap().translate(*mapped);
+  auto found = space->pagemap().translate(*mapped);
   KEXPECT(found && found->phys_address == lapic);
   KEXPECT(found && !memory::vmm::has_flag(found->flags, AccessFlags::Write));
   delete space;
@@ -151,8 +135,8 @@ KTEST(MmioRegion, maps_registers_and_never_ram) {
 // outright.
 KTEST(IrqHandler, an_msi_has_a_vector_of_its_own) {
   using hw::interrupts::InterruptManager;
-  const hw::iommu::Source host_bridge{};
-  const std::uint32_t cpu = hw::percpu::id();
+  hw::iommu::Source host_bridge{};
+  std::uint32_t cpu = hw::percpu::id();
 
   KEXPECT(ipc::IrqHandler::create_msi(host_bridge, hw::smp::possible_cpus()).error() ==
           Error::InvalidArgument);
@@ -162,7 +146,7 @@ KTEST(IrqHandler, an_msi_has_a_vector_of_its_own) {
   auto second = made(ipc::IrqHandler::create_msi(host_bridge, cpu));
   KREQUIRE(notification && first && second);
 
-  const std::uint8_t vector = first->vector();
+  std::uint8_t vector = first->vector();
   KEXPECT(InterruptManager::is_dynamic_vector(vector));
   KEXPECT(InterruptManager::is_dynamic_vector(second->vector()));
   KEXPECT_NE(vector, second->vector());
@@ -171,7 +155,7 @@ KTEST(IrqHandler, an_msi_has_a_vector_of_its_own) {
   KEXPECT(!first->gsi().has_value());
   KEXPECT(ipc::IrqHandler::create_vector(vector).error() == Error::InvalidArgument);
 
-  const auto message = first->msi_message();
+  auto message = first->msi_message();
   KEXPECT_EQ(message.address & 0xFFF00000u, 0xFEE00000u);
   if (!hw::iommu::status().interrupt_remapping) {
     KEXPECT_EQ(message.address, hw::apic::msi_address(hw::smp::entry(cpu).apic_id));
@@ -181,7 +165,7 @@ KTEST(IrqHandler, an_msi_has_a_vector_of_its_own) {
   // Delivered as any handler's: an IPI to the vector stands in for the device.
   KEXPECT(first->set_notification(CapRights::Manage, *notification, 4).has_value());
   hw::percpu::lapic().send_self_ipi(vector);
-  const auto bits = notification->wait_for(Duration::seconds(2));
+  auto bits = notification->wait_for(Duration::seconds(2));
   KEXPECT(bits && *bits == 4);
   KEXPECT(first->acknowledge(CapRights::Manage).has_value());
 
@@ -192,7 +176,7 @@ KTEST(IrqHandler, an_msi_has_a_vector_of_its_own) {
   settle();
   KEXPECT(wait_for(
       [vector, cpu] {
-        const auto again = InterruptManager::allocate_vectors(cpu);
+        auto again = InterruptManager::allocate_vectors(cpu);
         if (again) {
           InterruptManager::free_vectors(cpu, *again);
         }
@@ -206,8 +190,8 @@ KTEST(IrqHandler, an_msi_has_a_vector_of_its_own) {
 // its message number in the low bits of the data. Each message signals its own bit of the badge,
 // which therefore has one for each, in a row.
 KTEST(IrqHandler, each_message_of_a_multi_message_msi_signals_its_own_bit) {
-  const hw::iommu::Source host_bridge{};
-  const std::uint32_t cpu = hw::percpu::id();
+  hw::iommu::Source host_bridge{};
+  std::uint32_t cpu = hw::percpu::id();
 
   KEXPECT(ipc::IrqHandler::create_msi(host_bridge, cpu, 0).error() == Error::InvalidArgument);
   KEXPECT(ipc::IrqHandler::create_msi(host_bridge, cpu, 3).error() == Error::InvalidArgument);
@@ -225,7 +209,7 @@ KTEST(IrqHandler, each_message_of_a_multi_message_msi_signals_its_own_bit) {
   }
 
   // As many bits as messages, in a row, and nothing else.
-  for (const std::uint64_t badge : {0x1ul, 0x7ul, 0x1Ful, 0x55ul, 0x0F0Ful}) {
+  for (std::uint64_t badge : {0x1ul, 0x7ul, 0x1Ful, 0x55ul, 0x0F0Ful}) {
     KEXPECT(block->set_notification(CapRights::Manage, *notification, badge).error() ==
             Error::InvalidArgument);
   }
@@ -233,7 +217,7 @@ KTEST(IrqHandler, each_message_of_a_multi_message_msi_signals_its_own_bit) {
   KEXPECT(block->set_notification(CapRights::Manage, *notification, 0xF0).has_value());
   for (std::uint32_t i = 0; i < MESSAGES; ++i) {
     hw::percpu::lapic().send_self_ipi(static_cast<std::uint8_t>(block->vector() + i));
-    const auto bits = notification->wait_for(Duration::seconds(2));
+    auto bits = notification->wait_for(Duration::seconds(2));
     KEXPECT(bits && *bits == (std::uint64_t{0x10} << i));
   }
 
@@ -246,13 +230,13 @@ KTEST(IrqHandler, each_message_of_a_multi_message_msi_signals_its_own_bit) {
 // the driver says the function has the new message. IPIs stand in for the device.
 KTEST(IrqHandler, an_msi_moves_to_another_cpu) {
   using hw::interrupts::InterruptManager;
-  const std::uint32_t self = hw::percpu::id();
-  const std::uint32_t other = support::last_cpu();
+  std::uint32_t self = hw::percpu::id();
+  std::uint32_t other = support::last_cpu();
   if (other == self) {
     KTEST_SKIP("needs a second CPU");
   }
 
-  const hw::iommu::Source host_bridge{};
+  hw::iommu::Source host_bridge{};
   constexpr std::uint32_t MESSAGES = 4;
   auto notification = made(ipc::Notification::create());
   auto block = made(ipc::IrqHandler::create_msi(host_bridge, self, MESSAGES));
@@ -267,13 +251,13 @@ KTEST(IrqHandler, an_msi_moves_to_another_cpu) {
   KREQUIRE(block->set_notification(CapRights::Manage, *notification, 0xF0).has_value());
 
   // Staying where it is moves nothing.
-  const std::uint8_t old_vector = block->vector();
-  const auto before = block->msi_message();
-  const auto stay = block->move_to(CapRights::Manage, self);
+  std::uint8_t old_vector = block->vector();
+  auto before = block->msi_message();
+  auto stay = block->move_to(CapRights::Manage, self);
   KEXPECT(stay && stay->address == before.address && stay->data == before.data);
   KEXPECT_EQ(block->vector(), old_vector);
 
-  const auto moved = block->move_to(CapRights::Manage, other);
+  auto moved = block->move_to(CapRights::Manage, other);
   KREQUIRE(moved.has_value());
   KEXPECT(block->cpu() == std::optional<std::uint32_t>{other});
   KEXPECT_EQ(block->vector() % MESSAGES, 0u);
@@ -290,14 +274,14 @@ KTEST(IrqHandler, an_msi_moves_to_another_cpu) {
 
     // The old block still listens, for a function that sends the old message yet.
     hw::percpu::lapic().send_self_ipi(static_cast<std::uint8_t>(old_vector + 1));
-    const auto bits = notification->wait_for(Duration::seconds(2));
+    auto bits = notification->wait_for(Duration::seconds(2));
     KEXPECT(bits && *bits == 0x20);
     KEXPECT(block->finish_move(CapRights::Manage).has_value());
     KEXPECT(!block->is_moving());
   }
 
   // The old block is free again here: it, or a lower one, is the lowest free block of four.
-  const auto again = InterruptManager::allocate_vectors(self, MESSAGES);
+  auto again = InterruptManager::allocate_vectors(self, MESSAGES);
   KEXPECT(again.has_value() && *again <= old_vector);
   if (again) {
     InterruptManager::free_vectors(self, *again, MESSAGES);
@@ -307,7 +291,7 @@ KTEST(IrqHandler, an_msi_moves_to_another_cpu) {
   for (std::uint32_t i = 0; i < MESSAGES; ++i) {
     hw::percpu::lapic().send_ipi(hw::smp::entry(other).apic_id,
                                  static_cast<std::uint8_t>(block->vector() + i));
-    const auto bits = notification->wait_for(Duration::seconds(2));
+    auto bits = notification->wait_for(Duration::seconds(2));
     KEXPECT(bits && *bits == (std::uint64_t{0x10} << i));
   }
 
@@ -329,18 +313,18 @@ void keep_busy(void*) noexcept { support::spin_for(Duration::milliseconds(50)); 
 // the move waits for it. Given back first, it would find nothing on the vector, or whoever has it
 // next.
 KTEST(IrqHandler, a_move_waits_for_what_is_pending_at_the_old_cpu) {
-  const std::uint32_t self = hw::percpu::id();
-  const std::uint32_t other = support::last_cpu();
+  std::uint32_t self = hw::percpu::id();
+  std::uint32_t other = support::last_cpu();
   if (other == self) {
     KTEST_SKIP("needs a second CPU");
   }
 
-  const hw::iommu::Source host_bridge{};
+  hw::iommu::Source host_bridge{};
   auto notification = made(ipc::Notification::create());
   auto handler = made(ipc::IrqHandler::create_msi(host_bridge, other));
   KREQUIRE(notification && handler);
   KREQUIRE(handler->set_notification(CapRights::Manage, *notification, 2).has_value());
-  const std::uint8_t vector = handler->vector();
+  std::uint8_t vector = handler->vector();
 
   // The other CPU busy with interrupts off, and an interrupt waiting there for it.
   KREQUIRE(hw::ipi::call(other, &keep_busy, nullptr, hw::ipi::Wait::No).has_value());
@@ -358,14 +342,13 @@ KTEST(IrqHandler, a_move_waits_for_what_is_pending_at_the_old_cpu) {
 KTEST(DeviceMemory, keeps_ram_and_the_kernels_registers_out) {
   auto device = made(ipc::DeviceMemory::create());
   KREQUIRE(device);
-  const auto create = [&](PhysicalAddress base, std::size_t size,
-                          CapRights rights = CapRights::Manage) {
+  auto create = [&](PhysicalAddress base, std::size_t size, CapRights rights = CapRights::Manage) {
     return device->create_region(rights, base, size, memory::vmm::CacheMode::Uncacheable, nullptr);
   };
 
   void* ram = memory::heap::kmalloc(PAGE_SIZE, PAGE_SIZE);
   KREQUIRE(ram != nullptr);
-  const auto ram_phys =
+  auto ram_phys =
       memory::DirectMap::virt_to_phys(VirtualAddress{reinterpret_cast<std::uintptr_t>(ram)});
   KREQUIRE(ram_phys.has_value());
   KEXPECT(create(*ram_phys, PAGE_SIZE).error() == Error::SecurityViolation);
@@ -385,8 +368,7 @@ KTEST(DeviceMemory, keeps_ram_and_the_kernels_registers_out) {
           Error::AccessDenied);
   KEXPECT(create(PhysicalAddress{0xFEB00010}, PAGE_SIZE).error() == Error::InvalidAlignment);
   KEXPECT(create(PhysicalAddress{std::uint64_t{1} << 52}, PAGE_SIZE).error() == Error::OutOfBounds);
-  KEXPECT(create(PhysicalAddress{~std::uint64_t{0xFFF}}, 2 * PAGE_SIZE).error() ==
-          Error::OutOfBounds);
+  KEXPECT(create(PhysicalAddress{~0xFFFul}, 2 * PAGE_SIZE).error() == Error::OutOfBounds);
 
   // Registers nobody has: a region like any other.
   KEXPECT(!memory::vmm::is_kernel_device(PhysicalAddress{0xFEB00000}, PAGE_SIZE));
@@ -402,9 +384,9 @@ KTEST(SharedVmObject, mappings_share_and_a_part_stays_within_its_window) {
   KEXPECT_EQ(shared->pages(), 4u);
 
   memory::vmm::AddressSpace& kernel = *memory::vmm::kernel_space();
-  const AccessFlags rw = AccessFlags::Read | AccessFlags::Write;
-  const auto one = shared->map_into(kernel, CapRights::ReadWrite, rw);
-  const auto two = shared->map_into(kernel, CapRights::ReadWrite, rw);
+  AccessFlags rw = AccessFlags::Read | AccessFlags::Write;
+  auto one = shared->map_into(kernel, CapRights::ReadWrite, rw);
+  auto two = shared->map_into(kernel, CapRights::ReadWrite, rw);
   KREQUIRE(one && two);
 
   for (std::uint64_t page = 0; page < 4; ++page) {
@@ -417,15 +399,15 @@ KTEST(SharedVmObject, mappings_share_and_a_part_stays_within_its_window) {
   // A window onto pages 1 and 2.
   auto slice = made(shared->derive(CapRights::Mint, 1, 2));
   KREQUIRE(slice);
-  const auto in_slice = slice->map_into(kernel, CapRights::Read, AccessFlags::Read);
+  auto in_slice = slice->map_into(kernel, CapRights::Read, AccessFlags::Read);
   KREQUIRE(in_slice.has_value());
   KEXPECT_EQ(in_slice->as<volatile std::uint64_t>()[0], 0xF01u);
   KEXPECT_EQ((*in_slice + PAGE_SIZE).as<volatile std::uint64_t>()[0], 0xF02u);
 
   // Physical addresses take Manage as well, which a mapping alone does not.
   constexpr CapRights TRANSLATE = CapRights::Read | CapRights::Manage;
-  const auto page_one = shared->translate(TRANSLATE, 1);
-  const auto slice_zero = slice->translate(TRANSLATE, 0);
+  auto page_one = shared->translate(TRANSLATE, 1);
+  auto slice_zero = slice->translate(TRANSLATE, 0);
   KEXPECT(page_one && slice_zero && *page_one == *slice_zero);
   KEXPECT(shared->translate(CapRights::Read, 1).error() == Error::AccessDenied);
 
@@ -466,17 +448,17 @@ KTEST(DmaPool, buffers_come_from_a_quota_and_stay_put) {
 
   std::array<ipc::DmaSegment, 3> segments{};
   KEXPECT(pool->allocate(kernel, CapRights::ReadWrite, PAGE_SIZE).error() == Error::AccessDenied);
-  const auto buffer = pool->allocate(kernel, ALL, 3 * PAGE_SIZE, false,
-                                     memory::vmm::CacheMode::WriteBack, segments);
+  auto buffer = pool->allocate(kernel, ALL, 3 * PAGE_SIZE, false, memory::vmm::CacheMode::WriteBack,
+                               segments);
   KREQUIRE(buffer.has_value());
   KEXPECT_EQ(pool->allocated(), 3 * PAGE_SIZE);
   KEXPECT(buffer->first_phys_addr.value() == segments[0].phys_addr);
 
   for (std::size_t i = 0; i < segments.size(); ++i) {
-    const VirtualAddress page =
+    VirtualAddress page =
         buffer->virt_addr + static_cast<VirtualAddress::OffsetType>(i * PAGE_SIZE);
     page.as<volatile std::uint64_t>()[0] = 0xD0 + i;
-    const auto found = kernel.pagemap().translate(page);
+    auto found = kernel.pagemap().translate(page);
     KEXPECT(found && found->phys_address.value() == segments[i].phys_addr);
   }
 
@@ -486,7 +468,7 @@ KTEST(DmaPool, buffers_come_from_a_quota_and_stay_put) {
   KEXPECT(pool->free(kernel, ALL, buffer->virt_addr).has_value());
   KEXPECT_EQ(pool->allocated(), 0u);
 
-  const auto whole = pool->allocate(kernel, ALL, 4 * PAGE_SIZE, false);
+  auto whole = pool->allocate(kernel, ALL, 4 * PAGE_SIZE, false);
   KREQUIRE(whole.has_value());
   pool.reset();
   settle();
@@ -535,7 +517,7 @@ KTEST(ThreadCap, follows_its_thread_and_fails_what_it_left_unanswered) {
 
   // This one the thread takes and leaves with: the answer never comes, and the call says so once
   // the thread is destroyed.
-  const auto unanswered = endpoint->call(ctx, Message{0xE0, 1}, answer, 0, CapRights::Write);
+  auto unanswered = endpoint->call(ctx, Message{0xE0, 1}, answer, 0, CapRights::Write);
   KEXPECT(!unanswered && unanswered.error() == Error::NotFound);
 
   KEXPECT(wait_for([&] { return !thread->is_alive(); }));
@@ -591,9 +573,9 @@ KTEST(ThreadCap, faults_go_to_the_fault_endpoint) {
       [](void* arg) noexcept {
         auto* s = static_cast<Scene*>(arg);
         support::sleep_until_set(s->go);
-        const auto first = s->self->send_fault(ipc::FaultMsgLabel::PageFault, 0x1000, 2, 0x4000);
+        auto first = s->self->send_fault(ipc::FaultMsgLabel::PageFault, 0x1000, 2, 0x4000);
         s->first = first ? Error::Success : first.error();
-        const auto second = s->self->send_fault(ipc::FaultMsgLabel::UserException, 6, 0, 0x4004);
+        auto second = s->self->send_fault(ipc::FaultMsgLabel::UserException, 6, 0, 0x4004);
         s->second = second ? Error::Success : second.error();
         s->done.store(true, std::memory_order_release);
       },
@@ -632,12 +614,12 @@ KTEST(ThreadCap, faults_go_to_the_fault_endpoint) {
 KTEST(ProcessCap, gives_its_holder_the_process_and_outlives_it_safely) {
   auto process = made(ipc::ProcessCap::create("capped"));
   KREQUIRE(process);
-  const proc::ProcessId pid = process->pid();
+  proc::ProcessId pid = process->pid();
   constexpr CapRights MANAGE = CapRights::Write | CapRights::Manage;
-  const AccessFlags user_rw = AccessFlags::Read | AccessFlags::Write | AccessFlags::User;
+  AccessFlags user_rw = AccessFlags::Read | AccessFlags::Write | AccessFlags::User;
 
   KEXPECT(process->allocate(CapRights::Write, PAGE_SIZE, user_rw).error() == Error::AccessDenied);
-  const auto memory = process->allocate(MANAGE, 4 * PAGE_SIZE, user_rw);
+  auto memory = process->allocate(MANAGE, 4 * PAGE_SIZE, user_rw);
   KREQUIRE(memory.has_value());
   KEXPECT(!memory->is_upper_half());
   KEXPECT(process->unmap(MANAGE, *memory).has_value());
@@ -646,20 +628,20 @@ KTEST(ProcessCap, gives_its_holder_the_process_and_outlives_it_safely) {
   auto mine = made(CSpace::create());
   auto shared = made(ipc::SharedVmObject::create(2 * PAGE_SIZE));
   KREQUIRE(mine && shared);
-  const auto read_only = mine->insert(*shared, CapRights::Read);
+  auto read_only = mine->insert(*shared, CapRights::Read);
   KREQUIRE(read_only.has_value());
   KEXPECT(process->map_shared(MANAGE, *mine, *read_only, user_rw).error() == Error::AccessDenied);
-  const auto mapped =
+  auto mapped =
       process->map_shared(MANAGE, *mine, *read_only, AccessFlags::Read | AccessFlags::User);
   KEXPECT(mapped.has_value());
 
   // Handing it a capability takes Grant, and gives no more than the mask.
   KEXPECT(process->grant(MANAGE, *mine, *read_only).error() == Error::AccessDenied);
-  const auto granted = process->grant(CapRights::Grant, *mine, *read_only, CapRights::Read);
+  auto granted = process->grant(CapRights::Grant, *mine, *read_only, CapRights::Read);
   KREQUIRE(granted.has_value());
   {
-    const utils::rcu::ReadGuard rcu;
-    const auto entry = process->cspace().lookup(*granted, rcu);
+    utils::rcu::ReadGuard rcu;
+    auto entry = process->cspace().lookup(*granted, rcu);
     KEXPECT(entry && entry->rights() == CapRights::Read && entry->object() == shared.get());
   }
 
@@ -678,7 +660,7 @@ KTEST(ProcessCap, gives_its_holder_the_process_and_outlives_it_safely) {
 }
 
 KTEST(IoPort, enforces_bounds_rights_and_reserved_ports) {
-  const auto root = made(ipc::IoPort::create(0, ipc::IoPort::MAX_PORTS));
+  auto root = made(ipc::IoPort::create(0, ipc::IoPort::MAX_PORTS));
   KREQUIRE(root);
 
   // Reserved 8259 PIC ranges cannot be derived or accessed directly.
@@ -694,7 +676,7 @@ KTEST(IoPort, enforces_bounds_rights_and_reserved_ports) {
   KEXPECT(root->derive(CapRights::Read, 0x80, 1).error() == Error::AccessDenied);
 
   // Derive safe POST port 0x80 (1 byte) and verify rights, width, and overflow bounds.
-  const auto post = root->derive(CapRights::Mint, 0x80, 1);
+  auto post = root->derive(CapRights::Mint, 0x80, 1);
   KREQUIRE(post);
   KEXPECT((*post)->base() == 0x80);
   KEXPECT((*post)->count() == 1);
@@ -724,21 +706,21 @@ KTEST(DeviceMemory, allows_acpi_regions_while_blocking_ram) {
       continue;
     }
 
-    const std::uint64_t min_base = std::max(e.base, static_cast<std::uint64_t>(PAGE_SIZE));
-    const PhysicalAddress aligned{klib::maths::align_up(min_base, PAGE_SIZE)};
+    std::uint64_t min_base = std::max(e.base, static_cast<std::uint64_t>(PAGE_SIZE));
+    PhysicalAddress aligned{klib::maths::align_up(min_base, PAGE_SIZE)};
     if (aligned.value() >= e.base + e.length || (e.base + e.length - aligned.value()) < PAGE_SIZE) {
       continue;
     }
 
     if (e.type == LIMINE_MEMMAP_ACPI_RECLAIMABLE || e.type == LIMINE_MEMMAP_ACPI_NVS) {
       if (!memory::vmm::is_kernel_device(aligned, PAGE_SIZE)) {
-        const auto region = device->create_region(CapRights::Manage, aligned, PAGE_SIZE,
-                                                  memory::vmm::CacheMode::Uncacheable, nullptr);
+        auto region = device->create_region(CapRights::Manage, aligned, PAGE_SIZE,
+                                            memory::vmm::CacheMode::Uncacheable, nullptr);
         KEXPECT(region.has_value());
       }
     } else if (e.type == LIMINE_MEMMAP_USABLE && !checked_ram) {
-      const auto region = device->create_region(CapRights::Manage, aligned, PAGE_SIZE,
-                                                memory::vmm::CacheMode::Uncacheable, nullptr);
+      auto region = device->create_region(CapRights::Manage, aligned, PAGE_SIZE,
+                                          memory::vmm::CacheMode::Uncacheable, nullptr);
       KEXPECT(!region.has_value());
       KEXPECT(region.error() == Error::SecurityViolation);
       checked_ram = true;

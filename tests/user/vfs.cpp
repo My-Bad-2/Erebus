@@ -1,29 +1,17 @@
 // VFS subsystem tests: path canonicalization, TmpFs, DevTmpFs, FsServer capability/share/IoRing
 // enforcement, VfsService mount/reparse/device/owner-cleanup lifecycle, and Namespace client.
-#include "rt/vfs.hpp"
-
-#include <array>
-#include <containers/vector.hpp>
-#include <cstddef>
-#include <cstdint>
 #include <cstring>
-#include <format/kformat.hpp>
-#include <span>
-#include <string_view>
-#include <utility>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "ktest.hpp"
-#include "rt/cap.hpp"
-#include "rt/registry.hpp"
-#include "rt/rpc.hpp"
-#include "rt/thread.hpp"
-#include "support.hpp"
-#include "sys/abi.hpp"
-#include "sys/syscalls.hpp"
-#include "vfs/devtmpfs.hpp"
-#include "vfs/service.hpp"
-#include "vfs/tmpfs.hpp"
-#include "vfs_server/server.hpp"
+import std;
+import erebus.containers;
+import erebus.format;
+import erebus.sys;
+import erebus.rt;
+import erebus.vfs_server;
+import erebus.svc.vfs;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -41,13 +29,13 @@ struct FsHarness {
   [[nodiscard]] static sys::Result<FsHarness*> start(
       vfs_server::FsBackend& backend, const char* name, bool with_ring = true,
       rt::vfs::MountFlags flags = rt::vfs::MountFlags::None) noexcept {
-    const auto ep = sys::cap::create_endpoint();
+    auto ep = sys::cap::create_endpoint();
     if (!ep) {
       return std::unexpected(ep.error());
     }
     sys::CapId bell = sys::NULL_CAP;
     if (with_ring) {
-      const auto created_bell = sys::cap::create_notification();
+      auto created_bell = sys::cap::create_notification();
       if (!created_bell) {
         (void)sys::cap::remove(sys::NULL_CAP, *ep);
         return std::unexpected(created_bell.error());
@@ -104,11 +92,11 @@ struct FsHarness {
 
 constexpr bool check_constexpr_path() noexcept {
   std::array<char, rt::vfs::MAX_PATH> buf{};
-  const auto len = rt::vfs::canonicalize_path("/a/./b/../c//d/", buf);
+  auto len = rt::vfs::canonicalize_path("/a/./b/../c//d/", buf);
   if (!len) {
     return false;
   }
-  const std::string_view sv{buf.data(), *len};
+  std::string_view sv{buf.data(), *len};
   return sv == "/a/c/d" && rt::vfs::is_canonical_path(sv) &&
          !rt::vfs::is_canonical_path("/a/c/d/") && rt::vfs::split_parent_leaf(sv).first == "/a/c" &&
          rt::vfs::split_parent_leaf(sv).second == "d" && rt::vfs::prefix_matches(sv, "/a") &&
@@ -160,19 +148,19 @@ KTEST(TmpFs, crud_truncate_backing_vmo_readdir_and_atomic_rename) {
   KEXPECT_OK(fs.mkdir(0, "/dir", 0755));
   KEXPECT_ERROR(fs.mkdir(0, "/dir", 0755), sys::Error::InvalidState);
 
-  const auto f = fs.open(0, "/dir/hello.txt", rt::vfs::Rights::ReadWrite,
-                         rt::vfs::OpenDisposition::CreateNew, 0644);
+  auto f = fs.open(0, "/dir/hello.txt", rt::vfs::Rights::ReadWrite,
+                   rt::vfs::OpenDisposition::CreateNew, 0644);
   KREQUIRE_OK(f);
-  const std::uint64_t nid = f->node_id;
+  std::uint64_t nid = f->node_id;
 
-  const std::string_view msg = "ErebusVFS";
-  const auto wr = fs.write(nid, 4, std::as_bytes(std::span{msg}), rt::vfs::IoFlags::None);
+  std::string_view msg = "ErebusVFS";
+  auto wr = fs.write(nid, 4, std::as_bytes(std::span{msg}), rt::vfs::IoFlags::None);
   KREQUIRE_OK(wr);
   KEXPECT_EQ(*wr, msg.size());
 
   // Sparse gap [0, 4) must read as zero.
   std::array<std::byte, 16> rbuf{};
-  const auto rd = fs.read(nid, 0, std::span{rbuf}.first(4 + msg.size()));
+  auto rd = fs.read(nid, 0, std::span{rbuf}.first(4 + msg.size()));
   KREQUIRE_OK(rd);
   KEXPECT_EQ(*rd, 4 + msg.size());
   for (std::size_t i = 0; i < 4; ++i) {
@@ -181,10 +169,10 @@ KTEST(TmpFs, crud_truncate_backing_vmo_readdir_and_atomic_rename) {
   KEXPECT_EQ(std::memcmp(rbuf.data() + 4, msg.data(), msg.size()), 0);
 
   // Append writes at EOF.
-  const std::string_view tail = "!";
-  const auto app = fs.write(nid, 0, std::as_bytes(std::span{tail}), rt::vfs::IoFlags::Append);
+  std::string_view tail = "!";
+  auto app = fs.write(nid, 0, std::as_bytes(std::span{tail}), rt::vfs::IoFlags::Append);
   KREQUIRE_OK(app);
-  const auto st = fs.stat_node(nid);
+  auto st = fs.stat_node(nid);
   KREQUIRE_OK(st);
   KEXPECT_EQ(st->size, 4 + msg.size() + 1);
 
@@ -193,16 +181,16 @@ KTEST(TmpFs, crud_truncate_backing_vmo_readdir_and_atomic_rename) {
   KEXPECT_OK(fs.truncate(nid, 14));
   std::array<std::byte, 8> post_trunc{};
   KREQUIRE_OK(fs.read(nid, 6, post_trunc));
-  for (const std::byte b : post_trunc) {
+  for (std::byte b : post_trunc) {
     KEXPECT_EQ(b, std::byte{0});
   }
 
   // BackingVmo derives exact page count for file_size and maps contents.
-  const auto bvmo = fs.get_backing_vmo(nid, rt::vfs::Rights::Read);
+  auto bvmo = fs.get_backing_vmo(nid, rt::vfs::Rights::Read);
   KREQUIRE_OK(bvmo);
   KEXPECT_EQ(bvmo->file_size, 14u);
   KEXPECT_EQ(bvmo->vmo_pages, 1u);
-  const auto mapped = sys::mem::map_object(bvmo->vmo, sys::AccessFlags::Read, 0, bvmo->vmo_pages);
+  auto mapped = sys::mem::map_object(bvmo->vmo, sys::AccessFlags::Read, 0, bvmo->vmo_pages);
   KREQUIRE_OK(mapped);
   const auto* bytes = static_cast<const char*>(*mapped);
   KEXPECT_EQ(bytes[4], 'E');
@@ -214,7 +202,7 @@ KTEST(TmpFs, crud_truncate_backing_vmo_readdir_and_atomic_rename) {
   // Quota check: writing beyond 32-page budget fails with QuotaExceeded without corrupting file.
   std::array<std::byte, 4096> page{};
   for (std::uint64_t off = 0; off < 40; ++off) {
-    const auto wres = fs.write(nid, off * 4096, page, rt::vfs::IoFlags::None);
+    auto wres = fs.write(nid, off * 4096, page, rt::vfs::IoFlags::None);
     if (!wres) {
       KEXPECT_EQ(wres.error(), sys::Error::QuotaExceeded);
       break;
@@ -231,7 +219,7 @@ KTEST(TmpFs, crud_truncate_backing_vmo_readdir_and_atomic_rename) {
     char p[32]{};
     ulib::StringBuffer sb{p, sizeof(p)};
     ulib::format_to(sb, "/many/f{:02}", i);
-    const auto cf =
+    auto cf =
         fs.open(0, sb.view(), rt::vfs::Rights::Write, rt::vfs::OpenDisposition::CreateNew, 0644);
     KREQUIRE_OK(cf);
     fs.close(cf->node_id);
@@ -241,7 +229,7 @@ KTEST(TmpFs, crud_truncate_backing_vmo_readdir_and_atomic_rename) {
   std::uint64_t cursor = 0;
   std::array<rt::vfs::DirEntry, 4> batch_entries{};
   while (true) {
-    const auto batch = fs.readdir(fs.lookup_node(0, "/many").value(), cursor, batch_entries);
+    auto batch = fs.readdir(fs.lookup_node(0, "/many").value(), cursor, batch_entries);
     KREQUIRE_OK(batch);
     total_seen += batch->count;
     if (batch->eof) {
@@ -258,8 +246,8 @@ KTEST(TmpFs, crud_truncate_backing_vmo_readdir_and_atomic_rename) {
   KEXPECT_ERROR(fs.rename(0, "/dir/sub", 0, "/dir/hello.txt"), sys::Error::InvalidArgument);
   KEXPECT_OK(fs.rename(0, "/dir/hello.txt", 0, "/dir/hello.txt"));
 
-  const auto f2 = fs.open(0, "/dir/other.txt", rt::vfs::Rights::ReadWrite,
-                          rt::vfs::OpenDisposition::CreateNew, 0644);
+  auto f2 = fs.open(0, "/dir/other.txt", rt::vfs::Rights::ReadWrite,
+                    rt::vfs::OpenDisposition::CreateNew, 0644);
   KREQUIRE_OK(f2);
   fs.close(f2->node_id);
   KEXPECT_OK(fs.rename(0, "/dir/hello.txt", 0, "/dir/other.txt"));
@@ -272,7 +260,7 @@ KTEST(DevTmpFs, builtins_device_lifecycle_rollback_and_owner_cleanup) {
   KREQUIRE(devfs.valid());
 
   // Builtin /null and /zero I/O.
-  const auto null_f =
+  auto null_f =
       devfs.open(0, "/null", rt::vfs::Rights::ReadWrite, rt::vfs::OpenDisposition::OpenExisting, 0);
   KREQUIRE_OK(null_f);
   std::array<std::byte, 8> buf{std::byte{0xAA}, std::byte{0xBB}};
@@ -280,7 +268,7 @@ KTEST(DevTmpFs, builtins_device_lifecycle_rollback_and_owner_cleanup) {
   KEXPECT_EQ(devfs.write(null_f->node_id, 0, buf, rt::vfs::IoFlags::None).value(), buf.size());
   devfs.close(null_f->node_id);
 
-  const auto zero_f =
+  auto zero_f =
       devfs.open(0, "/zero", rt::vfs::Rights::ReadWrite, rt::vfs::OpenDisposition::OpenExisting, 0);
   KREQUIRE_OK(zero_f);
   KEXPECT_EQ(devfs.read(zero_f->node_id, 0, buf).value(), buf.size());
@@ -288,15 +276,15 @@ KTEST(DevTmpFs, builtins_device_lifecycle_rollback_and_owner_cleanup) {
   KEXPECT_EQ(buf[1], std::byte{0});
   devfs.close(zero_f->node_id);
 
-  const auto ep1 = sys::cap::create_endpoint();
-  const auto ep2 = sys::cap::create_endpoint();
+  auto ep1 = sys::cap::create_endpoint();
+  auto ep2 = sys::cap::create_endpoint();
   KREQUIRE_OK(ep1);
   KREQUIRE_OK(ep2);
   rt::UniqueCap ep1_del{*ep1};
   rt::UniqueCap ep2_del{*ep2};
 
   // Reject capability lacking ClientCall and roll back intermediate "/bad" directory.
-  const auto ro_ep = sys::cap::copy(sys::NULL_CAP, *ep1, sys::NULL_CAP, sys::CapRights::Read);
+  auto ro_ep = sys::cap::copy(sys::NULL_CAP, *ep1, sys::NULL_CAP, sys::CapRights::Read);
   KREQUIRE_OK(ro_ep);
   rt::UniqueCap ro_del{*ro_ep};
   KEXPECT_ERROR(
@@ -304,16 +292,16 @@ KTEST(DevTmpFs, builtins_device_lifecycle_rollback_and_owner_cleanup) {
       sys::Error::PrivilegeEscalationDetected);
   KEXPECT_ERROR(devfs.stat_path(0, "/bad"), sys::Error::NotFound);
 
-  const auto ep1_pub = sys::cap::copy(sys::NULL_CAP, *ep1, sys::NULL_CAP);
-  const auto ep2_pub = sys::cap::copy(sys::NULL_CAP, *ep2, sys::NULL_CAP);
+  auto ep1_pub = sys::cap::copy(sys::NULL_CAP, *ep1, sys::NULL_CAP);
+  auto ep2_pub = sys::cap::copy(sys::NULL_CAP, *ep2, sys::NULL_CAP);
   KREQUIRE_OK(ep1_pub);
   KREQUIRE_OK(ep2_pub);
 
-  const auto dev1 = devfs.publish_device(101, "/block/nvme0", *ep1_pub,
-                                         rt::vfs::NodeKind::BlockDevice, 4096, 512, 0660);
+  auto dev1 = devfs.publish_device(101, "/block/nvme0", *ep1_pub, rt::vfs::NodeKind::BlockDevice,
+                                   4096, 512, 0660);
   KREQUIRE_OK(dev1);
-  const auto dev2 = devfs.publish_device(101, "/block/nvme0p1", *ep2_pub,
-                                         rt::vfs::NodeKind::BlockDevice, 2048, 512, 0660);
+  auto dev2 = devfs.publish_device(101, "/block/nvme0p1", *ep2_pub, rt::vfs::NodeKind::BlockDevice,
+                                   2048, 512, 0660);
   KREQUIRE_OK(dev2);
 
   // Builtins and driver devices cannot be unlinked or renamed via FS ops.
@@ -323,8 +311,8 @@ KTEST(DevTmpFs, builtins_device_lifecycle_rollback_and_owner_cleanup) {
   KEXPECT_ERROR(devfs.unpublish_device(202, *dev1), sys::Error::AccessDenied);
 
   // Opening a driver node returns OpenStatus::Service with a duplicated endpoint cap.
-  const auto opened = devfs.open(0, "/block/nvme0", rt::vfs::Rights::Read,
-                                 rt::vfs::OpenDisposition::OpenExisting, 0);
+  auto opened = devfs.open(0, "/block/nvme0", rt::vfs::Rights::Read,
+                           rt::vfs::OpenDisposition::OpenExisting, 0);
   KREQUIRE_OK(opened);
   KEXPECT_EQ(opened->status, rt::vfs::OpenStatus::Service);
   KEXPECT(!opened->cap.is_null());
@@ -347,13 +335,13 @@ KTEST(FsServer, capabilities_share_modes_vmo_and_ioring) {
     ~HarnessGuard() noexcept { delete h; }
   } guard{harness};
 
-  const auto client_a = sys::cap::mint(sys::NULL_CAP, harness->ep, sys::NULL_CAP,
-                                       sys::CapRights::ClientCall | sys::CapRights::Grant,
-                                       rt::vfs::pack_mount_badge(10, rt::vfs::MountFlags::None));
-  const auto client_b = sys::cap::mint(sys::NULL_CAP, harness->ep, sys::NULL_CAP,
-                                       sys::CapRights::ClientCall | sys::CapRights::Grant,
-                                       rt::vfs::pack_mount_badge(20, rt::vfs::MountFlags::None));
-  const auto client_ro = sys::cap::mint(
+  auto client_a = sys::cap::mint(sys::NULL_CAP, harness->ep, sys::NULL_CAP,
+                                 sys::CapRights::ClientCall | sys::CapRights::Grant,
+                                 rt::vfs::pack_mount_badge(10, rt::vfs::MountFlags::None));
+  auto client_b = sys::cap::mint(sys::NULL_CAP, harness->ep, sys::NULL_CAP,
+                                 sys::CapRights::ClientCall | sys::CapRights::Grant,
+                                 rt::vfs::pack_mount_badge(20, rt::vfs::MountFlags::None));
+  auto client_ro = sys::cap::mint(
       sys::NULL_CAP, harness->ep, sys::NULL_CAP, sys::CapRights::ClientCall | sys::CapRights::Grant,
       rt::vfs::pack_mount_badge(10, rt::vfs::MountFlags::ReadOnly | rt::vfs::MountFlags::NoExec));
   KREQUIRE_OK(client_a);
@@ -363,9 +351,9 @@ KTEST(FsServer, capabilities_share_modes_vmo_and_ioring) {
   rt::UniqueCap b_del{*client_b};
   rt::UniqueCap ro_del{*client_ro};
 
-  const rt::vfs::FsClient cli_a{*client_a};
-  const rt::vfs::FsClient cli_b{*client_b};
-  const rt::vfs::FsClient cli_ro{*client_ro};
+  rt::vfs::FsClient cli_a{*client_a};
+  rt::vfs::FsClient cli_b{*client_b};
+  rt::vfs::FsClient cli_ro{*client_ro};
 
   // Invalid disposition/share/io flags rejected cleanly (cannot bypass ModifyDir/Write).
   KEXPECT_ERROR(
@@ -378,23 +366,23 @@ KTEST(FsServer, capabilities_share_modes_vmo_and_ioring) {
 
   // Monotonic directory capability attenuation.
   KEXPECT_OK(cli_a.mkdir("/sub"));
-  const auto dir_ro =
+  auto dir_ro =
       cli_a.open("/sub", rt::vfs::Rights::Read | rt::vfs::Rights::Stat | rt::vfs::Rights::Traverse);
   KREQUIRE_OK(dir_ro);
-  const rt::vfs::File dir_file{*client_a, dir_ro->handle_id, false};
+  rt::vfs::File dir_file{*client_a, dir_ro->handle_id, false};
   KEXPECT_ERROR(dir_file.open_at("/x", rt::vfs::Rights::Write, rt::vfs::OpenDisposition::CreateNew),
                 sys::Error::AccessDenied);
   KEXPECT_ERROR(cli_a.mkdir("/sub2/nested", dir_ro->handle_id), sys::Error::AccessDenied);
 
   // NT ShareMode enforcement across owners and Rename overwrite protection.
-  const auto excl = cli_a.open("/sub/item.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
-                               rt::vfs::OpenDisposition::CreateNew, rt::vfs::ShareMode::Read);
+  auto excl = cli_a.open("/sub/item.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                         rt::vfs::OpenDisposition::CreateNew, rt::vfs::ShareMode::Read);
   KREQUIRE_OK(excl);
   KEXPECT_ERROR(cli_b.open("/sub/item.bin", rt::vfs::Rights::Write,
                            rt::vfs::OpenDisposition::OpenExisting, rt::vfs::ShareMode::All),
                 sys::Error::WouldBlock);
   KEXPECT_ERROR(cli_b.unlink("/sub/item.bin"), sys::Error::WouldBlock);
-  const auto victim =
+  auto victim =
       cli_b.open("/sub/other.bin", rt::vfs::Rights::ReadWrite, rt::vfs::OpenDisposition::CreateNew);
   KREQUIRE_OK(victim);
   KEXPECT_OK(cli_b.close(victim->handle_id));
@@ -402,13 +390,13 @@ KTEST(FsServer, capabilities_share_modes_vmo_and_ioring) {
   KEXPECT_OK(cli_a.close(excl->handle_id));
 
   // Reopen with All rights for Mode 1, Mode 2, Mode 3, and GetBackingVmo checks.
-  const auto rw = cli_a.open("/sub/item.bin", rt::vfs::Rights::All,
-                             rt::vfs::OpenDisposition::OpenExisting, rt::vfs::ShareMode::All);
+  auto rw = cli_a.open("/sub/item.bin", rt::vfs::Rights::All,
+                       rt::vfs::OpenDisposition::OpenExisting, rt::vfs::ShareMode::All);
   KREQUIRE_OK(rw);
-  const rt::vfs::File fh{*client_a, rw->handle_id, false};
+  rt::vfs::File fh{*client_a, rw->handle_id, false};
 
   // Mode 1 inline I/O.
-  const std::string_view inline_txt = "InlinePayload";
+  std::string_view inline_txt = "InlinePayload";
   KEXPECT_EQ(fh.write_at(0, std::as_bytes(std::span{inline_txt})).value(), inline_txt.size());
   std::array<char, 32> inline_out{};
   KEXPECT_EQ(
@@ -419,7 +407,7 @@ KTEST(FsServer, capabilities_share_modes_vmo_and_ioring) {
   // Mode 2 SharedBuffer VMO I/O + OOB check.
   auto sbuf = rt::vfs::SharedBuffer::create(*client_a, 4096, true);
   KREQUIRE_OK(sbuf);
-  const std::string_view vmo_txt = "ZeroCopyVmoIO";
+  std::string_view vmo_txt = "ZeroCopyVmoIO";
   std::memcpy(sbuf->bytes().data(), vmo_txt.data(), vmo_txt.size());
   KEXPECT_EQ(fh.write_vmo(sbuf->buf_id(), 64, 0, vmo_txt.size()).value(), vmo_txt.size());
   KEXPECT_ERROR(fh.read_vmo(sbuf->buf_id(), 0, 4090, 16), sys::Error::OutOfBounds);
@@ -428,10 +416,10 @@ KTEST(FsServer, capabilities_share_modes_vmo_and_ioring) {
   auto ring = rt::vfs::RingSession::open(*client_a);
   KREQUIRE_OK(ring);
 
-  const std::string_view ring_txt = "AsyncRingData";
+  std::string_view ring_txt = "AsyncRingData";
   std::memcpy(sbuf->bytes().data() + 128, ring_txt.data(), ring_txt.size());
 
-  const auto cqe_w = ring->submit_sync(rt::vfs::FsSqe{
+  auto cqe_w = ring->submit_sync(rt::vfs::FsSqe{
       .user_data = 1,
       .file_offset = 1024,
       .buf_offset = 128,
@@ -444,7 +432,7 @@ KTEST(FsServer, capabilities_share_modes_vmo_and_ioring) {
   KEXPECT_EQ(cqe_w->status, sys::Error::Success);
   KEXPECT_EQ(cqe_w->bytes_transferred, ring_txt.size());
 
-  const auto cqe_r = ring->submit_sync(rt::vfs::FsSqe{
+  auto cqe_r = ring->submit_sync(rt::vfs::FsSqe{
       .user_data = 2,
       .file_offset = 1024,
       .buf_offset = 256,
@@ -458,7 +446,7 @@ KTEST(FsServer, capabilities_share_modes_vmo_and_ioring) {
   KEXPECT_EQ(std::memcmp(sbuf->bytes().data() + 256, ring_txt.data(), ring_txt.size()), 0);
 
   // Handle-0 RingOp::Sync requires Rights::Admin; badged client_b has Admin unless ReadOnly.
-  const auto cqe_sync = ring->submit_sync(rt::vfs::FsSqe{
+  auto cqe_sync = ring->submit_sync(rt::vfs::FsSqe{
       .user_data = 3,
       .handle_id = 0,
       .op = rt::vfs::RingOp::Sync,
@@ -478,7 +466,7 @@ KTEST(FsServer, capabilities_share_modes_vmo_and_ioring) {
   KEXPECT_ERROR(cli_a.close_ring(ring->ring_id()), sys::Error::NotFound);
 
   // ReadOnly + NoExec mount denies Execute GetBackingVmo even on newly opened file.
-  const auto ro_f = cli_ro.open("/sub/item.bin", rt::vfs::Rights::Read | rt::vfs::Rights::Stat);
+  auto ro_f = cli_ro.open("/sub/item.bin", rt::vfs::Rights::Read | rt::vfs::Rights::Stat);
   KREQUIRE_OK(ro_f);
   KEXPECT_ERROR(cli_ro.get_backing_vmo(ro_f->handle_id, rt::vfs::Rights::Execute),
                 sys::Error::AccessDenied);
@@ -498,14 +486,14 @@ KTEST(VfsService, mount_reparse_namespace_and_dead_server_release_owner) {
   KREQUIRE_OK(dev_h);
   KREQUIRE_OK(ext_h);
 
-  const auto mgr_ep = sys::cap::create_endpoint();
+  auto mgr_ep = sys::cap::create_endpoint();
   KREQUIRE_OK(mgr_ep);
 
   vfs::VfsService svc{&dev_fs};
-  const auto root_cap =
+  auto root_cap =
       sys::cap::copy(sys::NULL_CAP, (*root_h)->ep, sys::NULL_CAP,
                      sys::CapRights::ClientCall | sys::CapRights::Grant | sys::CapRights::Mint);
-  const auto dev_cap =
+  auto dev_cap =
       sys::cap::copy(sys::NULL_CAP, (*dev_h)->ep, sys::NULL_CAP,
                      sys::CapRights::ClientCall | sys::CapRights::Grant | sys::CapRights::Mint);
   KREQUIRE_OK(root_cap);
@@ -549,20 +537,20 @@ KTEST(VfsService, mount_reparse_namespace_and_dead_server_release_owner) {
     }
   } mgr_guard{*mgr_ep, svc, *mgr_th, *root_h, *dev_h, *ext_h};
 
-  const auto client1_mgr = sys::cap::mint(sys::NULL_CAP, *mgr_ep, sys::NULL_CAP,
-                                          sys::CapRights::ClientCall | sys::CapRights::Grant, 1001);
-  const auto client2_mgr = sys::cap::mint(sys::NULL_CAP, *mgr_ep, sys::NULL_CAP,
-                                          sys::CapRights::ClientCall | sys::CapRights::Grant, 1002);
+  auto client1_mgr = sys::cap::mint(sys::NULL_CAP, *mgr_ep, sys::NULL_CAP,
+                                    sys::CapRights::ClientCall | sys::CapRights::Grant, 1001);
+  auto client2_mgr = sys::cap::mint(sys::NULL_CAP, *mgr_ep, sys::NULL_CAP,
+                                    sys::CapRights::ClientCall | sys::CapRights::Grant, 1002);
   KREQUIRE_OK(client1_mgr);
   KREQUIRE_OK(client2_mgr);
   rt::UniqueCap c1_del{*client1_mgr};
   rt::UniqueCap c2_del{*client2_mgr};
 
-  const rt::vfs::VfsClient vfs1{*client1_mgr};
-  const rt::vfs::VfsClient vfs2{*client2_mgr};
+  rt::vfs::VfsClient vfs1{*client1_mgr};
+  rt::vfs::VfsClient vfs2{*client2_mgr};
 
   // Reject pre-badged FS endpoint and invalid mount flags on Mount.
-  const auto pre_badged =
+  auto pre_badged =
       sys::cap::mint(sys::NULL_CAP, (*ext_h)->ep, sys::NULL_CAP,
                      sys::CapRights::ClientCall | sys::CapRights::Grant | sys::CapRights::Mint, 7);
   KREQUIRE_OK(pre_badged);
@@ -572,12 +560,12 @@ KTEST(VfsService, mount_reparse_namespace_and_dead_server_release_owner) {
                 sys::Error::InvalidArgument);
 
   // Mount ext_fs ReadOnly at /mnt/ro by client1 (badge 1001).
-  const auto ro_mount = vfs1.mount("/mnt/ro", (*ext_h)->ep, rt::vfs::MountFlags::ReadOnly);
+  auto ro_mount = vfs1.mount("/mnt/ro", (*ext_h)->ep, rt::vfs::MountFlags::ReadOnly);
   KREQUIRE_OK(ro_mount);
   KEXPECT_ERROR(vfs2.unmount(*ro_mount), sys::Error::AccessDenied);
 
   // ResolveMount packs MountFlags::ReadOnly into the minted endpoint badge.
-  const auto res_ro = vfs2.resolve_mount("/mnt/ro/../ro/file.txt");
+  auto res_ro = vfs2.resolve_mount("/mnt/ro/../ro/file.txt");
   KREQUIRE_OK(res_ro);
   KEXPECT_EQ(res_ro->rel_path_view(), "/file.txt");
   KEXPECT(rt::vfs::has_flag(res_ro->flags, rt::vfs::MountFlags::ReadOnly));
@@ -587,17 +575,17 @@ KTEST(VfsService, mount_reparse_namespace_and_dead_server_release_owner) {
   (void)sys::cap::remove(sys::NULL_CAP, res_ro->fs_endpoint);
 
   // Publish a dummy device service under /dev/tty0 and open it via Namespace::open_service().
-  const auto tty_ep = sys::cap::create_endpoint();
+  auto tty_ep = sys::cap::create_endpoint();
   KREQUIRE_OK(tty_ep);
   rt::UniqueCap tty_del{*tty_ep};
-  const auto tty_id = vfs1.publish_device("/tty0", *tty_ep, rt::vfs::NodeKind::CharDevice, 0, 4096);
+  auto tty_id = vfs1.publish_device("/tty0", *tty_ep, rt::vfs::NodeKind::CharDevice, 0, 4096);
   KREQUIRE_OK(tty_id);
 
   rt::vfs::Namespace ns{};
   KREQUIRE_OK(ns.resolve_and_bind(vfs2, "/"));
   KREQUIRE_OK(ns.resolve_and_bind(vfs2, "/dev"));
 
-  const auto svc_cap = ns.open_service("/dev/./tty0");
+  auto svc_cap = ns.open_service("/dev/./tty0");
   KREQUIRE_OK(svc_cap);
   KEXPECT(!svc_cap->is_null());
   (void)sys::cap::remove(sys::NULL_CAP, *svc_cap);
@@ -607,7 +595,7 @@ KTEST(VfsService, mount_reparse_namespace_and_dead_server_release_owner) {
   KREQUIRE_OK(zero_file);
   std::array<std::byte, 4> zbuf{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
   KEXPECT_EQ(zero_file->read(zbuf).value(), 4u);
-  for (const std::byte b : zbuf) {
+  for (std::byte b : zbuf) {
     KEXPECT_EQ(b, std::byte{0});
   }
 
@@ -623,7 +611,7 @@ KTEST(VfsService, mount_reparse_namespace_and_dead_server_release_owner) {
   // Writable root allows open_at(ReadWrite) while rejecting direct data writes to the dir node.
   auto root_dir = ns.open("/", rt::vfs::Rights::All);
   KREQUIRE_OK(root_dir);
-  const std::string_view hi = "hi";
+  std::string_view hi = "hi";
   KEXPECT_ERROR(root_dir->write_at(0, std::as_bytes(std::span{hi})), sys::Error::InvalidArgument);
   auto child_f = root_dir->open_at("/hello", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
                                    rt::vfs::OpenDisposition::CreateNew);
@@ -653,8 +641,8 @@ KTEST(VfsService, mount_reparse_namespace_and_dead_server_release_owner) {
             .stat = rt::vfs::Stat{.node_id = 1, .kind = rt::vfs::NodeKind::Directory},
         };
       }
-      const auto dup = sys::cap::copy(sys::NULL_CAP, m_target_ep, sys::NULL_CAP,
-                                      sys::CapRights::ClientCall | sys::CapRights::Grant);
+      auto dup = sys::cap::copy(sys::NULL_CAP, m_target_ep, sys::NULL_CAP,
+                                sys::CapRights::ClientCall | sys::CapRights::Grant);
       if (!dup) {
         return std::unexpected(dup.error());
       }
@@ -717,8 +705,8 @@ KTEST(VfsService, mount_reparse_namespace_and_dead_server_release_owner) {
     ~ReparseGuard() noexcept { delete h; }
   } reparse_guard{*reparse_h};
 
-  const auto reparse_ep = sys::cap::copy(sys::NULL_CAP, (*reparse_h)->ep, sys::NULL_CAP,
-                                         sys::CapRights::ClientCall | sys::CapRights::Grant);
+  auto reparse_ep = sys::cap::copy(sys::NULL_CAP, (*reparse_h)->ep, sys::NULL_CAP,
+                                   sys::CapRights::ClientCall | sys::CapRights::Grant);
   KREQUIRE_OK(reparse_ep);
   KREQUIRE_OK(ns.bind("/reparse", *reparse_ep, rt::vfs::Rights::All, /*take_ownership=*/true));
 
@@ -730,7 +718,7 @@ KTEST(VfsService, mount_reparse_namespace_and_dead_server_release_owner) {
   rep_zero->close();
 
   // Namespace::open_service chases Reparse -> devfs /tty0 -> Service cap.
-  const auto rep_svc = ns.open_service("/reparse/tty0");
+  auto rep_svc = ns.open_service("/reparse/tty0");
   KREQUIRE_OK(rep_svc);
   KEXPECT(!rep_svc->is_null());
   (void)sys::cap::remove(sys::NULL_CAP, *rep_svc);
@@ -753,7 +741,7 @@ KTEST(VfsService, mount_reparse_namespace_and_dead_server_release_owner) {
   KEXPECT_OK(rt::rpc::call_void(*mgr_ep, std::to_underlying(rt::vfs::VfsOp::ReleaseOwner),
                                 rt::rpc::OwnerReq{.owner_badge = 1001}));
   KEXPECT_ERROR(ns.open_service("/dev/tty0"), sys::Error::NotFound);
-  const auto after = vfs2.resolve_mount("/mnt/ro/file.txt");
+  auto after = vfs2.resolve_mount("/mnt/ro/file.txt");
   KREQUIRE_OK(after);
   KEXPECT_NE(after->mount_id, *ro_mount);  // Falls back to "/" mount.
   (void)sys::cap::remove(sys::NULL_CAP, after->fs_endpoint);
@@ -789,8 +777,8 @@ KTEST(VfsScalability, handles_multiplexed_rings_mounts_and_nodes) {
     auto f =
         tmpfs.open(0, "/seed", rt::vfs::Rights::All, rt::vfs::OpenDisposition::CreateNew, 0644);
     KREQUIRE_OK(f);
-    const std::array<std::byte, 4> payload{std::byte{'o'}, std::byte{'r'}, std::byte{'b'},
-                                           std::byte{'s'}};
+    std::array<std::byte, 4> payload{std::byte{'o'}, std::byte{'r'}, std::byte{'b'},
+                                     std::byte{'s'}};
     KREQUIRE_OK(tmpfs.write(f->node_id, 0, payload, rt::vfs::IoFlags::None));
     tmpfs.close(f->node_id);
   }
@@ -802,10 +790,10 @@ KTEST(VfsScalability, handles_multiplexed_rings_mounts_and_nodes) {
     ~FsGuard() noexcept { delete h; }
   } fs_guard{*fs_h};
 
-  const auto client_ep = sys::cap::mint(sys::NULL_CAP, (*fs_h)->ep, sys::NULL_CAP,
-                                        sys::CapRights::ClientCall | sys::CapRights::Grant, 42);
+  auto client_ep = sys::cap::mint(sys::NULL_CAP, (*fs_h)->ep, sys::NULL_CAP,
+                                  sys::CapRights::ClientCall | sys::CapRights::Grant, 42);
   KREQUIRE_OK(client_ep);
-  const rt::vfs::FsClient cli{*client_ep};
+  rt::vfs::FsClient cli{*client_ep};
 
   // >64 handles for a single owner (past old MAX_HANDLES_PER_OWNER = 64).
   ulib::Vector<std::uint32_t> handles{};
@@ -819,11 +807,11 @@ KTEST(VfsScalability, handles_multiplexed_rings_mounts_and_nodes) {
 
   // >63 IoRings for a single owner (past old MAX_RINGS_PER_OWNER=8, MAX_RINGS=32, and
   // DOORBELL_BUCKETS=63).
-  const auto vmo = sys::cap::create_vmo(4096);
+  auto vmo = sys::cap::create_vmo(4096);
   KREQUIRE_OK(vmo);
-  const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, 1);
+  auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, 1);
   KREQUIRE_OK(mapped);
-  const auto buf_id = cli.register_buffer(*vmo, 4096, true);
+  auto buf_id = cli.register_buffer(*vmo, 4096, true);
   KREQUIRE_OK(buf_id);
 
   ulib::Vector<rt::vfs::RingSession> rings{};
@@ -834,9 +822,9 @@ KTEST(VfsScalability, handles_multiplexed_rings_mounts_and_nodes) {
     KREQUIRE(rings.push_back(std::move(*rs)));
   }
 
-  for (const std::size_t ri : std::array<std::size_t, 3>{0, 63, 65}) {
+  for (std::size_t ri : std::array<std::size_t, 3>{0, 63, 65}) {
     std::memset(*mapped, 0, 4);
-    const auto cqe = rings[ri].submit_sync({
+    auto cqe = rings[ri].submit_sync({
         .user_data = ri + 1,
         .file_offset = 0,
         .buf_offset = 0,
@@ -855,7 +843,7 @@ KTEST(VfsScalability, handles_multiplexed_rings_mounts_and_nodes) {
   (void)cli.unregister_buffer(*buf_id);
   (void)sys::mem::unmap(*mapped);
   (void)sys::cap::remove(sys::NULL_CAP, *vmo);
-  for (const std::uint32_t hid : handles) {
+  for (std::uint32_t hid : handles) {
     KEXPECT_OK(cli.close(hid));
   }
   (void)sys::cap::remove(sys::NULL_CAP, *client_ep);
@@ -863,7 +851,7 @@ KTEST(VfsScalability, handles_multiplexed_rings_mounts_and_nodes) {
   // >64 mounts in VfsService (past old MAX_MOUNTS = 64).
   vfs::VfsService vfs_srv{};
   for (std::uint32_t i = 0; i < 70; ++i) {
-    const auto dup =
+    auto dup =
         sys::cap::copy(sys::NULL_CAP, (*fs_h)->ep, sys::NULL_CAP,
                        sys::CapRights::ClientCall | sys::CapRights::Grant | sys::CapRights::Mint);
     KREQUIRE_OK(dup);

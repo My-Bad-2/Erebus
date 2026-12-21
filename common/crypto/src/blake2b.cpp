@@ -1,7 +1,11 @@
-#include "crypto/blake2b.hpp"
+module;
 
-#include <algorithm>
-#include <bit>
+#include <macros/compiler.h>
+
+module erebus.crypto;
+
+import std;
+import erebus.libc;
 
 namespace KLIB_NAMESPACE::crypto {
 namespace {
@@ -124,7 +128,7 @@ void Blake2b::update(std::span<const std::byte> data) noexcept {
   }
 
   if (m_buf_len > 0) {
-    const std::size_t take = std::min(data.size(), BLOCK_BYTES - m_buf_len);
+    std::size_t take = std::min(data.size(), BLOCK_BYTES - m_buf_len);
     std::memcpy(m_buf.data() + m_buf_len, data.data(), take);
     m_buf_len += static_cast<std::uint32_t>(take);
     data = data.subspan(take);
@@ -162,7 +166,7 @@ void Blake2b::finalize(std::span<std::byte> out) noexcept {
     store_le64(std::span{digest}.subspan(8 * i).first<8>(), m_h[i]);
   }
 
-  const std::size_t n = std::min<std::size_t>(out.size(), m_digest_bytes);
+  std::size_t n = std::min<std::size_t>(out.size(), m_digest_bytes);
   if (n != 0) {
     std::memcpy(out.data(), digest.data(), n);
   }

@@ -1,6 +1,19 @@
-#include <bit/bitfield.hpp>
+module;
 
-#include "utils/locks/locks.hpp"
+#include <macros/bitfield.hpp>
+
+module erebus.kernel;
+
+import erebus.base;
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::utils {
 namespace {

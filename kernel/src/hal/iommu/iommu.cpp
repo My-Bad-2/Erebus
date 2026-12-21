@@ -1,18 +1,31 @@
-#include "hal/iommu/iommu.hpp"
+module;
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <bit>
-#include <limits>
-#include <math/maths.hpp>
-#include <new>
+#include <macros/assert.hpp>
+#include <macros/static_call.hpp>
 
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/smp/percpu.hpp"
-#include "internal.hpp"
-#include "patch/static_call.hpp"
-#include "utils/logger.hpp"
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_iommu;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::hw::iommu {
 using memory::PhysicalAddress;
@@ -101,7 +114,7 @@ interrupts::InterruptRegistration g_fault_registration{&on_fault_interrupt, null
 
 void patch_backend_calls(Kind kind) noexcept {
   if (kind == Kind::IntelVtd) {
-    const std::array ops{
+    std::array ops{
         patch::make_patch_op(&poll_backend_sc, &vtd::poll_faults),
         patch::make_patch_op(&flush_domain_sc, &vtd::flush_domain),
         patch::make_patch_op(&flush_range_sc, &vtd::flush_range),
@@ -118,7 +131,7 @@ void patch_backend_calls(Kind kind) noexcept {
 
     (void)patch::StaticCallPatcher::patch(ops);
   } else if (kind == Kind::AmdVi) {
-    const std::array ops{
+    std::array ops{
         patch::make_patch_op(&poll_backend_sc, &amd::poll_faults),
         patch::make_patch_op(&flush_domain_sc, &amd::flush_domain),
         patch::make_patch_op(&flush_range_sc, &amd::flush_range),
@@ -143,25 +156,25 @@ void patch_backend_calls(Kind kind) noexcept {
     return true;
   }
 
-  const auto domain = create_domain();
+  auto domain = create_domain();
   if (!domain) [[unlikely]] {
     return false;
   }
 
-  const std::uint64_t dom_limit = (*domain)->iova_limit;
+  std::uint64_t dom_limit = (*domain)->iova_limit;
   bool complete = true;
   for (const ReservedRegion& region : regions) {
     if (region.limit < region.base || !is_covered(region.source)) [[unlikely]] {
       continue;
     }
 
-    const std::uint64_t base = klib::maths::align_down(region.base, memory::PAGE_SIZE);
+    std::uint64_t base = klib::maths::align_down(region.base, memory::PAGE_SIZE);
     if (base >= dom_limit) [[unlikely]] {
       complete = false;
       continue;
     }
 
-    const auto aligned_end = klib::maths::align_up_checked(region.limit, memory::PAGE_SIZE);
+    auto aligned_end = klib::maths::align_up_checked(region.limit, memory::PAGE_SIZE);
     std::uint64_t end = dom_limit;
     if (aligned_end) {
       if (*aligned_end == region.limit) {
@@ -195,15 +208,15 @@ void patch_backend_calls(Kind kind) noexcept {
 namespace detail {
 void record_fault(const Fault& fault) noexcept {
   {
-    const utils::IrqSaveGuard guard{g_fault_lock};
+    utils::IrqSaveGuard guard{g_fault_lock};
     g_last_fault = fault;
   }
 
-  if (const FaultCallback cb = g_fault_callback.load(std::memory_order_acquire)) {
+  if (FaultCallback cb = g_fault_callback.load(std::memory_order_acquire)) {
     cb(fault);
   }
 
-  const std::uint64_t seen = g_faults.fetch_add(1, std::memory_order_release);
+  std::uint64_t seen = g_faults.fetch_add(1, std::memory_order_release);
   if (seen < LOGGED_FAULTS) {
     utils::logger::warn("IOMMU: {} fault from {:04x}:{:02x}:{:02x}.{} at {:#x}, reason {:#x}{}\n",
                         fault.write ? "write" : "read", fault.source.segment,
@@ -214,11 +227,11 @@ void record_fault(const Fault& fault) noexcept {
 }
 
 std::uint16_t take_domain_id(std::uint32_t limit) noexcept {
-  const utils::IrqSaveGuard guard{g_domain_id_lock};
-  const std::size_t ids = std::min<std::size_t>(limit, MAX_DOMAIN_IDS);
+  utils::IrqSaveGuard guard{g_domain_id_lock};
+  std::size_t ids = std::min<std::size_t>(limit, MAX_DOMAIN_IDS);
   for (std::size_t word = 0; word * 64 < ids; ++word) {
-    if (const std::uint64_t free = ~g_domain_ids[word]; free != 0) {
-      const auto bit = static_cast<std::size_t>(std::countr_zero(free));
+    if (std::uint64_t free = ~g_domain_ids[word]; free != 0) {
+      auto bit = static_cast<std::size_t>(std::countr_zero(free));
       if (word * 64 + bit >= ids) {
         break;
       }
@@ -233,7 +246,7 @@ std::uint16_t take_domain_id(std::uint32_t limit) noexcept {
 
 void give_domain_id(std::uint16_t id) noexcept {
   KASSERT(id != 0 && id < MAX_DOMAIN_IDS);
-  const utils::IrqSaveGuard guard{g_domain_id_lock};
+  utils::IrqSaveGuard guard{g_domain_id_lock};
   g_domain_ids[id / 64] &= ~(std::uint64_t{1} << (id % 64));
 }
 }  // namespace detail
@@ -260,7 +273,7 @@ void initialize() noexcept {
       utils::logger::warn("IOMMU: not every reserved region could be mapped\n");
     }
 
-    const bool enabled = found.kind == Kind::IntelVtd ? vtd::enable_dma() : amd::enable_dma();
+    bool enabled = found.kind == Kind::IntelVtd ? vtd::enable_dma() : amd::enable_dma();
     g_status.dma_remapping = enabled;
     found.dma_remapping = enabled;
     if (!enabled && found.kind == Kind::AmdVi) {
@@ -271,7 +284,7 @@ void initialize() noexcept {
 
   constexpr auto VECTOR = std::to_underlying(hw::interrupts::InterruptVector::IommuFault);
   hw::interrupts::InterruptManager::register_handler(VECTOR, &g_fault_registration);
-  const std::uint32_t here = hw::percpu::lapic().id();
+  std::uint32_t here = hw::percpu::lapic().id();
   g_status.fault_interrupts = found.kind == Kind::IntelVtd
                                   ? vtd::enable_fault_interrupts(here, VECTOR)
                                   : amd::enable_fault_interrupts(here, VECTOR);
@@ -344,7 +357,7 @@ std::expected<Domain*, Error> create_domain(bool first_stage) noexcept {
       return std::unexpected(Error::NotImplemented);
   }
 
-  const std::uint16_t id = detail::take_domain_id(max_ids);
+  std::uint16_t id = detail::take_domain_id(max_ids);
   if (id == 0) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
@@ -373,7 +386,7 @@ void detach_all(Domain& domain) noexcept {
   while (true) {
     Attachment last;
     {
-      const utils::PreemptGuard<utils::QSpinlock> guard{domain.lock};
+      utils::PreemptGuard<utils::QSpinlock> guard{domain.lock};
       if (domain.attached.empty()) {
         return;
       }
@@ -382,7 +395,7 @@ void detach_all(Domain& domain) noexcept {
     }
 
     if (!detach(domain, last.source, last.options.pasid)) [[unlikely]] {
-      const utils::PreemptGuard<utils::QSpinlock> guard{domain.lock};
+      utils::PreemptGuard<utils::QSpinlock> guard{domain.lock};
       for (std::size_t i = domain.attached.size(); i > 0; --i) {
         const Attachment& cur = domain.attached[i - 1];
         if (cur.source == last.source && cur.options.pasid == last.options.pasid) {
@@ -418,7 +431,7 @@ std::expected<void, Error> attach(Domain& domain, Source source,
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const bool tagged = options.pasid != NO_PASID;
+  bool tagged = options.pasid != NO_PASID;
   if ((tagged && g_status.pasid_limit == 0) || (options.nested && !g_status.nested)) [[unlikely]] {
     return std::unexpected(Error::NotImplemented);
   }
@@ -460,7 +473,7 @@ std::expected<void, Error> map(Domain& domain, std::uint64_t iova, PhysicalAddre
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const auto mapped = domain.table->map(iova, phys, bytes, access);
+  auto mapped = domain.table->map(iova, phys, bytes, access);
   if (mapped) {
     after_map_sc(domain);
   }
@@ -500,7 +513,7 @@ std::optional<Fault> last_fault() noexcept {
     return std::nullopt;
   }
 
-  const utils::IrqSaveGuard guard{g_fault_lock};
+  utils::IrqSaveGuard guard{g_fault_lock};
   return g_last_fault;
 }
 
@@ -515,9 +528,8 @@ std::expected<Domain*, Error> create_passthrough_domain() noexcept {
     return std::unexpected(Error::NotImplemented);
   }
 
-  const std::uint32_t max_ids =
-      g_status.kind == Kind::IntelVtd ? vtd::max_domains() : amd::max_domains();
-  const std::uint16_t id = detail::take_domain_id(max_ids);
+  std::uint32_t max_ids = g_status.kind == Kind::IntelVtd ? vtd::max_domains() : amd::max_domains();
+  std::uint16_t id = detail::take_domain_id(max_ids);
   if (id == 0) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
@@ -530,7 +542,7 @@ std::expected<Domain*, Error> create_passthrough_domain() noexcept {
 
   domain->id = id;
   domain->passthrough = true;
-  domain->iova_limit = ~std::uint64_t{0};
+  domain->iova_limit = ~0ul;
   return domain;
 }
 

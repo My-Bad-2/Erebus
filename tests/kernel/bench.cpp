@@ -1,23 +1,11 @@
-#include "bench.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <atomic>
-#include <cstdint>
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
-#include "core/cspace.hpp"
-#include "core/ipc/endpoint.hpp"
-#include "core/ipc/notification.hpp"
-#include "core/ipc/object_cap.hpp"
-#include "hal/iommu/iommu.hpp"
-#include "ktest.hpp"
-#include "memory/heap.hpp"
-#include "memory/pmm.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "sched/eevdf.hpp"
-#include "sched/fpu_guard.hpp"
-#include "sched/scheduler.hpp"
 #include "sched/support.hpp"
-#include "utils/lock.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -61,17 +49,17 @@ KTEST(BenchKernel, locks_and_counters) {
 KTEST_ALL_CPUS(BenchKernel, qspinlock_contended, cpu) {
   sync_cpus();
   hw::percpu::preempt_disable();
-  const std::uint64_t start = bench::rdtsc_ordered();
+  std::uint64_t start = bench::rdtsc_ordered();
   for (std::uint32_t i = 0; i < 2000; ++i) {
     g_bench_qspin.lock();
     g_bench_qspin_val++;
     g_bench_qspin.unlock();
   }
-  const std::uint64_t end = bench::rdtsc_ordered();
+  std::uint64_t end = bench::rdtsc_ordered();
   hw::percpu::preempt_enable();
   sync_cpus();
   if (cpu == 0) {
-    const std::uint64_t cyc10 = ((end - start) * 10 + 1000) / 2000;
+    std::uint64_t cyc10 = ((end - start) * 10 + 1000) / 2000;
     ktest::detail::print("bench {:<40} {}.{} cyc/op (2000 iters, {} cpus)\n",
                          "kern.qspinlock_contended", cyc10 / 10, cyc10 % 10, cpu_count());
   }
@@ -152,12 +140,12 @@ KTEST(BenchKernel, vmm_pagemap_and_iommu) {
     }
   });
 
-  const auto st = iommu::status();
+  auto st = iommu::status();
   if (st.dma_remapping) {
     auto dom = iommu::create_domain(false);
     KREQUIRE(dom.has_value());
     std::array<PhysicalAddress, 16> frames{};
-    const std::size_t got = pmm::alloc_pages_bulk(pmm::PageMobility::Unmovable, 0, frames);
+    std::size_t got = pmm::alloc_pages_bulk(pmm::PageMobility::Unmovable, 0, frames);
     KREQUIRE_EQ(got, 16u);
 
     constexpr std::uint64_t IOVA = 0x200000;
@@ -217,12 +205,12 @@ KTEST(BenchKernel, eevdf_cspace_notification_and_ipc_switch) {
   KREQUIRE(derived_id.has_value());
 
   bench::report("kern.cspace_lookup_original", 64, 4096, [&] {
-    const utils::rcu::ReadGuard rcu;
+    utils::rcu::ReadGuard rcu;
     auto entry = (*cs)->lookup(*orig_id, rcu);
     bench::do_not_optimize(entry);
   });
   bench::report("kern.cspace_lookup_derived", 64, 4096, [&] {
-    const utils::rcu::ReadGuard rcu;
+    utils::rcu::ReadGuard rcu;
     auto entry = (*cs)->lookup(*derived_id, rcu);
     bench::do_not_optimize(entry);
   });

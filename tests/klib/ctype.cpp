@@ -1,6 +1,8 @@
 #include <cctype>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
+import std;
+import erebus.ktest;
 
 namespace ktest {
 namespace {

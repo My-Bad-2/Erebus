@@ -1,32 +1,16 @@
-#include <algorithm>
-#include <array>
-#include <containers/vector.hpp>
-#include <cstddef>
-#include <cstdint>
-#include <span>
-#include <utility>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "bench.hpp"
-#include "fb/blitter.hpp"
-#include "fb/console/palette.hpp"
-#include "fb/console/renderer.hpp"
-#include "fb/console/text_grid.hpp"
-#include "fb/console/vt_parser.hpp"
-#include "fb/dirty.hpp"
-#include "fb/font/font.hpp"
-#include "fb/font/font_renderer.hpp"
-#include "ktest.hpp"
-#include "root/fault_monitor.hpp"
-#include "root/registry.hpp"
-#include "rt/fb.hpp"
-#include "rt/process_builder.hpp"
-#include "rt/registry.hpp"
-#include "rt/runtime.hpp"
-#include "rt/tar.hpp"
-#include "rt/thread.hpp"
-#include "support.hpp"
-#include "sys/abi.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.base;
+import erebus.simd;
+import erebus.containers;
+import erebus.sys;
+import erebus.rt;
+import erebus.proc;
+import erebus.svc.fb;
+import erebus.svc.root;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -59,20 +43,20 @@ class LiveFbBenchHarness {
       return std::unexpected(sys::Error::NotFound);
     }
 
-    const auto mapped = sys::mem::map_object(bi.initrd, sys::AccessFlags::Read);
+    auto mapped = sys::mem::map_object(bi.initrd, sys::AccessFlags::Read);
     if (!mapped) {
       return std::unexpected(mapped.error());
     }
 
-    const std::span archive{static_cast<const std::byte*>(*mapped), bi.initrd_size};
-    const auto elf_bytes = rt::tar::find(archive, "fb.elf");
+    std::span archive{static_cast<const std::byte*>(*mapped), bi.initrd_size};
+    auto elf_bytes = rt::tar::find(archive, "fb.elf");
     if (!elf_bytes) {
       (void)sys::mem::unmap(*mapped);
       return std::unexpected(elf_bytes.error());
     }
 
-    const auto reg_ep = sys::cap::create_endpoint();
-    const auto fault_ep = sys::cap::create_endpoint();
+    auto reg_ep = sys::cap::create_endpoint();
+    auto fault_ep = sys::cap::create_endpoint();
     if (!reg_ep || !fault_ep) {
       (void)sys::mem::unmap(*mapped);
       if (reg_ep) (void)sys::cap::remove(sys::NULL_CAP, *reg_ep);
@@ -100,8 +84,7 @@ class LiveFbBenchHarness {
     auto ft_th = rt::Thread::spawn(
         "fb-bench-flt",
         [](void* raw) noexcept {
-          const auto ep =
-              sys::CapId{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(raw))};
+          auto ep = sys::CapId{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(raw))};
           root::run_fault_monitor(ep);
         },
         reinterpret_cast<void*>(static_cast<std::uintptr_t>(m_fault_ep.raw())));
@@ -126,7 +109,7 @@ class LiveFbBenchHarness {
     }
     m_fb_proc = *spawned;
 
-    const auto ep = rt::registry::wait_for(rt::fb::SERVICE_NAME, m_reg_ep);
+    auto ep = rt::registry::wait_for(rt::fb::SERVICE_NAME, m_reg_ep);
     if (!ep) {
       return std::unexpected(ep.error());
     }
@@ -143,7 +126,7 @@ class LiveFbBenchHarness {
     }
 
     if (!m_fb_proc.process.is_null()) {
-      const auto pid = sys::proc::id(m_fb_proc.process);
+      auto pid = sys::proc::id(m_fb_proc.process);
       (void)sys::proc::exit(0, m_fb_proc.process);
       if (pid) {
         (void)sys::proc::wait(*pid);
@@ -180,7 +163,7 @@ class LiveFbBenchHarness {
 KTEST(BenchFb, rendering_and_blitting) {
   fb::BitmapFont font;
   KREQUIRE(font.load_psf2(std::as_bytes(std::span{kBenchFontBytes})));
-  const fb::FontRenderer fr{font};
+  fb::FontRenderer fr{font};
 
   fb::console::ConsoleRenderer cr;
   KREQUIRE(cr.init(1024, 768, 1, fr));
@@ -220,13 +203,13 @@ KTEST(BenchFb, rendering_and_blitting) {
     bench::clobber_memory();
   });
 
-  const fb::MutableSurfaceView surf = cr.mutable_surface();
-  const fb::TextStyle st1{.fg = 0x00E2E8F0u, .bg = 0x000F141Bu, .scale = 1, .underline = false};
-  const fb::TextStyle st2{.fg = 0x00E2E8F0u, .bg = 0x000F141Bu, .scale = 2, .underline = false};
+  fb::MutableSurfaceView surf = cr.mutable_surface();
+  fb::TextStyle st1{.fg = 0x00E2E8F0u, .bg = 0x000F141Bu, .scale = 1, .underline = false};
+  fb::TextStyle st2{.fg = 0x00E2E8F0u, .bg = 0x000F141Bu, .scale = 2, .underline = false};
 
   bench::report("fb.font_draw_glyph_1x_256", 8, 64, [&] {
     for (std::uint32_t i = 0; i < 256; ++i) {
-      const std::uint8_t ch = (i & 3u) == 0 ? ' ' : static_cast<std::uint8_t>('!' + (i % 90u));
+      std::uint8_t ch = (i & 3u) == 0 ? ' ' : static_cast<std::uint8_t>('!' + (i % 90u));
       fr.draw_glyph(surf, (i & 63u) * 8u, (i >> 6) * 16u, ch, st1);
     }
     bench::do_not_optimize(surf.data);
@@ -234,7 +217,7 @@ KTEST(BenchFb, rendering_and_blitting) {
 
   bench::report("fb.font_draw_glyph_2x_256", 8, 32, [&] {
     for (std::uint32_t i = 0; i < 256; ++i) {
-      const std::uint8_t ch = (i & 3u) == 0 ? ' ' : static_cast<std::uint8_t>('!' + (i % 90u));
+      std::uint8_t ch = (i & 3u) == 0 ? ' ' : static_cast<std::uint8_t>('!' + (i % 90u));
       fr.draw_glyph(surf, (i & 31u) * 16u, (i >> 5) * 32u, ch, st2);
     }
     bench::do_not_optimize(surf.data);
@@ -270,13 +253,13 @@ KTEST(BenchFb, live_service_ipc_and_mmio) {
 
   LiveFbBenchHarness harness;
   KREQUIRE_OK(harness.start(*bi));
-  const rt::fb::Client cli = harness.client();
+  rt::fb::Client cli = harness.client();
 
-  const auto info = cli.get_info();
+  auto info = cli.get_info();
   KREQUIRE_OK(info);
 
   bench::report("fb.ipc_get_info_rt", 8, 128, [&] {
-    const auto r = cli.get_info();
+    auto r = cli.get_info();
     bench::do_not_optimize(r);
   });
 
@@ -284,29 +267,29 @@ KTEST(BenchFb, live_service_ipc_and_mmio) {
   KREQUIRE_OK(surf);
   std::fill_n(surf->pixels(), (surf->pitch() / 4u) * surf->height(), 0x001E293Bu);
 
-  const std::array<rt::fb::DirtyRect, 1> one_rect{{{.x = 0, .y = 0, .w = 64, .h = 64}}};
+  std::array<rt::fb::DirtyRect, 1> one_rect{{{.x = 0, .y = 0, .w = 64, .h = 64}}};
   bench::report("fb.ipc_present_1rect_64x64", 8, 64, [&] {
-    const auto r = surf->present(one_rect);
+    auto r = surf->present(one_rect);
     bench::do_not_optimize(r);
   });
 
   std::array<rt::fb::DirtyRect, rt::fb::MAX_INLINE_RECTS> overlap_rects{};
   for (std::size_t i = 0; i < overlap_rects.size(); ++i) {
-    const std::uint32_t off = static_cast<std::uint32_t>(i * 4u);
+    std::uint32_t off = static_cast<std::uint32_t>(i * 4u);
     overlap_rects[i] = {.x = off, .y = off, .w = 64, .h = 64};
   }
   bench::report("fb.ipc_present_16rects_overlap", 4, 32, [&] {
-    const auto r = surf->present(overlap_rects);
+    auto r = surf->present(overlap_rects);
     bench::do_not_optimize(r);
   });
 
   bench::report("fb.ipc_present_fullscreen", 2, 16, [&] {
-    const auto r = surf->present();
+    auto r = surf->present();
     bench::do_not_optimize(r);
   });
 
   bench::report("fb.ipc_console_write_64b", 8, 64, [&] {
-    const auto r = cli.console_write(
+    auto r = cli.console_write(
         "\x1b[32m[bench]\x1b[0m framebuffer console throughput sample line 012345\n");
     bench::do_not_optimize(r);
   });

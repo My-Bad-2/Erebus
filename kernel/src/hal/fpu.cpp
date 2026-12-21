@@ -1,13 +1,22 @@
-#include "hal/fpu.hpp"
+module;
 
-#include <algorithm>
-#include <math/maths.hpp>
-#include <memory>
+#include <macros/assert.hpp>
+#include <macros/static_call.hpp>
 
-#include "hal/hal.hpp"
-#include "hal/smp/percpu.hpp"
-#include "utils/assert.hpp"
-#include "utils/logger.hpp"
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :pagemap_detail;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::hw::fpu {
 namespace {
@@ -40,7 +49,7 @@ bool g_compacted = false;
       continue;
     }
 
-    const auto info = CpuInfo::query(0xD, component);
+    auto info = CpuInfo::query(0xD, component);
     if (!compacted) {
       size = std::max<std::size_t>(size, static_cast<std::size_t>(info.ebx) + info.eax);
       continue;

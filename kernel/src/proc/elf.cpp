@@ -1,16 +1,25 @@
-#include "proc/elf.hpp"
+module;
 
-#include <algorithm>
-#include <array>
-#include <bit>
-#include <expected>
-#include <math/maths.hpp>
+#include <elf.h>
 
-#include "crypto/random.hpp"
-#include "hal/user.hpp"
-#include "memory/heap.hpp"
-#include "memory/memory.hpp"
-#include "memory/vmm/vma/vma.hpp"
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :percpu;
+import :pmm;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::proc::elf {
 namespace {
@@ -44,7 +53,7 @@ struct Segment {
 struct Plan {
   std::array<Segment, MAX_LOAD_SEGMENTS> segments{};
   std::size_t count{0};
-  std::uint64_t low{~std::uint64_t{0}};
+  std::uint64_t low{~0ul};
   std::uint64_t high{0};
   std::uint64_t max_align{PAGE_SIZE};
   const Elf64_Phdr* dynamic{nullptr};
@@ -67,12 +76,12 @@ struct Mapped {
 template <typename T>
 [[nodiscard]] auto view(std::span<const std::byte> image, std::uint64_t offset,
                         std::uint64_t count) noexcept -> std::expected<std::span<const T>, Error> {
-  const auto bytes = klib::maths::checked_mul(count, std::uint64_t{sizeof(T)});
+  auto bytes = klib::maths::checked_mul(count, std::uint64_t{sizeof(T)});
   if (!bytes) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const auto end = klib::maths::checked_add(offset, *bytes);
+  auto end = klib::maths::checked_add(offset, *bytes);
   if (!end || *end > image.size()) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
@@ -110,9 +119,9 @@ template <typename T>
 [[nodiscard]] bool range_in_segment(const Segment& seg, std::uint64_t vaddr, std::uint64_t size,
                                     bool page_rounded = false) noexcept {
   std::uint64_t base = page_rounded ? klib::maths::align_down(seg.vaddr, PAGE_SIZE) : seg.vaddr;
-  const std::uint64_t end = page_rounded ? klib::maths::align_up(seg.vaddr + seg.memsz, PAGE_SIZE)
-                                         : (seg.vaddr + seg.memsz);
-  const std::uint64_t limit = end - base;
+  std::uint64_t end = page_rounded ? klib::maths::align_up(seg.vaddr + seg.memsz, PAGE_SIZE)
+                                   : (seg.vaddr + seg.memsz);
+  std::uint64_t limit = end - base;
   return vaddr >= base && vaddr - base <= limit && size <= limit - (vaddr - base);
 }
 
@@ -146,13 +155,13 @@ template <typename T>
     return std::unexpected(Error::InvalidAlignment);
   }
 
-  const auto access = access_of(ph.p_flags);
+  auto access = access_of(ph.p_flags);
   if (!access) [[unlikely]] {
     return std::unexpected(access.error());
   }
 
-  const auto vend = klib::maths::checked_add(ph.p_vaddr, ph.p_memsz);
-  const auto file_end = klib::maths::checked_add(ph.p_offset, ph.p_filesz);
+  auto vend = klib::maths::checked_add(ph.p_vaddr, ph.p_memsz);
+  auto file_end = klib::maths::checked_add(ph.p_offset, ph.p_filesz);
   if (ph.p_filesz > ph.p_memsz || !vend) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -169,8 +178,8 @@ template <typename T>
     return std::unexpected(Error::NotImplemented);
   }
 
-  const std::uint64_t first_page = klib::maths::align_down(ph.p_vaddr, PAGE_SIZE);
-  const auto end_page = klib::maths::align_up_checked(*vend, PAGE_SIZE);
+  std::uint64_t first_page = klib::maths::align_down(ph.p_vaddr, PAGE_SIZE);
+  auto end_page = klib::maths::align_up_checked(*vend, PAGE_SIZE);
   if (!end_page || (plan.count != 0 && first_page < plan.high)) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -196,7 +205,7 @@ template <typename T>
   for (const Elf64_Phdr& ph : phdrs) {
     switch (ph.p_type) {
       case PT_LOAD:
-        if (const auto added = add_segment(plan, ph, image); !added) [[unlikely]] {
+        if (auto added = add_segment(plan, ph, image); !added) [[unlikely]] {
           return std::unexpected(added.error());
         }
         break;
@@ -256,20 +265,20 @@ template <typename T>
   std::uint64_t base = plan.low;
   if (ehdr.e_type == ET_DYN) {
     if (!pie_base.is_null()) {
-      const std::uint64_t required = std::max<std::uint64_t>(PAGE_SIZE, plan.max_align);
+      std::uint64_t required = std::max<std::uint64_t>(PAGE_SIZE, plan.max_align);
       if (!pie_base.is_aligned(required)) [[unlikely]] {
         return std::unexpected(Error::InvalidAlignment);
       }
 
       base = pie_base.value();
     } else {
-      const std::uint64_t align = std::max<std::uint64_t>(PIE_ALIGN, plan.max_align);
-      const std::uint64_t low = klib::maths::align_up(PIE_LOW, align);
+      std::uint64_t align = std::max<std::uint64_t>(PIE_ALIGN, plan.max_align);
+      std::uint64_t low = klib::maths::align_up(PIE_LOW, align);
       if (low >= PIE_LOW + PIE_SPAN || align > PIE_SPAN - (low - PIE_LOW)) [[unlikely]] {
         return std::unexpected(Error::InvalidAlignment);
       }
 
-      const std::uint64_t slots = (PIE_LOW + PIE_SPAN - low) / align;
+      std::uint64_t slots = (PIE_LOW + PIE_SPAN - low) / align;
       base = low + crypto::random::below(slots) * align;
     }
   }
@@ -328,9 +337,9 @@ class Patcher {
       return std::unexpected(Error::InvalidAlignment);
     }
 
-    const std::uint64_t base = klib::maths::align_down(address, PAGE_SIZE);
+    std::uint64_t base = klib::maths::align_down(address, PAGE_SIZE);
     if (base != m_base || m_page == nullptr) {
-      if (const auto flushed = flush(); !flushed) [[unlikely]] {
+      if (auto flushed = flush(); !flushed) [[unlikely]] {
         return std::unexpected(flushed.error());
       }
 
@@ -341,9 +350,9 @@ class Patcher {
         }
       }
 
-      if (const auto read = m_space.read_bytes(VirtualAddress{base}, std::span{m_page, PAGE_SIZE});
-          !read) [[unlikely]] {
-        m_base = ~std::uint64_t{0};
+      if (auto read = m_space.read_bytes(VirtualAddress{base}, std::span{m_page, PAGE_SIZE}); !read)
+          [[unlikely]] {
+        m_base = ~0ul;
         return std::unexpected(read.error());
       }
 
@@ -356,7 +365,7 @@ class Patcher {
 
   memory::vmm::AddressSpace& m_space;
   std::byte* m_page{nullptr};
-  std::uint64_t m_base{~std::uint64_t{0}};
+  std::uint64_t m_base{~0ul};
   bool m_dirty{false};
 };
 
@@ -368,8 +377,7 @@ class Patcher {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const auto entries =
-      view<Elf64_Dyn>(image, dynamic.p_offset, dynamic.p_filesz / sizeof(Elf64_Dyn));
+  auto entries = view<Elf64_Dyn>(image, dynamic.p_offset, dynamic.p_filesz / sizeof(Elf64_Dyn));
   if (!entries) [[unlikely]] {
     return std::unexpected(entries.error());
   }
@@ -385,7 +393,7 @@ class Patcher {
       break;
     }
 
-    const std::uint64_t value = entry.d_un.d_val;
+    std::uint64_t value = entry.d_un.d_val;
     switch (entry.d_tag) {
       case DT_RELA:
         rela = value;
@@ -433,8 +441,8 @@ class Patcher {
   Patcher patcher{space};
 
   if (rela_size != 0) {
-    const auto at = file_offset_of(plan, rela, rela_size);
-    const auto relas = at.and_then([&](std::uint64_t offset) {
+    auto at = file_offset_of(plan, rela, rela_size);
+    auto relas = at.and_then([&](std::uint64_t offset) {
       return view<Elf64_Rela>(image, offset, rela_size / sizeof(Elf64_Rela));
     });
     if (!relas) [[unlikely]] {
@@ -454,12 +462,12 @@ class Patcher {
             return std::unexpected(Error::SecurityViolation);
           }
 
-          const auto target = klib::maths::checked_add(r.r_offset, std::uint64_t{bias});
+          auto target = klib::maths::checked_add(r.r_offset, std::uint64_t{bias});
           if (!target) [[unlikely]] {
             return std::unexpected(Error::OutOfBounds);
           }
 
-          if (const auto done = patcher.set(*target, bias + r.r_addend); !done) [[unlikely]] {
+          if (auto done = patcher.set(*target, bias + r.r_addend); !done) [[unlikely]] {
             return done;
           }
           break;
@@ -471,8 +479,8 @@ class Patcher {
   }
 
   if (relr_size != 0) {
-    const auto at = file_offset_of(plan, relr, relr_size);
-    const auto words = at.and_then([&](std::uint64_t offset) {
+    auto at = file_offset_of(plan, relr, relr_size);
+    auto words = at.and_then([&](std::uint64_t offset) {
       return view<Elf64_Xword>(image, offset, relr_size / sizeof(Elf64_Xword));
     });
 
@@ -482,22 +490,22 @@ class Patcher {
 
     bool has_base = false;
     std::uint64_t where_linked = 0;
-    for (const Elf64_Xword word : *words) {
+    for (Elf64_Xword word : *words) {
       if ((word & 1) == 0) {
         if (!is_in_image(plan, word, sizeof(std::uint64_t), true)) [[unlikely]] {
           return std::unexpected(Error::SecurityViolation);
         }
 
-        const auto target = klib::maths::checked_add(word, std::uint64_t{bias});
+        auto target = klib::maths::checked_add(word, std::uint64_t{bias});
         if (!target) [[unlikely]] {
           return std::unexpected(Error::OutOfBounds);
         }
 
-        if (const auto done = patcher.add(*target, bias); !done) [[unlikely]] {
+        if (auto done = patcher.add(*target, bias); !done) [[unlikely]] {
           return done;
         }
 
-        const auto next = klib::maths::checked_add(word, std::uint64_t{sizeof(std::uint64_t)});
+        auto next = klib::maths::checked_add(word, std::uint64_t{sizeof(std::uint64_t)});
         if (!next) [[unlikely]] {
           return std::unexpected(Error::OutOfBounds);
         }
@@ -517,19 +525,18 @@ class Patcher {
             return std::unexpected(Error::SecurityViolation);
           }
 
-          const auto target = klib::maths::checked_add(at_linked, std::uint64_t{bias});
+          auto target = klib::maths::checked_add(at_linked, std::uint64_t{bias});
           if (!target) [[unlikely]] {
             return std::unexpected(Error::OutOfBounds);
           }
 
-          if (const auto done = patcher.add(*target, bias); !done) [[unlikely]] {
+          if (auto done = patcher.add(*target, bias); !done) [[unlikely]] {
             return done;
           }
         }
 
         if (bits > 1) {
-          const auto stepped =
-              klib::maths::checked_add(at_linked, std::uint64_t{sizeof(std::uint64_t)});
+          auto stepped = klib::maths::checked_add(at_linked, std::uint64_t{sizeof(std::uint64_t)});
           if (!stepped) [[unlikely]] {
             return std::unexpected(Error::OutOfBounds);
           }
@@ -538,8 +545,7 @@ class Patcher {
         }
       }
 
-      const auto next =
-          klib::maths::checked_add(where_linked, std::uint64_t{63 * sizeof(std::uint64_t)});
+      auto next = klib::maths::checked_add(where_linked, std::uint64_t{63 * sizeof(std::uint64_t)});
       if (!next) [[unlikely]] {
         return std::unexpected(Error::OutOfBounds);
       }
@@ -565,30 +571,29 @@ class Patcher {
 
 [[nodiscard]] auto validate_internal(std::span<const std::byte> image) noexcept
     -> std::expected<ValidatedImage, Error> {
-  const auto header = view<Elf64_Ehdr>(image, 0, 1);
+  auto header = view<Elf64_Ehdr>(image, 0, 1);
   if (!header) [[unlikely]] {
     return std::unexpected(header.error());
   }
 
   const Elf64_Ehdr& ehdr = header->front();
-  const bool valid_magic = std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0;
+  bool valid_magic = std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0;
 
-  const bool valid_ident = valid_magic && ehdr.e_ident[EI_CLASS] == ELFCLASS64 &&
-                           ehdr.e_ident[EI_DATA] == ELFDATA2LSB &&
-                           ehdr.e_ident[EI_VERSION] == EV_CURRENT;
+  bool valid_ident = valid_magic && ehdr.e_ident[EI_CLASS] == ELFCLASS64 &&
+                     ehdr.e_ident[EI_DATA] == ELFDATA2LSB && ehdr.e_ident[EI_VERSION] == EV_CURRENT;
 
-  const bool valid_arch = ehdr.e_version == EV_CURRENT && ehdr.e_machine == EM_X86_64 &&
-                          (ehdr.e_type == ET_EXEC || ehdr.e_type == ET_DYN);
+  bool valid_arch = ehdr.e_version == EV_CURRENT && ehdr.e_machine == EM_X86_64 &&
+                    (ehdr.e_type == ET_EXEC || ehdr.e_type == ET_DYN);
 
-  const bool valid_layout = ehdr.e_ehsize >= sizeof(Elf64_Ehdr) && ehdr.e_ehsize <= image.size() &&
-                            ehdr.e_phnum > 0 && ehdr.e_phnum != PN_XNUM &&
-                            ehdr.e_phentsize == sizeof(Elf64_Phdr);
+  bool valid_layout = ehdr.e_ehsize >= sizeof(Elf64_Ehdr) && ehdr.e_ehsize <= image.size() &&
+                      ehdr.e_phnum > 0 && ehdr.e_phnum != PN_XNUM &&
+                      ehdr.e_phentsize == sizeof(Elf64_Phdr);
 
   if (!valid_ident || !valid_arch || !valid_layout) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const auto phdrs = view<Elf64_Phdr>(image, ehdr.e_phoff, ehdr.e_phnum);
+  auto phdrs = view<Elf64_Phdr>(image, ehdr.e_phoff, ehdr.e_phnum);
   if (!phdrs) [[unlikely]] {
     return std::unexpected(phdrs.error());
   }
@@ -616,18 +621,18 @@ auto validate(std::span<const std::byte> image) noexcept
 
 auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
           VirtualAddress pie_base) noexcept -> std::expected<LoadedImage, Error> {
-  const auto validated = validate_internal(image);
+  auto validated = validate_internal(image);
   if (!validated) [[unlikely]] {
     return std::unexpected(validated.error());
   }
 
   const Elf64_Ehdr& ehdr = *validated->ehdr;
-  const auto plan = make_plan(validated->phdrs, image);
+  auto plan = make_plan(validated->phdrs, image);
   if (!plan) [[unlikely]] {
     return std::unexpected(plan.error());
   }
 
-  const auto bias = choose_bias(ehdr, *plan, pie_base);
+  auto bias = choose_bias(ehdr, *plan, pie_base);
   if (!bias) [[unlikely]] {
     return std::unexpected(bias.error());
   }
@@ -636,7 +641,7 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const bool is_pie = ehdr.e_type == ET_DYN;
+  bool is_pie = ehdr.e_type == ET_DYN;
 
   std::uint64_t tls_vaddr = 0;
   if (plan->tls != nullptr) {
@@ -645,9 +650,9 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
       return std::unexpected(Error::InvalidAlignment);
     }
 
-    const auto tls_mend = klib::maths::checked_add(tls.p_vaddr, tls.p_memsz);
-    const auto tls_fend = klib::maths::checked_add(tls.p_offset, tls.p_filesz);
-    const auto tls_biased = klib::maths::checked_add(tls.p_vaddr, std::uint64_t{*bias});
+    auto tls_mend = klib::maths::checked_add(tls.p_vaddr, tls.p_memsz);
+    auto tls_fend = klib::maths::checked_add(tls.p_offset, tls.p_filesz);
+    auto tls_biased = klib::maths::checked_add(tls.p_vaddr, std::uint64_t{*bias});
     if (tls.p_filesz > tls.p_memsz || !tls_mend || !tls_biased ||
         !klib::maths::checked_add(*tls_mend, std::uint64_t{*bias})) [[unlikely]] {
       return std::unexpected(Error::InvalidArgument);
@@ -666,8 +671,8 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
 
   std::uint64_t phdr_vaddr = 0;
   if (plan->phdr != nullptr) {
-    const std::uint64_t phdrs_bytes = static_cast<std::uint64_t>(ehdr.e_phnum) * ehdr.e_phentsize;
-    const auto biased_phdr = klib::maths::checked_add(plan->phdr->p_vaddr, std::uint64_t{*bias});
+    std::uint64_t phdrs_bytes = static_cast<std::uint64_t>(ehdr.e_phnum) * ehdr.e_phentsize;
+    auto biased_phdr = klib::maths::checked_add(plan->phdr->p_vaddr, std::uint64_t{*bias});
     if (!biased_phdr || !is_in_image(*plan, plan->phdr->p_vaddr, phdrs_bytes, false)) [[unlikely]] {
       return std::unexpected(Error::OutOfBounds);
     }
@@ -678,9 +683,9 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
   std::uint64_t relro_start = 0;
   std::uint64_t relro_end = 0;
   if (plan->relro != nullptr) {
-    const auto linked_end = klib::maths::checked_add(plan->relro->p_vaddr, plan->relro->p_memsz);
-    const auto biased_start = klib::maths::checked_add(plan->relro->p_vaddr, std::uint64_t{*bias});
-    const auto biased_end =
+    auto linked_end = klib::maths::checked_add(plan->relro->p_vaddr, plan->relro->p_memsz);
+    auto biased_start = klib::maths::checked_add(plan->relro->p_vaddr, std::uint64_t{*bias});
+    auto biased_end =
         linked_end ? klib::maths::checked_add(*linked_end, std::uint64_t{*bias}) : std::nullopt;
     if (!linked_end || !biased_start || !biased_end ||
         (plan->relro->p_memsz != 0 &&
@@ -695,7 +700,7 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
 
   std::array<Mapped, MAX_LOAD_SEGMENTS> mapped{};
   std::size_t mapped_count = 0;
-  const auto fail = [&](Error error) -> std::expected<LoadedImage, Error> {
+  auto fail = [&](Error error) -> std::expected<LoadedImage, Error> {
     while (mapped_count != 0) {
       (void)space.free(mapped[--mapped_count].base);
     }
@@ -705,10 +710,10 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
 
   for (std::size_t i = 0; i < plan->count; ++i) {
     const Segment& s = plan->segments[i];
-    const std::uint64_t first_page = klib::maths::align_down(s.vaddr, PAGE_SIZE);
-    const std::size_t size = klib::maths::align_up(s.vaddr + s.memsz, PAGE_SIZE) - first_page;
+    std::uint64_t first_page = klib::maths::align_down(s.vaddr, PAGE_SIZE);
+    std::size_t size = klib::maths::align_up(s.vaddr + s.memsz, PAGE_SIZE) - first_page;
 
-    const auto base =
+    auto base =
         space.alloc(size, LOADING, memory::vmm::CacheMode::WriteBack, memory::vmm::PageSize::Size4K,
                     memory::vmm::VMAType::Anonymous, 0, VirtualAddress{first_page + *bias});
     if (!base) [[unlikely]] {
@@ -718,7 +723,7 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
     mapped[mapped_count++] = Mapped{.base = *base, .size = size, .access = s.access};
 
     if (s.filesz != 0) {
-      const auto copied =
+      auto copied =
           space.write_bytes(VirtualAddress{s.vaddr + *bias}, image.subspan(s.offset, s.filesz));
       if (!copied) [[unlikely]] {
         return fail(copied.error());
@@ -727,14 +732,14 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
   }
 
   if (is_pie && plan->dynamic != nullptr) {
-    if (const auto relocated = relocate(space, image, *plan, *bias); !relocated) [[unlikely]] {
+    if (auto relocated = relocate(space, image, *plan, *bias); !relocated) [[unlikely]] {
       return fail(relocated.error());
     }
   }
 
   for (std::size_t i = 0; i < mapped_count; ++i) {
     if (mapped[i].access != LOADING) {
-      if (const auto done = space.protect(mapped[i].base, mapped[i].size, mapped[i].access); !done)
+      if (auto done = space.protect(mapped[i].base, mapped[i].size, mapped[i].access); !done)
           [[unlikely]] {
         return fail(done.error());
       }
@@ -742,8 +747,8 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
   }
 
   if (plan->relro != nullptr && relro_start < relro_end) {
-    if (const auto done = space.protect(VirtualAddress{relro_start}, relro_end - relro_start,
-                                        AccessFlags::User | AccessFlags::Read);
+    if (auto done = space.protect(VirtualAddress{relro_start}, relro_end - relro_start,
+                                  AccessFlags::User | AccessFlags::Read);
         !done) [[unlikely]] {
       return fail(done.error());
     }
@@ -763,7 +768,7 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
   if (plan->phdr == nullptr) {
     for (std::size_t i = 0; i < plan->count; ++i) {
       const Segment& s = plan->segments[i];
-      const std::uint64_t table = static_cast<std::uint64_t>(ehdr.e_phnum) * ehdr.e_phentsize;
+      std::uint64_t table = static_cast<std::uint64_t>(ehdr.e_phnum) * ehdr.e_phentsize;
       if (ehdr.e_phoff >= s.offset && ehdr.e_phoff - s.offset <= s.filesz &&
           table <= s.filesz - (ehdr.e_phoff - s.offset)) {
         result.phdr_vaddr = VirtualAddress{s.vaddr + (ehdr.e_phoff - s.offset) + *bias};
@@ -788,13 +793,13 @@ auto spawn_from_elf(std::string_view name, std::span<const std::byte> image, std
                     const sched::UserThreadCreateOptions& opts, Process* parent,
                     Process::ThreadSetup setup, void* setup_context) noexcept
     -> std::expected<SpawnedProcess, Error> {
-  const auto created = Process::create(name, parent);
+  auto created = Process::create(name, parent);
   if (!created) [[unlikely]] {
     return std::unexpected(created.error());
   }
 
   Process* process = *created;
-  const auto fail = [&](Error error) -> std::expected<SpawnedProcess, Error> {
+  auto fail = [&](Error error) -> std::expected<SpawnedProcess, Error> {
     process->discard();
     return std::unexpected(error);
   };
@@ -804,13 +809,13 @@ auto spawn_from_elf(std::string_view name, std::span<const std::byte> image, std
     return fail(Error::InvalidState);
   }
 
-  const auto loaded = load(*space, image);
+  auto loaded = load(*space, image);
   if (!loaded) [[unlikely]] {
     return fail(loaded.error());
   }
 
   ThreadNote note{.setup = setup, .context = setup_context};
-  const auto thread = process->spawn_thread(name, loaded->entry, arg, opts, &note_thread, &note);
+  auto thread = process->spawn_thread(name, loaded->entry, arg, opts, &note_thread, &note);
   if (!thread) [[unlikely]] {
     return fail(thread.error());
   }

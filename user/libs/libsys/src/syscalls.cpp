@@ -1,8 +1,7 @@
-#include "sys/syscalls.hpp"
+module erebus.sys;
 
-#include <algorithm>
-
-#include "sys/invoker.hpp"
+import std;
+import :invoker;
 
 namespace user::sys {
 namespace {
@@ -21,13 +20,13 @@ constinit thread_local IpcBuffer* t_ipc_buffer = nullptr;
   msg.tag = MsgTag::make(label, static_cast<std::uint8_t>(words.size()),
                          static_cast<std::uint8_t>(caps.size()));
 
-  const std::size_t inline_count = std::min<std::size_t>(words.size(), MsgTag::MAX_INLINE_WORDS);
+  std::size_t inline_count = std::min<std::size_t>(words.size(), MsgTag::MAX_INLINE_WORDS);
   std::copy_n(words.begin(), inline_count, msg.words.begin());
 
   if (words.size() > MsgTag::MAX_INLINE_WORDS || !caps.empty()) {
     IpcBuffer* buf = t_ipc_buffer;
     if (buf == nullptr) [[unlikely]] {
-      const auto init = ipc::init_default_buffer();
+      auto init = ipc::init_default_buffer();
       if (!init) [[unlikely]] {
         return std::unexpected(init.error());
       }
@@ -106,7 +105,7 @@ IpcBuffer* default_buffer() noexcept { return t_ipc_buffer; }
 Result<void> send_extended(CapId endpoint, std::uint32_t label,
                            std::span<const std::uint64_t> words,
                            std::span<const CapTransfer> caps) noexcept {
-  const auto staged = stage_message(label, words, caps);
+  auto staged = stage_message(label, words, caps);
   if (!staged) [[unlikely]] {
     return std::unexpected(staged.error());
   }
@@ -117,7 +116,7 @@ Result<void> send_extended(CapId endpoint, std::uint32_t label,
 Result<Message> call_extended(CapId endpoint, std::uint32_t label,
                               std::span<const std::uint64_t> words,
                               std::span<const CapTransfer> caps) noexcept {
-  const auto staged = stage_message(label, words, caps);
+  auto staged = stage_message(label, words, caps);
   if (!staged) [[unlikely]] {
     return std::unexpected(staged.error());
   }
@@ -256,8 +255,8 @@ Result<void> domain_attach(CapId domain, CapId iommu, std::uint64_t function,
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const bool tagged = options.pasid != NO_PASID;
-  const std::uint64_t flags =
+  bool tagged = options.pasid != NO_PASID;
+  std::uint64_t flags =
       (options.device_iotlb ? 1u << 0 : 0) | (tagged ? 1u << 1 : 0) |
       (options.nested ? 1u << 2 : 0) | (std::uint64_t{options.ats_queue_depth} << 8) |
       (std::uint64_t{options.gcr3_levels} << 16) | (options.untagged_first_stage ? 1u << 18 : 0);
@@ -267,7 +266,7 @@ Result<void> domain_attach(CapId domain, CapId iommu, std::uint64_t function,
 
 Result<void> domain_detach(CapId domain, CapId iommu, std::uint64_t function,
                            std::uint32_t pasid) noexcept {
-  const bool tagged = pasid != NO_PASID;
+  bool tagged = pasid != NO_PASID;
   return SyscallInvoker::invoke_as<void>(Syscall::DevDomainDetach, domain, iommu, function,
                                          tagged ? 1u << 1 : 0, tagged ? pasid : 0);
 }

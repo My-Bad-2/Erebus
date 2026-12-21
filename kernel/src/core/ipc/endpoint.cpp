@@ -1,14 +1,28 @@
-#include "core/ipc/endpoint.hpp"
+module;
 
-#include <algorithm>
-#include <utility>
+#include <macros/assert.hpp>
 
-#include "core/ipc/notification.hpp"
-#include "core/ipc/object_cap.hpp"
-#include "hal/smp/percpu.hpp"
-#include "proc/process.hpp"
-#include "sched/scheduler.hpp"
-#include "utils/assert.hpp"
+module erebus.kernel;
+
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::ipc {
 namespace {
@@ -21,7 +35,7 @@ using Guard = utils::PreemptGuard<utils::QSpinlock>;
     return 0;
   }
 
-  const utils::rcu::ReadGuard rcu;
+  utils::rcu::ReadGuard rcu;
   Notification* bound = ctx.bound_notification();
   if (bound == nullptr) [[unlikely]] {
     return 0;
@@ -200,7 +214,7 @@ void Endpoint::deliver(const ThreadIpcContext& sender, const Message& message, s
 
   into.tag.set_length(length);
 
-  const std::uint8_t caps = std::min(message.tag.get_extra_caps(), MsgTag::MAX_EXTRA_CAPS);
+  std::uint8_t caps = std::min(message.tag.get_extra_caps(), MsgTag::MAX_EXTRA_CAPS);
   into.tag.set_extra_caps(caps);
   if (receiver.m_buffer != nullptr && receiver.m_buffer->received_cap_count != 0) [[unlikely]] {
     receiver.m_buffer->received_cap_count = 0;
@@ -234,10 +248,10 @@ void Endpoint::deliver(const ThreadIpcContext& sender, const Message& message, s
       break;
     }
 
-    const bool move = item.move != 0;
+    bool move = item.move != 0;
     item_was_moved[i] = move;
-    const auto granted = move ? sender.cspace()->move(item.src_cap, *receiver.cspace())
-                              : copy_or_mint(*sender.cspace(), *receiver.cspace(), item);
+    auto granted = move ? sender.cspace()->move(item.src_cap, *receiver.cspace())
+                        : copy_or_mint(*sender.cspace(), *receiver.cspace(), item);
     if (!granted) [[unlikely]] {
       transfer_err = granted.error();
       break;
@@ -249,7 +263,7 @@ void Endpoint::deliver(const ThreadIpcContext& sender, const Message& message, s
 
   if (transfer_err != Error::Success) [[unlikely]] {
     for (std::uint8_t i = 0; i < caps; ++i) {
-      const CapId slot = std::exchange(receiver.m_buffer->recv_caps[i], INVALID_CAP_ID);
+      CapId slot = std::exchange(receiver.m_buffer->recv_caps[i], INVALID_CAP_ID);
       if (slot.is_null()) {
         continue;
       }
@@ -277,7 +291,7 @@ Error Endpoint::wait_done(ThreadIpcContext& ctx, Message* notification_into,
                           sched::Thread* partner) noexcept {
   // A user thread told to exit stops waiting: it never comes back to IPC after that. A context
   // with no ThreadCap is a kernel thread's, which waits it out.
-  const sched::KillableWait exit_ends{ctx.m_owner != nullptr};
+  sched::KillableWait exit_ends{ctx.m_owner != nullptr};
 
   auto result = Error::Success;
   while (true) {
@@ -288,7 +302,7 @@ Error Endpoint::wait_done(ThreadIpcContext& ctx, Message* notification_into,
 
     sched::Scheduler::prepare_to_block();
 
-    const IpcWait state = ctx.m_wait.load(std::memory_order_seq_cst);
+    IpcWait state = ctx.m_wait.load(std::memory_order_seq_cst);
     if (state == IpcWait::Done) {
       sched::Scheduler::cancel_block();
       result = ctx.m_result;
@@ -315,7 +329,7 @@ Error Endpoint::wait_done(ThreadIpcContext& ctx, Message* notification_into,
       sched::Scheduler::cancel_block();
       wake_partner(partner);
       if (leave_for_notification(ctx)) {
-        const std::uint64_t bits = bound_bits(ctx, true);
+        std::uint64_t bits = bound_bits(ctx, true);
         if (bits != 0) {
           *notification_into = Message{};
           notification_into->tag = MsgTag::make(0, 0, 0, MsgFlags::IsAsyncNotification);
@@ -412,7 +426,7 @@ std::expected<void, Error> Endpoint::send_impl(ThreadIpcContext& ctx, const Mess
   }
 
   if (receiver == nullptr) {
-    const Error result = wait_done(ctx, nullptr);
+    Error result = wait_done(ctx, nullptr);
     return result == Error::Success ? std::expected<void, Error>{} : std::unexpected(result);
   }
 
@@ -479,7 +493,7 @@ std::expected<void, Error> Endpoint::call(ThreadIpcContext& ctx, const Message& 
   }
 
   // The caller waits for the answer next: the server may as well have its CPU.
-  const Error result =
+  Error result =
       wait_done(ctx, nullptr, server != nullptr ? publish(*server, Error::Success) : nullptr);
   ctx.m_reply_buffer = nullptr;
   return result == Error::Success ? std::expected<void, Error>{} : std::unexpected(result);
@@ -498,7 +512,7 @@ std::expected<void, Error> Endpoint::recv_impl(ThreadIpcContext& ctx, Message& m
   drop_caller(ctx);
 
   while (true) {
-    const std::uint64_t bits = bound_bits(ctx, true);
+    std::uint64_t bits = bound_bits(ctx, true);
     if (bits != 0) {
       wake_partner(partner);
       message = Message{};
@@ -551,7 +565,7 @@ std::expected<void, Error> Endpoint::recv_impl(ThreadIpcContext& ctx, Message& m
       return {};
     }
 
-    const Error result = wait_done(ctx, &message, partner);
+    Error result = wait_done(ctx, &message, partner);
     if (result == Error::WouldBlock) {
       // A racer polled or unbound the notification before leave_for_notification completed.
       partner = nullptr;
@@ -635,7 +649,7 @@ std::expected<CapId, Error> Endpoint::save_reply(ThreadIpcContext& ctx) noexcept
     return std::unexpected(reply.error());
   }
 
-  const auto id = ctx.cspace()->insert(**reply, CapRights::Write, CapFlags::OneShot);
+  auto id = ctx.cspace()->insert(**reply, CapRights::Write, CapFlags::OneShot);
   if (!id) [[unlikely]] {
     // Still this thread's to answer.
     (*reply)->detach();

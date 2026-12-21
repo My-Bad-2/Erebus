@@ -1,15 +1,10 @@
 // kreaperd: finished threads go away by themselves, and only once nothing is on their stacks.
-#include "sched/reaper.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <atomic>
-#include <cstdint>
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "ktest.hpp"
-#include "sched/scheduler.hpp"
-#include "sched/thread.hpp"
 #include "support.hpp"
 
 namespace kernel::testing {
@@ -51,7 +46,7 @@ void witness_destroy(Thread* thread, void* context) noexcept {
 KTEST(Reaper, finished_threads_go_away_by_themselves) {
   constexpr std::uint32_t THREADS = 16;
 
-  const std::uint64_t before = sched::reaper::reaped_count();
+  std::uint64_t before = sched::reaper::reaped_count();
   Finished finished;
 
   for (std::uint32_t i = 0; i < THREADS; ++i) {
@@ -66,8 +61,8 @@ KTEST(Reaper, destroys_a_thread_off_its_cpu_in_a_thread_that_can_sleep) {
   Finished finished;
   Witness seen;
 
-  const auto created = Thread::spawn_kernel("witnessed", &finish_at_once, &finished,
-                                            support::pinned_to(support::last_cpu()));
+  auto created = Thread::spawn_kernel("witnessed", &finish_at_once, &finished,
+                                      support::pinned_to(support::last_cpu()));
   KREQUIRE(created.has_value());
   (*created)->set_destroy_hook(&witness_destroy, &seen);
   KREQUIRE(Scheduler::enqueue(*created).has_value());
@@ -83,10 +78,10 @@ KTEST(Reaper, destroys_a_thread_off_its_cpu_in_a_thread_that_can_sleep) {
 // behind get used again.
 KTEST(Reaper, keeps_up_with_threads_ending_everywhere) {
   constexpr std::uint32_t ROUNDS = 8;
-  const std::uint32_t cpus = hw::smp::online_cpus();
+  std::uint32_t cpus = hw::smp::online_cpus();
 
-  const std::uint64_t reaped = sched::reaper::reaped_count();
-  const std::uint64_t reused = Thread::stack_cache_stats().reused;
+  std::uint64_t reaped = sched::reaper::reaped_count();
+  std::uint64_t reused = Thread::stack_cache_stats().reused;
   Finished finished;
   std::uint32_t started = 0;
 

@@ -1,15 +1,15 @@
-#include "memory/address.hpp"
+#include <macros/ktest.hpp>
 
-#include <format/kformat.hpp>
-#include <string_view>
-
-#include "ktest.hpp"
+import std;
+import erebus.format;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 using kernel::memory::PhysicalAddress;
 using kernel::memory::VirtualAddress;
 
 KTEST(Address, physical_arithmetic_and_alignment) {
-  const PhysicalAddress p{0x1234};
+  PhysicalAddress p{0x1234};
   KEXPECT_EQ((p + 0x10).value(), 0x1244u);
   KEXPECT_EQ((p - 0x34).value(), 0x1200u);
   KEXPECT_EQ(PhysicalAddress{0x3000} - PhysicalAddress{0x1000}, 0x2000);
@@ -21,7 +21,7 @@ KTEST(Address, physical_arithmetic_and_alignment) {
 
 KTEST(Address, virtual_page_table_indices) {
   // PML4 511, PDPT 510, PD 1, PT 2, offset 0x123.
-  const VirtualAddress v{0xFFFF'FFFF'8020'2123};
+  VirtualAddress v{0xFFFF'FFFF'8020'2123};
   KEXPECT(v.is_upper_half());
   KEXPECT_EQ(v.pml4_index(), 511u);
   KEXPECT_EQ(v.pml3_index(), 510u);
@@ -45,7 +45,7 @@ KTEST(Address, virtual_basics) {
 KTEST(Address, formatting) {
   char buf[64];
   klib::kprint(buf, sizeof(buf), "{} {}", PhysicalAddress{0xABC}, VirtualAddress{0x1000});
-  const std::string_view text{buf};
+  std::string_view text{buf};
   KEXPECT_NE(text.find("abc"), std::string_view::npos);
   KEXPECT_NE(text.find("1000"), std::string_view::npos);
 }

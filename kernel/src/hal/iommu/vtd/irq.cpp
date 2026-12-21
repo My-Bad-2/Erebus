@@ -1,16 +1,37 @@
-#include <algorithm>
-#include <bit>
-#include <math/maths.hpp>
+module;
 
-#include "internal.hpp"
-#include "memory/heap.hpp"
+#include "hal/iommu/backend_macros.hpp"
+
+module erebus.kernel;
+
+import erebus.base;
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_vtd_iommu;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::hw::iommu::vtd {
 namespace detail {
 namespace {
 [[nodiscard]] std::expected<std::uint32_t, Error> take_entries(const Unit& unit,
                                                                std::uint32_t count) noexcept {
-  const auto block = klib::maths::bit_mask<std::uint64_t>(count);
+  auto block = klib::maths::bit_mask<std::uint64_t>(count);
   for (std::uint32_t word = 0; word < unit.irt_entries / 64; ++word) {
     for (std::uint32_t bit = 0; bit < 64; bit += count) {
       if ((unit.irt_used[word] & (block << bit)) == 0) {
@@ -34,14 +55,14 @@ void give_back_entries(const Unit& unit, std::uint32_t index, std::uint32_t coun
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const auto index = take_entries(unit, count);
+  auto index = take_entries(unit, count);
   if (!index) [[unlikely]] {
     return index;
   }
 
   constexpr std::uint64_t LEVEL = 1u << 4;
   constexpr std::uint64_t VERIFY_SOURCE = 1u << 18;
-  const std::uint64_t destination =
+  std::uint64_t destination =
       g_extended_ids ? irq.destination : (std::uint64_t{irq.destination & 0xFF} << 8);
 
   std::uint64_t* entries = &unit.irt[std::size_t{*index} * 2];
@@ -69,12 +90,12 @@ void give_back_entries(const Unit& unit, std::uint32_t index, std::uint32_t coun
 }  // namespace
 
 bool enable_interrupt_remapping(Unit& unit, bool extended) noexcept {
-  const std::uint64_t wanted =
+  std::uint64_t wanted =
       std::uint64_t{smp::possible_cpus()} * regs::IRT_ENTRIES_PER_CPU + regs::IRT_ENTRIES_FOR_PINS;
-  const auto entries = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
+  auto entries = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
       std::bit_ceil(wanted), regs::MIN_IRT_ENTRIES, regs::MAX_IRT_ENTRIES));
-  const auto order = static_cast<std::uint8_t>(std::countr_zero(entries) - 8);
-  const auto size_field = static_cast<std::uint64_t>(std::countr_zero(entries) - 1);
+  auto order = static_cast<std::uint8_t>(std::countr_zero(entries) - 8);
+  auto size_field = static_cast<std::uint64_t>(std::countr_zero(entries) - 1);
 
   unit.irt = new_table(order);
   unit.irt_used =
@@ -95,7 +116,7 @@ bool enable_interrupt_remapping(Unit& unit, bool extended) noexcept {
   }
 
   {
-    const Guard guard{unit.lock};
+    Guard guard{unit.lock};
     invalidate_interrupts(unit);
     if (!wait(unit)) [[unlikely]] {
       return false;
@@ -115,16 +136,16 @@ std::expected<IoApicRoute, Error> remap_ioapic(std::uint8_t ioapic_id,
         continue;
       }
 
-      const detail::Guard guard{unit.lock};
-      const auto index = detail::write_entries(unit, unit.ioapics[k].source, irq, 1);
+      detail::Guard guard{unit.lock};
+      auto index = detail::write_entries(unit, unit.ioapics[k].source, irq, 1);
       if (!index) {
         return std::unexpected(index.error());
       }
 
-      const std::uint64_t entry = irq.vector | (std::uint64_t{(*index >> 15) & 1} << 11) |
-                                  (irq.active_low ? std::uint64_t{1} << 13 : 0) |
-                                  (irq.level_triggered ? std::uint64_t{1} << 15 : 0) |
-                                  (std::uint64_t{1} << 48) | (std::uint64_t{*index & 0x7FFF} << 49);
+      std::uint64_t entry = irq.vector | (std::uint64_t{(*index >> 15) & 1} << 11) |
+                            (irq.active_low ? std::uint64_t{1} << 13 : 0) |
+                            (irq.level_triggered ? std::uint64_t{1} << 15 : 0) |
+                            (std::uint64_t{1} << 48) | (std::uint64_t{*index & 0x7FFF} << 49);
       return IoApicRoute{
           .handle = {.unit = detail::index_of(unit), .index = *index},
           .redirection_entry = entry,
@@ -142,16 +163,16 @@ std::expected<MsiRoute, Error> remap_msi(Source source, const Interrupt& irq,
     return std::unexpected(Error::NotFound);
   }
 
-  const detail::Guard guard{unit->lock};
-  const auto index = detail::write_entries(*unit, source.requester_id, irq, count);
+  detail::Guard guard{unit->lock};
+  auto index = detail::write_entries(*unit, source.requester_id, irq, count);
   if (!index) {
     return std::unexpected(index.error());
   }
 
   constexpr std::uint64_t SUBHANDLE_VALID = 1u << 3;
-  const std::uint64_t address = 0xFEE00000u | (std::uint64_t{*index & 0x7FFF} << 5) | (1u << 4) |
-                                (count > 1 ? SUBHANDLE_VALID : 0) |
-                                (std::uint64_t{(*index >> 15) & 1} << 2);
+  std::uint64_t address = 0xFEE00000u | (std::uint64_t{*index & 0x7FFF} << 5) | (1u << 4) |
+                          (count > 1 ? SUBHANDLE_VALID : 0) |
+                          (std::uint64_t{(*index >> 15) & 1} << 2);
   return MsiRoute{
       .handle = {.unit = detail::index_of(*unit), .index = *index, .count = count},
       .address = address,
@@ -176,10 +197,10 @@ std::expected<void, Error> retarget(Remapped handle, const Interrupt& irq) noexc
   }
 
   constexpr std::uint64_t TARGET = (std::uint64_t{0xFF} << 16) | (std::uint64_t{0xFFFFFFFF} << 32);
-  const std::uint64_t destination =
+  std::uint64_t destination =
       detail::g_extended_ids ? irq.destination : (std::uint64_t{irq.destination & 0xFF} << 8);
 
-  const detail::Guard guard{unit.lock};
+  detail::Guard guard{unit.lock};
   std::uint64_t* entries = &unit.irt[std::size_t{handle.index} * 2];
   for (std::uint32_t i = 0; i < handle.count; ++i) {
     if ((entries[i * 2] & regs::PRESENT) == 0) [[unlikely]] {
@@ -188,7 +209,7 @@ std::expected<void, Error> retarget(Remapped handle, const Interrupt& irq) noexc
   }
 
   for (std::uint32_t i = 0; i < handle.count; ++i) {
-    const std::uint64_t moved =
+    std::uint64_t moved =
         (entries[i * 2] & ~TARGET) | (std::uint64_t{irq.vector + i} << 16) | (destination << 32);
     __atomic_store_n(&entries[i * 2], moved, __ATOMIC_RELEASE);
   }
@@ -216,7 +237,7 @@ void release(Remapped handle) noexcept {
     return;
   }
 
-  const detail::Guard guard{unit.lock};
+  detail::Guard guard{unit.lock};
   std::uint64_t* entries = &unit.irt[handle.index * 2];
   std::memset(entries, 0, handle.count * 16);
   detail::flush(unit, entries, handle.count * 16);
@@ -231,25 +252,25 @@ void release(Remapped handle) noexcept {
 void poll_faults() noexcept {
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     detail::Unit& unit = detail::g_units[i];
-    const utils::IrqSaveGuard guard{unit.fault_lock};
-    const std::uint32_t status = unit.regs.read<std::uint32_t>(regs::FSTS);
+    utils::IrqSaveGuard guard{unit.fault_lock};
+    std::uint32_t status = unit.regs.read<std::uint32_t>(regs::FSTS);
     if ((status & (regs::FSTS_PPF | regs::FSTS_PFO)) == 0) {
       continue;
     }
 
-    const std::uint32_t count = unit.caps.fault_record_count();
+    std::uint32_t count = unit.caps.fault_record_count();
     std::uint32_t index = (status >> 8) & 0xFF;
     for (std::uint32_t seen = 0; seen < count; ++seen, index = (index + 1) % count) {
-      const std::size_t at = unit.caps.fault_records() + index * 16;
-      const auto high = unit.regs.read<std::uint64_t>(at + 8);
+      std::size_t at = unit.caps.fault_records() + index * 16;
+      auto high = unit.regs.read<std::uint64_t>(at + 8);
       if ((high >> 63) == 0) {
         continue;
       }
 
-      const auto low = unit.regs.read<std::uint64_t>(at);
+      auto low = unit.regs.read<std::uint64_t>(at);
       iommu::detail::record_fault(Fault{
           .source = {unit.segment, static_cast<std::uint16_t>(high & 0xFFFF)},
-          .address = low & ~std::uint64_t{0xFFF},
+          .address = low & ~0xFFFul,
           .write = ((high >> 62) & 1) == 0,
           .reason = static_cast<std::uint16_t>((high >> 32) & 0xFF),
       });

@@ -1,20 +1,13 @@
 // The interrupt manager: handlers are found without a lock, in an RCU read section, and a handler
 // that is taken off is waited for on every CPU before the caller gets it back.
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <cstdint>
-#include <time/chrono.hpp>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "../sched/support.hpp"
-#include "drivers/clock.hpp"
-#include "hal/hal.hpp"
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "ktest.hpp"
-#include "sched/sleep.hpp"
-#include "utils/logger.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -57,7 +50,7 @@ InterruptStatus hold_on(const Event&, void* context) noexcept {
   auto* held = static_cast<Held*>(context);
   held->inside.store(true, std::memory_order_release);
 
-  const klib::TimePoint deadline = drivers::SystemClock::now() + Duration::seconds(2);
+  klib::TimePoint deadline = drivers::SystemClock::now() + Duration::seconds(2);
   while (!held->release.load(std::memory_order_acquire) && drivers::SystemClock::now() < deadline) {
     hw::pause();
   }
@@ -174,11 +167,11 @@ KTEST_ALL_CPUS(InterruptManager, handlers_come_and_go_while_interrupts_fly, cpu)
   if (cpu == 0) {
     std::array<bool, CHURNED> registered{};
     Rng rng{0x1A7E};
-    const klib::TimePoint end = drivers::SystemClock::now() + RUN;
+    klib::TimePoint end = drivers::SystemClock::now() + RUN;
     std::uint64_t local_changes = 0;
 
     while (drivers::SystemClock::now() < end) {
-      const std::uint32_t i = static_cast<std::uint32_t>(rng.next() % CHURNED);
+      std::uint32_t i = static_cast<std::uint32_t>(rng.next() % CHURNED);
       if (registered[i]) {
         InterruptManager::unregister_handler(BUSY_VECTOR, &g_churned[i]);
         g_states[i].store(DEAD, std::memory_order_relaxed);
@@ -233,7 +226,7 @@ KTEST_ALL_CPUS(InterruptManager, handlers_come_and_go_while_interrupts_fly, cpu)
 KTEST(InterruptManager, hands_out_aligned_blocks_of_a_cpus_own_vectors) {
   constexpr std::size_t RANGE =
       InterruptManager::LAST_DYNAMIC_VECTOR - InterruptManager::FIRST_DYNAMIC_VECTOR + 1;
-  const std::uint32_t cpu = percpu::id();
+  std::uint32_t cpu = percpu::id();
 
   KEXPECT(!InterruptManager::allocate_vectors(cpu, 0).has_value());
   KEXPECT(!InterruptManager::allocate_vectors(cpu, 3).has_value());
@@ -242,9 +235,9 @@ KTEST(InterruptManager, hands_out_aligned_blocks_of_a_cpus_own_vectors) {
   std::array<bool, RANGE> mine{};
   std::size_t taken = 0;
   std::uint8_t lowest = 0xFF;
-  while (const auto vector = InterruptManager::allocate_vectors(cpu)) {
+  while (auto vector = InterruptManager::allocate_vectors(cpu)) {
     KREQUIRE(InterruptManager::is_dynamic_vector(*vector));
-    const std::size_t index = *vector - InterruptManager::FIRST_DYNAMIC_VECTOR;
+    std::size_t index = *vector - InterruptManager::FIRST_DYNAMIC_VECTOR;
     KEXPECT(!mine[index]);
     mine[index] = true;
     lowest = std::min(lowest, *vector);
@@ -255,7 +248,7 @@ KTEST(InterruptManager, hands_out_aligned_blocks_of_a_cpus_own_vectors) {
   KEXPECT_LE(taken, RANGE);
 
   InterruptManager::free_vectors(cpu, lowest);
-  const auto again = InterruptManager::allocate_vectors(cpu);
+  auto again = InterruptManager::allocate_vectors(cpu);
   KEXPECT(again.has_value() && *again == lowest);
   KEXPECT(!InterruptManager::allocate_vectors(cpu).has_value());
 
@@ -267,8 +260,8 @@ KTEST(InterruptManager, hands_out_aligned_blocks_of_a_cpus_own_vectors) {
   }
 
   // Blocks: aligned, and apart from each other.
-  const auto four = InterruptManager::allocate_vectors(cpu, 4);
-  const auto thirty_two = InterruptManager::allocate_vectors(cpu, 32);
+  auto four = InterruptManager::allocate_vectors(cpu, 4);
+  auto thirty_two = InterruptManager::allocate_vectors(cpu, 32);
   KREQUIRE(four.has_value() && thirty_two.has_value());
   KEXPECT_EQ(*four % 4, 0u);
   KEXPECT_EQ(*thirty_two % 32, 0u);
@@ -279,7 +272,7 @@ KTEST(InterruptManager, hands_out_aligned_blocks_of_a_cpus_own_vectors) {
   // No more blocks of 32 than fit.
   std::array<std::uint8_t, RANGE / 32> blocks{};
   std::size_t block_count = 0;
-  while (const auto block = InterruptManager::allocate_vectors(cpu, 32)) {
+  while (auto block = InterruptManager::allocate_vectors(cpu, 32)) {
     KREQUIRE(block_count < blocks.size());
     KEXPECT_EQ(*block % 32, 0u);
     blocks[block_count++] = *block;
@@ -289,7 +282,7 @@ KTEST(InterruptManager, hands_out_aligned_blocks_of_a_cpus_own_vectors) {
     InterruptManager::free_vectors(cpu, blocks[i], 32);
   }
 
-  const auto after = InterruptManager::allocate_vectors(cpu);
+  auto after = InterruptManager::allocate_vectors(cpu);
   KEXPECT(after.has_value());
   if (after) {
     InterruptManager::free_vectors(cpu, *after);
@@ -306,20 +299,20 @@ InterruptStatus count_call(const Event&, void* context) noexcept {
 // A dynamic vector is its CPU's own: the same number on two CPUs is two interrupts, each with its
 // own handler, which is what gives a machine 128 of them per CPU.
 KTEST(InterruptManager, a_dynamic_vector_is_its_cpus_own) {
-  const std::uint32_t self = percpu::id();
-  const std::uint32_t other = support::last_cpu();
+  std::uint32_t self = percpu::id();
+  std::uint32_t other = support::last_cpu();
   if (other == self) {
     KTEST_SKIP("needs a second CPU");
   }
 
-  const auto vector = InterruptManager::allocate_vectors(self);
+  auto vector = InterruptManager::allocate_vectors(self);
   KREQUIRE(vector.has_value());
 
   // The same number on the other CPU: the lowest free one there, unless something holds it.
   std::array<std::uint8_t, DynamicVectors::COUNT> extra{};
   std::size_t extra_count = 0;
   bool same = false;
-  while (const auto taken = InterruptManager::allocate_vectors(other)) {
+  while (auto taken = InterruptManager::allocate_vectors(other)) {
     if (*taken == *vector) {
       same = true;
       break;

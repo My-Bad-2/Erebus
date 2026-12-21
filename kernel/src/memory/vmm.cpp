@@ -1,12 +1,27 @@
-#include "memory/vmm.hpp"
+module;
 
-#include <array>
-#include <atomic>
+#include <boot/limine.h>
 
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/smp/percpu.hpp"
-#include "memory/vmm/rmap.hpp"
-#include "memory/vmm/vma/vma.hpp"
+#include <macros/bitfield.hpp>
+
+module erebus.kernel;
+
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 extern "C" {
 extern std::uint8_t __image_base[];
@@ -87,8 +102,8 @@ class PageFaultDispatcher {
   hw::interrupts::InterruptStatus dispatch(const hw::interrupts::Event& event) noexcept {
     using namespace hw::interrupts;
 
-    const auto fault_addr = VirtualAddress{event.payload};
-    const PageFaultErrorCode error_code{event.error_code};
+    auto fault_addr = VirtualAddress{event.payload};
+    PageFaultErrorCode error_code{event.error_code};
 
     // Reserved bits mean corrupt page tables, and a protection key or shadow stack refusal would
     // repeat forever if retried like a stale TLB entry.
@@ -103,7 +118,7 @@ class PageFaultDispatcher {
     if (fault_addr.is_upper_half()) {
       curr_space = error_code.get_user() ? nullptr : kernel_space();
     } else if (error_code.get_user()) {
-      const UserSpaceLookup lookup = g_user_space_lookup.load(std::memory_order_acquire);
+      UserSpaceLookup lookup = g_user_space_lookup.load(std::memory_order_acquire);
       curr_space = lookup != nullptr ? lookup() : nullptr;
     }
 
@@ -123,12 +138,12 @@ class PageFaultDispatcher {
 
     // The address space lock may be held by a CPU waiting for our answer to a TLB shootdown, so
     // give the faulting context its interrupts back while we work.
-    const bool reenable = hw::RFlags{event.rflags}.get_interrupt_flag();
+    bool reenable = hw::RFlags{event.rflags}.get_interrupt_flag();
     if (reenable) {
       hw::irq::enable();
     }
 
-    const auto res = curr_space->handle_page_fault(fault_addr, fault_type);
+    auto res = curr_space->handle_page_fault(fault_addr, fault_type);
 
     if (reenable) {
       hw::irq::disable();
@@ -150,7 +165,7 @@ PageFaultDispatcher pf_dispatcher;
 
 void map_or_die(PageMap& pagemap, VirtualAddress virt, PhysicalAddress phys, std::size_t size,
                 AccessFlags flags, CacheMode cache) noexcept {
-  if (const auto res = pagemap.map_range(virt, phys, size, flags, cache); !res) [[unlikely]] {
+  if (auto res = pagemap.map_range(virt, phys, size, flags, cache); !res) [[unlikely]] {
     utils::logger::fatal("VMM: failed to map {} -> {} ({} bytes): error {}\n", virt, phys, size,
                          std::to_underlying(res.error()));
   }
@@ -169,16 +184,16 @@ std::expected<VirtualAddress, Error> map_device_registers(PhysicalAddress phys,
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const PhysicalAddress base = phys.align_down(PAGE_SIZE);
-  const std::size_t offset = phys.value() - base.value();
-  const auto unaligned_span = klib::maths::checked_add(offset, size);
-  const auto span =
+  PhysicalAddress base = phys.align_down(PAGE_SIZE);
+  std::size_t offset = phys.value() - base.value();
+  auto unaligned_span = klib::maths::checked_add(offset, size);
+  auto span =
       unaligned_span ? klib::maths::align_up_checked(*unaligned_span, PAGE_SIZE) : std::nullopt;
   if (!span) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const auto end = base.checked_add(*span);
+  auto end = base.checked_add(*span);
   if (!end) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
@@ -186,8 +201,8 @@ std::expected<VirtualAddress, Error> map_device_registers(PhysicalAddress phys,
   // Claim before mapping, so no capability to the registers can be made once the kernel can touch
   // them. A block that can't be claimed isn't mapped; one that can't be mapped stays claimed.
   {
-    const utils::IrqSaveGuard guard{g_device_blocks_lock};
-    const std::size_t count = g_device_block_count.load(std::memory_order_relaxed);
+    utils::IrqSaveGuard guard{g_device_blocks_lock};
+    std::size_t count = g_device_block_count.load(std::memory_order_relaxed);
     if (count == MAX_DEVICE_BLOCKS) [[unlikely]] {
       return std::unexpected(Error::OutOfMemory);
     }
@@ -202,9 +217,9 @@ std::expected<VirtualAddress, Error> map_device_registers(PhysicalAddress phys,
 }
 
 bool is_kernel_device(PhysicalAddress phys, std::size_t size) noexcept {
-  const std::uint64_t start = phys.value();
-  const std::uint64_t end = size > ~start ? ~std::uint64_t{0} : start + size;
-  const std::size_t count = g_device_block_count.load(std::memory_order_acquire);
+  std::uint64_t start = phys.value();
+  std::uint64_t end = size > ~start ? ~0ul : start + size;
+  std::size_t count = g_device_block_count.load(std::memory_order_acquire);
   for (std::size_t i = 0; i < count; ++i) {
     if (start < g_device_blocks[i].end && g_device_blocks[i].start < end) {
       return true;
@@ -235,9 +250,8 @@ void initialize(std::span<limine_memmap_entry*> memmap) noexcept {
       continue;
     }
 
-    const auto phys_base =
-        std::max(PhysicalAddress{entry->base}.align_down(PAGE_SIZE), mapped_until);
-    const auto phys_end = PhysicalAddress{entry->base + entry->length}.align_up(PAGE_SIZE);
+    auto phys_base = std::max(PhysicalAddress{entry->base}.align_down(PAGE_SIZE), mapped_until);
+    auto phys_end = PhysicalAddress{entry->base + entry->length}.align_up(PAGE_SIZE);
 
     if (phys_base >= phys_end) {
       continue;
@@ -251,18 +265,18 @@ void initialize(std::span<limine_memmap_entry*> memmap) noexcept {
 
   DirectMap::initialize(DirectMap::base(), mapped_until.value());
 
-  const std::uint64_t kernel_phys_base = boot::executable_address_request.response->physical_base;
-  const std::uint64_t kernel_virt_base = boot::executable_address_request.response->virtual_base;
+  std::uint64_t kernel_phys_base = boot::executable_address_request.response->physical_base;
+  std::uint64_t kernel_virt_base = boot::executable_address_request.response->virtual_base;
 
-  const auto map_kernel_section = [&](std::uint8_t* start, std::uint8_t* end, AccessFlags flags) {
-    const auto start_v = VirtualAddress(start).align_down(PAGE_SIZE);
-    const auto end_v = VirtualAddress(end).align_up(PAGE_SIZE);
+  auto map_kernel_section = [&](std::uint8_t* start, std::uint8_t* end, AccessFlags flags) {
+    auto start_v = VirtualAddress(start).align_down(PAGE_SIZE);
+    auto end_v = VirtualAddress(end).align_up(PAGE_SIZE);
 
     if (start_v >= end_v) {
       return;
     }
 
-    const auto phys_start = PhysicalAddress{start_v.value() - kernel_virt_base + kernel_phys_base};
+    auto phys_start = PhysicalAddress{start_v.value() - kernel_virt_base + kernel_phys_base};
     map_or_die(kernel_pagemap, start_v, phys_start, static_cast<std::size_t>(end_v - start_v),
                flags, CacheMode::WriteBack);
   };

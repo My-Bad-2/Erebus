@@ -1,21 +1,25 @@
-#include "utils/rcu/hyaline.hpp"
+module;
 
-#include <algorithm>
-#include <atomic>
-#include <memory>
-#include <new>
-#include <time/chrono.hpp>
-#include <utility>
+#include <macros/assert.hpp>
 
-#include "hal/hal.hpp"
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "memory/heap.hpp"
-#include "sched/scheduler.hpp"
-#include "utils/assert.hpp"
-#include "utils/lock.hpp"
-#include "utils/logger.hpp"
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::utils::rcu {
 namespace {
@@ -76,7 +80,7 @@ void wait_for_all_readers() noexcept {
   // Every CPU, this one too: a thread that moves while it looks must not skip the CPU it started
   // on. Each reader_word() is an acquire load, ordering all later reclamation after the exit.
   hw::smp::for_each_online([](std::uint32_t cpu) {
-    if (const std::uint64_t word = reader_word(cpu); is_reading(word)) {
+    if (std::uint64_t word = reader_word(cpu); is_reading(word)) {
       wait_for_reader(cpu, word);
     }
   });
@@ -88,7 +92,7 @@ void wait_for_all_readers() noexcept {
     return ::new (static_cast<void*>(spare)) RetireBatch;
   }
 
-  const auto memory = g_batch_cache->alloc();
+  auto memory = g_batch_cache->alloc();
   return memory ? ::new (*memory) RetireBatch : nullptr;
 }
 
@@ -107,7 +111,7 @@ void recycle(CpuState& st, RetireBatch* batch) noexcept {
 
 // Room for at least one more waiter, on the heap. Returns false without memory.
 [[nodiscard]] bool grow_waiters(RetireBatch& batch, std::uint32_t& capacity) noexcept {
-  const std::uint32_t wanted = std::max(hw::smp::possible_cpus(), capacity * 2);
+  std::uint32_t wanted = std::max(hw::smp::possible_cpus(), capacity * 2);
   auto* bigger =
       static_cast<Waiter*>(memory::heap::kmalloc(sizeof(Waiter) * wanted, alignof(Waiter)));
   if (bigger == nullptr) [[unlikely]] {
@@ -134,9 +138,9 @@ void recycle(CpuState& st, RetireBatch* batch) noexcept {
   batch.waiters = batch.inline_waiters.data();
   batch.waiter_count = 0;
 
-  const std::uint32_t me = hw::percpu::id();
-  const std::uint64_t mine = reader_word(me);
-  const bool me_too = is_reading(mine);
+  std::uint32_t me = hw::percpu::id();
+  std::uint64_t mine = reader_word(me);
+  bool me_too = is_reading(mine);
   if (me_too) {
     batch.waiters[batch.waiter_count++] = Waiter{.cpu = me, .reader = mine};
   }
@@ -147,7 +151,7 @@ void recycle(CpuState& st, RetireBatch* batch) noexcept {
       return;
     }
 
-    const std::uint64_t word = cpu != me ? reader_word(cpu) : 0;
+    std::uint64_t word = cpu != me ? reader_word(cpu) : 0;
     if (!is_reading(word)) {
       return;
     }
@@ -430,7 +434,7 @@ void enqueue(Entry entry) noexcept {
     }
   }
 
-  const bool allow_wait = !hw::percpu::in_interrupt();
+  bool allow_wait = !hw::percpu::in_interrupt();
   flush_deferred(st, allow_wait);
 
   if (full != nullptr) {
@@ -463,14 +467,14 @@ void initialize() noexcept {
     return;
   }
 
-  const auto cache = memory::heap::KmemCache::create(sizeof(RetireBatch), alignof(RetireBatch));
+  auto cache = memory::heap::KmemCache::create(sizeof(RetireBatch), alignof(RetireBatch));
   if (!cache) {
     logger::fatal("rcu: cannot create the batch cache: {:#x}\n", std::to_underlying(cache.error()));
   }
 
   g_batch_cache = *cache;
 
-  const std::uint32_t cpus = hw::smp::possible_cpus();
+  std::uint32_t cpus = hw::smp::possible_cpus();
   auto* states =
       static_cast<CpuState*>(memory::heap::kmalloc(sizeof(CpuState) * cpus, alignof(CpuState)));
   if (states == nullptr) {
@@ -573,7 +577,7 @@ std::size_t drain_reclaimable() noexcept {
   }
 
   hw::percpu::preempt_disable();
-  const std::size_t reclaimed = reclaim_ready(local_state());
+  std::size_t reclaimed = reclaim_ready(local_state());
   hw::percpu::preempt_enable();
   return reclaimed;
 }

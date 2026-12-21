@@ -1,13 +1,22 @@
-#include <algorithm>
-#include <bit>
-#include <math/maths.hpp>
-#include <new>
+module erebus.kernel;
 
-#include "hal/smp/smp.hpp"
-#include "internal.hpp"
-#include "memory/pmm/bootstrap.hpp"
-#include "memory/shrinker.hpp"
-#include "utils/logger.hpp"
+import erebus.base;
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_heap;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::heap {
 namespace detail {
@@ -31,14 +40,13 @@ Shrinker g_heap_shrinker{&shrink_heap, nullptr};
 }  // namespace
 
 void initialize() noexcept {
-  const std::uint32_t total_cpus = hw::smp::possible_cpus();
-  const std::uint32_t total_numa_nodes = pmm::g_topology.active_nodes();
+  std::uint32_t total_cpus = hw::smp::possible_cpus();
+  std::uint32_t total_numa_nodes = pmm::g_topology.active_nodes();
 
   constexpr std::size_t CACHE_LINE = std::hardware_destructive_interference_size;
-  const std::size_t cpu_bytes = klib::maths::align_up(sizeof(CpuCache) * total_cpus, CACHE_LINE);
-  const std::size_t node_bytes =
-      klib::maths::align_up(sizeof(NodeCache) * total_numa_nodes, CACHE_LINE);
-  const std::size_t per_cache_bytes = sizeof(KmemCache) + cpu_bytes + node_bytes;
+  std::size_t cpu_bytes = klib::maths::align_up(sizeof(CpuCache) * total_cpus, CACHE_LINE);
+  std::size_t node_bytes = klib::maths::align_up(sizeof(NodeCache) * total_numa_nodes, CACHE_LINE);
+  std::size_t per_cache_bytes = sizeof(KmemCache) + cpu_bytes + node_bytes;
 
   // The three caches that allocate cache descriptors cannot allocate their own, so they are
   // carved out of one block taken straight from the PMM. That block is never freed.
@@ -47,14 +55,14 @@ void initialize() noexcept {
     order++;
   }
 
-  const auto boot_phys = pmm::alloc_pages(pmm::PageMobility::Unmovable, order);
+  auto boot_phys = pmm::alloc_pages(pmm::PageMobility::Unmovable, order);
   if (!boot_phys) {
     utils::logger::fatal("Failed to allocate boot page for kmem cache!\n");
   }
 
   char* cursor = DirectMap::phys_to_virt(*boot_phys).as<char>();
 
-  const auto carve_bootstrap_cache = [&](std::uint32_t obj_size) -> KmemCache* {
+  auto carve_bootstrap_cache = [&](std::uint32_t obj_size) -> KmemCache* {
     char* cache_mem = cursor;
     cursor += sizeof(KmemCache);
     auto* cpus = reinterpret_cast<CpuCache*>(cursor);
@@ -62,10 +70,10 @@ void initialize() noexcept {
     auto* nodes = reinterpret_cast<NodeCache*>(cursor);
     cursor += node_bytes;
 
-    const std::span cpu_span(cpus, total_cpus);
+    std::span cpu_span(cpus, total_cpus);
     std::uninitialized_default_construct(cpu_span.begin(), cpu_span.end());
 
-    const std::span node_span(nodes, total_numa_nodes);
+    std::span node_span(nodes, total_numa_nodes);
     std::uninitialized_default_construct(node_span.begin(), node_span.end());
 
     // All three object sizes are multiples of the cache line, so no extra alignment is needed.
@@ -82,7 +90,7 @@ void initialize() noexcept {
   }
 
   for (std::uint32_t i = 0; i < NUM_KMALLOC_CACHES; ++i) {
-    const std::uint32_t size = 1u << (i + KMALLOC_MIN_SHIFT);
+    std::uint32_t size = 1u << (i + KMALLOC_MIN_SHIFT);
 
     if (auto cache = KmemCache::create(size, sizeof(void*))) {
       g_kmalloc_caches[i] = *cache;
@@ -101,9 +109,9 @@ void* kmalloc(std::size_t size, std::size_t alignment) noexcept {
 
   // kmalloc caches are powers of two and their slabs are aligned to their size, so rounding the
   // size up to the alignment is enough to get an aligned object.
-  const std::size_t required_size = std::max(size, alignment);
+  std::size_t required_size = std::max(size, alignment);
   if (required_size <= (std::size_t{1} << KMALLOC_MAX_SHIFT)) [[likely]] {
-    const auto res = g_kmalloc_caches[size_to_index(required_size)]->alloc();
+    auto res = g_kmalloc_caches[size_to_index(required_size)]->alloc();
     return res ? *res : nullptr;
   }
 
@@ -112,10 +120,10 @@ void* kmalloc(std::size_t size, std::size_t alignment) noexcept {
   }
 
   // Too big for the caches: take whole pages. Buddy blocks are aligned to their size as well.
-  const std::size_t page_count = klib::maths::div_round_up(required_size, PAGE_SIZE);
-  const auto order = static_cast<std::uint8_t>(std::countr_zero(std::bit_ceil(page_count)));
+  std::size_t page_count = klib::maths::div_round_up(required_size, PAGE_SIZE);
+  auto order = static_cast<std::uint8_t>(std::countr_zero(std::bit_ceil(page_count)));
 
-  const auto raw_page = pmm::alloc_pages(pmm::PageMobility::Unmovable, order);
+  auto raw_page = pmm::alloc_pages(pmm::PageMobility::Unmovable, order);
   if (!raw_page) [[unlikely]] {
     return nullptr;
   }
@@ -165,7 +173,7 @@ void* krealloc(void* ptr, std::size_t new_size, std::size_t align) noexcept {
   }
 
   const KmemCache* old_cache = page->slub.cache;
-  const std::size_t old_size = old_cache ? old_cache->obj_size() : (PAGE_SIZE << page->get_order());
+  std::size_t old_size = old_cache ? old_cache->obj_size() : (PAGE_SIZE << page->get_order());
 
   if (new_size <= old_size && klib::maths::is_aligned(reinterpret_cast<std::uintptr_t>(ptr), align))
       [[likely]] {
@@ -181,68 +189,8 @@ void* krealloc(void* ptr, std::size_t new_size, std::size_t align) noexcept {
   kfree(ptr);
   return new_ptr;
 }
-}  // namespace kernel::memory::heap
 
-using namespace kernel::memory::heap;
-
-[[nodiscard]] void* operator new(std::size_t size) {
-  void* ptr = kmalloc(size);
-  if (!ptr) [[unlikely]] {
-    kernel::utils::logger::fatal("Out of memory in operator new");
-  }
-
-  return ptr;
-}
-
-[[nodiscard]] void* operator new[](std::size_t size) {
-  void* ptr = kmalloc(size);
-  if (!ptr) [[unlikely]] {
-    kernel::utils::logger::fatal("Out of memory in operator new[]");
-  }
-
-  return ptr;
-}
-
-[[nodiscard]] void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
-  return kmalloc(size);
-}
-
-[[nodiscard]] void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
-  return kmalloc(size);
-}
-
-[[nodiscard]] void* operator new(std::size_t size, std::align_val_t alignment) {
-  void* ptr = kmalloc(size, static_cast<std::size_t>(alignment));
-  if (!ptr) [[unlikely]] {
-    kernel::utils::logger::fatal("Out of memory in aligned operator new");
-  }
-
-  return ptr;
-}
-
-[[nodiscard]] void* operator new[](std::size_t size, std::align_val_t alignment) {
-  void* ptr = kmalloc(size, static_cast<std::size_t>(alignment));
-  if (!ptr) [[unlikely]] {
-    kernel::utils::logger::fatal("Out of memory in aligned operator new[]");
-  }
-
-  return ptr;
-}
-
-[[nodiscard]] void* operator new(std::size_t size, std::align_val_t alignment,
-                                 const std::nothrow_t&) noexcept {
-  return kmalloc(size, static_cast<std::size_t>(alignment));
-}
-
-[[nodiscard]] void* operator new[](std::size_t size, std::align_val_t alignment,
-                                   const std::nothrow_t&) noexcept {
-  return kmalloc(size, static_cast<std::size_t>(alignment));
-}
-
-void operator delete(void* ptr) noexcept { kfree(ptr); }
-void operator delete[](void* ptr) noexcept { kfree(ptr); }
-
-void operator delete(void* ptr, std::size_t size) noexcept {
+void kfree_sized(void* ptr, std::size_t size) noexcept {
   if (ptr == nullptr) [[unlikely]] {
     return;
   }
@@ -255,18 +203,12 @@ void operator delete(void* ptr, std::size_t size) noexcept {
   kfree(ptr);
 }
 
-void operator delete[](void* ptr, std::size_t size) noexcept { ::operator delete(ptr, size); }
-
-void operator delete(void* ptr, std::align_val_t /* alignment */) noexcept { kfree(ptr); }
-void operator delete[](void* ptr, std::align_val_t /* alignment */) noexcept { kfree(ptr); }
-
-void operator delete(void* ptr, std::size_t size, std::align_val_t alignment) noexcept {
+void kfree_sized_aligned(void* ptr, std::size_t size, std::size_t align) noexcept {
   if (ptr == nullptr) [[unlikely]] {
     return;
   }
 
-  const auto align = static_cast<std::size_t>(alignment);
-  const std::size_t required = std::max(size, align);
+  std::size_t required = std::max(size, align);
   if (std::has_single_bit(align) && required > 0 &&
       required <= (std::size_t{1} << KMALLOC_MAX_SHIFT)) [[likely]] {
     g_kmalloc_caches[size_to_index(required)]->free(ptr);
@@ -275,7 +217,4 @@ void operator delete(void* ptr, std::size_t size, std::align_val_t alignment) no
 
   kfree(ptr);
 }
-
-void operator delete[](void* ptr, std::size_t size, std::align_val_t alignment) noexcept {
-  ::operator delete(ptr, size, alignment);
-}
+}  // namespace kernel::memory::heap

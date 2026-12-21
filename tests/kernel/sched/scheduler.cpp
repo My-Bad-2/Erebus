@@ -1,25 +1,14 @@
 // The real thing: real threads on real CPUs, with real timers. Everything here runs on top of
 // what the tests next door have already taken apart, so these are about how it fits together, and
 // about everything that only goes wrong with two CPUs at once.
-#include "sched/scheduler.hpp"
+#include <macros/ktest.hpp>
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <bit>
-#include <cstdint>
-#include <span>
-#include <time/chrono.hpp>
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "../hal/fpu_registers.hpp"
-#include "drivers/clock.hpp"
-#include "hal/hal.hpp"
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "ktest.hpp"
-#include "sched/fpu_guard.hpp"
-#include "utils/lock.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -39,7 +28,7 @@ constexpr Duration PATIENCE = Duration::seconds(30);
 // rather than taking the whole run down with it.
 template <typename Pred>
 [[nodiscard]] bool wait_for(Pred&& done, Duration timeout = PATIENCE) noexcept {
-  const klib::TimePoint deadline = drivers::SystemClock::now() + timeout;
+  klib::TimePoint deadline = drivers::SystemClock::now() + timeout;
 
   while (!done()) {
     if (drivers::SystemClock::now() > deadline) {
@@ -61,7 +50,7 @@ template <typename Pred>
 }
 
 void spin_for(Duration time) noexcept {
-  const klib::TimePoint end = drivers::SystemClock::now() + time;
+  klib::TimePoint end = drivers::SystemClock::now() + time;
   while (drivers::SystemClock::now() < end) {
     hw::pause();
   }
@@ -94,7 +83,7 @@ void park(Parked* parked) noexcept {
   parked->finished.store(true, std::memory_order_release);
 }
 
-// Blocks until told otherwise, the way the file comment of scheduler.hpp says to.
+// Blocks until told otherwise.
 struct Sleeper {
   std::atomic<Thread*> self{nullptr};
   std::atomic<std::uint32_t> wakeups_wanted{0};
@@ -138,7 +127,7 @@ struct Player {
 
 void play(Player* player) noexcept {
   Baton& baton = *player->baton;
-  const std::uint32_t me = player->index;
+  std::uint32_t me = player->index;
 
   baton.players[me].store(sched::current(), std::memory_order_release);
   while (baton.players[1 - me].load(std::memory_order_acquire) == nullptr) {
@@ -229,7 +218,7 @@ struct FpuSpinner {
 };
 
 void check_registers(FpuSpinner* spinner) noexcept {
-  const RegisterFile mine = make_pattern(spinner->seed);
+  RegisterFile mine = make_pattern(spinner->seed);
   utils::NullLock lock;
 
   {
@@ -252,7 +241,7 @@ void check_registers(FpuSpinner* spinner) noexcept {
       spinner->mismatches->fetch_add(1, std::memory_order_relaxed);
     }
 
-    if (const std::uint32_t cpu = hw::percpu::id(); cpu != last_cpu_seen) {
+    if (std::uint32_t cpu = hw::percpu::id(); cpu != last_cpu_seen) {
       last_cpu_seen = cpu;
       spinner->moves->fetch_add(1, std::memory_order_relaxed);
     }
@@ -271,11 +260,11 @@ KTEST_ALL_CPUS(Scheduler, every_cpu_has_its_queue_in_its_own_area, cpu) {
   KEXPECT_EQ(rq.cpu_id(), cpu);
 
   const auto* area = hw::percpu::self();
-  const auto address = reinterpret_cast<std::uintptr_t>(&rq);
+  auto address = reinterpret_cast<std::uintptr_t>(&rq);
   KEXPECT_GE(address, reinterpret_cast<std::uintptr_t>(area));
   KEXPECT_LT(address, reinterpret_cast<std::uintptr_t>(area) + sizeof(hw::PerCpu));
 
-  const std::uint32_t node = hw::percpu::numa_node_id();
+  std::uint32_t node = hw::percpu::numa_node_id();
   KEXPECT(rq.domain() == &Scheduler::numa_domain(node));
   KREQUIRE(hw::percpu::self()->numa_node != nullptr);
   KEXPECT(hw::percpu::self()->numa_node == smp::node_area(node));
@@ -296,8 +285,7 @@ KTEST(Scheduler, the_idle_thread_drops_a_reschedule_request_it_cannot_act_on) {
   }
 
   Counter counter;
-  const auto created =
-      Thread::spawn_kernel("waits", &count_once, &counter, pinned_to(hw::percpu::id()));
+  auto created = Thread::spawn_kernel("waits", &count_once, &counter, pinned_to(hw::percpu::id()));
   KREQUIRE(created.has_value());
 
   // With preemption off, the request stays up for a look; preempt_enable() is where it is acted
@@ -327,7 +315,7 @@ KTEST(Scheduler, refuses_what_it_cannot_run) {
   KEXPECT(Scheduler::enqueue(nullptr).error() == Error::InvalidArgument);
   KEXPECT(Scheduler::enqueue(sched::current()).error() == Error::InvalidArgument);
 
-  const auto created = Thread::create_kernel(
+  auto created = Thread::create_kernel(
       "offline", +[](void*) noexcept {}, nullptr, pinned_to(smp::possible_cpus() + 1));
   KREQUIRE(created.has_value());
 
@@ -342,11 +330,11 @@ KTEST(Scheduler, refuses_what_it_cannot_run) {
 KTEST(Scheduler, a_thread_that_was_just_handed_over_cannot_be_handed_over_again) {
   for (std::uint32_t round = 0; round < 2000; ++round) {
     Counter counter;
-    const auto created = Thread::spawn_kernel("race", &count_once, &counter);
+    auto created = Thread::spawn_kernel("race", &count_once, &counter);
     KREQUIRE(created.has_value());
 
     KEXPECT(Scheduler::enqueue(*created).has_value());
-    const auto again = Scheduler::enqueue(*created);
+    auto again = Scheduler::enqueue(*created);
     KEXPECT(!again.has_value());
 
     KEXPECT(wait_for([&] { return counter.done.load(std::memory_order_acquire) == 1; }));
@@ -359,7 +347,7 @@ KTEST(Scheduler, a_thread_cannot_be_handed_over_twice) {
   }
 
   Parked parked;
-  const auto created = Thread::spawn_kernel("twice", &park, &parked, pinned_to(last_cpu()));
+  auto created = Thread::spawn_kernel("twice", &park, &parked, pinned_to(last_cpu()));
   KREQUIRE(created.has_value());
 
   KEXPECT(Scheduler::enqueue(*created).has_value());
@@ -374,7 +362,7 @@ KTEST(Scheduler, a_thread_cannot_be_handed_over_twice) {
 
 KTEST(Scheduler, runs_a_thread_and_cleans_up_after_it) {
   Counter counter;
-  const auto created = Thread::spawn_kernel("once", &count_once, &counter);
+  auto created = Thread::spawn_kernel("once", &count_once, &counter);
   KREQUIRE(created.has_value());
   KEXPECT(Scheduler::enqueue(*created).has_value());
 
@@ -384,7 +372,7 @@ KTEST(Scheduler, runs_a_thread_and_cleans_up_after_it) {
 KTEST(Scheduler, a_new_thread_starts_with_a_clean_slate) {
   FirstLook look;
 
-  const auto created = Thread::spawn_kernel(
+  auto created = Thread::spawn_kernel(
       "first-look",
       +[](FirstLook* result) noexcept {
         result->preempt_count = hw::percpu::preempt_count();
@@ -408,10 +396,10 @@ KTEST(Scheduler, a_new_thread_starts_with_a_clean_slate) {
 }
 
 KTEST(Scheduler, switching_leaves_the_preemption_count_where_it_was) {
-  const std::uint8_t before = hw::percpu::preempt_count();
+  std::uint8_t before = hw::percpu::preempt_count();
 
   Counter counter;
-  const auto created = Thread::spawn_kernel("count", &count_once, &counter, pinned_to(0));
+  auto created = Thread::spawn_kernel("count", &count_once, &counter, pinned_to(0));
   KREQUIRE(created.has_value());
   KEXPECT(Scheduler::enqueue(*created).has_value());
   KEXPECT(wait_for([&] { return counter.done.load(std::memory_order_acquire) == 1; }));
@@ -427,7 +415,7 @@ KTEST(Scheduler, an_exit_hook_still_runs) {
     std::atomic<bool> done{false};
   } hook;
 
-  const auto created = Thread::create_kernel("hook", +[](void*) noexcept {});
+  auto created = Thread::create_kernel("hook", +[](void*) noexcept {});
   KREQUIRE(created.has_value());
 
   (*created)->set_exit_hook(
@@ -451,7 +439,7 @@ KTEST(Scheduler, a_pinned_thread_stays_where_it_is_put) {
       std::atomic<bool> done{false};
     } report{.cpu = cpu};
 
-    const auto created = Thread::spawn_kernel(
+    auto created = Thread::spawn_kernel(
         "pinned",
         +[](Report* result) noexcept {
           for (std::uint32_t round = 0; round < 100; ++round) {
@@ -492,7 +480,7 @@ KTEST(Scheduler, threads_take_turns_when_they_yield) {
   for (std::uint32_t i = 0; i < THREADS; ++i) {
     takers[i] = {.turns = &turns, .index = i};
 
-    const auto created = Thread::spawn_kernel(
+    auto created = Thread::spawn_kernel(
         "turns",
         +[](Taker* me) noexcept {
           for (std::uint32_t round = 0; round < ROUNDS; ++round) {
@@ -518,7 +506,7 @@ KTEST(Scheduler, threads_take_turns_when_they_yield) {
 
 KTEST(Scheduler, a_blocked_thread_stays_off_the_cpu_until_it_is_woken) {
   Sleeper sleeper;
-  const auto created =
+  auto created =
       Thread::spawn_kernel("sleeper", &sleep_until_woken, &sleeper, pinned_to(last_cpu()));
   KREQUIRE(created.has_value());
   KEXPECT(Scheduler::enqueue(*created).has_value());
@@ -546,7 +534,7 @@ KTEST(Scheduler, waking_a_thread_that_is_not_blocked_does_nothing) {
   }
 
   Parked parked;
-  const auto created = Thread::spawn_kernel("awake", &park, &parked, pinned_to(last_cpu()));
+  auto created = Thread::spawn_kernel("awake", &park, &parked, pinned_to(last_cpu()));
   KREQUIRE(created.has_value());
 
   KEXPECT(Scheduler::enqueue(*created).has_value());
@@ -572,7 +560,7 @@ KTEST(Scheduler, a_wakeup_that_comes_early_is_not_lost) {
     std::atomic<ThreadState> state_after{ThreadState::Created};
   } race;
 
-  const auto created = Thread::spawn_kernel(
+  auto created = Thread::spawn_kernel(
       "early",
       +[](Race* r) noexcept {
         Scheduler::prepare_to_block();
@@ -610,7 +598,7 @@ KTEST(Scheduler, blocking_and_waking_on_one_cpu) {
 
   static std::array<Player, 2> players{Player{&baton, 0}, Player{&baton, 1}};
   for (Player& player : players) {
-    const auto created = Thread::spawn_kernel("baton", &play, &player, pinned_to(last_cpu()));
+    auto created = Thread::spawn_kernel("baton", &play, &player, pinned_to(last_cpu()));
     KREQUIRE(created.has_value());
     KEXPECT(Scheduler::enqueue(*created).has_value());
   }
@@ -637,7 +625,7 @@ KTEST(Scheduler, blocking_and_waking_across_cpus) {
 
   // The BSP runs this test, so it has to keep yielding for the player it might get.
   for (std::size_t i = 0; i < 2; ++i) {
-    const auto created = Thread::spawn_kernel("baton", &play, &players[i], pinned_to(cpus[i]));
+    auto created = Thread::spawn_kernel("baton", &play, &players[i], pinned_to(cpus[i]));
     KREQUIRE(created.has_value());
     KEXPECT(Scheduler::enqueue(*created).has_value());
   }
@@ -659,7 +647,7 @@ KTEST(Scheduler, unpinned_threads_get_around_too) {
 
   static std::array<Player, 2> players{Player{&baton, 0}, Player{&baton, 1}};
   for (Player& player : players) {
-    const auto created = Thread::spawn_kernel("baton", &play, &player);
+    auto created = Thread::spawn_kernel("baton", &play, &player);
     KREQUIRE(created.has_value());
     KEXPECT(Scheduler::enqueue(*created).has_value());
   }
@@ -672,7 +660,7 @@ KTEST(Scheduler, a_flood_of_threads_all_get_run_and_cleaned_up) {
   constexpr std::uint32_t THREADS = 1500;
 
   for (std::uint32_t i = 0; i < THREADS; ++i) {
-    const auto created = Thread::spawn_kernel("flood", &count_once, &counter);
+    auto created = Thread::spawn_kernel("flood", &count_once, &counter);
     KREQUIRE(created.has_value());
     KEXPECT(Scheduler::enqueue(*created).has_value());
 
@@ -694,7 +682,7 @@ KTEST_ALL_CPUS(Scheduler, every_cpu_can_start_threads_at_once, cpu) {
 
   constexpr std::uint32_t THREADS = 100;
   for (std::uint32_t i = 0; i < THREADS; ++i) {
-    const auto created = Thread::spawn_kernel(
+    auto created = Thread::spawn_kernel(
         "many",
         +[](std::atomic<std::uint32_t>* count) noexcept {
           count->fetch_add(1, std::memory_order_acq_rel);
@@ -704,7 +692,7 @@ KTEST_ALL_CPUS(Scheduler, every_cpu_can_start_threads_at_once, cpu) {
     KEXPECT(Scheduler::enqueue(*created).has_value());
   }
 
-  const std::uint32_t expected = THREADS * cpu_count();
+  std::uint32_t expected = THREADS * cpu_count();
   KEXPECT(wait_for([&] { return g_all_cpu_counter.load(std::memory_order_acquire) == expected; }));
 
   sync_cpus();
@@ -716,7 +704,7 @@ KTEST(Scheduler, threads_spread_out_over_the_idle_cpus) {
   }
 
   // Whoever just finished a test may need a moment to get back to being idle.
-  const std::uint32_t threads = std::min(smp::online_cpus() - 1, 64u);
+  std::uint32_t threads = std::min(smp::online_cpus() - 1, 64u);
   KEXPECT(wait_for([&] {
     std::uint32_t idle = 0;
     for (std::uint32_t node = 0; node < smp::node_count(); ++node) {
@@ -738,7 +726,7 @@ KTEST(Scheduler, threads_spread_out_over_the_idle_cpus) {
   } crowd{.expected = threads, .give_up_at = drivers::SystemClock::now() + Duration::seconds(10)};
 
   for (std::uint32_t i = 0; i < threads; ++i) {
-    const auto created = Thread::spawn_kernel(
+    auto created = Thread::spawn_kernel(
         "crowd",
         +[](Crowd* c) noexcept {
           c->cpus.fetch_or(1ul << (hw::percpu::id() % 64), std::memory_order_relaxed);
@@ -770,11 +758,11 @@ KTEST(Scheduler, an_idle_cpu_takes_work_from_a_busy_one) {
     KTEST_SKIP("takes three CPUs: the test, one busy, one idle");
   }
 
-  const std::uint32_t busy_cpu = last_cpu();
+  std::uint32_t busy_cpu = last_cpu();
 
   // Real-time, so that the thread below has no way of getting this CPU: it can only leave.
   Parked occupant;
-  const auto holder = Thread::spawn_kernel(
+  auto holder = Thread::spawn_kernel(
       "occupant", &park, &occupant,
       {.priority = PriorityClass::RealTime, .preferred_cpu = busy_cpu, .pinned = true});
   KREQUIRE(holder.has_value());
@@ -783,7 +771,7 @@ KTEST(Scheduler, an_idle_cpu_takes_work_from_a_busy_one) {
 
   // Straight onto a queue, around everything that would have sent it to an idle CPU to begin with.
   Parked victim;
-  const auto waiting = Thread::spawn_kernel("victim", &park, &victim);
+  auto waiting = Thread::spawn_kernel("victim", &park, &victim);
   KREQUIRE(waiting.has_value());
 
   (*waiting)->set_cpu_id(busy_cpu);
@@ -822,7 +810,7 @@ KTEST(Scheduler, the_timer_takes_the_cpu_from_a_thread_that_never_gives_it_up) {
                  .gave_up = &gave_up,
                  .finished = &finished};
 
-    const auto created =
+    auto created =
         Thread::spawn_kernel("taker", &spin_until_both_ran, &takers[i], pinned_to(last_cpu()));
     KREQUIRE(created.has_value());
     KEXPECT(Scheduler::enqueue(*created).has_value());
@@ -838,13 +826,13 @@ KTEST(Scheduler, cpu_time_goes_by_weight) {
   std::array<Spinner, 2> spinners{};
   constexpr std::array<PriorityClass, 2> CLASSES{PriorityClass::Normal, PriorityClass::High};
 
-  const klib::TimePoint until = drivers::SystemClock::now() + Duration::milliseconds(300);
+  klib::TimePoint until = drivers::SystemClock::now() + Duration::milliseconds(300);
 
   for (std::size_t i = 0; i < spinners.size(); ++i) {
     spinners[i].until = until;
     spinners[i].finished = &finished;
 
-    const auto created =
+    auto created =
         Thread::spawn_kernel("weighed", &spin, &spinners[i],
                              {.priority = CLASSES[i], .preferred_cpu = last_cpu(), .pinned = true});
     KREQUIRE(created.has_value());
@@ -855,8 +843,8 @@ KTEST(Scheduler, cpu_time_goes_by_weight) {
 
   // Four to one by the weights. Iterations are only a rough stand-in for time, and on a shared
   // host the rest of the machine gets a say too, so this is about direction and not decimals.
-  const std::uint64_t normal = spinners[0].iterations.load(std::memory_order_relaxed);
-  const std::uint64_t high = spinners[1].iterations.load(std::memory_order_relaxed);
+  std::uint64_t normal = spinners[0].iterations.load(std::memory_order_relaxed);
+  std::uint64_t high = spinners[1].iterations.load(std::memory_order_relaxed);
   KEXPECT_GT(high, 2 * normal);
   KEXPECT_LT(high, 10 * normal);
 }
@@ -880,7 +868,7 @@ KTEST(Scheduler, a_thread_that_joins_a_busy_cpu_gets_a_turn) {
     klib::TimePoint give_up_at{};
   } scene{.give_up_at = drivers::SystemClock::now() + Duration::seconds(5)};
 
-  const auto hog = Thread::spawn_kernel(
+  auto hog = Thread::spawn_kernel(
       "alone",
       +[](Scene* s) noexcept {
         s->running.store(true, std::memory_order_release);
@@ -900,7 +888,7 @@ KTEST(Scheduler, a_thread_that_joins_a_busy_cpu_gets_a_turn) {
   KEXPECT(wait_for([&] { return scene.running.load(std::memory_order_acquire); }));
 
   // A late deadline, so that it has no reason to take over right away.
-  const auto joiner = Thread::spawn_kernel(
+  auto joiner = Thread::spawn_kernel(
       "joiner",
       +[](std::atomic<std::uint32_t>* joined) noexcept {
         joined->store(1, std::memory_order_release);
@@ -929,7 +917,7 @@ KTEST(Scheduler, a_real_time_thread_does_not_have_to_wait_for_a_slice) {
     bool gave_up{false};
   } hog{.give_up_at = drivers::SystemClock::now() + Duration::seconds(5)};
 
-  const auto created = Thread::spawn_kernel(
+  auto created = Thread::spawn_kernel(
       "hog",
       +[](Hog* h) noexcept {
         h->running.store(true, std::memory_order_release);
@@ -947,7 +935,7 @@ KTEST(Scheduler, a_real_time_thread_does_not_have_to_wait_for_a_slice) {
   KEXPECT(Scheduler::enqueue(*created).has_value());
   KEXPECT(wait_for([&] { return hog.running.load(std::memory_order_acquire); }));
 
-  const auto urgent = Thread::spawn_kernel(
+  auto urgent = Thread::spawn_kernel(
       "urgent",
       +[](std::atomic<std::uint32_t>* ran) noexcept { ran->store(1, std::memory_order_release); },
       &hog.urgent_ran,
@@ -980,7 +968,7 @@ KTEST(Scheduler, a_thread_that_loses_its_cpu_goes_to_an_idle_one) {
   } scene{.start_cpu = last_cpu(),
           .give_up_at = drivers::SystemClock::now() + Duration::seconds(3)};
 
-  const auto usurper = Thread::spawn_kernel(
+  auto usurper = Thread::spawn_kernel(
       "usurper",
       +[](Scene* s) noexcept {
         while (!s->moved.load(std::memory_order_acquire) &&
@@ -998,13 +986,13 @@ KTEST(Scheduler, a_thread_that_loses_its_cpu_goes_to_an_idle_one) {
   // Stays away from the test's CPU by asking for the last one, which should be idle by now.
   (void)wait_for([] { return false; }, Duration::milliseconds(50));
 
-  const auto displaced = Thread::spawn_kernel(
+  auto displaced = Thread::spawn_kernel(
       "displaced",
       +[](Scene* s) noexcept {
         spin_for(Duration::milliseconds(50));
 
         // Where it said it wanted to go is only a preference, so this goes by where it ended up.
-        const std::uint32_t before = hw::percpu::id();
+        std::uint32_t before = hw::percpu::id();
         s->usurper->set_cpu_id(before);
 
         if (Scheduler::enqueue(s->usurper).has_value()) {
@@ -1040,7 +1028,7 @@ KTEST(Scheduler, a_thread_gives_way_as_soon_as_preemption_is_back_on) {
     klib::TimePoint give_up_at{};
   } scene{.give_up_at = drivers::SystemClock::now() + Duration::seconds(5)};
 
-  const auto holder = Thread::spawn_kernel(
+  auto holder = Thread::spawn_kernel(
       "holder",
       +[](Scene* s) noexcept {
         hw::percpu::preempt_disable();
@@ -1063,7 +1051,7 @@ KTEST(Scheduler, a_thread_gives_way_as_soon_as_preemption_is_back_on) {
   KEXPECT(Scheduler::enqueue(*holder).has_value());
   KEXPECT(wait_for([&] { return scene.holding.load(std::memory_order_acquire); }));
 
-  const auto urgent = Thread::spawn_kernel(
+  auto urgent = Thread::spawn_kernel(
       "urgent",
       +[](std::atomic<std::uint32_t>* ran) noexcept { ran->store(1, std::memory_order_release); },
       &scene.urgent_ran,
@@ -1085,17 +1073,17 @@ KTEST(Scheduler, a_guard_that_held_interrupts_off_gives_way_as_well) {
     std::atomic<bool> finished{false};
   } scene;
 
-  const auto created = Thread::spawn_kernel(
+  auto created = Thread::spawn_kernel(
       "starter",
       +[](Scene* s) noexcept {
-        const auto urgent = Thread::spawn_kernel("urgent",
-                                                 +[](std::atomic<std::uint32_t>* ran) noexcept {
-                                                   ran->store(1, std::memory_order_release);
-                                                 },
-                                                 &s->urgent_ran,
-                                                 {.priority = PriorityClass::RealTime,
-                                                  .preferred_cpu = hw::percpu::id(),
-                                                  .pinned = true});
+        auto urgent = Thread::spawn_kernel("urgent",
+                                           +[](std::atomic<std::uint32_t>* ran) noexcept {
+                                             ran->store(1, std::memory_order_release);
+                                           },
+                                           &s->urgent_ran,
+                                           {.priority = PriorityClass::RealTime,
+                                            .preferred_cpu = hw::percpu::id(),
+                                            .pinned = true});
 
         if (urgent) {
           utils::IrqDisableGuard guard;
@@ -1123,17 +1111,17 @@ KTEST(Scheduler, a_thread_with_interrupts_off_keeps_the_cpu) {
     std::atomic<bool> finished{false};
   } scene;
 
-  const auto created = Thread::spawn_kernel(
+  auto created = Thread::spawn_kernel(
       "keeper",
       +[](Scene* s) noexcept {
-        const auto urgent = Thread::spawn_kernel("urgent",
-                                                 +[](std::atomic<std::uint32_t>* ran) noexcept {
-                                                   ran->store(1, std::memory_order_release);
-                                                 },
-                                                 &s->urgent_ran,
-                                                 {.priority = PriorityClass::RealTime,
-                                                  .preferred_cpu = hw::percpu::id(),
-                                                  .pinned = true});
+        auto urgent = Thread::spawn_kernel("urgent",
+                                           +[](std::atomic<std::uint32_t>* ran) noexcept {
+                                             ran->store(1, std::memory_order_release);
+                                           },
+                                           &s->urgent_ran,
+                                           {.priority = PriorityClass::RealTime,
+                                            .preferred_cpu = hw::percpu::id(),
+                                            .pinned = true});
 
         if (urgent) {
           hw::irq::disable();
@@ -1172,7 +1160,7 @@ KTEST(Scheduler, the_last_thread_on_a_cpu_does_not_stay_behind_when_it_goes_idle
   }
 
   Counter counter;
-  const auto created = Thread::spawn_kernel("last", &count_once, &counter, pinned_to(last_cpu()));
+  auto created = Thread::spawn_kernel("last", &count_once, &counter, pinned_to(last_cpu()));
   KREQUIRE(created.has_value());
   KEXPECT(Scheduler::enqueue(*created).has_value());
   KEXPECT(wait_for([&] { return counter.done.load(std::memory_order_acquire) == 1; }));
@@ -1188,17 +1176,17 @@ KTEST(Scheduler, a_thread_that_starts_something_urgent_gets_out_of_the_way) {
     std::atomic<bool> done{false};
   } report;
 
-  const auto created = Thread::spawn_kernel(
+  auto created = Thread::spawn_kernel(
       "starter",
       +[](Report* r) noexcept {
-        const auto urgent = Thread::spawn_kernel("urgent",
-                                                 +[](std::atomic<std::uint32_t>* ran) noexcept {
-                                                   ran->store(1, std::memory_order_release);
-                                                 },
-                                                 &r->urgent_ran,
-                                                 {.priority = PriorityClass::RealTime,
-                                                  .preferred_cpu = hw::percpu::id(),
-                                                  .pinned = true});
+        auto urgent = Thread::spawn_kernel("urgent",
+                                           +[](std::atomic<std::uint32_t>* ran) noexcept {
+                                             ran->store(1, std::memory_order_release);
+                                           },
+                                           &r->urgent_ran,
+                                           {.priority = PriorityClass::RealTime,
+                                            .preferred_cpu = hw::percpu::id(),
+                                            .pinned = true});
 
         if (urgent && Scheduler::enqueue(*urgent).has_value()) {
           r->seen_after_enqueue = r->urgent_ran.load(std::memory_order_acquire);
@@ -1229,7 +1217,7 @@ KTEST(Scheduler, fpu_registers_survive_being_preempted) {
                    .mismatches = &mismatches,
                    .moves = &moves};
 
-    const auto created =
+    auto created =
         Thread::spawn_kernel("fpu", &check_registers, &spinners[i], pinned_to(last_cpu()));
     KREQUIRE(created.has_value());
     KEXPECT(Scheduler::enqueue(*created).has_value());
@@ -1248,7 +1236,7 @@ KTEST(Scheduler, fpu_registers_survive_a_crowd) {
 
   // Twice as many threads as CPUs and unequal amounts of work, so they get preempted, wait their
   // turn and are taken by whichever CPU runs out first.
-  const std::uint32_t threads =
+  std::uint32_t threads =
       std::min(2 * smp::online_cpus(), static_cast<std::uint32_t>(spinners.size()));
 
   for (std::uint32_t i = 0; i < threads; ++i) {
@@ -1258,7 +1246,7 @@ KTEST(Scheduler, fpu_registers_survive_a_crowd) {
                    .mismatches = &mismatches,
                    .moves = &moves};
 
-    const auto created = Thread::spawn_kernel("fpu", &check_registers, &spinners[i]);
+    auto created = Thread::spawn_kernel("fpu", &check_registers, &spinners[i]);
     KREQUIRE(created.has_value());
     KEXPECT(Scheduler::enqueue(*created).has_value());
   }
@@ -1284,10 +1272,10 @@ KTEST(Scheduler, fpu_registers_survive_being_stolen) {
     klib::TimePoint give_up_at{};
   } victim{.give_up_at = drivers::SystemClock::now() + Duration::seconds(10)};
 
-  const auto created = Thread::spawn_kernel(
+  auto created = Thread::spawn_kernel(
       "victim",
       +[](Victim* v) noexcept {
-        const RegisterFile mine = make_pattern(1234);
+        RegisterFile mine = make_pattern(1234);
         utils::NullLock lock;
 
         {
@@ -1295,7 +1283,7 @@ KTEST(Scheduler, fpu_registers_survive_being_stolen) {
           load_registers(mine);
         }
 
-        const std::uint32_t start = hw::percpu::id();
+        std::uint32_t start = hw::percpu::id();
         v->first_cpu.store(start, std::memory_order_release);
         v->running.store(true, std::memory_order_release);
 
@@ -1319,7 +1307,7 @@ KTEST(Scheduler, fpu_registers_survive_being_stolen) {
   KEXPECT(wait_for([&] { return victim.running.load(std::memory_order_acquire); }));
 
   Parked occupant;
-  const auto usurper =
+  auto usurper =
       Thread::spawn_kernel("usurper", &park, &occupant,
                            {.priority = PriorityClass::RealTime,
                             .preferred_cpu = victim.first_cpu.load(std::memory_order_acquire),
@@ -1350,15 +1338,15 @@ KTEST(Scheduler, an_idle_cpu_gets_no_timer_interrupts) {
     KTEST_SKIP("the test itself is keeping the only CPU busy");
   }
 
-  const std::uint32_t cpu = last_cpu();
+  std::uint32_t cpu = last_cpu();
   const hw::timer::TimerQueue& timers = hw::percpu::cpu_area(cpu)->timers;
 
   // Give it a moment to finish whatever the last test left there.
   spin_for(Duration::milliseconds(10));
-  const hw::timer::TimerStats before = timers.stats();
+  hw::timer::TimerStats before = timers.stats();
 
   spin_for(Duration::milliseconds(30));
-  const hw::timer::TimerStats after = timers.stats();
+  hw::timer::TimerStats after = timers.stats();
 
   KEXPECT_EQ(after.expired, before.expired);
   KEXPECT_EQ(after.idle_wakeups, before.idle_wakeups);
@@ -1370,20 +1358,20 @@ KTEST(Scheduler, a_thread_alone_on_a_cpu_is_left_alone) {
     KTEST_SKIP("the test itself is keeping the only CPU busy");
   }
 
-  const std::uint32_t cpu = last_cpu();
+  std::uint32_t cpu = last_cpu();
   const hw::timer::TimerQueue& timers = hw::percpu::cpu_area(cpu)->timers;
 
   Parked parked;
-  const auto created = Thread::spawn_kernel("alone", &park, &parked, pinned_to(cpu));
+  auto created = Thread::spawn_kernel("alone", &park, &parked, pinned_to(cpu));
   KREQUIRE(created.has_value());
   KREQUIRE(Scheduler::enqueue(*created).has_value());
   KREQUIRE(wait_for([&] { return parked.running.load(std::memory_order_acquire); }));
 
   spin_for(Duration::milliseconds(5));
-  const std::uint64_t before = timers.stats().expired;
+  std::uint64_t before = timers.stats().expired;
 
   spin_for(Duration::milliseconds(30));
-  const std::uint64_t after = timers.stats().expired;
+  std::uint64_t after = timers.stats().expired;
 
   parked.released.store(true, std::memory_order_release);
   KEXPECT(wait_for([&] { return parked.finished.load(std::memory_order_acquire); }));
@@ -1408,7 +1396,7 @@ void measure_stints(Stint* stint) noexcept {
   std::uint64_t last = began;
 
   while (!stint->stop->load(std::memory_order_acquire)) {
-    const std::uint64_t now = drivers::SystemClock::now().raw_ns();
+    std::uint64_t now = drivers::SystemClock::now().raw_ns();
 
     if (now - last > AWAY_NS) {
       if (stint->count < stint->stints_ns.size()) {
@@ -1434,7 +1422,7 @@ KTEST(Scheduler, a_slice_lasts_as_long_as_it_says) {
 
   static constexpr std::uint64_t SLICE_NS = 1'000'000;
 
-  const std::uint32_t cpu = last_cpu();
+  std::uint32_t cpu = last_cpu();
   std::atomic<bool> stop{false};
   std::atomic<std::uint32_t> running{2};
   std::array<Stint, 2> stints{Stint{.stop = &stop, .running = &running},
@@ -1444,7 +1432,7 @@ KTEST(Scheduler, a_slice_lasts_as_long_as_it_says) {
   options.slice_ns = SLICE_NS;
 
   for (Stint& stint : stints) {
-    const auto created = Thread::spawn_kernel("stint", &measure_stints, &stint, options);
+    auto created = Thread::spawn_kernel("stint", &measure_stints, &stint, options);
     KREQUIRE(created.has_value());
     KREQUIRE(Scheduler::enqueue(*created).has_value());
   }
@@ -1457,10 +1445,10 @@ KTEST(Scheduler, a_slice_lasts_as_long_as_it_says) {
     KREQUIRE_GT(stint.count, 4u);
 
     // The first one starts somewhere in the middle of things.
-    const std::span measured{stint.stints_ns.data() + 1, stint.count - 1};
+    std::span measured{stint.stints_ns.data() + 1, stint.count - 1};
     std::ranges::sort(measured);
 
-    const std::uint64_t median = measured[measured.size() / 2];
+    std::uint64_t median = measured[measured.size() / 2];
     KEXPECT_GE(median, SLICE_NS / 4);
     KEXPECT_LE(median, SLICE_NS * 4);
   }
@@ -1473,7 +1461,7 @@ KTEST(Scheduler, going_idle_stops_the_slice_timer) {
     KTEST_SKIP("the test itself is keeping the only CPU busy");
   }
 
-  const std::uint32_t cpu = last_cpu();
+  std::uint32_t cpu = last_cpu();
   const hw::timer::TimerQueue& timers = hw::percpu::cpu_area(cpu)->timers;
   const hw::timer::Timer& slice_timer = Scheduler::cpu_runqueue(cpu).slice_timer();
 
@@ -1488,7 +1476,7 @@ KTEST(Scheduler, going_idle_stops_the_slice_timer) {
   options.slice_ns = Duration::milliseconds(50).to_ns();
 
   for (Stint& stint : stints) {
-    const auto created = Thread::spawn_kernel("stint", &measure_stints, &stint, options);
+    auto created = Thread::spawn_kernel("stint", &measure_stints, &stint, options);
     KREQUIRE(created.has_value());
     KREQUIRE(Scheduler::enqueue(*created).has_value());
   }
@@ -1500,7 +1488,7 @@ KTEST(Scheduler, going_idle_stops_the_slice_timer) {
 
   KEXPECT(wait_for([&] { return !slice_timer.is_pending(); }, Duration::milliseconds(20)));
 
-  const std::uint64_t wakeups = timers.stats().idle_wakeups;
+  std::uint64_t wakeups = timers.stats().idle_wakeups;
   spin_for(Duration::milliseconds(60));
   KEXPECT_EQ(timers.stats().idle_wakeups, wakeups);
 }

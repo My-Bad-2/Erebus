@@ -1,18 +1,12 @@
-#include "blk_mgr/service.hpp"
+module erebus.svc.blk_mgr;
 
-#include <algorithm>
-#include <bit>
-#include <containers/vector.hpp>
-#include <cstring>
-#include <format/kformat.hpp>
-#include <limits>
-#include <math/maths.hpp>
-#include <new>
-#include <utility>
-
-#include "blk_mgr/partition.hpp"
-#include "rt/cap.hpp"
-#include "sys/syscalls.hpp"
+import erebus.base;
+import erebus.containers;
+import erebus.format;
+import erebus.libc;
+import erebus.rt;
+import erebus.sys;
+import std;
 
 namespace user::blk_mgr {
 
@@ -88,8 +82,8 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
 
   switch (static_cast<MgrOp>(req.label())) {
     case MgrOp::RegisterDriver: {
-      const auto body = req.read<rt::blk::RegisterDriverReq>();
-      const sys::CapId drv_ep = req.cap(0);
+      auto body = req.read<rt::blk::RegisterDriverReq>();
+      sys::CapId drv_ep = req.cap(0);
       if (!body || drv_ep.is_null() || body->count == 0 ||
           body->count > rt::blk::MAX_REGISTER_BATCH) [[unlikely]] {
         req.release_caps(0);
@@ -163,7 +157,7 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
 
     case MgrOp::AddDriverDevices: {
       req.release_caps(0);
-      const auto body = req.read<rt::blk::AddDriverDevicesReq>();
+      auto body = req.read<rt::blk::AddDriverDevicesReq>();
       if (!body || body->driver_id == 0 || body->count == 0 ||
           body->count > rt::blk::MAX_REGISTER_BATCH) [[unlikely]] {
         return Reply::error(sys::Error::InvalidArgument);
@@ -246,7 +240,7 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
 
     case MgrOp::ListDevices: {
       req.release_caps(0);
-      const auto body = req.read<rt::blk::ListReq>();
+      auto body = req.read<rt::blk::ListReq>();
       if (!body) [[unlikely]] {
         return Reply::error(body.error());
       }
@@ -273,7 +267,7 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
 
     case MgrOp::GetDeviceInfo: {
       req.release_caps(0);
-      const auto body = req.read<rt::blk::GlobalIdReq>();
+      auto body = req.read<rt::blk::GlobalIdReq>();
       if (!body) [[unlikely]] {
         return Reply::error(body.error());
       }
@@ -289,7 +283,7 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
 
     case MgrOp::OpenDevice: {
       req.release_caps(0);
-      const auto body = req.read<rt::blk::GlobalIdReq>();
+      auto body = req.read<rt::blk::GlobalIdReq>();
       if (!body) [[unlikely]] {
         return Reply::error(body.error());
       }
@@ -306,8 +300,8 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
       }
 
       // Mint a badged client cap directly to the driver process (1-hop I/O, no Mint right).
-      const std::uint64_t client_badge = req.badge() != 0 ? req.badge() : 1;
-      const sys::CapTransfer driver_cap{
+      std::uint64_t client_badge = req.badge() != 0 ? req.badge() : 1;
+      sys::CapTransfer driver_cap{
           .src_cap = drv->endpoint,
           .rights_mask = sys::CapRights::ClientCall | sys::CapRights::Grant,
           .new_badge = client_badge,
@@ -323,7 +317,7 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
         return Reply::error(sys::Error::AccessDenied);
       }
 
-      const auto body = req.read<rt::rpc::OwnerReq>();
+      auto body = req.read<rt::rpc::OwnerReq>();
       if (!body || body->owner_badge == 0) [[unlikely]] {
         return Reply::error(sys::Error::InvalidArgument);
       }
@@ -337,7 +331,7 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
             erase_driver(drv);
           } else if (!drv->endpoint.is_null()) {
             // Duplicate cap under m_lock so a concurrent ReleaseOwner cannot remove it mid-RPC.
-            if (const auto dup = sys::cap::copy(sys::NULL_CAP, drv->endpoint, sys::NULL_CAP)) {
+            if (auto dup = sys::cap::copy(sys::NULL_CAP, drv->endpoint, sys::NULL_CAP)) {
               if (!active_driver_eps.push_back(*dup)) {
                 (void)sys::cap::remove(sys::NULL_CAP, *dup);
               }
@@ -349,7 +343,7 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
       }
 
       // Forward ReleaseOwner outside m_lock so a slow driver cannot stall discovery.
-      for (const sys::CapId ep : active_driver_eps) {
+      for (sys::CapId ep : active_driver_eps) {
         (void)rt::blk::DriverClient{ep}.release_owner(body->owner_badge);
         (void)sys::cap::remove(sys::NULL_CAP, ep);
       }
@@ -380,9 +374,9 @@ void BlockManagerService::probe_pending_disks() noexcept {
         }
 
         const DriverEntry* drv = find_driver(dev->driver_id);
-        const auto ep_dup = (drv != nullptr && !drv->endpoint.is_null())
-                                ? sys::cap::copy(sys::NULL_CAP, drv->endpoint, sys::NULL_CAP)
-                                : sys::Result<sys::CapId>{std::unexpected(sys::Error::NotFound)};
+        auto ep_dup = (drv != nullptr && !drv->endpoint.is_null())
+                          ? sys::cap::copy(sys::NULL_CAP, drv->endpoint, sys::NULL_CAP)
+                          : sys::Result<sys::CapId>{std::unexpected(sys::Error::NotFound)};
         if (!ep_dup) {
           erase_device(dev);
           dev = next;
@@ -403,8 +397,8 @@ void BlockManagerService::probe_pending_disks() noexcept {
 
     rt::UniqueCap ep_guard{drv_ep};
 
-    const rt::blk::DriverClient client{drv_ep};
-    const auto info = client.get_info(local_id);
+    rt::blk::DriverClient client{drv_ep};
+    auto info = client.get_info(local_id);
     if (!info || info->block_size < 512 || !std::has_single_bit(info->block_size)) {
       rt::LockGuard guard{m_lock};
       if (DeviceEntry* dev = find_device(global_id)) {
@@ -420,49 +414,47 @@ void BlockManagerService::probe_pending_disks() noexcept {
 
     // Out-of-process partition probe over a temporary IoRing session.
     ulib::Vector<PartitionDesc> parts{};
-    const std::uint32_t hdr_sectors =
+    std::uint32_t hdr_sectors =
         static_cast<std::uint32_t>(std::min<std::uint64_t>(info->block_count, 2));
     if (hdr_sectors >= 1) {
-      const auto hdr_raw_bytes =
-          ulib::maths::checked_mul<std::size_t>(hdr_sectors, info->block_size);
-      const auto hdr_vmo_bytes = hdr_raw_bytes
-                                     ? ulib::maths::align_up_checked(*hdr_raw_bytes, sys::PAGE_SIZE)
-                                     : std::nullopt;
+      auto hdr_raw_bytes = ulib::maths::checked_mul<std::size_t>(hdr_sectors, info->block_size);
+      auto hdr_vmo_bytes = hdr_raw_bytes
+                               ? ulib::maths::align_up_checked(*hdr_raw_bytes, sys::PAGE_SIZE)
+                               : std::nullopt;
       if (hdr_vmo_bytes) {
-        if (const auto hdr_vmo = sys::cap::create_vmo(*hdr_vmo_bytes)) {
-          const std::size_t hdr_pages = *hdr_vmo_bytes / sys::PAGE_SIZE;
-          if (const auto hdr_map =
+        if (auto hdr_vmo = sys::cap::create_vmo(*hdr_vmo_bytes)) {
+          std::size_t hdr_pages = *hdr_vmo_bytes / sys::PAGE_SIZE;
+          if (auto hdr_map =
                   sys::mem::map_object(*hdr_vmo, sys::AccessFlags::ReadWrite, 0, hdr_pages)) {
-            if (const auto hdr_buf_id = client.register_buffer(*hdr_vmo, *hdr_vmo_bytes, true)) {
+            if (auto hdr_buf_id = client.register_buffer(*hdr_vmo, *hdr_vmo_bytes, true)) {
               if (auto session = rt::blk::QueueSession::open(drv_ep, local_id)) {
                 auto try_read_gpt = [&](std::span<const std::byte> hdr_sector,
                                         std::uint64_t expected_hdr_lba) noexcept -> bool {
-                  const auto gpt = inspect_gpt_header(hdr_sector, expected_hdr_lba,
-                                                      info->block_size, info->block_count);
+                  auto gpt = inspect_gpt_header(hdr_sector, expected_hdr_lba, info->block_size,
+                                                info->block_count);
                   if (!gpt || gpt->entry_array_sectors == 0 ||
                       gpt->entry_array_sectors > std::numeric_limits<std::uint32_t>::max()) {
                     return false;
                   }
 
-                  const auto entry_read_bytes = ulib::maths::checked_mul<std::size_t>(
+                  auto entry_read_bytes = ulib::maths::checked_mul<std::size_t>(
                       static_cast<std::size_t>(gpt->entry_array_sectors), info->block_size);
-                  const auto entry_vmo_bytes =
-                      entry_read_bytes
-                          ? ulib::maths::align_up_checked(*entry_read_bytes, sys::PAGE_SIZE)
-                          : std::nullopt;
+                  auto entry_vmo_bytes = entry_read_bytes ? ulib::maths::align_up_checked(
+                                                                *entry_read_bytes, sys::PAGE_SIZE)
+                                                          : std::nullopt;
                   if (!entry_vmo_bytes ||
                       gpt->entry_array_bytes > static_cast<std::uint64_t>(*entry_read_bytes)) {
                     return false;
                   }
 
                   bool ok = false;
-                  if (const auto entry_vmo = sys::cap::create_vmo(*entry_vmo_bytes)) {
-                    const std::size_t entry_pages = *entry_vmo_bytes / sys::PAGE_SIZE;
-                    if (const auto entry_map = sys::mem::map_object(
+                  if (auto entry_vmo = sys::cap::create_vmo(*entry_vmo_bytes)) {
+                    std::size_t entry_pages = *entry_vmo_bytes / sys::PAGE_SIZE;
+                    if (auto entry_map = sys::mem::map_object(
                             *entry_vmo, sys::AccessFlags::ReadWrite, 0, entry_pages)) {
-                      if (const auto entry_buf_id =
+                      if (auto entry_buf_id =
                               client.register_buffer(*entry_vmo, *entry_vmo_bytes, true)) {
-                        const rt::blk::SqEntry entry_sqe{
+                        rt::blk::SqEntry entry_sqe{
                             .user_data = 3,
                             .lba = gpt->partition_entry_lba,
                             .count = static_cast<std::uint32_t>(gpt->entry_array_sectors),
@@ -470,11 +462,10 @@ void BlockManagerService::probe_pending_disks() noexcept {
                             .buf_offset = 0,
                             .op = rt::blk::IoOp::Read,
                         };
-                        const auto entry_cqe = session->submit_sync(entry_sqe);
+                        auto entry_cqe = session->submit_sync(entry_sqe);
                         if (entry_cqe && entry_cqe->status == sys::Error::Success) {
-                          const std::span entry_span{
-                              static_cast<const std::byte*>(*entry_map),
-                              static_cast<std::size_t>(gpt->entry_array_bytes)};
+                          std::span entry_span{static_cast<const std::byte*>(*entry_map),
+                                               static_cast<std::size_t>(gpt->entry_array_bytes)};
                           ok = parse_gpt_entries(hdr_sector, expected_hdr_lba, entry_span,
                                                  info->block_size, info->block_count, parts);
                         }
@@ -491,7 +482,7 @@ void BlockManagerService::probe_pending_disks() noexcept {
                   return ok;
                 };
 
-                const rt::blk::SqEntry hdr_sqe{
+                rt::blk::SqEntry hdr_sqe{
                     .user_data = 1,
                     .lba = 0,
                     .count = hdr_sectors,
@@ -499,21 +490,21 @@ void BlockManagerService::probe_pending_disks() noexcept {
                     .buf_offset = 0,
                     .op = rt::blk::IoOp::Read,
                 };
-                const auto hdr_cqe = session->submit_sync(hdr_sqe);
+                auto hdr_cqe = session->submit_sync(hdr_sqe);
                 if (hdr_cqe && hdr_cqe->status == sys::Error::Success) {
                   const auto* hdr_bytes = static_cast<const std::byte*>(*hdr_map);
-                  const std::span lba0{hdr_bytes, info->block_size};
+                  std::span lba0{hdr_bytes, info->block_size};
                   bool gpt_ok = false;
 
                   if (hdr_sectors >= 2) {
-                    const std::span lba1{hdr_bytes + info->block_size, info->block_size};
+                    std::span lba1{hdr_bytes + info->block_size, info->block_size};
                     gpt_ok = try_read_gpt(lba1, 1);
                   }
 
-                  const bool protective_mbr = has_protective_mbr(lba0, info->block_size);
+                  bool protective_mbr = has_protective_mbr(lba0, info->block_size);
                   if (!gpt_ok && protective_mbr && info->block_count >= 2) {
-                    const std::uint64_t backup_lba = info->block_count - 1;
-                    const rt::blk::SqEntry backup_sqe{
+                    std::uint64_t backup_lba = info->block_count - 1;
+                    rt::blk::SqEntry backup_sqe{
                         .user_data = 2,
                         .lba = backup_lba,
                         .count = 1,
@@ -521,7 +512,7 @@ void BlockManagerService::probe_pending_disks() noexcept {
                         .buf_offset = 0,
                         .op = rt::blk::IoOp::Read,
                     };
-                    const auto backup_cqe = session->submit_sync(backup_sqe);
+                    auto backup_cqe = session->submit_sync(backup_sqe);
                     if (backup_cqe && backup_cqe->status == sys::Error::Success) {
                       gpt_ok = try_read_gpt(lba0, backup_lba);
                     }
@@ -569,14 +560,14 @@ void BlockManagerService::probe_pending_disks() noexcept {
           .unique_guid = part.unique_guid,
       };
 
-      const auto base_name = published_info.name_view();
+      auto base_name = published_info.name_view();
       char slice_name[rt::blk::MAX_NAME_LEN]{};
       ulib::StringBuffer sb{slice_name, sizeof(slice_name)};
       ulib::format_to(sb, "{}p{}", base_name, part.index);
-      const std::string_view sv = sb.view();
+      std::string_view sv = sb.view();
       std::memcpy(sreq.name, sv.data(), sv.size());
 
-      const auto slice_local_id = client.create_slice(sreq);
+      auto slice_local_id = client.create_slice(sreq);
       if (!slice_local_id) {
         continue;
       }

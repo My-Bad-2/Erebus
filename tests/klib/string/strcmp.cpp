@@ -1,7 +1,10 @@
 #include <cstring>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.ktest;
 
 #include "buffers.hpp"
-#include "ktest.hpp"
 
 namespace ktest::strings {
 namespace {
@@ -42,7 +45,7 @@ KTEST(Strncmp, finds_differences_at_every_position_and_alignment) {
       a[length] = b[length] = '\0';
       KREQUIRE_EQ(std::strcmp(a, b), 0);
 
-      const std::size_t at = length / 2;
+      std::size_t at = length / 2;
       b[at] = static_cast<char>(a[at] + 1);
       KREQUIRE_EQ(sign(std::strcmp(a, b)), -1);
       KREQUIRE_EQ(sign(std::strncmp(b, a, length)), 1);

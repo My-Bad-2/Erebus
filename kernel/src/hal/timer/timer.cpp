@@ -1,17 +1,21 @@
-#include "hal/timer/timer.hpp"
+module;
 
-#include <algorithm>
-#include <utility>
+#include <macros/assert.hpp>
 
-#include "drivers/clock.hpp"
-#include "hal/hal.hpp"
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "utils/assert.hpp"
-#include "utils/lock.hpp"
-#include "utils/logger.hpp"
+module erebus.kernel;
+
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::hw::timer {
 namespace {
@@ -90,15 +94,15 @@ void Timer::cancel_sync() noexcept {
 }
 
 std::uint64_t Timer::forward(klib::Duration period, klib::TimePoint now) noexcept {
-  const std::int64_t raw_step = period.to_ns();
+  std::int64_t raw_step = period.to_ns();
   if (raw_step <= 0) {
     return 0;
   }
 
-  const auto step = static_cast<std::uint64_t>(raw_step);
+  auto step = static_cast<std::uint64_t>(raw_step);
 
-  const std::uint64_t time = now.raw_ns();
-  const std::uint64_t periods = time >= m_deadline_ns ? (time - m_deadline_ns) / step + 1 : 1;
+  std::uint64_t time = now.raw_ns();
+  std::uint64_t periods = time >= m_deadline_ns ? (time - m_deadline_ns) / step + 1 : 1;
 
   m_deadline_ns += periods * step;
   return periods;
@@ -124,15 +128,15 @@ void TimerQueue::limit_hardware_wait(std::uint64_t limit_ns) noexcept {
 // In this order for ties: a timer goes behind those that were there first, so `m_first` only
 // changes when the new one really is earlier.
 void TimerQueue::link_locked(Timer& timer) noexcept {
-  const std::uint64_t slack = timer.m_precision == TimerPrecision::Exact ? 0 : timer.m_slack_ns;
-  const std::uint64_t advance =
+  std::uint64_t slack = timer.m_precision == TimerPrecision::Exact ? 0 : timer.m_slack_ns;
+  std::uint64_t advance =
       timer.m_precision == TimerPrecision::Exact && m_has_hardware ? m_latency.advance_ns() : 0;
 
   // An Exact timer goes off early and spins. Anything else may go any time in its slack, and the
   // hardware waits for the end of that: something else may yet come along to share the interrupt.
   // Keep m_fire_ns strictly below NOT_ARMED so reprogram_locked() never confuses it for disarmed.
-  const std::uint64_t capped_deadline = std::min(timer.m_deadline_ns, NOT_ARMED - 1);
-  const std::uint64_t with_slack =
+  std::uint64_t capped_deadline = std::min(timer.m_deadline_ns, NOT_ARMED - 1);
+  std::uint64_t with_slack =
       slack > (NOT_ARMED - 1) - capped_deadline ? (NOT_ARMED - 1) : capped_deadline + slack;
   timer.m_fire_ns = with_slack - std::min(advance, with_slack);
   timer.m_earliest_ns =
@@ -158,16 +162,16 @@ void TimerQueue::reprogram_locked() noexcept {
   }
 
   // Already going off in time? Then it finds out what is next at that point.
-  const std::uint64_t target_ns = m_first->m_fire_ns;
+  std::uint64_t target_ns = m_first->m_fire_ns;
   if (target_ns >= m_armed_ns.load(std::memory_order_relaxed)) {
     return;
   }
 
   // One reading of the clock, so that the two sides of the conversion agree. How far off it can be,
   // depends on how far ahead the timer is, however long the machine has been running.
-  const std::uint64_t raw = drivers::SystemClock::raw_ticks();
-  const std::uint64_t now = drivers::SystemClock::raw_to_ns(raw);
-  const std::uint64_t delay = std::min(target_ns > now ? target_ns - now : 0, m_hardware_limit_ns);
+  std::uint64_t raw = drivers::SystemClock::raw_ticks();
+  std::uint64_t now = drivers::SystemClock::raw_to_ns(raw);
+  std::uint64_t delay = std::min(target_ns > now ? target_ns - now : 0, m_hardware_limit_ns);
 
   m_armed_ns.store(now + delay, std::memory_order_relaxed);
   ++m_stats.hardware_arms;
@@ -186,7 +190,7 @@ void TimerQueue::prepare_for_idle() noexcept {
 
   utils::IrqSaveGuard guard{*this};
 
-  const std::uint64_t armed_ns = m_armed_ns.load(std::memory_order_relaxed);
+  std::uint64_t armed_ns = m_armed_ns.load(std::memory_order_relaxed);
   if (!m_has_hardware || armed_ns == NOT_ARMED) {
     return;
   }
@@ -224,8 +228,8 @@ bool TimerQueue::add(Timer& timer, klib::TimePoint deadline, klib::Duration slac
   timer.m_slack_ns = static_cast<std::uint64_t>(std::max<std::int64_t>(slack.to_ns(), 0));
   link_locked(timer);
 
-  const bool local = !m_has_hardware || this == &percpu::timers();
-  const bool remote_kick = !local && m_first == &timer;
+  bool local = !m_has_hardware || this == &percpu::timers();
+  bool remote_kick = !local && m_first == &timer;
   if (local) {
     reprogram_locked();
   }
@@ -253,7 +257,7 @@ void TimerQueue::run(Timer& timer, std::uint64_t& now_ns) noexcept {
     }
   }
 
-  const TimerAction action = timer.m_callback(timer, timer.m_context);
+  TimerAction action = timer.m_callback(timer, timer.m_context);
   lock();
 
   // The callback may have started the timer itself, in which case that is what counts.
@@ -303,16 +307,16 @@ std::uint32_t TimerQueue::expire_locked(std::uint64_t now_ns) noexcept {
 
 std::uint32_t TimerQueue::expire(std::uint64_t now_ns) noexcept {
   lock();
-  const std::uint32_t expired = expire_locked(now_ns);
+  std::uint32_t expired = expire_locked(now_ns);
   unlock();
   return expired;
 }
 
 void TimerQueue::on_interrupt() noexcept {
-  const std::uint64_t now = clock_ns();
+  std::uint64_t now = clock_ns();
   lock();
 
-  const std::uint64_t armed_for = m_armed_ns.load(std::memory_order_relaxed);
+  std::uint64_t armed_for = m_armed_ns.load(std::memory_order_relaxed);
   m_armed_ns.store(NOT_ARMED, std::memory_order_relaxed);
 
   if (armed_for != NOT_ARMED && now >= armed_for) {
@@ -353,7 +357,7 @@ void initialize() noexcept {
 
 void initialize_cpu() noexcept {
   const apic::Lapic& lapic = percpu::lapic();
-  const std::uint64_t limit_ns = lapic.max_timer_delay_ns();
+  std::uint64_t limit_ns = lapic.max_timer_delay_ns();
 
   if (limit_ns == 0) {
     utils::logger::warn("Timers: no working timer on CPU {}, nothing will go off\n", percpu::id());

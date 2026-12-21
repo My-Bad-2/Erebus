@@ -1,11 +1,22 @@
-#include "drivers/acpi.hpp"
+module;
 
+#include <uacpi/acpi.h>
 #include <uacpi/uacpi.h>
 
 #include <cstddef>
 
-#include "drivers/uart.hpp"
-#include "utils/logger.hpp"
+module erebus.kernel;
+
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::drivers::acpi {
 namespace {
@@ -54,22 +65,21 @@ alignas(std::max_align_t) std::array<std::byte, 8192> early_buf{};
 }
 
 void setup_spcr() noexcept {
-  const auto spcr_res = Table::find<"SPCR">();
+  auto spcr_res = Table::find<"SPCR">();
   if (!spcr_res) [[unlikely]] {
     utils::logger::info("No SPCR table, keeping the console on COM1.\n");
     return;
   }
 
   const Table& spcr_table = *spcr_res;
-  const auto spcr_copy =
-      spcr_table.read_partial<acpi_spcr>(offsetof(acpi_spcr, uart_clock_frequency));
+  auto spcr_copy = spcr_table.read_partial<acpi_spcr>(offsetof(acpi_spcr, uart_clock_frequency));
   if (!spcr_copy) [[unlikely]] {
     utils::logger::error("Malformed SPCR table (length {}).\n", spcr_table.length());
     return;
   }
 
   const acpi_spcr& spcr = *spcr_copy;
-  const std::uint8_t rev = spcr_table.revision();
+  std::uint8_t rev = spcr_table.revision();
 
   if (!is_16550_compatible(rev, spcr.interface_type)) {
     utils::logger::info("SPCR rev {} console is interface type {:#x}, not a 16550; ignoring.\n",
@@ -78,7 +88,7 @@ void setup_spcr() noexcept {
   }
 
   // Copy GAS by value to avoid binding a reference to a packed member.
-  const acpi_gas gas = spcr.base_address;
+  acpi_gas gas = spcr.base_address;
   if (gas.address == 0) {
     utils::logger::info("SPCR console redirection is disabled by firmware.\n");
     return;
@@ -93,7 +103,7 @@ void setup_spcr() noexcept {
     return;
   }
 
-  const std::uint8_t stride = gas_reg_stride(spcr.interface_type, gas.access_size);
+  std::uint8_t stride = gas_reg_stride(spcr.interface_type, gas.access_size);
   if (stride != 1) {
     utils::logger::warn("SPCR console at {:#x} uses unsupported PMIO access size {}; ignoring.\n",
                         gas.address, gas.access_size);
@@ -107,14 +117,14 @@ void setup_spcr() noexcept {
   }
 
   std::uint32_t baud = 0;
-  const bool has_precise_baud =
+  bool has_precise_baud =
       rev >= 4 &&
       spcr_table.length() >= offsetof(acpi_spcr, precise_baud_rate) + sizeof(std::uint32_t) &&
       spcr.precise_baud_rate != 0;
 
   if (has_precise_baud) {
     baud = spcr.precise_baud_rate;
-  } else if (const auto decoded = decode_baud(spcr.configured_baud_rate)) {
+  } else if (auto decoded = decode_baud(spcr.configured_baud_rate)) {
     baud = *decoded;
   } else {
     utils::logger::warn("SPCR console has reserved baud code {}; keeping firmware rate.\n",
@@ -122,7 +132,7 @@ void setup_spcr() noexcept {
   }
 
   uart::SerialPort port{hw::IoResource{hw::IoType::PMIO, gas.address, stride}};
-  if (const auto res = port.initialize(baud, clock_hz); !res) {
+  if (auto res = port.initialize(baud, clock_hz); !res) {
     utils::logger::warn("SPCR console at {:#x} is unusable: {}\n", gas.address, res.error());
     return;
   }
@@ -136,7 +146,7 @@ void early_initialize() noexcept {
     return;
   }
 
-  const Status st = uacpi_setup_early_table_access(early_buf.data(), early_buf.size());
+  Status st = uacpi_setup_early_table_access(early_buf.data(), early_buf.size());
   if (st != UACPI_STATUS_OK) [[unlikely]] {
     utils::logger::error("ACPI tables unavailable: {}\n", uacpi_status_to_string(st));
     return;

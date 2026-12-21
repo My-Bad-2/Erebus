@@ -1,11 +1,25 @@
-#include <algorithm>
+module erebus.kernel;
 
-#include "core/ipc/driver_caps.hpp"
-#include "core/ipc/object_cap.hpp"
-#include "hal/user.hpp"
-#include "handlers.hpp"
-#include "memory/pmm.hpp"
-#include "memory/quota.hpp"
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_syscall_handlers;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::syscall::handlers {
 namespace {
@@ -21,14 +35,13 @@ constexpr AccessFlags PROTECTION = AccessFlags::Read | AccessFlags::Write | Acce
 }  // namespace
 
 std::int64_t mem_allocate(const Frame& frame) noexcept {
-  const auto proc_id = frame.cap_arg<0>();
-  const auto size = size_arg(frame.arg<1>());
-  const auto access =
-      access_arg(frame.arg<2>(), PROTECTION | AccessFlags::Populate | AccessFlags::Stack);
-  const auto page_size = page_size_arg(frame.arg<3>());
-  const auto hint = hint_arg(frame.arg<4>());
+  auto proc_id = frame.cap_arg<0>();
+  auto size = size_arg(frame.arg<1>());
+  auto access = access_arg(frame.arg<2>(), PROTECTION | AccessFlags::Populate | AccessFlags::Stack);
+  auto page_size = page_size_arg(frame.arg<3>());
+  auto hint = hint_arg(frame.arg<4>());
 
-  const Error error = first_error(proc_id, size, access, page_size, hint);
+  Error error = first_error(proc_id, size, access, page_size, hint);
   if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
@@ -55,12 +68,12 @@ std::int64_t mem_allocate(const Frame& frame) noexcept {
 }
 
 std::int64_t mem_protect(const Frame& frame) noexcept {
-  const auto proc_id = frame.cap_arg<0>();
-  const memory::VirtualAddress address = frame.address<1>();
-  const auto size = size_arg(frame.arg<2>());
-  const auto access = access_arg(frame.arg<3>(), PROTECTION);
+  auto proc_id = frame.cap_arg<0>();
+  memory::VirtualAddress address = frame.address<1>();
+  auto size = size_arg(frame.arg<2>());
+  auto access = access_arg(frame.arg<3>(), PROTECTION);
 
-  const Error error = first_error(proc_id, size, access);
+  Error error = first_error(proc_id, size, access);
   if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
@@ -85,12 +98,12 @@ std::int64_t mem_protect(const Frame& frame) noexcept {
 }
 
 std::int64_t mem_unmap(const Frame& frame) noexcept {
-  const auto proc_id = frame.cap_arg<0>();
+  auto proc_id = frame.cap_arg<0>();
   if (!proc_id) [[unlikely]] {
     return encode_error(proc_id.error());
   }
 
-  const memory::VirtualAddress address = frame.address<1>();
+  memory::VirtualAddress address = frame.address<1>();
   if (!hw::user::is_user_address(address)) [[unlikely]] {
     return encode_error(Error::InvalidArgument);
   }
@@ -105,12 +118,12 @@ std::int64_t mem_unmap(const Frame& frame) noexcept {
 }
 
 std::int64_t mem_map_object(const Frame& frame) noexcept {
-  const auto proc_id = frame.cap_arg<0>();
-  const auto object = frame.cap_arg<1>();
-  const auto access = access_arg(frame.arg<2>(), PROTECTION);
-  const auto hint = hint_arg(frame.arg<5>());
+  auto proc_id = frame.cap_arg<0>();
+  auto object = frame.cap_arg<1>();
+  auto access = access_arg(frame.arg<2>(), PROTECTION);
+  auto hint = hint_arg(frame.arg<5>());
 
-  const Error error = first_error(proc_id, object, access, hint);
+  Error error = first_error(proc_id, object, access, hint);
   if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
@@ -119,16 +132,16 @@ std::int64_t mem_map_object(const Frame& frame) noexcept {
     return encode_error(Error::SecurityViolation);
   }
 
-  const std::size_t first_page = frame.arg<3>();
-  const std::size_t pages = frame.arg<4>();
+  std::size_t first_page = frame.arg<3>();
+  std::size_t pages = frame.arg<4>();
 
-  const auto cspace = caller_cspace();
+  auto cspace = caller_cspace();
   if (!cspace) [[unlikely]] {
     return encode_error(cspace.error());
   }
 
   if (proc_id->is_null()) [[likely]] {
-    const auto space = caller_space();
+    auto space = caller_space();
     if (!space) [[unlikely]] {
       return encode_error(space.error());
     }
@@ -145,26 +158,25 @@ std::int64_t mem_map_object(const Frame& frame) noexcept {
 }
 
 std::int64_t mem_derive_object(const Frame& frame) noexcept {
-  const auto obj_id = frame.cap_arg<0>();
-  const auto rights = rights_arg(frame.arg<3>());
+  auto obj_id = frame.cap_arg<0>();
+  auto rights = rights_arg(frame.arg<3>());
 
-  const Error error = first_error(obj_id, rights);
+  Error error = first_error(obj_id, rights);
   if (error != Error::Success) [[unlikely]] {
     return encode_error(error);
   }
 
-  const auto cspace = caller_cspace();
+  auto cspace = caller_cspace();
   if (!cspace) [[unlikely]] {
     return encode_error(cspace.error());
   }
 
-  const auto held = (*cspace)->acquire<ipc::SharedVmObject>(*obj_id);
+  auto held = (*cspace)->acquire<ipc::SharedVmObject>(*obj_id);
   if (!held) [[unlikely]] {
     return encode_error(held.error());
   }
 
-  const auto slice =
-      held->object->derive(held->rights, frame.arg<1>(), frame.arg<2>(), caller_quota());
+  auto slice = held->object->derive(held->rights, frame.arg<1>(), frame.arg<2>(), caller_quota());
   if (!slice) [[unlikely]] {
     return encode_error(slice.error());
   }
@@ -175,7 +187,7 @@ std::int64_t mem_derive_object(const Frame& frame) noexcept {
 }
 
 std::int64_t mem_resize_object(const Frame& frame) noexcept {
-  const auto obj_id = frame.cap_arg<0>();
+  auto obj_id = frame.cap_arg<0>();
   if (!obj_id) [[unlikely]] {
     return encode_error(obj_id.error());
   }
@@ -185,7 +197,7 @@ std::int64_t mem_resize_object(const Frame& frame) noexcept {
 }
 
 std::int64_t mem_translate_object(const Frame& frame) noexcept {
-  const auto obj_id = frame.cap_arg<0>();
+  auto obj_id = frame.cap_arg<0>();
   if (!obj_id) [[unlikely]] {
     return encode_error(obj_id.error());
   }
@@ -195,7 +207,7 @@ std::int64_t mem_translate_object(const Frame& frame) noexcept {
 }
 
 std::int64_t mem_info(const Frame& frame) noexcept {
-  const memory::pmm::MemoryInfo machine = memory::pmm::memory_info();
+  memory::pmm::MemoryInfo machine = memory::pmm::memory_info();
   MemoryInfo info{
       .total_bytes = machine.total_bytes(),
       .free_bytes = machine.free_bytes(),
@@ -207,10 +219,10 @@ std::int64_t mem_info(const Frame& frame) noexcept {
   if (const memory::Quota* quota = caller_quota()) {
     info.quota_used = quota->used();
     info.quota_limit = quota->limit();
-    info.quota_available = ~std::uint64_t{0};
+    info.quota_available = ~0ul;
 
     for (const memory::Quota* level = quota; level != nullptr; level = level->parent()) {
-      const std::size_t used = level->used();
+      std::size_t used = level->used();
       info.quota_available =
           std::min(info.quota_available, used < level->limit() ? level->limit() - used : 0);
     }

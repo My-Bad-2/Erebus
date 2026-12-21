@@ -1,8 +1,7 @@
-#include "pci/acpi_irq.hpp"
+module erebus.svc.pci;
 
-#include <new>
-
-#include "sys/syscalls.hpp"
+import erebus.sys;
+import std;
 
 namespace user::pci {
 AcpiIrqRouter::~AcpiIrqRouter() noexcept {
@@ -55,8 +54,8 @@ sys::Result<rt::acpi::RouteIrqReply> AcpiIrqRouter::route(std::uint16_t segment,
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const auto pin0 = static_cast<std::uint8_t>(pin_1based - 1);
-  const std::uint64_t key = make_key(segment, root_bus, root_device, pin0);
+  auto pin0 = static_cast<std::uint8_t>(pin_1based - 1);
+  std::uint64_t key = make_key(segment, root_bus, root_device, pin0);
 
   {
     rt::LockGuard guard{m_lock};
@@ -65,13 +64,13 @@ sys::Result<rt::acpi::RouteIrqReply> AcpiIrqRouter::route(std::uint16_t segment,
     }
   }
 
-  const auto ep = ensure_endpoint();
+  auto ep = ensure_endpoint();
   if (!ep) {
     return std::unexpected(ep.error());
   }
 
   // Perform the IPC call unlocked so concurrent threads (or reentrant RawConfigRead) never block.
-  const auto routed = rt::acpi::Client{*ep}.route_pci_irq(segment, root_bus, root_device, pin0);
+  auto routed = rt::acpi::Client{*ep}.route_pci_irq(segment, root_bus, root_device, pin0);
   if (!routed) {
     if (routed.error() == sys::Error::NotFound || routed.error() == sys::Error::InvalidState) {
       rt::LockGuard guard{m_lock};

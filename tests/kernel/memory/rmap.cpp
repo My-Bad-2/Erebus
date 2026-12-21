@@ -3,27 +3,12 @@
 // as in fork.cpp, since these page maps are never loaded into CR3; the pages are read and written
 // with read_bytes() and write_bytes(), which go by the same rules as the kernel's copies to and
 // from user memory, so a move never takes a write away from them.
-#include "memory/vmm/rmap.hpp"
+#include <macros/ktest.hpp>
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <bit>
-#include <containers/vector.hpp>
-#include <cstdint>
-#include <span>
-
-#include "core/errors.hpp"
-#include "hal/hal.hpp"
-#include "hal/smp/percpu.hpp"
-#include "ktest.hpp"
-#include "memory/heap.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm.hpp"
-#include "memory/pmm/router.hpp"
-#include "memory/vmm/vma/vm_object.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/logger.hpp"
+import std;
+import erebus.containers;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -59,24 +44,24 @@ void write_word(AddressSpace& space, VirtualAddress at, std::uint64_t word) noex
 
 // The frame that maps @p at right now, or the null address.
 [[nodiscard]] PhysicalAddress frame_at(AddressSpace& space, VirtualAddress at) noexcept {
-  const auto found = space.pagemap().translate(at);
+  auto found = space.pagemap().translate(at);
   return found ? found->phys_address : PhysicalAddress{};
 }
 
 [[nodiscard]] std::size_t mappings_of(PhysicalAddress frame) noexcept {
-  return rmap::count_mappings(frame).value_or(~std::size_t{0});
+  return rmap::count_mappings(frame).value_or(~0ul);
 }
 
 // Whether the 2^@p order frames at @p block are free in the zones, in one block or a larger one.
 // A look without locks: fine while nothing else allocates.
 [[nodiscard]] bool is_free_block(PhysicalAddress block, std::uint8_t order) noexcept {
   for (std::uint8_t o = order; o <= memory::pmm::MAX_ORDER; ++o) {
-    const PhysicalAddress head = block.align_down(PAGE_SIZE << o);
+    PhysicalAddress head = block.align_down(PAGE_SIZE << o);
     if (!memory::pmm::pfn_valid(head.value() / PAGE_SIZE)) {
       return false;
     }
 
-    const memory::pmm::Flags flags{memory::pmm::phys_to_page(head)->flags.load()};
+    memory::pmm::Flags flags{memory::pmm::phys_to_page(head)->flags.load()};
     if (flags.get_state() == PageState::Free && flags.get_order() >= o) {
       return true;
     }
@@ -87,9 +72,9 @@ void write_word(AddressSpace& space, VirtualAddress at, std::uint64_t word) noex
 
 // Whether any head in the 2^@p order frames at @p block is still taken by an evacuation.
 [[nodiscard]] bool has_isolated_head(PhysicalAddress block, std::uint8_t order) noexcept {
-  const std::uint64_t first = block.value() / PAGE_SIZE;
+  std::uint64_t first = block.value() / PAGE_SIZE;
   for (std::uint64_t pfn = first; pfn < first + (std::uint64_t{1} << order); ++pfn) {
-    const memory::pmm::Flags flags{memory::pmm::pfn_to_page(pfn)->flags.load()};
+    memory::pmm::Flags flags{memory::pmm::pfn_to_page(pfn)->flags.load()};
     if (flags.get_state() == PageState::Isolated) {
       return true;
     }
@@ -134,13 +119,13 @@ class Hoard {
     constexpr std::uint32_t SMALL = (1u << HUGE_ORDER) - 1;
 
     for (std::size_t taken = 0; taken < (std::size_t{1} << 20); ++taken) {
-      const std::uint32_t small = zone.get_active_orders_bitmap() & SMALL;
+      std::uint32_t small = zone.get_active_orders_bitmap() & SMALL;
       if (small == 0) {
         return true;
       }
 
-      const auto order = static_cast<std::uint8_t>(std::countr_zero(small));
-      const auto block = memory::pmm::alloc_pages(memory::pmm::PageMobility::Movable, order);
+      auto order = static_cast<std::uint8_t>(std::countr_zero(small));
+      auto block = memory::pmm::alloc_pages(memory::pmm::PageMobility::Movable, order);
       if (!block || !m_held.push_back(Held{*block, order})) {
         if (block) {
           memory::pmm::free_pages(*block, order);
@@ -159,19 +144,19 @@ class Hoard {
 // pointing at the new frame on the next touch. The pages around it stay where they are.
 KTEST(Rmap, a_page_moves_with_what_it_holds) {
   auto* space = new AddressSpace(USER_BASE);
-  const auto va = space->alloc(PAGES * PAGE_SIZE, RW);
+  auto va = space->alloc(PAGES * PAGE_SIZE, RW);
   KREQUIRE(va.has_value());
 
   for (std::size_t i = 0; i < PAGES; ++i) {
     write_word(*space, page_of(*va, i), 0xA000 + i);
   }
 
-  const PhysicalAddress neighbour = frame_at(*space, page_of(*va, 2));
-  const PhysicalAddress before = frame_at(*space, page_of(*va, 1));
+  PhysicalAddress neighbour = frame_at(*space, page_of(*va, 2));
+  PhysicalAddress before = frame_at(*space, page_of(*va, 1));
   KREQUIRE(!before.is_null());
   KEXPECT_EQ(mappings_of(before), 1u);
 
-  const auto after = rmap::migrate(before);
+  auto after = rmap::migrate(before);
   KREQUIRE(after.has_value());
   KEXPECT_NE(*after, before);
   KEXPECT(frame_at(*space, page_of(*va, 1)).is_null());
@@ -196,20 +181,20 @@ KTEST(Rmap, a_shared_page_moves_in_every_space) {
 
   auto* first = new AddressSpace(USER_BASE);
   auto* second = new AddressSpace(USER_BASE);
-  const auto in_first = first->map_object(object, PAGES * PAGE_SIZE, 0, RW);
-  const auto in_second = second->map_object(object, PAGES * PAGE_SIZE, 0, RW);
+  auto in_first = first->map_object(object, PAGES * PAGE_SIZE, 0, RW);
+  auto in_second = second->map_object(object, PAGES * PAGE_SIZE, 0, RW);
   KREQUIRE(in_first.has_value());
   KREQUIRE(in_second.has_value());
 
   write_word(*first, page_of(*in_first, 3), 0x5EED);
   KEXPECT_EQ(read_word(*second, page_of(*in_second, 3)), 0x5EEDu);
 
-  const PhysicalAddress before = frame_at(*first, page_of(*in_first, 3));
+  PhysicalAddress before = frame_at(*first, page_of(*in_first, 3));
   KREQUIRE(!before.is_null());
   KEXPECT_EQ(frame_at(*second, page_of(*in_second, 3)), before);
   KEXPECT_EQ(mappings_of(before), 2u);
 
-  const auto after = rmap::migrate(before);
+  auto after = rmap::migrate(before);
   KREQUIRE(after.has_value());
   KEXPECT(frame_at(*first, page_of(*in_first, 3)).is_null());
   KEXPECT(frame_at(*second, page_of(*in_second, 3)).is_null());
@@ -230,7 +215,7 @@ KTEST(Rmap, a_shared_page_moves_in_every_space) {
 // see it. A shadow with a copy of its own hides the original from its VMAs: they are not counted.
 KTEST(Rmap, a_forked_page_moves_and_stays_copy_on_write) {
   auto* parent = new AddressSpace(USER_BASE);
-  const auto va = parent->alloc(PAGES * PAGE_SIZE, RW);
+  auto va = parent->alloc(PAGES * PAGE_SIZE, RW);
   KREQUIRE(va.has_value());
   write_word(*parent, *va, 111);
 
@@ -238,12 +223,12 @@ KTEST(Rmap, a_forked_page_moves_and_stays_copy_on_write) {
   KREQUIRE(parent->clone_into(*child).has_value());
   KEXPECT_EQ(read_word(*child, *va), 111u);
 
-  const PhysicalAddress shared = frame_at(*parent, *va);
+  PhysicalAddress shared = frame_at(*parent, *va);
   KREQUIRE(!shared.is_null());
   KEXPECT_EQ(frame_at(*child, *va), shared);
   KEXPECT_EQ(mappings_of(shared), 2u);
 
-  const auto moved = rmap::migrate(shared);
+  auto moved = rmap::migrate(shared);
   KREQUIRE(moved.has_value());
   KEXPECT_EQ(read_word(*child, *va), 111u);
   KEXPECT_EQ(read_word(*parent, *va), 111u);
@@ -270,28 +255,27 @@ KTEST(Rmap, a_forked_page_moves_and_stays_copy_on_write) {
 // What has to stay put does: kernel memory, a frame someone else holds a reference to (a device,
 // say), the pages of a pinned object, and those an alias reaches without their object knowing.
 KTEST(Rmap, pinned_frames_stay_where_they_are) {
-  const auto kernel_page =
-      memory::vmm::kernel_space()->alloc(PAGE_SIZE, RW | AccessFlags::Populate);
+  auto kernel_page = memory::vmm::kernel_space()->alloc(PAGE_SIZE, RW | AccessFlags::Populate);
   KREQUIRE(kernel_page.has_value());
-  const PhysicalAddress kernel_frame = frame_at(*memory::vmm::kernel_space(), *kernel_page);
+  PhysicalAddress kernel_frame = frame_at(*memory::vmm::kernel_space(), *kernel_page);
   KEXPECT_EQ(rmap::migrate(kernel_frame).error_or(Error::Success), Error::InvalidState);
   KEXPECT(memory::vmm::kernel_space()->free(*kernel_page).has_value());
 
   auto* space = new AddressSpace(USER_BASE);
-  const auto va = space->alloc(PAGES * PAGE_SIZE, RW);
+  auto va = space->alloc(PAGES * PAGE_SIZE, RW);
   KREQUIRE(va.has_value());
   for (std::size_t i = 0; i < PAGES; ++i) {
     write_word(*space, page_of(*va, i), 0xB000 + i);
   }
 
-  const PhysicalAddress held = frame_at(*space, page_of(*va, 0));
+  PhysicalAddress held = frame_at(*space, page_of(*va, 0));
   KREQUIRE(memory::pmm::phys_to_page(held)->try_get_ref());
   KEXPECT_EQ(rmap::migrate(held).error_or(Error::Success), Error::InvalidState);
   memory::pmm::free_pages(held);
   KEXPECT(rmap::migrate(held).has_value());
 
-  const PhysicalAddress aliased = frame_at(*space, page_of(*va, 1));
-  const auto alias = space->create_alias(page_of(*va, 1), PAGE_SIZE, AccessFlags::Read);
+  PhysicalAddress aliased = frame_at(*space, page_of(*va, 1));
+  auto alias = space->create_alias(page_of(*va, 1), PAGE_SIZE, AccessFlags::Read);
   KREQUIRE(alias.has_value());
   KEXPECT_EQ(rmap::migrate(aliased).error_or(Error::Success), Error::InvalidState);
   KEXPECT_EQ(read_word(*space, *alias), 0xB001u);
@@ -301,11 +285,11 @@ KTEST(Rmap, pinned_frames_stay_where_they_are) {
 
   VMObject* object = VMObject::create(memory::vmm::VMAType::SharedIPC, PageSize::Size4K, 1);
   KREQUIRE(object != nullptr);
-  const auto page = object->get_page(0);
+  auto page = object->get_page(0);
   KREQUIRE(page.has_value());
   KEXPECT(rmap::migrate(*page).has_value());  // Movable until pinned.
   object->pin();
-  const auto pinned = object->get_page(0);
+  auto pinned = object->get_page(0);
   KREQUIRE(pinned.has_value());
   KEXPECT_EQ(rmap::migrate(*pinned).error_or(Error::Success), Error::InvalidState);
   object->drop_ref();
@@ -313,7 +297,7 @@ KTEST(Rmap, pinned_frames_stay_where_they_are) {
 
 // A frame that holds no page of an object is nothing to move, and neither is a free one.
 KTEST(Rmap, only_pages_of_objects_move) {
-  const auto loose = memory::pmm::alloc_pages(memory::pmm::PageMobility::Movable, 0);
+  auto loose = memory::pmm::alloc_pages(memory::pmm::PageMobility::Movable, 0);
   KREQUIRE(loose.has_value());
   KEXPECT_EQ(rmap::migrate(*loose).error_or(Error::Success), Error::NotFound);
   KEXPECT_EQ(rmap::count_mappings(*loose).error_or(Error::Success), Error::NotFound);
@@ -324,20 +308,20 @@ KTEST(Rmap, only_pages_of_objects_move) {
 // A 2 MiB page moves as one, to a 2 MiB frame of its own.
 KTEST(Rmap, a_huge_page_moves_whole) {
   auto* space = new AddressSpace(USER_BASE);
-  const auto va = space->alloc(HUGE_BYTES, RW, memory::vmm::CacheMode::WriteBack, PageSize::Size2M);
+  auto va = space->alloc(HUGE_BYTES, RW, memory::vmm::CacheMode::WriteBack, PageSize::Size2M);
   KREQUIRE(va.has_value());
 
-  const VirtualAddress last = *va + static_cast<VirtualAddress::OffsetType>(HUGE_BYTES - 8);
+  VirtualAddress last = *va + static_cast<VirtualAddress::OffsetType>(HUGE_BYTES - 8);
   if (!space->write_bytes(*va, std::as_bytes(std::span{&HUGE_BYTES, 1}))) {
     delete space;
     KTEST_SKIP("no free 2 MiB block for the page");
   }
 
   write_word(*space, last, 0xE11D);
-  const PhysicalAddress before = frame_at(*space, *va);
+  PhysicalAddress before = frame_at(*space, *va);
   KREQUIRE(before.is_aligned(HUGE_BYTES));
 
-  const auto after = rmap::migrate(before);
+  auto after = rmap::migrate(before);
   if (!after && after.error() == Error::OutOfMemory) {
     delete space;
     KTEST_SKIP("no second free 2 MiB block to move the page to");
@@ -365,15 +349,15 @@ KTEST_ALL_CPUS(Rmap, moves_lose_no_writes, cpu) {
   static std::atomic<std::uint32_t> finished{0};
   static std::atomic<std::uint64_t> moves{0};
 
-  const std::uint32_t cpus = cpu_count();
-  const std::uint32_t writers = cpus > 1 ? cpus - 1 : 1;
-  const bool mover = cpu == 0 && cpus > 1;
+  std::uint32_t cpus = cpu_count();
+  std::uint32_t writers = cpus > 1 ? cpus - 1 : 1;
+  bool mover = cpu == 0 && cpus > 1;
   if (cpu == 0) {
     space = new AddressSpace(USER_BASE);
     object = VMObject::create(memory::vmm::VMAType::SharedIPC, PageSize::Size4K, cpus);
     KEXPECT(object != nullptr);
-    const auto va = object != nullptr ? space->map_object(object, cpus * PAGE_SIZE, 0, RW)
-                                      : std::unexpected(Error::OutOfMemory);
+    auto va = object != nullptr ? space->map_object(object, cpus * PAGE_SIZE, 0, RW)
+                                : std::unexpected(Error::OutOfMemory);
     KEXPECT(va.has_value());
     base = va.value_or(VirtualAddress{});
     finished.store(0);
@@ -384,8 +368,8 @@ KTEST_ALL_CPUS(Rmap, moves_lose_no_writes, cpu) {
 
   // The frame comes from the object, not from a translation: the next move of a page need not
   // wait for its writer to fault it back in, and often meets that fault halfway.
-  const auto move = [](std::size_t page) {
-    if (const auto frame = object->get_page(page); frame && rmap::migrate(*frame)) {
+  auto move = [](std::size_t page) {
+    if (auto frame = object->get_page(page); frame && rmap::migrate(*frame)) {
       moves.fetch_add(1, std::memory_order_relaxed);
     }
   };
@@ -394,9 +378,9 @@ KTEST_ALL_CPUS(Rmap, moves_lose_no_writes, cpu) {
     auto* words =
         static_cast<std::uint64_t*>(memory::heap::kmalloc(PAGE_SIZE, alignof(std::uint64_t)));
     KEXPECT(words != nullptr);
-    const VirtualAddress mine = page_of(base, cpu);
+    VirtualAddress mine = page_of(base, cpu);
     for (std::uint64_t n = 0; words != nullptr && n < ADDS; ++n) {
-      const std::span<std::byte> bytes{reinterpret_cast<std::byte*>(words), PAGE_SIZE};
+      std::span<std::byte> bytes{reinterpret_cast<std::byte*>(words), PAGE_SIZE};
       KEXPECT(space->read_bytes(mine, bytes).has_value());
       for (std::size_t w = 0; w < WORDS; ++w) {
         ++words[w];
@@ -428,7 +412,7 @@ KTEST_ALL_CPUS(Rmap, moves_lose_no_writes, cpu) {
     for (std::uint32_t c = cpus > 1 ? 1 : 0; c < cpus && !base.is_null(); ++c) {
       KEXPECT(space->evict_page(page_of(base, c)).has_value());
       for (std::size_t w = 0; w < WORDS; ++w) {
-        const VirtualAddress at =
+        VirtualAddress at =
             page_of(base, c) + static_cast<VirtualAddress::OffsetType>(w * sizeof(std::uint64_t));
         short_words += read_word(*space, at) != ADDS ? 1 : 0;
       }
@@ -458,7 +442,7 @@ KTEST(Compaction, a_block_of_user_pages_empties) {
   }
 
   auto* space = new AddressSpace(USER_BASE);
-  const auto va = space->alloc(MANY * PAGE_SIZE, RW);
+  auto va = space->alloc(MANY * PAGE_SIZE, RW);
   KREQUIRE(va.has_value());
   for (std::size_t i = 0; i < MANY; ++i) {
     write_word(*space, page_of(*va, i), 0xC000 + i);
@@ -468,13 +452,13 @@ KTEST(Compaction, a_block_of_user_pages_empties) {
   std::size_t tries = 0;
   PhysicalAddress block{};
   for (std::size_t i = MANY; i-- > 0 && tries < MAX_TRIES && block.is_null();) {
-    const PhysicalAddress candidate = frame_at(*space, page_of(*va, i)).align_down(HUGE_BYTES);
+    PhysicalAddress candidate = frame_at(*space, page_of(*va, i)).align_down(HUGE_BYTES);
     if (std::find(tried.begin(), tried.begin() + tries, candidate) != tried.begin() + tries) {
       continue;
     }
 
     tried[tries++] = candidate;
-    const auto evacuated = memory::pmm::evacuate_block(candidate, HUGE_ORDER);
+    auto evacuated = memory::pmm::evacuate_block(candidate, HUGE_ORDER);
     if (!evacuated && evacuated.error() == Error::InvalidState) {
       KEXPECT(!has_isolated_head(candidate, HUGE_ORDER));
       continue;
@@ -508,19 +492,19 @@ KTEST(Compaction, a_block_of_user_pages_empties) {
 // A block that is one huge page moves as a whole, and comes back free.
 KTEST(Compaction, a_block_that_is_one_huge_page_empties) {
   auto* space = new AddressSpace(USER_BASE);
-  const auto va = space->alloc(HUGE_BYTES, RW, memory::vmm::CacheMode::WriteBack, PageSize::Size2M);
+  auto va = space->alloc(HUGE_BYTES, RW, memory::vmm::CacheMode::WriteBack, PageSize::Size2M);
   KREQUIRE(va.has_value());
 
-  const VirtualAddress last = *va + static_cast<VirtualAddress::OffsetType>(HUGE_BYTES - 8);
-  const std::uint64_t first_word = 0xF1257;
+  VirtualAddress last = *va + static_cast<VirtualAddress::OffsetType>(HUGE_BYTES - 8);
+  std::uint64_t first_word = 0xF1257;
   if (!space->write_bytes(*va, std::as_bytes(std::span{&first_word, 1}))) {
     delete space;
     KTEST_SKIP("no free 2 MiB block for the page");
   }
 
   write_word(*space, last, 0x1A57);
-  const PhysicalAddress block = frame_at(*space, *va);
-  const auto evacuated = memory::pmm::evacuate_block(block, HUGE_ORDER);
+  PhysicalAddress block = frame_at(*space, *va);
+  auto evacuated = memory::pmm::evacuate_block(block, HUGE_ORDER);
   if (!evacuated && evacuated.error() == Error::OutOfMemory) {
     delete space;
     KTEST_SKIP("no second free 2 MiB block to move the page to");
@@ -537,10 +521,10 @@ KTEST(Compaction, a_block_that_is_one_huge_page_empties) {
 // Something that cannot move ends the evacuation, which then gives back what it had taken: no
 // part of the block is left out of circulation.
 KTEST(Compaction, an_unmovable_page_keeps_its_block_and_nothing_is_lost) {
-  const auto loose = memory::pmm::alloc_pages(memory::pmm::PageMobility::Movable, 0);
+  auto loose = memory::pmm::alloc_pages(memory::pmm::PageMobility::Movable, 0);
   KREQUIRE(loose.has_value());
 
-  const PhysicalAddress block = loose->align_down(HUGE_BYTES);
+  PhysicalAddress block = loose->align_down(HUGE_BYTES);
   KEXPECT_EQ(memory::pmm::evacuate_block(block, HUGE_ORDER).error_or(Error::Success),
              Error::InvalidState);
   KEXPECT(!has_isolated_head(block, HUGE_ORDER));
@@ -553,7 +537,7 @@ KTEST(Compaction, an_unmovable_page_keeps_its_block_and_nothing_is_lost) {
 
 // With a free block of the size asked for, compaction has nothing to do and says so.
 KTEST(Compaction, a_free_block_is_enough) {
-  const auto block = memory::pmm::alloc_pages(memory::pmm::PageMobility::Movable, HUGE_ORDER);
+  auto block = memory::pmm::alloc_pages(memory::pmm::PageMobility::Movable, HUGE_ORDER);
   if (!block) {
     KTEST_SKIP("no free 2 MiB block to begin with");
   }

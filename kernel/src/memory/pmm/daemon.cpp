@@ -1,23 +1,22 @@
-#include "memory/pmm/daemon.hpp"
+module erebus.kernel;
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <bit>
-#include <format/kformat.hpp>
-#include <memory>
-#include <new>
-#include <time/chrono.hpp>
-
-#include "memory/heap.hpp"
-#include "memory/pmm.hpp"
-#include "memory/pmm/router.hpp"
-#include "memory/shrinker.hpp"
-#include "sched/scheduler.hpp"
-#include "sched/sleep.hpp"
-#include "sched/thread.hpp"
-#include "sched/wait_queue.hpp"
-#include "utils/logger.hpp"
+import erebus.base;
+import erebus.format;
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::pmm {
 namespace {
@@ -77,7 +76,7 @@ void reclaim_worker_loop(DaemonControlBlock* block) noexcept {
       dcb.reclaim_passes.fetch_add(1, std::memory_order_relaxed);
 
       // Free already, only out of the zones' sight. That may be all it takes.
-      const std::size_t drained = drain_cpu_caches(dcb.node_id);
+      std::size_t drained = drain_cpu_caches(dcb.node_id);
       pressure_resolved = !below_high_watermark(node);
 
       if (!pressure_resolved) {
@@ -124,7 +123,7 @@ void compaction_worker_loop(DaemonControlBlock* block) noexcept {
 
       // Smallest first, as those are the likeliest to work out. A single page needs no moves.
       for (orders &= ~1u; orders != 0; orders &= orders - 1) {
-        const auto order = static_cast<std::uint8_t>(std::countr_zero(orders));
+        auto order = static_cast<std::uint8_t>(std::countr_zero(orders));
         if (order > MAX_COMPACTION_ORDER) {
           break;
         }
@@ -152,12 +151,12 @@ void compaction_worker_loop(DaemonControlBlock* block) noexcept {
   std::array<char, sched::Thread::MAX_NAME_LEN> name{};
   (void)klib::kprint(name.data(), name.size(), "{}/{}", prefix, dcb.node_id);
 
-  const sched::ThreadCreateOptions options{
+  sched::ThreadCreateOptions options{
       .priority = sched::PriorityClass::Background,
       .preferred_numa_node = dcb.node_id,
   };
 
-  const auto thread = sched::Thread::spawn_kernel(name.data(), body, &dcb, options);
+  auto thread = sched::Thread::spawn_kernel(name.data(), body, &dcb, options);
   if (!thread || !sched::Scheduler::enqueue(*thread)) {
     utils::logger::fatal("pmm: cannot start {}/{}\n", prefix, dcb.node_id);
   }
@@ -172,7 +171,7 @@ void compaction_worker_loop(DaemonControlBlock* block) noexcept {
 }  // namespace
 
 void initialize_daemons() noexcept {
-  const std::uint32_t nodes = g_router.get_active_nodes();
+  std::uint32_t nodes = g_router.get_active_nodes();
   auto* dcbs = static_cast<DaemonControlBlock*>(
       heap::kmalloc(sizeof(DaemonControlBlock) * nodes, alignof(DaemonControlBlock)));
   if (dcbs == nullptr) {

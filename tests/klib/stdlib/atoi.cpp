@@ -1,7 +1,8 @@
 #include <cstdlib>
-#include <limits>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
+import std;
+import erebus.ktest;
 
 namespace ktest {
 KTEST(Atoi, parses_decimal_numbers) {

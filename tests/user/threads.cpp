@@ -1,15 +1,11 @@
 // The Thread family from user code, and threads of one process running at once.
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <cstdint>
-#include <span>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "ktest.hpp"
-#include "rt/sync.hpp"
-#include "rt/thread.hpp"
-#include "support.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.sys;
+import erebus.rt;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -30,7 +26,7 @@ void spin_forever(std::uint64_t) noexcept {
 
 KTEST(Threads, each_has_an_id_of_its_own) {
   static std::atomic<sys::ThreadId> s_theirs{0};
-  const sys::ThreadId mine = sys::thread::id();
+  sys::ThreadId mine = sys::thread::id();
   KEXPECT_NE(mine, 0u);
   KEXPECT_EQ(sys::thread::id(), mine);
 
@@ -43,7 +39,7 @@ KTEST(Threads, each_has_an_id_of_its_own) {
 }
 
 KTEST(Threads, stats_count_what_the_thread_did) {
-  const auto before = sys::thread::stats();
+  auto before = sys::thread::stats();
   KREQUIRE_OK(before);
   KEXPECT_LE(before->creation_time_ns, sys::time::now());
 
@@ -51,7 +47,7 @@ KTEST(Threads, stats_count_what_the_thread_did) {
     KEXPECT_OK(sys::time::sleep_for(MILLISECOND));
   }
 
-  const auto after = sys::thread::stats();
+  auto after = sys::thread::stats();
   KREQUIRE_OK(after);
   KEXPECT_GE(after->voluntary_switches, before->voluntary_switches + 3);
   KEXPECT_GE(after->switch_count, before->switch_count + 3);
@@ -64,7 +60,7 @@ KTEST(Threads, stats_of_another_come_through_its_capability) {
       "stats", [](void*) noexcept { (void)sys::time::sleep_for(MILLISECOND); }, nullptr);
   KREQUIRE_OK(thread);
 
-  const auto stats = sys::thread::stats(thread->cap());
+  auto stats = sys::thread::stats(thread->cap());
   KEXPECT_OK(stats);
   KEXPECT_OK(thread->join());
 
@@ -84,28 +80,28 @@ KTEST(Threads, stats_of_another_come_through_its_capability) {
 // or not. Nothing here blocks, for the same reason: a CPU that went idle sends IPIs of its own.
 KTEST(Threads, exit_through_a_capability_ends_threads_spinning_in_ring_3) {
   std::array<sys::CapId, ktest::MAX_USER_PARTICIPANTS> all{};
-  const std::span spinners{all.data(),
-                           std::clamp(sys::thread::cpu_count(), 1u, ktest::MAX_USER_PARTICIPANTS)};
+  std::span spinners{all.data(),
+                     std::clamp(sys::thread::cpu_count(), 1u, ktest::MAX_USER_PARTICIPANTS)};
   for (sys::CapId& thread_id : spinners) {
-    const auto thread = sys::thread::spawn("spinner", &spin_forever);
+    auto thread = sys::thread::spawn("spinner", &spin_forever);
     KREQUIRE_OK(thread);
     thread_id = *thread;
   }
 
-  const auto spin_for = [](std::uint64_t ns) {
-    const std::uint64_t until = sys::time::now() + ns;
+  auto spin_for = [](std::uint64_t ns) {
+    std::uint64_t until = sys::time::now() + ns;
     while (sys::time::now() < until) {
       asm volatile("pause");
     }
   };
 
   spin_for(20 * MILLISECOND);
-  for (const sys::CapId thread_id : spinners) {
+  for (sys::CapId thread_id : spinners) {
     KEXPECT_OK(sys::thread::stats(thread_id));  // still there
     KEXPECT_OK(sys::thread::exit(thread_id));
 
     // Gone once its stats say so: that is when it has been destroyed.
-    const std::uint64_t deadline = sys::time::now() + 500 * MILLISECOND;
+    std::uint64_t deadline = sys::time::now() + 500 * MILLISECOND;
     sys::Result<sys::ThreadStats> stats = sys::thread::stats(thread_id);
     while (stats && sys::time::now() < deadline) {
       stats = sys::thread::stats(thread_id);

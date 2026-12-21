@@ -1,17 +1,24 @@
-#include "drivers/pci.hpp"
+module;
 
-#include <array>
-#include <cstddef>
-#include <erebus/pci_regs.hpp>
-#include <math/maths.hpp>
-#include <memory>
-#include <optional>
+#include <uacpi/acpi.h>
 
-#include "drivers/acpi/table.hpp"
-#include "hal/io.hpp"
-#include "memory/heap.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/logger.hpp"
+module erebus.kernel;
+
+import erebus.api;
+import erebus.base;
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::drivers::pci {
 namespace {
@@ -58,7 +65,7 @@ struct Register {
   }
 
   for (std::size_t i = 0; i < g_window_count; ++i) {
-    if (const auto at = offset_in(g_windows[i], function)) {
+    if (auto at = offset_in(g_windows[i], function)) {
       return Register{.registers = &g_registers[i], .offset = *at | offset};
     }
   }
@@ -68,19 +75,19 @@ struct Register {
 }  // namespace
 
 void initialize() noexcept {
-  const auto table = acpi::Table::find<"MCFG">();
+  auto table = acpi::Table::find<"MCFG">();
   if (!table) {
     utils::logger::info("PCI: no MCFG table, so no configuration space\n");
     return;
   }
 
-  const auto mcfg = table->as<acpi_mcfg>();
+  auto mcfg = table->as<acpi_mcfg>();
   if (!mcfg) [[unlikely]] {
     utils::logger::error("PCI: malformed MCFG table\n");
     return;
   }
 
-  const std::size_t count = (table->length() - sizeof(acpi_mcfg)) / sizeof(acpi_mcfg_allocation);
+  std::size_t count = (table->length() - sizeof(acpi_mcfg)) / sizeof(acpi_mcfg_allocation);
   if (count == 0) {
     utils::logger::info("PCI: an MCFG table with no window in it\n");
     return;
@@ -108,24 +115,24 @@ void initialize() noexcept {
       continue;
     }
 
-    const auto start_offset = klib::maths::checked_mul<std::uint64_t>(entry.start_bus, 1ull << 20);
-    const auto base_addr =
-        start_offset ? klib::maths::checked_add<std::uint64_t>(entry.address, *start_offset)
-                     : std::nullopt;
+    auto start_offset = klib::maths::checked_mul<std::uint64_t>(entry.start_bus, 1ull << 20);
+    auto base_addr = start_offset
+                         ? klib::maths::checked_add<std::uint64_t>(entry.address, *start_offset)
+                         : std::nullopt;
     if (!base_addr) [[unlikely]] {
       utils::logger::error("PCI: ECAM window address overflow at {:#x} (start bus {})\n",
                            entry.address, entry.start_bus);
       continue;
     }
 
-    const EcamWindow window{
+    EcamWindow window{
         .base = memory::PhysicalAddress{*base_addr},
         .segment = entry.segment,
         .start_bus = entry.start_bus,
         .end_bus = entry.end_bus,
     };
 
-    const auto mapped = memory::vmm::map_device_registers(window.base, window_bytes(window));
+    auto mapped = memory::vmm::map_device_registers(window.base, window_bytes(window));
     if (!mapped) [[unlikely]] {
       utils::logger::error("PCI: cannot map ECAM at {:#x}: {}\n", entry.address, mapped.error());
       continue;
@@ -161,7 +168,7 @@ std::expected<std::uint8_t, Error> find_capability(Address function, std::uint8_
   constexpr std::uint16_t HEADER_TYPE_OFFSET = 0x0E;
   constexpr std::uint8_t MAX_CAPS = 48;
 
-  const auto status = read<std::uint16_t>(function, STATUS_OFFSET);
+  auto status = read<std::uint16_t>(function, STATUS_OFFSET);
   if (!status) {
     return std::unexpected(status.error());
   }
@@ -170,12 +177,12 @@ std::expected<std::uint8_t, Error> find_capability(Address function, std::uint8_
     return std::unexpected(Error::NotFound);
   }
 
-  const auto hdr_type = read<std::uint8_t>(function, HEADER_TYPE_OFFSET);
+  auto hdr_type = read<std::uint8_t>(function, HEADER_TYPE_OFFSET);
   if (!hdr_type) {
     return std::unexpected(hdr_type.error());
   }
 
-  const std::uint16_t ptr_reg = (*hdr_type & 0x7Fu) == 2 ? CARDBUS_CAP_PTR_OFFSET : CAP_PTR_OFFSET;
+  std::uint16_t ptr_reg = (*hdr_type & 0x7Fu) == 2 ? CARDBUS_CAP_PTR_OFFSET : CAP_PTR_OFFSET;
   auto ptr_res = read<std::uint8_t>(function, ptr_reg);
   if (!ptr_res) {
     return std::unexpected(ptr_res.error());
@@ -183,12 +190,12 @@ std::expected<std::uint8_t, Error> find_capability(Address function, std::uint8_
 
   auto pos = static_cast<std::uint8_t>(*ptr_res & 0xFCu);
   for (std::uint8_t step = 0; step < MAX_CAPS && pos >= 0x40; ++step) {
-    const auto header = read<std::uint16_t>(function, pos);
+    auto header = read<std::uint16_t>(function, pos);
     if (!header) {
       return std::unexpected(header.error());
     }
 
-    const auto id = static_cast<std::uint8_t>(*header & 0xFFu);
+    auto id = static_cast<std::uint8_t>(*header & 0xFFu);
     if (id == cap_id) {
       return pos;
     }
@@ -205,7 +212,7 @@ std::expected<std::uint16_t, Error> find_ext_capability(Address function,
 
   std::uint16_t pos = erebus::pci::EXT_CAP_START;
   for (std::uint16_t step = 0; step < MAX_EXT_CAPS && pos >= erebus::pci::EXT_CAP_START; ++step) {
-    const auto header = read<std::uint32_t>(function, pos);
+    auto header = read<std::uint32_t>(function, pos);
     if (!header) {
       return std::unexpected(header.error());
     }
@@ -218,7 +225,7 @@ std::expected<std::uint16_t, Error> find_ext_capability(Address function,
       return pos;
     }
 
-    const auto next = static_cast<std::uint16_t>((*header >> 20) & 0xFFCu);
+    auto next = static_cast<std::uint16_t>((*header >> 20) & 0xFFCu);
     if (next <= pos && next != 0) {
       break;  // Guard against malformed loops.
     }
@@ -241,8 +248,8 @@ std::expected<void, Error> reserve(Address function) noexcept {
   }
 
   if (g_reserved_count == g_reserved_capacity) [[unlikely]] {
-    const std::size_t new_cap = g_reserved_capacity == 0 ? 16 : g_reserved_capacity * 2;
-    const auto alloc_bytes = klib::maths::checked_mul<std::size_t>(new_cap, sizeof(Address));
+    std::size_t new_cap = g_reserved_capacity == 0 ? 16 : g_reserved_capacity * 2;
+    auto alloc_bytes = klib::maths::checked_mul<std::size_t>(new_cap, sizeof(Address));
     if (!alloc_bytes) [[unlikely]] {
       return std::unexpected(Error::OutOfMemory);
     }
@@ -271,7 +278,7 @@ std::expected<void, Error> reserve(Address function) noexcept {
 std::size_t cut_config(std::span<const EcamWindow> windows, std::span<const Address> kept,
                        std::span<ConfigPiece> out) noexcept {
   std::size_t count = 0;
-  const auto emit = [&](const EcamWindow& window, std::size_t from, std::size_t to) {
+  auto emit = [&](const EcamWindow& window, std::size_t from, std::size_t to) {
     if (from == to) {
       return;
     }
@@ -297,12 +304,12 @@ std::size_t cut_config(std::span<const EcamWindow> windows, std::span<const Addr
 
     // The window between the functions kept in it, which are few: the lowest one left each time.
     // One kept twice is behind `from` the second time.
-    const std::size_t bytes = window_bytes(window);
+    std::size_t bytes = window_bytes(window);
     std::size_t from = 0;
     while (true) {
       std::size_t next = bytes;
-      for (const Address function : kept) {
-        if (const auto at = offset_in(window, function); at && *at >= from && *at < next) {
+      for (Address function : kept) {
+        if (auto at = offset_in(window, function); at && *at >= from && *at < next) {
           next = *at;
         }
       }

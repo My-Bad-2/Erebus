@@ -12,32 +12,7 @@
 <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/Runs%20on-hopes%20%26%20dreams-FF69B4.svg?variant=ghost&amp;size=default&amp;mode=dark&amp;font=space-grotesk"><img alt="Hopes &amp; Dreams" src="https://shieldcn.dev/badge/Runs%20on-hopes%20%26%20dreams-FF69B4.svg?variant=ghost&amp;size=default&amp;mode=light&amp;font=space-grotesk"></picture>
 </div>
 
-Erebus is a hobby kernel for x86-64 PCs, written in C++.
-
-What it has so far:
-
-- A buddy allocator for physical memory, split per NUMA node and per mobility class, with
-  per-CPU page caches in front of it. Blocks go from 4 KiB all the way up to 1 GiB.
-- SLUB-style slab caches and a kernel heap on top of that.
-- Address spaces built on VMAs: 4- or 5-level paging, PCID, memory filled in on the first
-  fault, stacks that grow by themselves, and copy-on-write (🐄).
-- Every CPU brought up, on x2APIC or xAPIC, with an I/O APIC for device interrupts and cross-CPU calls (IPIs).
-- A preemptive tickless scheduler: EEVDF for ordinary threads, FIFO for real-time ones, one run queue per CPU, and work
-  stealing.
-- Blocking primitives: mutexes, semaphores, condition variables, completions and sleeps.
-- Per-CPU timers with nanosecond deadlines, on the TSC-deadline timer or the APIC countdown,
-  whichever the CPU has.
-- Deferred calls for the slow half of an interrupt handler (they can't fail or overflow), and work queues for work that
-  needs to sleep, with a pool of kernel threads on every NUMA node.
-- Kernel daemons: a thread reaper that keeps stacks around for reuse, and per-node reclaim and compaction threads that
-  empty slab caches and per-CPU page caches when a node runs low.
-- Processes with their own address spaces, user threads, and fork() with copy-on-write. Kernel threads borrow whatever
-  page tables were loaded last instead of switching.
-- A monotonic clock on the invariant TSC, calibrated against the HPET, or the ACPI PM timer as a fallback.
-- IOMMU (Both Intel-VTD and AMD-Vi).
-- A ring-3 userspace stack: root task with dynamic service registry, PCI/ACPI/framebuffer+VT console services, and a block stack (`blk_mgr`, `ramdisk`, `ahci`, `nvme`).
-
-How each part works, and why it's built that way, is explained in [docs/](docs/README.md).
+Erebus is a hobby kernel for x86-64 systems. It's experimental for now, don't expect it to run smoothly.
 
 ## Building
 
@@ -170,12 +145,12 @@ cmake --preset release -DEREBUS_ARCH_LEVEL=x86-64-v3   # or x86-64-v4, znver4, z
 Each of these wants its configure preset run once first: `cmake --preset release` before the
 docs, `cmake --preset lint` before the lint build.
 
-| Command                                              | What you get                                                                           |
-|------------------------------------------------------|----------------------------------------------------------------------------------------|
+| Command                                              | What you get                                                                                              |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | `cmake --build --preset docs`                        | The `docs/` pages and the API as HTML in `build/docs/html/`, and the API as JSON in `build/docs/api.json` |
-| `cmake --build --preset lint`                        | A Debug build in `build-lint/`, with clang-tidy going over the code                    |
-| `cmake --build --preset debug --target format`       | Everything run through clang-format                                                    |
-| `cmake --build --preset debug --target format_check` | The same check, without touching any file                                              |
+| `cmake --build --preset lint`                        | A Debug build in `build-lint/`, with clang-tidy going over the code                                       |
+| `cmake --build --preset debug --target format`       | Everything run through clang-format                                                                       |
+| `cmake --build --preset debug --target format_check` | The same check, without touching any file                                                                 |
 
 Two more options: `-DEREBUS_UBSAN=ON` makes undefined behaviour trap, and `-DEREBUS_WERROR=ON` turns every warning
 into an error. By default only the warnings that are almost always bugs stop the build.
@@ -203,13 +178,12 @@ Copyright 2026 Yash Verma.
 None of this would be possible without other people's work. Thank you, all of you.
 
 | Project                                                                                         | Contributors                                                                                                |
-|-------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------|
+| ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | [Limine](https://github.com/Limine-Bootloader/Limine)                                           | by Mintsuki and contributors                                                                                |
 | [uACPI](https://github.com/uACPI/uACPI)                                                         | by Daniil Tatianin, and Contributors                                                                        |
 | [Zydis](https://github.com/zyantific/zydis) and [Zycore](https://github.com/zyantific/zycore-c) | by Florian Bernd, Joel Höner, and contributors                                                              |
-| [freestanding-cxx-hdrs-gnu](https://github.com/osdev0/freestanding-cxx-hdrs-gnu)                | by The GNU Compiler Collection (GCC) project team                                                           |
+| [freestanding-libstdcxx](https://github.com/My-Bad-2/freestanding-libstdcxx)                    | by The GNU Compiler Collection (GCC) project team                                                           |
 | [freestanding-lgrt](https://github.com/osdev0/freestanding-lgrt)                                | by The LLVM Project developer community (thanks to Mintsuki for separating out the freestanding components) |
 | [edk2-ovmf](https://github.com/osdev0/edk2-ovmf-stable-bins)                                    | by the TianoCore community                                                                                  |
 
-Each submodule carries its own license file under `third_party/`, and Limine's comes with the
-download.
+Each submodule carries its own license file under `third_party/`, and Limine's comes with the download.

@@ -1,13 +1,15 @@
-#include <array>
-#include <atomic>
-#include <cstddef>
-#include <math/maths.hpp>
+module;
 
-#include "rt/runtime.hpp"
-#include "rt/startup.hpp"
-#include "rt/sync.hpp"
-#include "sys/syscalls.hpp"
-#include "tls.hpp"
+namespace user {
+int main() noexcept;
+}  // namespace user
+
+module erebus.rt;
+
+import std;
+import erebus.base;
+import erebus.sys;
+import :tls;
 
 extern "C" {
 using Hook = void (*)();
@@ -23,7 +25,7 @@ using Hook = void (*)();
 namespace user::rt {
 namespace {
 constexpr std::size_t MAX_EXIT_HANDLERS = 64;
-constexpr sys::ThreadId NO_EXIT_OWNER = ~sys::ThreadId{0};
+constexpr sys::ThreadId NO_EXIT_OWNER = ~0ul;
 
 Mutex g_exit_lock;
 std::array<Hook, MAX_EXIT_HANDLERS> g_exit_handlers{};
@@ -39,7 +41,7 @@ void run_hooks(const Hook* first, const Hook* last) noexcept {
 }  // namespace
 
 void exit(int status) noexcept {
-  const sys::ThreadId self = sys::thread::id();
+  sys::ThreadId self = sys::thread::id();
   sys::ThreadId expected = NO_EXIT_OWNER;
   if (!g_exit_owner_tid.compare_exchange_strong(expected, self, std::memory_order_acq_rel,
                                                 std::memory_order_acquire)) {
@@ -96,10 +98,10 @@ const sys::BootInfo* boot_info() noexcept {
   }
 
   // The pieces are where it says, and inside what it covers.
-  const std::uint64_t offset = info->pci_config_offset;
-  const auto bytes = ulib::maths::checked_mul<std::uint64_t>(info->pci_config_count,
-                                                             sizeof(sys::BootInfo::PciConfig));
-  const auto end = bytes ? ulib::maths::checked_add(offset, *bytes) : std::nullopt;
+  std::uint64_t offset = info->pci_config_offset;
+  auto bytes = ulib::maths::checked_mul<std::uint64_t>(info->pci_config_count,
+                                                       sizeof(sys::BootInfo::PciConfig));
+  auto end = bytes ? ulib::maths::checked_add(offset, *bytes) : std::nullopt;
   if (offset < sizeof(sys::BootInfo) ||
       !ulib::maths::is_aligned(offset, alignof(sys::BootInfo::PciConfig)) || !end ||
       *end > info->size) {
@@ -144,8 +146,8 @@ int atexit(void (*const handler)()) noexcept {
   using namespace user;
   rt::g_start_argument = argument;
 
-  const auto tcb = rt::tls::create();
-  const auto ready =
+  auto tcb = rt::tls::create();
+  auto ready =
       tcb.and_then([](rt::tls::Tcb* block) { return rt::tls::install(block); }).and_then([] {
         return sys::ipc::init_default_buffer().transform([](sys::IpcBuffer*) {});
       });

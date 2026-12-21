@@ -1,32 +1,21 @@
 // End-to-end userspace Orbis server tests: PageCache pooling/alignment/ceiling,
 // BlkTransport FUA/RO/blank-partition checks, VFS mount/CRUD/VMO/IoRing/persistence,
 // capability/ShareMode isolation, orphan directories, and ReleaseOwner cleanup.
-#include <array>
-#include <cstddef>
-#include <cstdint>
 #include <cstring>
-#include <format/kformat.hpp>
-#include <new>
-#include <span>
-#include <string_view>
-#include <utility>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "blk_server/server.hpp"
-#include "ktest.hpp"
-#include "orbis/format.hpp"
-#include "orbis_srv/backend.hpp"
-#include "orbis_srv/transport.hpp"
-#include "ramdisk/backend.hpp"
-#include "rt/blk.hpp"
-#include "rt/cap.hpp"
-#include "rt/rpc.hpp"
-#include "rt/thread.hpp"
-#include "rt/vfs.hpp"
-#include "support.hpp"
-#include "sys/abi.hpp"
-#include "sys/syscalls.hpp"
-#include "vfs/service.hpp"
-#include "vfs_server/server.hpp"
+import std;
+import erebus.format;
+import erebus.sys;
+import erebus.rt;
+import erebus.blk_server;
+import erebus.vfs_server;
+import erebus.orbis;
+import erebus.svc.orbis;
+import erebus.svc.ramdisk;
+import erebus.svc.vfs;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -65,12 +54,12 @@ struct BlkHarness {
 
   [[nodiscard]] static sys::Result<BlkHarness*> start(blk_server::BlockBackend& backend,
                                                       const char* name) noexcept {
-    const auto ep = sys::cap::create_endpoint();
+    auto ep = sys::cap::create_endpoint();
     if (!ep) {
       return std::unexpected(ep.error());
     }
 
-    const auto bell = sys::cap::create_notification();
+    auto bell = sys::cap::create_notification();
     if (!bell) {
       (void)sys::cap::remove(sys::NULL_CAP, *ep);
       return std::unexpected(bell.error());
@@ -83,7 +72,7 @@ struct BlkHarness {
       return std::unexpected(sys::Error::OutOfMemory);
     }
 
-    const auto dev_id = h->server.add_backend(backend);
+    auto dev_id = h->server.add_backend(backend);
     if (!dev_id) {
       delete h;
       (void)sys::cap::remove(sys::NULL_CAP, *bell);
@@ -118,7 +107,7 @@ struct BlkHarness {
 
   [[nodiscard]] sys::Result<orbis_srv::BlkTransport> open_transport(
       std::size_t io_window = orbis_srv::BlkTransport::DEFAULT_IO_WINDOW_BYTES) const noexcept {
-    const auto client_ep =
+    auto client_ep =
         sys::cap::mint(sys::NULL_CAP, ep, sys::NULL_CAP,
                        sys::CapRights::ClientCall | sys::CapRights::Grant, /*badge=*/42);
     if (!client_ep) {
@@ -178,12 +167,12 @@ struct OrbisServerHarness {
       return std::unexpected(t.error());
     }
 
-    const auto ep = sys::cap::create_endpoint();
+    auto ep = sys::cap::create_endpoint();
     if (!ep) {
       return std::unexpected(ep.error());
     }
 
-    const auto bell = sys::cap::create_notification();
+    auto bell = sys::cap::create_notification();
     if (!bell) {
       (void)sys::cap::remove(sys::NULL_CAP, *ep);
       return std::unexpected(bell.error());
@@ -270,9 +259,9 @@ void fill_seq(std::span<std::byte> buf, std::uint8_t seed) noexcept {
 [[nodiscard]] sys::Result<rt::UniqueCap> mint_client(
     sys::CapId ep, std::uint64_t owner,
     rt::vfs::MountFlags flags = rt::vfs::MountFlags::None) noexcept {
-  const auto minted = sys::cap::mint(sys::NULL_CAP, ep, sys::NULL_CAP,
-                                     sys::CapRights::ClientCall | sys::CapRights::Grant,
-                                     rt::vfs::pack_mount_badge(owner, flags));
+  auto minted = sys::cap::mint(sys::NULL_CAP, ep, sys::NULL_CAP,
+                               sys::CapRights::ClientCall | sys::CapRights::Grant,
+                               rt::vfs::pack_mount_badge(owner, flags));
   if (!minted) {
     return std::unexpected(minted.error());
   }
@@ -358,7 +347,7 @@ KTEST(OrbisServer, transport_rw_fua_ro_and_blank_partition_detection) {
     KEXPECT(!t->is_read_only());
 
     // Fresh ramdisk is blank.
-    const auto blank0 = orbis_srv::is_blank_partition(*t);
+    auto blank0 = orbis_srv::is_blank_partition(*t);
     KREQUIRE(blank0.has_value());
     KEXPECT(*blank0);
 
@@ -366,14 +355,14 @@ KTEST(OrbisServer, transport_rw_fua_ro_and_blank_partition_detection) {
     std::array<std::byte, orbis::BLOCK_SIZE> wr{};
     std::array<std::byte, orbis::BLOCK_SIZE> rd{};
     fill_seq(wr, 17);
-    const std::uint64_t sb0_sec = orbis::SB_SLOT0_LBA * (orbis::BLOCK_SIZE / 512);
+    std::uint64_t sb0_sec = orbis::SB_SLOT0_LBA * (orbis::BLOCK_SIZE / 512);
     KREQUIRE(t->write_sectors(sb0_sec, 8, wr, true).has_value());
     KREQUIRE(t->flush().has_value());
     KREQUIRE(t->read_sectors(sb0_sec, 8, rd).has_value());
     KEXPECT_EQ(std::memcmp(wr.data(), rd.data(), wr.size()), 0);
 
     // Non-zero bytes in superblock slot must prevent blank detection (no silent wipe).
-    const auto blank1 = orbis_srv::is_blank_partition(*t);
+    auto blank1 = orbis_srv::is_blank_partition(*t);
     KREQUIRE(blank1.has_value());
     KEXPECT(!*blank1);
 
@@ -406,7 +395,7 @@ KTEST(OrbisServer, vfs_mount_crud_vmo_ioring_and_persistence) {
   constexpr std::size_t VMO_BYTES = 16 * 1024;
   std::array<std::byte, VMO_BYTES> vmo_pattern{};
   fill_seq(vmo_pattern, 73);
-  const std::string_view inline_msg = "hello-orbis-inline!";
+  std::string_view inline_msg = "hello-orbis-inline!";
 
   {
     auto srv_res = OrbisServerHarness::start(**blk_res, /*format_fresh=*/true);
@@ -418,14 +407,14 @@ KTEST(OrbisServer, vfs_mount_crud_vmo_ioring_and_persistence) {
         sys::CapRights::ClientCall | sys::CapRights::Grant | sys::CapRights::Mint;
     auto mount_cap = sys::cap::copy(sys::NULL_CAP, (*srv_res)->ep, sys::NULL_CAP, MOUNT_RIGHTS);
     KREQUIRE_OK(mount_cap);
-    const auto mount_id = vfs_svc.mount_internal("/data", *mount_cap);
+    auto mount_id = vfs_svc.mount_internal("/data", *mount_cap);
     KREQUIRE_OK(mount_id);
 
     auto cli_cap = mint_client((*srv_res)->ep, 100);
     KREQUIRE_OK(cli_cap);
-    const rt::vfs::FsClient cli{cli_cap->get()};
+    rt::vfs::FsClient cli{cli_cap->get()};
 
-    const auto info = cli.fs_info();
+    auto info = cli.fs_info();
     KREQUIRE_OK(info);
     KEXPECT_EQ(info->block_size, orbis::BLOCK_SIZE);
     KEXPECT(rt::vfs::has_flag(info->caps, rt::vfs::FsCaps::IoRing));
@@ -434,12 +423,12 @@ KTEST(OrbisServer, vfs_mount_crud_vmo_ioring_and_persistence) {
 
     // Inline write + Append + Sync.
     KREQUIRE_OK(cli.mkdir("/sub"));
-    const auto f_in =
+    auto f_in =
         cli.open("/sub/note.txt", rt::vfs::Rights::ReadWrite, rt::vfs::OpenDisposition::CreateNew);
     KREQUIRE_OK(f_in);
     KREQUIRE_EQ(cli.write_inline(f_in->handle_id, 0, std::as_bytes(std::span{inline_msg})).value(),
                 inline_msg.size());
-    const std::string_view bang = "!";
+    std::string_view bang = "!";
     KREQUIRE_EQ(cli.write_inline(f_in->handle_id, 0, std::as_bytes(std::span{bang}),
                                  rt::vfs::IoFlags::Append | rt::vfs::IoFlags::Sync)
                     .value(),
@@ -447,7 +436,7 @@ KTEST(OrbisServer, vfs_mount_crud_vmo_ioring_and_persistence) {
     KREQUIRE_OK(cli.close(f_in->handle_id));
 
     // VMO SharedBuffer I/O.
-    const auto f_big =
+    auto f_big =
         cli.open("/big.bin", rt::vfs::Rights::ReadWrite, rt::vfs::OpenDisposition::CreateNew);
     KREQUIRE_OK(f_big);
     auto shbuf = rt::vfs::SharedBuffer::create(cli_cap->get(), VMO_BYTES, /*writable=*/true);
@@ -463,7 +452,7 @@ KTEST(OrbisServer, vfs_mount_crud_vmo_ioring_and_persistence) {
     std::array<std::byte, 4096> ring_pat{};
     fill_seq(ring_pat, 205);
     std::memcpy(shbuf->bytes().data(), ring_pat.data(), ring_pat.size());
-    const auto cqe1 = ring->submit_sync(rt::vfs::FsSqe{
+    auto cqe1 = ring->submit_sync(rt::vfs::FsSqe{
         .user_data = 1,
         .file_offset = 4096,
         .buf_offset = 0,
@@ -478,7 +467,7 @@ KTEST(OrbisServer, vfs_mount_crud_vmo_ioring_and_persistence) {
     KEXPECT_EQ(cqe1->bytes_transferred, ring_pat.size());
     std::memcpy(vmo_pattern.data() + 4096, ring_pat.data(), ring_pat.size());
 
-    const auto cqe2 = ring->submit_sync(rt::vfs::FsSqe{
+    auto cqe2 = ring->submit_sync(rt::vfs::FsSqe{
         .user_data = 2,
         .handle_id = f_big->handle_id,
         .op = rt::vfs::RingOp::Sync,
@@ -497,18 +486,17 @@ KTEST(OrbisServer, vfs_mount_crud_vmo_ioring_and_persistence) {
       char path_buf[32]{};
       ulib::StringBuffer sb{path_buf, sizeof(path_buf)};
       ulib::format_to(sb, "/many/f{:02}", i);
-      const auto f =
-          cli.open(sb.view(), rt::vfs::Rights::Write, rt::vfs::OpenDisposition::CreateNew);
+      auto f = cli.open(sb.view(), rt::vfs::Rights::Write, rt::vfs::OpenDisposition::CreateNew);
       KREQUIRE_OK(f);
       KREQUIRE_OK(cli.close(f->handle_id));
     }
 
-    const auto d = cli.open("/many", rt::vfs::Rights::Read | rt::vfs::Rights::Stat);
+    auto d = cli.open("/many", rt::vfs::Rights::Read | rt::vfs::Rights::Stat);
     KREQUIRE_OK(d);
     std::size_t seen = 0;
     std::uint64_t cursor = 0;
     while (true) {
-      const auto batch = cli.readdir(d->handle_id, cursor, 4);
+      auto batch = cli.readdir(d->handle_id, cursor, 4);
       KREQUIRE_OK(batch);
       seen += batch->count;
       if (batch->eof) {
@@ -534,19 +522,19 @@ KTEST(OrbisServer, vfs_mount_crud_vmo_ioring_and_persistence) {
 
     auto cli_cap = mint_client((*srv_res)->ep, 100);
     KREQUIRE_OK(cli_cap);
-    const rt::vfs::FsClient cli{cli_cap->get()};
+    rt::vfs::FsClient cli{cli_cap->get()};
 
-    const auto f_note = cli.open("/note_moved.txt", rt::vfs::Rights::Read | rt::vfs::Rights::Stat);
+    auto f_note = cli.open("/note_moved.txt", rt::vfs::Rights::Read | rt::vfs::Rights::Stat);
     KREQUIRE_OK(f_note);
     std::array<std::byte, 64> rbuf{};
-    const auto n = cli.read_inline(f_note->handle_id, 0, rbuf);
+    auto n = cli.read_inline(f_note->handle_id, 0, rbuf);
     KREQUIRE_OK(n);
     KEXPECT_EQ(*n, inline_msg.size() + 1);
     KEXPECT_EQ(std::memcmp(rbuf.data(), inline_msg.data(), inline_msg.size()), 0);
     KEXPECT_EQ(rbuf[inline_msg.size()], std::byte{'!'});
     KREQUIRE_OK(cli.close(f_note->handle_id));
 
-    const auto f_big = cli.open("/big.bin", rt::vfs::Rights::Read | rt::vfs::Rights::Stat);
+    auto f_big = cli.open("/big.bin", rt::vfs::Rights::Read | rt::vfs::Rights::Stat);
     KREQUIRE_OK(f_big);
     auto shbuf = rt::vfs::SharedBuffer::create(cli_cap->get(), VMO_BYTES, /*writable=*/true);
     KREQUIRE_OK(shbuf);
@@ -579,9 +567,9 @@ KTEST(OrbisServer, security_share_modes_orphans_and_client_disconnect) {
   KREQUIRE_OK(cap_b);
   KREQUIRE_OK(cap_ro);
 
-  const rt::vfs::FsClient cli_a{cap_a->get()};
-  const rt::vfs::FsClient cli_b{cap_b->get()};
-  const rt::vfs::FsClient cli_ro{cap_ro->get()};
+  rt::vfs::FsClient cli_a{cap_a->get()};
+  rt::vfs::FsClient cli_b{cap_b->get()};
+  rt::vfs::FsClient cli_ro{cap_ro->get()};
 
   // Read-only badge blocks writes, creates, and global sync(0).
   KEXPECT_ERROR(cli_ro.open("/denied", rt::vfs::Rights::Read, rt::vfs::OpenDisposition::CreateNew),
@@ -589,8 +577,8 @@ KTEST(OrbisServer, security_share_modes_orphans_and_client_disconnect) {
   KEXPECT_ERROR(cli_ro.sync(0), sys::Error::AccessDenied);
 
   // Cross-client handle isolation + ShareMode::Read conflict.
-  const auto fa = cli_a.open("/shared.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
-                             rt::vfs::OpenDisposition::CreateNew, rt::vfs::ShareMode::Read);
+  auto fa = cli_a.open("/shared.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                       rt::vfs::OpenDisposition::CreateNew, rt::vfs::ShareMode::Read);
   KREQUIRE_OK(fa);
   std::array<std::byte, 4096> data{};
   fill_seq(data, 99);
@@ -606,7 +594,7 @@ KTEST(OrbisServer, security_share_modes_orphans_and_client_disconnect) {
 
   // Unlinked-while-open directory stays orphaned until close; mutations inside fail.
   KREQUIRE_OK(cli_a.mkdir("/odir"));
-  const auto od = cli_a.open("/odir", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat);
+  auto od = cli_a.open("/odir", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat);
   KREQUIRE_OK(od);
   KREQUIRE_OK(cli_a.unlink("/odir"));
   KEXPECT_ERROR(cli_a.stat_path("/odir"), sys::Error::NotFound);
@@ -619,10 +607,9 @@ KTEST(OrbisServer, security_share_modes_orphans_and_client_disconnect) {
   KREQUIRE_OK(cli_a.sync(0));
 
   // Unlinked-while-open file is reclaimed automatically on abrupt client ReleaseOwner.
-  const auto free_before = cli_a.fs_info().value().free_blocks;
-  const auto orphan_f =
-      cli_b.open("/orphan.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
-                 rt::vfs::OpenDisposition::CreateNew, rt::vfs::ShareMode::All);
+  auto free_before = cli_a.fs_info().value().free_blocks;
+  auto orphan_f = cli_b.open("/orphan.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                             rt::vfs::OpenDisposition::CreateNew, rt::vfs::ShareMode::All);
   KREQUIRE_OK(orphan_f);
   auto shbuf = rt::vfs::SharedBuffer::create(cap_b->get(), 16 * 1024, /*writable=*/true);
   KREQUIRE_OK(shbuf);
@@ -636,11 +623,11 @@ KTEST(OrbisServer, security_share_modes_orphans_and_client_disconnect) {
   KREQUIRE_OK(rt::rpc::call_void((*srv_res)->ep, std::to_underlying(rt::vfs::FsOp::ReleaseOwner),
                                  rt::rpc::OwnerReq{.owner_badge = 20}));
   KREQUIRE_OK(cli_a.sync(0));
-  const auto free_after = cli_a.fs_info().value().free_blocks;
+  auto free_after = cli_a.fs_info().value().free_blocks;
   KEXPECT(free_after + 4 >= free_before);
 
   // Symlink read/write/truncate rejected via Backend.
-  const auto lnk = (*srv_res)->backend.volume().symlink(orbis::ROOT_INODE_ID, "sym", "/target");
+  auto lnk = (*srv_res)->backend.volume().symlink(orbis::ROOT_INODE_ID, "sym", "/target");
   KREQUIRE(lnk.has_value());
   std::array<std::byte, 8> tiny{};
   KEXPECT_ERROR((*srv_res)->backend.read(*lnk, 0, tiny), sys::Error::InvalidArgument);

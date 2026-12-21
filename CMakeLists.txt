@@ -1,6 +1,20 @@
 cmake_minimum_required(VERSION 3.28...4.4)
 
+# Point CMake 4.5's native `import std` synthesis at the freestanding P3286 manifest
+# before project() runs compiler feature detection.
+set(
+  CMAKE_CXX_STDLIB_MODULES_JSON
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/freestanding-libstdcxx/libstdc++.modules.json"
+  CACHE FILEPATH
+  "Freestanding libstdc++ P3286 module manifest"
+  FORCE
+)
+
 project(Erebus VERSION 0.2.0 DESCRIPTION "An x86-64 kernel" LANGUAGES C CXX ASM)
+
+set(CMAKE_CXX_STANDARD 26)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS ON)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
@@ -68,10 +82,10 @@ add_uefi_iso(
     license/zycore/LICENSE
     "${_third_party}/freestanding-lgrt/LICENSE.TXT"
     license/freestanding-lgrt/LICENSE
-    "${_third_party}/freestanding-cxx-hdrs-gnu/COPYING3"
-    license/freestanding-cxx-hdrs-gnu/LICENSE
-    "${_third_party}/freestanding-cxx-hdrs-gnu/COPYING.RUNTIME"
-    license/freestanding-cxx-hdrs-gnu/COPYING.RUNTIME
+    "${_third_party}/freestanding-libstdcxx/COPYING3"
+    license/freestanding-libstdcxx/LICENSE
+    "${_third_party}/freestanding-libstdcxx/COPYING.RUNTIME"
+    license/freestanding-libstdcxx/COPYING.RUNTIME
     "${EREBUS_INITRD_FILE}"
     boot/initrd.tar
 )
@@ -126,36 +140,26 @@ add_doxygen_docs(
   INPUTS
     "${PROJECT_SOURCE_DIR}/docs"
     "${PROJECT_SOURCE_DIR}/kernel/include"
+    "${PROJECT_SOURCE_DIR}/kernel/interface"
     "${PROJECT_SOURCE_DIR}/kernel/src"
-    "${PROJECT_SOURCE_DIR}/common/api/include"
+    "${PROJECT_SOURCE_DIR}/common/api/interface"
     "${PROJECT_SOURCE_DIR}/common/base/include"
-    "${PROJECT_SOURCE_DIR}/common/simd/include"
+    "${PROJECT_SOURCE_DIR}/common/base/interface"
+    "${PROJECT_SOURCE_DIR}/common/simd/interface"
     "${PROJECT_SOURCE_DIR}/common/libc/include"
+    "${PROJECT_SOURCE_DIR}/common/libc/interface"
     "${PROJECT_SOURCE_DIR}/common/libc/src"
-    "${PROJECT_SOURCE_DIR}/common/containers/include"
-    "${PROJECT_SOURCE_DIR}/common/crypto/include"
+    "${PROJECT_SOURCE_DIR}/common/containers/interface"
+    "${PROJECT_SOURCE_DIR}/common/crypto/interface"
     "${PROJECT_SOURCE_DIR}/common/crypto/src"
-    "${PROJECT_SOURCE_DIR}/common/format/include"
+    "${PROJECT_SOURCE_DIR}/common/format/interface"
     "${PROJECT_SOURCE_DIR}/tests/framework"
   EXCLUDE
     "${PROJECT_SOURCE_DIR}/kernel/include/boot/limine.h"
     "${PROJECT_SOURCE_DIR}/common/libc/include/elf.h"
   INCLUDE_PATH
     "${PROJECT_SOURCE_DIR}/kernel/include"
-    "${PROJECT_SOURCE_DIR}/common/api/include"
     "${PROJECT_SOURCE_DIR}/common/base/include"
-    "${PROJECT_SOURCE_DIR}/common/simd/include"
     "${PROJECT_SOURCE_DIR}/common/libc/include"
-    "${PROJECT_SOURCE_DIR}/common/containers/include"
-    "${PROJECT_SOURCE_DIR}/common/crypto/include"
-    "${PROJECT_SOURCE_DIR}/common/format/include"
-    "${PROJECT_SOURCE_DIR}/user/libs/libsys/include"
-    "${PROJECT_SOURCE_DIR}/user/libs/librt/include"
-    "${PROJECT_SOURCE_DIR}/user/libs/libproc/include"
-    "${PROJECT_SOURCE_DIR}/user/libs/libdma/include"
-    "${PROJECT_SOURCE_DIR}/user/libs/libblk-server/include"
-    "${PROJECT_SOURCE_DIR}/user/libs/libvfs-server/include"
-    "${PROJECT_SOURCE_DIR}/user/vfs/include"
-    "${PROJECT_SOURCE_DIR}/user/root/include"
     "${PROJECT_SOURCE_DIR}/user/root/src"
 )

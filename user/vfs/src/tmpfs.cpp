@@ -1,12 +1,9 @@
-#include "vfs/tmpfs.hpp"
+module erebus.svc.vfs;
 
-#include <algorithm>
-#include <cstring>
-#include <limits>
-#include <math/maths.hpp>
-#include <new>
-
-#include "sys/syscalls.hpp"
+import erebus.base;
+import erebus.libc;
+import erebus.sys;
+import std;
 
 namespace user::vfs {
 using rt::vfs::DirEntry;
@@ -25,7 +22,7 @@ TmpFs::TmpFs(std::size_t max_total_pages) noexcept : m_max_total_pages(max_total
     return;
   }
 
-  const std::uint64_t now = sys::time::now();
+  std::uint64_t now = sys::time::now();
   root->id = ROOT_NODE_ID;
   root->kind = NodeKind::Directory;
   root->mode = 0755;
@@ -83,7 +80,7 @@ sys::Result<TmpFs::Node*> TmpFs::create_node(NodeKind kind, std::uint32_t mode) 
     return std::unexpected(sys::Error::OutOfMemory);
   }
 
-  const std::uint64_t now = sys::time::now();
+  std::uint64_t now = sys::time::now();
   n->id = m_next_id++;
   n->kind = kind;
   n->mode = mode;
@@ -172,22 +169,22 @@ sys::Result<void> TmpFs::ensure_vmo_capacity(Node& node, std::uint64_t min_bytes
     return {};
   }
 
-  const auto aligned = ulib::maths::align_up_checked<std::uint64_t>(min_bytes, PAGE_SIZE);
+  auto aligned = ulib::maths::align_up_checked<std::uint64_t>(min_bytes, PAGE_SIZE);
   if (!aligned) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const std::uint64_t need_pages_u64 = *aligned / PAGE_SIZE;
+  std::uint64_t need_pages_u64 = *aligned / PAGE_SIZE;
   if (need_pages_u64 > std::numeric_limits<std::size_t>::max()) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const auto need_pages = static_cast<std::size_t>(need_pages_u64);
+  auto need_pages = static_cast<std::size_t>(need_pages_u64);
   if (need_pages <= node.mapped_pages && node.mapped != nullptr) {
     return {};
   }
 
-  const std::size_t remaining_budget =
+  std::size_t remaining_budget =
       m_max_total_pages > m_total_pages ? (m_max_total_pages - m_total_pages) : 0;
 
   if (node.vmo.is_null()) {
@@ -195,12 +192,12 @@ sys::Result<void> TmpFs::ensure_vmo_capacity(Node& node, std::uint64_t min_bytes
       return std::unexpected(sys::Error::QuotaExceeded);
     }
 
-    const auto vmo = sys::cap::create_vmo(need_pages * PAGE_SIZE);
+    auto vmo = sys::cap::create_vmo(need_pages * PAGE_SIZE);
     if (!vmo) [[unlikely]] {
       return std::unexpected(vmo.error());
     }
 
-    const auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, need_pages);
+    auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, need_pages);
     if (!mapped) [[unlikely]] {
       (void)sys::cap::remove(sys::NULL_CAP, *vmo);
       return std::unexpected(mapped.error());
@@ -216,28 +213,27 @@ sys::Result<void> TmpFs::ensure_vmo_capacity(Node& node, std::uint64_t min_bytes
 
   // Grow underlying VMO when needed; SharedVmObject::resize only expands and never shrinks.
   if (need_pages > node.vmo_pages) {
-    const std::size_t needed_delta = need_pages - node.vmo_pages;
+    std::size_t needed_delta = need_pages - node.vmo_pages;
     if (needed_delta > remaining_budget) [[unlikely]] {
       return std::unexpected(sys::Error::QuotaExceeded);
     }
 
     std::size_t target_pages = need_pages;
     if (allow_spare) {
-      const std::size_t growth = std::min<std::size_t>(node.vmo_pages, 64);
-      const std::size_t spare_pages =
+      std::size_t growth = std::min<std::size_t>(node.vmo_pages, 64);
+      std::size_t spare_pages =
           remaining_budget > needed_delta ? std::min(growth, remaining_budget - needed_delta) : 0;
-      const std::size_t target_with_spare =
+      std::size_t target_with_spare =
           node.vmo_pages <= std::numeric_limits<std::size_t>::max() - growth
               ? node.vmo_pages + growth
               : std::numeric_limits<std::size_t>::max();
       if (target_with_spare > need_pages && spare_pages > 0) {
-        const std::size_t max_affordable = need_pages + spare_pages;
+        std::size_t max_affordable = need_pages + spare_pages;
         target_pages = std::min(target_with_spare, max_affordable);
       }
     }
 
-    if (const auto resized = sys::mem::resize_object(node.vmo, target_pages); !resized)
-        [[unlikely]] {
+    if (auto resized = sys::mem::resize_object(node.vmo, target_pages); !resized) [[unlikely]] {
       return std::unexpected(resized.error());
     }
 
@@ -246,7 +242,7 @@ sys::Result<void> TmpFs::ensure_vmo_capacity(Node& node, std::uint64_t min_bytes
   }
 
   if (need_pages > node.mapped_pages || node.mapped == nullptr) {
-    const auto new_mapped =
+    auto new_mapped =
         sys::mem::map_object(node.vmo, sys::AccessFlags::ReadWrite, 0, node.vmo_pages);
     if (!new_mapped) [[unlikely]] {
       return std::unexpected(new_mapped.error());
@@ -279,8 +275,7 @@ Stat TmpFs::make_stat(const Node& node) noexcept {
 }
 
 rt::vfs::FsInfoReply TmpFs::info() const noexcept {
-  const std::size_t free =
-      m_max_total_pages > m_total_pages ? (m_max_total_pages - m_total_pages) : 0;
+  std::size_t free = m_max_total_pages > m_total_pages ? (m_max_total_pages - m_total_pages) : 0;
   return rt::vfs::FsInfoReply{
       .caps = FsCaps::BackingVmo | FsCaps::Rename | FsCaps::Sync,
       .block_size = PAGE_SIZE,
@@ -317,7 +312,7 @@ sys::Result<vfs_server::BackendOpenResult> TmpFs::open(std::uint64_t dir_node_id
     };
   }
 
-  const auto parent_res = resolve_parent(dir_node_id, rel_path);
+  auto parent_res = resolve_parent(dir_node_id, rel_path);
   if (!parent_res) {
     return std::unexpected(parent_res.error());
   }
@@ -337,7 +332,7 @@ sys::Result<vfs_server::BackendOpenResult> TmpFs::open(std::uint64_t dir_node_id
         return std::unexpected(sys::Error::InvalidArgument);
       }
 
-      if (const auto res = truncate(target->id, 0); !res) {
+      if (auto res = truncate(target->id, 0); !res) {
         return std::unexpected(res.error());
       }
     }
@@ -347,12 +342,12 @@ sys::Result<vfs_server::BackendOpenResult> TmpFs::open(std::uint64_t dir_node_id
       return std::unexpected(sys::Error::NotFound);
     }
 
-    const auto created = create_node(NodeKind::Regular, mode);
+    auto created = create_node(NodeKind::Regular, mode);
     if (!created) {
       return std::unexpected(created.error());
     }
 
-    if (const auto linked = link_child(*parent, leaf, **created); !linked) {
+    if (auto linked = link_child(*parent, leaf, **created); !linked) {
       maybe_reclaim_node(*created);
       return std::unexpected(linked.error());
     }
@@ -383,7 +378,7 @@ void TmpFs::close(std::uint64_t node_id) noexcept {
 
 sys::Result<std::uint64_t> TmpFs::lookup_node(std::uint64_t dir_node_id,
                                               std::string_view rel_path) noexcept {
-  const auto n = resolve_path(dir_node_id, rel_path);
+  auto n = resolve_path(dir_node_id, rel_path);
   if (!n) {
     return std::unexpected(n.error());
   }
@@ -401,7 +396,7 @@ sys::Result<Stat> TmpFs::stat_node(std::uint64_t node_id) noexcept {
 }
 
 sys::Result<Stat> TmpFs::stat_path(std::uint64_t dir_node_id, std::string_view rel_path) noexcept {
-  const auto n = resolve_path(dir_node_id, rel_path);
+  auto n = resolve_path(dir_node_id, rel_path);
   if (!n) {
     return std::unexpected(n.error());
   }
@@ -424,9 +419,9 @@ sys::Result<std::size_t> TmpFs::read(std::uint64_t node_id, std::uint64_t offset
     return std::size_t{0};
   }
 
-  const auto avail = std::min(out.size(), n->size - offset);
+  auto avail = std::min(out.size(), n->size - offset);
   if (n->mapped != nullptr) {
-    if (const auto mapped_ok = ensure_vmo_capacity(*n, offset + avail, false); !mapped_ok) {
+    if (auto mapped_ok = ensure_vmo_capacity(*n, offset + avail, false); !mapped_ok) {
       return std::unexpected(mapped_ok.error());
     }
 
@@ -458,12 +453,12 @@ sys::Result<std::size_t> TmpFs::write(std::uint64_t node_id, std::uint64_t offse
     return std::size_t{0};
   }
 
-  const auto end = ulib::maths::checked_add(offset, static_cast<std::uint64_t>(in.size()));
+  auto end = ulib::maths::checked_add(offset, static_cast<std::uint64_t>(in.size()));
   if (!end) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const auto cap = ensure_vmo_capacity(*n, *end, true);
+  auto cap = ensure_vmo_capacity(*n, *end, true);
   if (!cap) {
     return std::unexpected(cap.error());
   }
@@ -500,7 +495,7 @@ sys::Result<void> TmpFs::truncate(std::uint64_t node_id, std::uint64_t new_size)
   }
 
   if (new_size > n->size) {
-    if (const auto cap = ensure_vmo_capacity(*n, new_size, false); !cap) {
+    if (auto cap = ensure_vmo_capacity(*n, new_size, false); !cap) {
       return cap;
     }
 
@@ -509,7 +504,7 @@ sys::Result<void> TmpFs::truncate(std::uint64_t node_id, std::uint64_t new_size)
     // Zero the entire truncated region so re-growing or mapping cannot expose stale data.
     std::memset(n->mapped + new_size, 0, static_cast<std::size_t>(n->size - new_size));
 
-    const std::size_t new_pages =
+    std::size_t new_pages =
         static_cast<std::size_t>(ulib::maths::align_up(new_size, PAGE_SIZE) / PAGE_SIZE);
     if (new_pages * 2 < n->vmo_pages && n->vmo_pages >= 8 && n->open_refs <= 1) {
       // Compact oversized VMO since SharedVmObject::resize only grows.
@@ -548,7 +543,7 @@ sys::Result<vfs_server::ReadDirBatch> TmpFs::readdir(std::uint64_t dir_node_id,
 
 sys::Result<void> TmpFs::mkdir(std::uint64_t dir_node_id, std::string_view rel_path,
                                std::uint32_t mode) noexcept {
-  const auto parent_res = resolve_parent(dir_node_id, rel_path);
+  auto parent_res = resolve_parent(dir_node_id, rel_path);
   if (!parent_res) {
     return std::unexpected(parent_res.error());
   }
@@ -558,12 +553,12 @@ sys::Result<void> TmpFs::mkdir(std::uint64_t dir_node_id, std::string_view rel_p
     return std::unexpected(sys::Error::InvalidState);
   }
 
-  const auto dir = create_node(NodeKind::Directory, mode);
+  auto dir = create_node(NodeKind::Directory, mode);
   if (!dir) {
     return std::unexpected(dir.error());
   }
 
-  if (const auto linked = link_child(*parent, leaf, **dir); !linked) {
+  if (auto linked = link_child(*parent, leaf, **dir); !linked) {
     maybe_reclaim_node(*dir);
     return linked;
   }
@@ -572,7 +567,7 @@ sys::Result<void> TmpFs::mkdir(std::uint64_t dir_node_id, std::string_view rel_p
 }
 
 sys::Result<void> TmpFs::unlink(std::uint64_t dir_node_id, std::string_view rel_path) noexcept {
-  const auto parent_res = resolve_parent(dir_node_id, rel_path);
+  auto parent_res = resolve_parent(dir_node_id, rel_path);
   if (!parent_res) {
     return std::unexpected(parent_res.error());
   }
@@ -593,12 +588,12 @@ sys::Result<void> TmpFs::unlink(std::uint64_t dir_node_id, std::string_view rel_
 
 sys::Result<void> TmpFs::rename(std::uint64_t old_dir_node_id, std::string_view old_path,
                                 std::uint64_t new_dir_node_id, std::string_view new_path) noexcept {
-  const auto old_p = resolve_parent(old_dir_node_id, old_path);
+  auto old_p = resolve_parent(old_dir_node_id, old_path);
   if (!old_p) {
     return std::unexpected(old_p.error());
   }
 
-  const auto new_p = resolve_parent(new_dir_node_id, new_path);
+  auto new_p = resolve_parent(new_dir_node_id, new_path);
   if (!new_p) {
     return std::unexpected(new_p.error());
   }
@@ -620,7 +615,7 @@ sys::Result<void> TmpFs::rename(std::uint64_t old_dir_node_id, std::string_view 
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const std::uint64_t now = sys::time::now();
+  std::uint64_t now = sys::time::now();
   ChildEntry* dst_entry = mem_tree::find_child(*new_parent, new_leaf);
   if (dst_entry != nullptr && dst_entry->target != nullptr) {
     Node* dst_node = dst_entry->target;
@@ -682,12 +677,12 @@ sys::Result<rt::vfs::BackingVmo> TmpFs::get_backing_vmo(std::uint64_t node_id,
   }
 
   // Ensure at least 1 backing page exists so derive_object succeeds even on 0-byte files.
-  const std::uint64_t min_bytes = std::max<std::uint64_t>(n->size, PAGE_SIZE);
-  if (const auto cap = ensure_vmo_capacity(*n, min_bytes, false); !cap) {
+  std::uint64_t min_bytes = std::max<std::uint64_t>(n->size, PAGE_SIZE);
+  if (auto cap = ensure_vmo_capacity(*n, min_bytes, false); !cap) {
     return std::unexpected(cap.error());
   }
 
-  const std::size_t file_pages =
+  std::size_t file_pages =
       static_cast<std::size_t>(ulib::maths::align_up(min_bytes, PAGE_SIZE) / PAGE_SIZE);
 
   sys::CapRights cap_rights = sys::CapRights::None;
@@ -703,7 +698,7 @@ sys::Result<rt::vfs::BackingVmo> TmpFs::get_backing_vmo(std::uint64_t node_id,
     cap_rights = cap_rights | sys::CapRights::Execute;
   }
 
-  const auto derived = sys::mem::derive_object(n->vmo, 0, file_pages, cap_rights);
+  auto derived = sys::mem::derive_object(n->vmo, 0, file_pages, cap_rights);
   if (!derived) {
     return std::unexpected(derived.error());
   }

@@ -1,10 +1,10 @@
 // The list that lets a waker get out of the way first, and what keeps a thread around for it.
-#include <atomic>
-#include <cstdint>
+#include <macros/ktest.hpp>
 
-#include "hal/smp/percpu.hpp"
-#include "ktest.hpp"
-#include "sched/scheduler.hpp"
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
+
 #include "support.hpp"
 
 namespace kernel::testing {
@@ -85,7 +85,7 @@ KTEST(WakeList, wakes_in_the_order_they_were_added) {
   std::atomic<std::uint32_t> tickets{0};
   Blocker blockers[3];
 
-  const std::uint32_t cpu = support::last_cpu();
+  std::uint32_t cpu = support::last_cpu();
   for (Blocker& blocker : blockers) {
     blocker.next_ticket = &tickets;
     KREQUIRE(start("wl-order", &block_once, &blocker,
@@ -155,7 +155,7 @@ KTEST(Thread, destroying_a_thread_waits_for_whoever_retained_it) {
     KTEST_SKIP("needs a second CPU");
   }
 
-  const auto created = Thread::create_kernel("retained", &do_nothing);
+  auto created = Thread::create_kernel("retained", &do_nothing);
   KREQUIRE(created.has_value());
 
   Retainer retainer{.thread = *created};

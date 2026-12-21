@@ -1,8 +1,17 @@
-#include "sched/condvar.hpp"
+module erebus.kernel;
 
-#include "drivers/clock.hpp"
-#include "sched/scheduler.hpp"
-#include "sched/sleep.hpp"
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :pagemap_detail;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::sched {
 bool CondVar::wait_locked(Mutex& mutex, const klib::TimePoint* deadline) noexcept {
@@ -27,7 +36,7 @@ bool CondVar::wait_locked(Mutex& mutex, const klib::TimePoint* deadline) noexcep
     Scheduler::schedule();
   }
 
-  const bool notified = m_waiters.finish(waiter);
+  bool notified = m_waiters.finish(waiter);
   mutex.lock();
   return notified;
 }

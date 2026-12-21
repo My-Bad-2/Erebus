@@ -1,13 +1,9 @@
-#include <algorithm>
-#include <array>
-#include <limits>
-#include <math/maths.hpp>
-#include <new>
-#include <span>
+module erebus.vfs_server;
 
-#include "rt/registry.hpp"
-#include "sys/syscalls.hpp"
-#include "vfs_server/server.hpp"
+import std;
+import erebus.base;
+import erebus.rt;
+import erebus.sys;
 
 namespace user::vfs_server {
 using rt::rpc::Reply;
@@ -20,8 +16,8 @@ using rt::vfs::Rights;
 Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
                             MountFlags badge_flags) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::OpenReq>();
-  const auto path = body ? body->checked_path() : std::nullopt;
+  auto body = req.read<rt::vfs::OpenReq>();
+  auto path = body ? body->checked_path() : std::nullopt;
   if (!body || !path || !rt::vfs::is_canonical_path(*path)) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
@@ -31,12 +27,12 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(sys::Error::InvalidFlags);
   }
 
-  const auto dir = resolve_dir_cap(owner, badge_flags, body->dir_handle);
+  auto dir = resolve_dir_cap(owner, badge_flags, body->dir_handle);
   if (!dir) [[unlikely]] {
     return Reply::error(dir.error());
   }
 
-  const auto [dir_node_id, dir_rights] = *dir;
+  auto [dir_node_id, dir_rights] = *dir;
 
   if (body->rights == Rights::None) [[unlikely]] {
     return Reply::error(sys::Error::InvalidFlags);
@@ -51,8 +47,8 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  const bool may_create = body->disposition == OpenDisposition::CreateNew ||
-                          body->disposition == OpenDisposition::OpenOrCreate;
+  bool may_create = body->disposition == OpenDisposition::CreateNew ||
+                    body->disposition == OpenDisposition::OpenOrCreate;
   if (may_create && !rt::vfs::has_right(dir_rights, Rights::ModifyDir)) [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
@@ -64,7 +60,7 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
 
   // Pre-check share mode on existing nodes before mutating backend state (e.g. Truncate).
   bool need_spare_node = true;
-  if (const auto existing = m_backend.lookup_node(dir_node_id, *path)) {
+  if (auto existing = m_backend.lookup_node(dir_node_id, *path)) {
     if (!check_share_compat(*existing, body->rights, body->share)) [[unlikely]] {
       return Reply::error(sys::Error::WouldBlock);
     }
@@ -110,7 +106,7 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
         .reparse_path = opened->reparse_path,
     };
 
-    const std::array<sys::CapTransfer, 1> caps{
+    std::array<sys::CapTransfer, 1> caps{
         sys::CapTransfer{.src_cap = opened->cap, .rights_mask = sys::CapRights::All, .move = 1},
     };
 
@@ -136,7 +132,7 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
   track_node_open(opened->node_id, body->rights, body->share, spare_node);
   delete spare_node;
 
-  const std::uint32_t handle_id = alloc_handle_id(owner);
+  std::uint32_t handle_id = alloc_handle_id(owner);
   slot->owner_badge = owner;
   slot->handle_id = handle_id;
   slot->node_id = opened->node_id;
@@ -155,7 +151,7 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
 
 Reply FsServer::handle_close(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::HandleReq>();
+  auto body = req.read<rt::vfs::HandleReq>();
   if (!body) [[unlikely]] {
     return Reply::error(body.error());
   }
@@ -171,7 +167,7 @@ Reply FsServer::handle_close(const rt::rpc::Request& req, std::uint64_t owner) n
 
 Reply FsServer::handle_stat_handle(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::HandleReq>();
+  auto body = req.read<rt::vfs::HandleReq>();
   if (!body) [[unlikely]] {
     return Reply::error(body.error());
   }
@@ -185,20 +181,20 @@ Reply FsServer::handle_stat_handle(const rt::rpc::Request& req, std::uint64_t ow
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  const auto st = m_backend.stat_node(slot->node_id);
+  auto st = m_backend.stat_node(slot->node_id);
   return st ? Reply::ok(*st) : Reply::error(st.error());
 }
 
 Reply FsServer::handle_stat_path(const rt::rpc::Request& req, std::uint64_t owner,
                                  MountFlags badge_flags) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::PathAtReq>();
-  const auto path = body ? body->checked_path() : std::nullopt;
+  auto body = req.read<rt::vfs::PathAtReq>();
+  auto path = body ? body->checked_path() : std::nullopt;
   if (!body || !path || !rt::vfs::is_canonical_path(*path)) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
 
-  const auto dir = resolve_dir_cap(owner, badge_flags, body->dir_handle);
+  auto dir = resolve_dir_cap(owner, badge_flags, body->dir_handle);
   if (!dir) [[unlikely]] {
     return Reply::error(dir.error());
   }
@@ -208,13 +204,13 @@ Reply FsServer::handle_stat_path(const rt::rpc::Request& req, std::uint64_t owne
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  const auto st = m_backend.stat_path(dir->first, *path);
+  auto st = m_backend.stat_path(dir->first, *path);
   return st ? Reply::ok(*st) : Reply::error(st.error());
 }
 
 Reply FsServer::handle_read_inline(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::ReadInlineReq>();
+  auto body = req.read<rt::vfs::ReadInlineReq>();
   if (!body || body->len > rt::vfs::MAX_INLINE_IO) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
@@ -233,8 +229,8 @@ Reply FsServer::handle_read_inline(const rt::rpc::Request& req, std::uint64_t ow
   }
 
   rt::vfs::ReadInlineReply reply{};
-  const auto n = m_backend.read(slot->node_id, body->offset,
-                                std::span<std::byte>{reply.data.data(), body->len});
+  auto n = m_backend.read(slot->node_id, body->offset,
+                          std::span<std::byte>{reply.data.data(), body->len});
   if (!n) [[unlikely]] {
     return Reply::error(n.error());
   }
@@ -245,7 +241,7 @@ Reply FsServer::handle_read_inline(const rt::rpc::Request& req, std::uint64_t ow
 
 Reply FsServer::handle_write_inline(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::WriteInlineReq>();
+  auto body = req.read<rt::vfs::WriteInlineReq>();
   if (!body || body->len > rt::vfs::MAX_INLINE_IO || !rt::vfs::is_valid_io_flags(body->flags))
       [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
@@ -264,9 +260,8 @@ Reply FsServer::handle_write_inline(const rt::rpc::Request& req, std::uint64_t o
     return Reply::error(sys::Error::InvalidArgument);
   }
 
-  const auto n =
-      m_backend.write(slot->node_id, body->offset,
-                      std::span<const std::byte>{body->data.data(), body->len}, body->flags);
+  auto n = m_backend.write(slot->node_id, body->offset,
+                           std::span<const std::byte>{body->data.data(), body->len}, body->flags);
   if (!n) [[unlikely]] {
     return Reply::error(n.error());
   }
@@ -275,8 +270,8 @@ Reply FsServer::handle_write_inline(const rt::rpc::Request& req, std::uint64_t o
 }
 
 Reply FsServer::handle_register_buffer(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
-  const auto body = req.read<rt::RegisterBufferReq>();
-  const sys::CapId vmo = req.cap(0);
+  auto body = req.read<rt::RegisterBufferReq>();
+  sys::CapId vmo = req.cap(0);
   if (!body || vmo.is_null() || body->size_bytes == 0 ||
       body->size_bytes > std::numeric_limits<std::size_t>::max() ||
       (body->size_bytes % sys::PAGE_SIZE) != 0) [[unlikely]] {
@@ -286,7 +281,7 @@ Reply FsServer::handle_register_buffer(const rt::rpc::Request& req, std::uint64_
 
   req.release_caps(1);
 
-  const auto inserted = m_buffers.insert(owner, vmo, body->size_bytes, body->writable != 0);
+  auto inserted = m_buffers.insert(owner, vmo, body->size_bytes, body->writable != 0);
   if (!inserted) [[unlikely]] {
     return Reply::error(inserted.error());
   }
@@ -297,7 +292,7 @@ Reply FsServer::handle_register_buffer(const rt::rpc::Request& req, std::uint64_
 Reply FsServer::handle_unregister_buffer(const rt::rpc::Request& req,
                                          std::uint64_t owner) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::BufferIdReq>();
+  auto body = req.read<rt::BufferIdReq>();
   if (!body) [[unlikely]] {
     return Reply::error(body.error());
   }
@@ -314,7 +309,7 @@ Reply FsServer::handle_unregister_buffer(const rt::rpc::Request& req,
 Reply FsServer::handle_vmo_io(const rt::rpc::Request& req, std::uint64_t owner,
                               bool is_write) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::VmoIoReq>();
+  auto body = req.read<rt::vfs::VmoIoReq>();
   if (!body || (is_write && !rt::vfs::is_valid_io_flags(body->flags))) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
@@ -325,7 +320,7 @@ Reply FsServer::handle_vmo_io(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(sys::Error::NotFound);
   }
 
-  const auto buf_end = ulib::maths::checked_add(body->buf_offset, body->len);
+  auto buf_end = ulib::maths::checked_add(body->buf_offset, body->len);
   if (!buf_end || *buf_end > buf->size) [[unlikely]] {
     return Reply::error(sys::Error::OutOfBounds);
   }
@@ -339,9 +334,8 @@ Reply FsServer::handle_vmo_io(const rt::rpc::Request& req, std::uint64_t owner,
       return Reply::error(sys::Error::AccessDenied);
     }
 
-    const std::span<std::byte> dst{buf->ptr + body->buf_offset,
-                                   static_cast<std::size_t>(body->len)};
-    const auto n = m_backend.read(slot->node_id, body->file_offset, dst);
+    std::span<std::byte> dst{buf->ptr + body->buf_offset, static_cast<std::size_t>(body->len)};
+    auto n = m_backend.read(slot->node_id, body->file_offset, dst);
     return n ? Reply::ok(rt::vfs::IoReply{.bytes_transferred = *n}) : Reply::error(n.error());
   }
 
@@ -349,15 +343,14 @@ Reply FsServer::handle_vmo_io(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  const std::span<const std::byte> src{buf->ptr + body->buf_offset,
-                                       static_cast<std::size_t>(body->len)};
-  const auto n = m_backend.write(slot->node_id, body->file_offset, src, body->flags);
+  std::span<const std::byte> src{buf->ptr + body->buf_offset, static_cast<std::size_t>(body->len)};
+  auto n = m_backend.write(slot->node_id, body->file_offset, src, body->flags);
   return n ? Reply::ok(rt::vfs::IoReply{.bytes_transferred = *n}) : Reply::error(n.error());
 }
 
 Reply FsServer::handle_truncate(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::TruncateReq>();
+  auto body = req.read<rt::vfs::TruncateReq>();
   if (!body) [[unlikely]] {
     return Reply::error(body.error());
   }
@@ -375,13 +368,13 @@ Reply FsServer::handle_truncate(const rt::rpc::Request& req, std::uint64_t owner
     return Reply::error(sys::Error::InvalidArgument);
   }
 
-  const auto res = m_backend.truncate(slot->node_id, body->new_size);
+  auto res = m_backend.truncate(slot->node_id, body->new_size);
   return res ? Reply::ok() : Reply::error(res.error());
 }
 
 Reply FsServer::handle_readdir(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::ReadDirReq>();
+  auto body = req.read<rt::vfs::ReadDirReq>();
   if (!body) [[unlikely]] {
     return Reply::error(body.error());
   }
@@ -400,9 +393,9 @@ Reply FsServer::handle_readdir(const rt::rpc::Request& req, std::uint64_t owner)
   }
 
   rt::vfs::ReadDirReply reply{};
-  const auto limit = std::min<std::size_t>(body->max_entries, rt::vfs::MAX_READDIR_BATCH);
-  const auto batch = m_backend.readdir(slot->node_id, body->cursor,
-                                       std::span<rt::vfs::DirEntry>{reply.entries.data(), limit});
+  auto limit = std::min<std::size_t>(body->max_entries, rt::vfs::MAX_READDIR_BATCH);
+  auto batch = m_backend.readdir(slot->node_id, body->cursor,
+                                 std::span<rt::vfs::DirEntry>{reply.entries.data(), limit});
   if (!batch) [[unlikely]] {
     return Reply::error(batch.error());
   }
@@ -416,13 +409,13 @@ Reply FsServer::handle_readdir(const rt::rpc::Request& req, std::uint64_t owner)
 Reply FsServer::handle_mkdir(const rt::rpc::Request& req, std::uint64_t owner,
                              MountFlags badge_flags) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::MkdirReq>();
-  const auto path = body ? body->checked_path() : std::nullopt;
+  auto body = req.read<rt::vfs::MkdirReq>();
+  auto path = body ? body->checked_path() : std::nullopt;
   if (!body || !path || !rt::vfs::is_canonical_path(*path)) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
 
-  const auto dir = resolve_dir_cap(owner, badge_flags, body->dir_handle);
+  auto dir = resolve_dir_cap(owner, badge_flags, body->dir_handle);
   if (!dir) [[unlikely]] {
     return Reply::error(dir.error());
   }
@@ -433,20 +426,20 @@ Reply FsServer::handle_mkdir(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  const auto res = m_backend.mkdir(dir->first, *path, body->mode);
+  auto res = m_backend.mkdir(dir->first, *path, body->mode);
   return res ? Reply::ok() : Reply::error(res.error());
 }
 
 Reply FsServer::handle_unlink(const rt::rpc::Request& req, std::uint64_t owner,
                               MountFlags badge_flags) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::PathAtReq>();
-  const auto path = body ? body->checked_path() : std::nullopt;
+  auto body = req.read<rt::vfs::PathAtReq>();
+  auto path = body ? body->checked_path() : std::nullopt;
   if (!body || !path || !rt::vfs::is_canonical_path(*path)) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
 
-  const auto dir = resolve_dir_cap(owner, badge_flags, body->dir_handle);
+  auto dir = resolve_dir_cap(owner, badge_flags, body->dir_handle);
   if (!dir) [[unlikely]] {
     return Reply::error(dir.error());
   }
@@ -457,33 +450,33 @@ Reply FsServer::handle_unlink(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  if (const auto target = m_backend.lookup_node(dir->first, *path)) {
+  if (auto target = m_backend.lookup_node(dir->first, *path)) {
     if (!can_delete_node(*target)) [[unlikely]] {
       return Reply::error(sys::Error::WouldBlock);
     }
   }
 
-  const auto res = m_backend.unlink(dir->first, *path);
+  auto res = m_backend.unlink(dir->first, *path);
   return res ? Reply::ok() : Reply::error(res.error());
 }
 
 Reply FsServer::handle_rename(const rt::rpc::Request& req, std::uint64_t owner,
                               MountFlags badge_flags) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::RenameReq>();
-  const auto old_path = body ? body->checked_old() : std::nullopt;
-  const auto new_path = body ? body->checked_new() : std::nullopt;
+  auto body = req.read<rt::vfs::RenameReq>();
+  auto old_path = body ? body->checked_old() : std::nullopt;
+  auto new_path = body ? body->checked_new() : std::nullopt;
   if (!body || !old_path || !new_path || !rt::vfs::is_canonical_path(*old_path) ||
       !rt::vfs::is_canonical_path(*new_path)) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
 
-  const auto old_dir = resolve_dir_cap(owner, badge_flags, body->old_dir_handle);
+  auto old_dir = resolve_dir_cap(owner, badge_flags, body->old_dir_handle);
   if (!old_dir) [[unlikely]] {
     return Reply::error(old_dir.error());
   }
 
-  const auto new_dir = resolve_dir_cap(owner, badge_flags, body->new_dir_handle);
+  auto new_dir = resolve_dir_cap(owner, badge_flags, body->new_dir_handle);
   if (!new_dir) [[unlikely]] {
     return Reply::error(new_dir.error());
   }
@@ -497,25 +490,25 @@ Reply FsServer::handle_rename(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  const auto src = m_backend.lookup_node(old_dir->first, *old_path);
+  auto src = m_backend.lookup_node(old_dir->first, *old_path);
   if (src && !can_delete_node(*src)) [[unlikely]] {
     return Reply::error(sys::Error::WouldBlock);
   }
 
-  if (const auto dst = m_backend.lookup_node(new_dir->first, *new_path)) {
+  if (auto dst = m_backend.lookup_node(new_dir->first, *new_path)) {
     if ((!src || *dst != *src) && !can_delete_node(*dst)) [[unlikely]] {
       return Reply::error(sys::Error::WouldBlock);
     }
   }
 
-  const auto res = m_backend.rename(old_dir->first, *old_path, new_dir->first, *new_path);
+  auto res = m_backend.rename(old_dir->first, *old_path, new_dir->first, *new_path);
   return res ? Reply::ok() : Reply::error(res.error());
 }
 
 Reply FsServer::handle_sync(const rt::rpc::Request& req, std::uint64_t owner,
                             MountFlags badge_flags) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::HandleReq>();
+  auto body = req.read<rt::vfs::HandleReq>();
   if (!body) [[unlikely]] {
     return Reply::error(body.error());
   }
@@ -531,13 +524,13 @@ Reply FsServer::handle_sync(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  const auto res = m_backend.sync(node_id);
+  auto res = m_backend.sync(node_id);
   return res ? Reply::ok() : Reply::error(res.error());
 }
 
 Reply FsServer::handle_get_backing_vmo(const rt::rpc::Request& req, std::uint64_t owner) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::vfs::GetBackingVmoReq>();
+  auto body = req.read<rt::vfs::GetBackingVmoReq>();
   if (!body) [[unlikely]] {
     return Reply::error(body.error());
   }
@@ -548,7 +541,7 @@ Reply FsServer::handle_get_backing_vmo(const rt::rpc::Request& req, std::uint64_
   }
 
   constexpr Rights ALLOWED_MASK = Rights::Read | Rights::Write | Rights::Execute;
-  const Rights req_r = body->requested_rights;
+  Rights req_r = body->requested_rights;
   if (req_r == Rights::None || !rt::vfs::is_subset(req_r, ALLOWED_MASK)) [[unlikely]] {
     return Reply::error(sys::Error::InvalidFlags);
   }
@@ -557,7 +550,7 @@ Reply FsServer::handle_get_backing_vmo(const rt::rpc::Request& req, std::uint64_
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  const auto backing = m_backend.get_backing_vmo(slot->node_id, req_r);
+  auto backing = m_backend.get_backing_vmo(slot->node_id, req_r);
   if (!backing) [[unlikely]] {
     return Reply::error(backing.error());
   }
@@ -575,7 +568,7 @@ Reply FsServer::handle_get_backing_vmo(const rt::rpc::Request& req, std::uint64_
     cap_rights = cap_rights | sys::CapRights::Execute;
   }
 
-  const std::array<sys::CapTransfer, 1> caps{
+  std::array<sys::CapTransfer, 1> caps{
       sys::CapTransfer{.src_cap = backing->vmo, .rights_mask = cap_rights, .move = 1},
   };
   return Reply::ok(
@@ -606,7 +599,7 @@ Reply FsServer::handle_release_owner(const rt::rpc::Request& req) noexcept {
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  const auto body = req.read<rt::rpc::OwnerReq>();
+  auto body = req.read<rt::rpc::OwnerReq>();
   if (!body || body->owner_badge == 0) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }

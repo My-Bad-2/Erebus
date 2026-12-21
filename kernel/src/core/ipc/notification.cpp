@@ -1,8 +1,28 @@
-#include "core/ipc/notification.hpp"
+module;
 
-#include "core/ipc/endpoint.hpp"
-#include "hal/smp/percpu.hpp"
-#include "sched/scheduler.hpp"
+#include <macros/assert.hpp>
+
+module erebus.kernel;
+
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::ipc {
 namespace {
@@ -49,7 +69,7 @@ void Notification::signal(std::uint64_t bits) noexcept {
 }
 
 std::expected<std::uint64_t, Error> Notification::wait() noexcept {
-  const sched::KillableWait exit_ends;
+  sched::KillableWait exit_ends;
   std::uint64_t bits = 0;
   m_waiters.wait([&] {
     // One on its way out leaves the bits to whoever stays.
@@ -70,9 +90,9 @@ std::expected<std::uint64_t, Error> Notification::wait() noexcept {
 }
 
 std::expected<std::uint64_t, Error> Notification::wait_for(klib::Duration timeout) noexcept {
-  const sched::KillableWait exit_ends;
+  sched::KillableWait exit_ends;
   std::uint64_t bits = 0;
-  const bool done = m_waiters.wait_for(timeout, [&] {
+  bool done = m_waiters.wait_for(timeout, [&] {
     if (exit_ends.killed()) {
       return true;
     }

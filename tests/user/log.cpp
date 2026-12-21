@@ -1,25 +1,15 @@
 // Unit tests for user::rt::log: framebuffer-first output, ANSI styling, level filtering,
 // automatic fallback to sys::debug::print(), and disconnect/reconnect recovery.
-#include "rt/log.hpp"
-
-#include <array>
-#include <containers/vector.hpp>
-#include <cstddef>
-#include <cstdint>
 #include <cstring>
-#include <span>
-#include <string_view>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "ktest.hpp"
-#include "root/registry.hpp"
-#include "rt/fb.hpp"
-#include "rt/registry.hpp"
-#include "rt/rpc.hpp"
-#include "rt/sync.hpp"
-#include "rt/thread.hpp"
-#include "support.hpp"
-#include "sys/abi.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.containers;
+import erebus.sys;
+import erebus.rt;
+import erebus.svc.root;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -37,7 +27,7 @@ class MockFbConsoleServer {
     struct WriteHeader {
       std::uint32_t len{0};
     };
-    const auto hdr = req.read<WriteHeader>();
+    auto hdr = req.read<WriteHeader>();
     if (!hdr || hdr->len > rt::fb::MAX_CONSOLE_CHUNK) [[unlikely]] {
       return rt::rpc::Reply::error(sys::Error::InvalidArgument);
     }
@@ -62,7 +52,7 @@ class MockFbConsoleServer {
 
   [[nodiscard]] bool contains(std::string_view needle) noexcept {
     rt::LockGuard guard{m_lock};
-    const std::string_view hay{m_captured.data(), m_captured.size()};
+    std::string_view hay{m_captured.data(), m_captured.size()};
     return hay.find(needle) != std::string_view::npos;
   }
 
@@ -100,10 +90,10 @@ KTEST(Log, prefers_fb_console_handles_levels_disconnect_and_reconnect) {
   KREQUIRE_OK(fb_ep_a);
   KREQUIRE_OK(fb_ep_b);
 
-  const auto owner = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
-                                    sys::CapRights::ClientCall | sys::CapRights::Grant, 101);
-  const auto client_reg = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
-                                         sys::CapRights::ClientCall | sys::CapRights::Grant, 202);
+  auto owner = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
+                              sys::CapRights::ClientCall | sys::CapRights::Grant, 101);
+  auto client_reg = sys::cap::mint(sys::NULL_CAP, *reg_ep, sys::NULL_CAP,
+                                   sys::CapRights::ClientCall | sys::CapRights::Grant, 202);
   KREQUIRE_OK(owner);
   KREQUIRE_OK(client_reg);
 
@@ -141,7 +131,7 @@ KTEST(Log, prefers_fb_console_handles_levels_disconnect_and_reconnect) {
       &ctx_b);
   KREQUIRE_OK(fb_thread_b);
 
-  const auto stop_ep = [](sys::CapId& ep) noexcept {
+  auto stop_ep = [](sys::CapId& ep) noexcept {
     if (!ep.is_null()) {
       (void)sys::cap::revoke(sys::NULL_CAP, ep);
       (void)sys::cap::remove(sys::NULL_CAP, ep);

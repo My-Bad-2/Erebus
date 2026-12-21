@@ -1,13 +1,31 @@
-#include <algorithm>
-#include <array>
-#include <memory>
+module;
 
-#include "drivers/acpi.hpp"
-#include "drivers/pci.hpp"
-#include "hal/smp/percpu.hpp"
-#include "internal.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/logger.hpp"
+#include <macros/static_call.hpp>
+
+#include "hal/iommu/backend_macros.hpp"
+
+module erebus.kernel;
+
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_amd_iommu;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::hw::iommu::amd {
 namespace detail {
@@ -75,7 +93,7 @@ namespace {
 }
 
 [[nodiscard]] bool bring_up(Unit& unit, memory::PhysicalAddress registers) noexcept {
-  const auto mapped = memory::vmm::map_device_registers(registers, regs::REGISTER_BYTES);
+  auto mapped = memory::vmm::map_device_registers(registers, regs::REGISTER_BYTES);
   if (!mapped) [[unlikely]] {
     utils::logger::error("AMD-Vi: cannot map the unit at {}\n", registers);
     return false;
@@ -125,7 +143,7 @@ namespace {
 }  // namespace detail
 
 bool initialize(Status& status) noexcept {
-  const auto table = drivers::acpi::Table::find<"IVRS">();
+  auto table = drivers::acpi::Table::find<"IVRS">();
   if (!table) {
     return false;
   }
@@ -137,7 +155,7 @@ bool initialize(Status& status) noexcept {
   }
 
   detail::g_wait_page = detail::new_table();
-  const auto empty =
+  auto empty =
       memory::vmm::IoPageTable::create(memory::vmm::IoPteFormat::AmdV1, regs::LEVELS, true);
   if (detail::g_wait_page == nullptr || !empty) [[unlikely]] {
     utils::logger::error("AMD-Vi: no memory to start with\n");
@@ -150,16 +168,16 @@ bool initialize(Status& status) noexcept {
   const std::uint8_t* end = bytes + table->length();
 
   for (const std::uint8_t* at = bytes + IVRS_HEADER; end - at >= 4;) {
-    const auto length = static_cast<std::size_t>(at[2] | (at[3] << 8));
+    auto length = static_cast<std::size_t>(at[2] | (at[3] << 8));
     if (length < 4 || static_cast<std::ptrdiff_t>(length) > end - at) [[unlikely]] {
       break;
     }
 
-    const std::uint8_t type = at[0];
-    const std::size_t header = type == 0x10 ? 24 : (type == 0x11 || type == 0x40) ? 40 : 0;
+    std::uint8_t type = at[0];
+    std::size_t header = type == 0x10 ? 24 : (type == 0x11 || type == 0x40) ? 40 : 0;
     if (header != 0 && length >= header) {
-      const auto device_id = static_cast<std::uint16_t>(at[4] | (at[5] << 8));
-      const auto segment = static_cast<std::uint16_t>(at[16] | (at[17] << 8));
+      auto device_id = static_cast<std::uint16_t>(at[4] | (at[5] << 8));
+      auto segment = static_cast<std::uint16_t>(at[16] | (at[17] << 8));
       std::uint64_t base = 0;
       std::memcpy(&base, at + 8, sizeof(base));
 
@@ -170,10 +188,10 @@ bool initialize(Status& status) noexcept {
         }
       }
 
-      const bool iotlb = (at[1] & (1u << 4)) != 0;
-      const bool ivhd_efr = (type == 0x11 || type == 0x40);
+      bool iotlb = (at[1] & (1u << 4)) != 0;
+      bool ivhd_efr = (type == 0x11 || type == 0x40);
       if (known != nullptr) {
-        const bool had_efr = known->efr_sup;
+        bool had_efr = known->efr_sup;
         known->iotlb = known->iotlb || iotlb;
         known->efr_sup = known->efr_sup || ivhd_efr;
         if (!had_efr && known->efr_sup) {
@@ -199,7 +217,7 @@ bool initialize(Status& status) noexcept {
         unit.efr_sup = ivhd_efr || detail::capability_says_efr(unit);
         detail::read_devices(unit, at + header, at + length);
 
-        const bool kept =
+        bool kept =
             drivers::pci::reserve(drivers::pci::Address::from_requester_id(segment, device_id))
                 .has_value();
         if (kept && detail::bring_up(unit, memory::PhysicalAddress{base})) {
@@ -220,7 +238,7 @@ bool initialize(Status& status) noexcept {
   }
 
   for (const std::uint8_t* at = bytes + IVRS_HEADER; end - at >= 4;) {
-    const auto length = static_cast<std::size_t>(at[2] | (at[3] << 8));
+    auto length = static_cast<std::size_t>(at[2] | (at[3] << 8));
     if (length < 4 || static_cast<std::ptrdiff_t>(length) > end - at) [[unlikely]] {
       break;
     }
@@ -273,7 +291,7 @@ bool initialize(Status& status) noexcept {
   detail::g_first_irt_length = std::min<std::uint8_t>(detail::g_max_irt_length, wide ? 8 : 10);
 
   if (detail::g_wide_entries && all_invalidate_all) {
-    const std::array ops{
+    std::array ops{
         patch::make_patch_op(&detail::write_irte_sc, &detail::write_irte_wide),
         patch::make_patch_op(&detail::move_irte_sc, &detail::move_irte_wide),
         patch::make_patch_op(&detail::clear_irte_sc, &detail::clear_irte_wide),
@@ -282,7 +300,7 @@ bool initialize(Status& status) noexcept {
 
     (void)patch::StaticCallPatcher::patch(ops);
   } else if (detail::g_wide_entries) {
-    const std::array irte_ops{
+    std::array irte_ops{
         patch::make_patch_op(&detail::write_irte_sc, &detail::write_irte_wide),
         patch::make_patch_op(&detail::move_irte_sc, &detail::move_irte_wide),
         patch::make_patch_op(&detail::clear_irte_sc, &detail::clear_irte_wide),
@@ -290,7 +308,7 @@ bool initialize(Status& status) noexcept {
 
     (void)patch::StaticCallPatcher::patch(irte_ops);
   } else if (all_invalidate_all) {
-    const std::array inv_ops{
+    std::array inv_ops{
         patch::make_patch_op(&detail::invalidate_all_or_domain_sc, &detail::invalidate_all_fast),
     };
 
@@ -299,7 +317,7 @@ bool initialize(Status& status) noexcept {
 
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     detail::Unit& unit = detail::g_units[i];
-    const std::uint64_t control =
+    std::uint64_t control =
         unit.regs.read<std::uint64_t>(regs::CONTROL) &
         ~(regs::GUEST_APIC_ENABLE | regs::X2APIC_ENABLE | regs::REMAP_MODE_MASK |
           regs::GUEST_TRANSLATION_ENABLE | regs::GCR3_IS_GPA);
@@ -346,13 +364,13 @@ std::span<const ReservedRegion> reserved() noexcept {
 bool enable_dma() noexcept {
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     detail::Unit& unit = detail::g_units[i];
-    const auto control = unit.regs.read<std::uint64_t>(regs::CONTROL);
+    auto control = unit.regs.read<std::uint64_t>(regs::CONTROL);
     unit.regs.write<std::uint64_t>(regs::CONTROL, control | regs::IOMMU_ENABLE);
     unit.enabled = true;
 
     bool ok;
     {
-      const detail::Guard guard{unit.lock};
+      detail::Guard guard{unit.lock};
       detail::invalidate_all_or_domain(unit, nullptr);
       ok = detail::wait(unit);
     }
@@ -361,7 +379,7 @@ bool enable_dma() noexcept {
       for (std::size_t k = 0; k <= i; ++k) {
         detail::Unit& revert = detail::g_units[k];
         revert.enabled = false;
-        const auto cur = revert.regs.read<std::uint64_t>(regs::CONTROL);
+        auto cur = revert.regs.read<std::uint64_t>(regs::CONTROL);
         revert.regs.write<std::uint64_t>(regs::CONTROL, cur & ~regs::IOMMU_ENABLE);
       }
 

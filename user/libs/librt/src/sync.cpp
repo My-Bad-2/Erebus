@@ -1,11 +1,8 @@
-#include "rt/sync.hpp"
+module erebus.rt;
 
-#include <atomic>
-#include <cstdint>
-
-#include "sys/abi.hpp"
-#include "sys/syscalls.hpp"
-#include "tls.hpp"
+import std;
+import erebus.sys;
+import :tls;
 
 namespace user::rt {
 namespace detail {
@@ -57,7 +54,7 @@ void park_until_woken(Waiter& waiter) noexcept {
 void wake_waiter(Waiter* waiter) noexcept {
   // Copy the capability before setting woken: once woken is true, the waiter may return and destroy
   // its stack-allocated Waiter node.
-  const sys::CapId bell = waiter->bell;
+  sys::CapId bell = waiter->bell;
   waiter->woken.store(true, std::memory_order_release);
   if (!bell.is_null()) [[likely]] {
     (void)sys::ipc::signal(bell);
@@ -95,7 +92,7 @@ void SpinLock::lock_slow() noexcept {
 
 void Mutex::lock_slow() noexcept {
   for (std::uint32_t i = 0; i < detail::MAX_SPINS; ++i) {
-    const std::uint32_t state = m_state.load(std::memory_order_relaxed);
+    std::uint32_t state = m_state.load(std::memory_order_relaxed);
     if ((state & CONTENDED) != 0) {
       break;
     }
@@ -114,7 +111,7 @@ void Mutex::lock_slow() noexcept {
   std::uint32_t state = m_state.load(std::memory_order_relaxed);
   while (true) {
     if ((state & LOCKED) == 0) {
-      const std::uint32_t next = LOCKED | (m_head != nullptr ? CONTENDED : 0);
+      std::uint32_t next = LOCKED | (m_head != nullptr ? CONTENDED : 0);
       if (m_state.compare_exchange_weak(state, next, std::memory_order_acquire,
                                         std::memory_order_relaxed)) {
         m_queue_lock.unlock();

@@ -1,13 +1,11 @@
 // Sleeping on real timers. These check for "at least" exactly and for "not much more" generously:
 // a VM can lose a CPU for a while at any moment, and only the first of these is a promise.
-#include "sched/sleep.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <atomic>
-#include <cstdint>
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
-#include "hal/smp/percpu.hpp"
-#include "ktest.hpp"
 #include "support.hpp"
 
 namespace kernel::testing {
@@ -36,9 +34,9 @@ void take_a_nap(Nap* nap) noexcept {
   Thread* self = sched::current();
   nap->self.store(self, std::memory_order_release);
 
-  const TimePoint start_time = drivers::SystemClock::now();
+  TimePoint start_time = drivers::SystemClock::now();
 
-  const bool finished = sched::sleep_for(nap->length);
+  bool finished = sched::sleep_for(nap->length);
 
   nap->slept_ns.store((drivers::SystemClock::now() - start_time).to_ns(),
                       std::memory_order_release);
@@ -81,7 +79,7 @@ struct AlarmPayload {
 
 void set_and_abandon_alarms(AlarmPayload* payload) noexcept {
   while (payload->rounds_left.fetch_sub(1, std::memory_order_acq_rel) != 0) {
-    const Alarm alarm{drivers::SystemClock::now() + Duration::microseconds(20)};
+    Alarm alarm{drivers::SystemClock::now() + Duration::microseconds(20)};
 
     // Sometimes it goes off first, sometimes it is still running, sometimes it is still waiting.
     support::spin_for(Duration::microseconds(payload->rounds_left.load() % 40));
@@ -107,7 +105,7 @@ KTEST(Sleep, a_sleeping_thread_gives_up_the_cpu) {
     KTEST_SKIP("the test needs a CPU of its own to watch from");
   }
 
-  const std::uint32_t cpu = support::last_cpu();
+  std::uint32_t cpu = support::last_cpu();
   const sched::RunQueue& rq = Scheduler::cpu_runqueue(cpu);
 
   Nap nap;
@@ -125,8 +123,8 @@ KTEST(Sleep, a_sleeping_thread_gives_up_the_cpu) {
 }
 
 KTEST(Sleep, a_deadline_in_the_past_does_not_sleep_at_all) {
-  const std::uint64_t switches = hw::percpu::runqueue().switches();
-  const TimePoint before = drivers::SystemClock::now();
+  std::uint64_t switches = hw::percpu::runqueue().switches();
+  TimePoint before = drivers::SystemClock::now();
 
   KEXPECT(sched::sleep_until(before - Duration::seconds(1)));
   KEXPECT(sched::sleep_for(Duration{}));
@@ -136,7 +134,7 @@ KTEST(Sleep, a_deadline_in_the_past_does_not_sleep_at_all) {
 }
 
 KTEST(Sleep, the_boot_thread_can_sleep_too) {
-  const TimePoint before = drivers::SystemClock::now();
+  TimePoint before = drivers::SystemClock::now();
 
   KEXPECT(sched::sleep_for(Duration::milliseconds(2)));
 
@@ -189,7 +187,7 @@ KTEST(Sleep, cancel_sleep_also_counts_for_the_next_sleep) {
 
   sched::cancel_sleep(self);
 
-  const TimePoint before = drivers::SystemClock::now();
+  TimePoint before = drivers::SystemClock::now();
   KEXPECT(!sched::sleep_for(Duration::seconds(60)));
   KEXPECT_LT((drivers::SystemClock::now() - before).to_ns(), Duration::seconds(30).to_ns());
 
@@ -211,20 +209,20 @@ KTEST(Sleep, a_sleeper_can_be_cancelled_over_and_over) {
 }
 
 KTEST(Alarm, an_alarm_that_was_not_set_does_not_ring) {
-  const Alarm alarm;
+  Alarm alarm;
 
   support::spin_for(Duration::microseconds(100));
   KEXPECT(!alarm.rang());
 }
 
 KTEST(Alarm, rings_right_away_for_a_moment_in_the_past) {
-  const Alarm alarm{drivers::SystemClock::now() - Duration::milliseconds(1)};
+  Alarm alarm{drivers::SystemClock::now() - Duration::milliseconds(1)};
   KEXPECT(alarm.rang());
 }
 
 KTEST(Alarm, rings_at_its_deadline) {
-  const TimePoint deadline = drivers::SystemClock::now() + Duration::milliseconds(1);
-  const Alarm alarm{deadline};
+  TimePoint deadline = drivers::SystemClock::now() + Duration::milliseconds(1);
+  Alarm alarm{deadline};
 
   KEXPECT(!alarm.rang());
   KEXPECT(wait_for([&] { return alarm.rang(); }));

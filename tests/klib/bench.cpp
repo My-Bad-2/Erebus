@@ -1,18 +1,14 @@
-#include "bench.hpp"
+#include <macros/compiler.h>
 
-#include <algorithm>
-#include <array>
-#include <bit/bmi_word.hpp>
-#include <containers/avl_tree.hpp>
-#include <containers/ring_buffer.hpp>
-#include <containers/vector.hpp>
-#include <cstddef>
-#include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <format/kformat.hpp>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
+import std;
+import erebus.base;
+import erebus.containers;
+import erebus.format;
+import erebus.ktest;
 
 namespace ktest {
 namespace {
@@ -24,7 +20,7 @@ alignas(64) char g_fmt_buf[256];
 
 void init_strings(std::size_t len) noexcept {
   for (std::size_t i = 0; i < len; ++i) {
-    const char c = static_cast<char>('a' + (i % 23));
+    char c = static_cast<char>('a' + (i % 23));
     g_str_a[i] = c;
     g_str_b[i] = c;
   }
@@ -49,8 +45,7 @@ KTEST(BenchKlib, memory_and_string_ops) {
   }
   std::memcpy(g_dst, g_src, sizeof(g_src));
 
-  for (const std::size_t sz :
-       {std::size_t{32}, std::size_t{128}, std::size_t{1024}, std::size_t{4096}}) {
+  for (std::size_t sz : {std::size_t{32}, std::size_t{128}, std::size_t{1024}, std::size_t{4096}}) {
     char name[48];
     KLIB_NAMESPACE::kprint(name, sizeof(name), "klib.memcpy_{}", sz);
     bench::report(name, 32, sz >= 1024 ? 512 : 2048, [&] {
@@ -60,8 +55,7 @@ KTEST(BenchKlib, memory_and_string_ops) {
     });
   }
 
-  for (const std::size_t sz :
-       {std::size_t{32}, std::size_t{128}, std::size_t{1024}, std::size_t{4096}}) {
+  for (std::size_t sz : {std::size_t{32}, std::size_t{128}, std::size_t{1024}, std::size_t{4096}}) {
     char name[48];
     KLIB_NAMESPACE::kprint(name, sizeof(name), "klib.memset_{}", sz);
     bench::report(name, 32, sz >= 1024 ? 512 : 2048, [&] {
@@ -71,7 +65,7 @@ KTEST(BenchKlib, memory_and_string_ops) {
     });
   }
 
-  for (const std::size_t sz : {std::size_t{128}, std::size_t{1024}}) {
+  for (std::size_t sz : {std::size_t{128}, std::size_t{1024}}) {
     char name[48];
     KLIB_NAMESPACE::kprint(name, sizeof(name), "klib.memmove_back_{}", sz);
     bench::report(name, 32, sz >= 1024 ? 512 : 2048, [&] {
@@ -158,9 +152,9 @@ KTEST(BenchKlib, stdlib_kformat_and_containers) {
   for (auto& x : unsorted) {
     x = rng.next();
   }
-  const auto cmp_u64 = +[](const void* a, const void* b) noexcept -> int {
-    const auto va = *static_cast<const std::uint64_t*>(a);
-    const auto vb = *static_cast<const std::uint64_t*>(b);
+  auto cmp_u64 = +[](const void* a, const void* b) noexcept -> int {
+    auto va = *static_cast<const std::uint64_t*>(a);
+    auto vb = *static_cast<const std::uint64_t*>(b);
     return va < vb ? -1 : (va > vb ? 1 : 0);
   };
   bench::report("klib.qsort_128_u64", 8, 64, [&] {
@@ -174,7 +168,7 @@ KTEST(BenchKlib, stdlib_kformat_and_containers) {
     sorted[i] = i * 3 + 7;
   }
   bench::report("klib.bsearch_256_u64", 32, 1024, [&] {
-    const std::uint64_t key = sorted[173];
+    std::uint64_t key = sorted[173];
     void* hit = std::bsearch(&key, sorted.data(), sorted.size(), sizeof(key), cmp_u64);
     bench::do_not_optimize(hit);
   });
@@ -228,7 +222,7 @@ KTEST(BenchKlib, stdlib_kformat_and_containers) {
 
   KLIB_NAMESPACE::BmiWord word{0xFFFF'FFFF'FFFF'FFFFull};
   bench::report("klib.bmi_acquire_release", 32, 2048, [&] {
-    const std::uint32_t bit = word.acquire_first_free();
+    std::uint32_t bit = word.acquire_first_free();
     if (bit < 64) {
       word.release_bit(bit);
     }

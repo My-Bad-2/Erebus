@@ -1,8 +1,8 @@
-#include "pci/bar.hpp"
+module erebus.svc.pci;
 
-#include <cstdint>
-#include <erebus/pci_regs.hpp>
-#include <math/maths.hpp>
+import erebus.api;
+import erebus.base;
+import std;
 
 namespace user::pci {
 namespace {
@@ -21,13 +21,13 @@ sys::Result<BarSet> BarSet::probe(const EcamSpace& ecam, Bdf bdf, HeaderKind kin
     return result;
   }
 
-  const std::size_t count = kind == HeaderKind::Endpoint ? 6 : 2;
-  const auto saved_cmd_raw = ecam.read<std::uint16_t>(bdf, reg::COMMAND);
+  std::size_t count = kind == HeaderKind::Endpoint ? 6 : 2;
+  auto saved_cmd_raw = ecam.read<std::uint16_t>(bdf, reg::COMMAND);
   if (!saved_cmd_raw) [[unlikely]] {
     return std::unexpected(saved_cmd_raw.error());
   }
 
-  const CommandReg saved_cmd{*saved_cmd_raw};
+  CommandReg saved_cmd{*saved_cmd_raw};
   // Avoid disabling decode on already-active Type 1 bridges or primary display controllers.
   if ((kind == HeaderKind::PciBridge || class_code == erebus::pci::CLASS_DISPLAY) &&
       (saved_cmd.get_io_space() || saved_cmd.get_memory_space())) {
@@ -35,26 +35,26 @@ sys::Result<BarSet> BarSet::probe(const EcamSpace& ecam, Bdf bdf, HeaderKind kin
   }
 
   // Disable I/O & Memory decode while writing all-1s size-probe patterns to BARs.
-  const CommandReg probe_cmd =
+  CommandReg probe_cmd =
       saved_cmd.without_io_space().without_memory_space().with_interrupt_disable();
 
-  const auto res = ecam.write<std::uint16_t>(bdf, reg::COMMAND, probe_cmd.raw());
+  auto res = ecam.write<std::uint16_t>(bdf, reg::COMMAND, probe_cmd.raw());
   if (!res) [[unlikely]] {
     return std::unexpected(res.error());
   }
 
   for (std::size_t i = 0; i < count; ++i) {
-    const std::uint16_t off = bar_offset(i);
-    const auto lo_res = ecam.read<std::uint32_t>(bdf, off);
+    std::uint16_t off = bar_offset(i);
+    auto lo_res = ecam.read<std::uint32_t>(bdf, off);
     if (!lo_res) {
       break;
     }
 
-    const std::uint32_t lo = *lo_res;
+    std::uint32_t lo = *lo_res;
     if ((lo & 0x1) != 0) {
       // I/O Space BAR.
       (void)ecam.write<std::uint32_t>(bdf, off, 0xFFFFFFFF);
-      const auto mask_raw = ecam.read<std::uint32_t>(bdf, off);
+      auto mask_raw = ecam.read<std::uint32_t>(bdf, off);
       (void)ecam.write<std::uint32_t>(bdf, off, lo);
 
       if (!mask_raw || *mask_raw == 0xFFFFFFFF) {
@@ -72,7 +72,7 @@ sys::Result<BarSet> BarSet::probe(const EcamSpace& ecam, Bdf bdf, HeaderKind kin
         mask |= 0xFFFF0000;
       }
 
-      const std::uint32_t size = ~mask + 1;
+      std::uint32_t size = ~mask + 1;
       if (size != 0 && ulib::maths::is_pow2(size)) {
         result.bars[i] = BarInfo{
             .base = lo & ~0x3u,
@@ -88,8 +88,8 @@ sys::Result<BarSet> BarSet::probe(const EcamSpace& ecam, Bdf bdf, HeaderKind kin
     }
 
     // Memory Space BAR.
-    const auto mem_type = static_cast<std::uint8_t>((lo >> 1) & 0x3);
-    const bool prefetch = (lo & 0x8) != 0;
+    auto mem_type = static_cast<std::uint8_t>((lo >> 1) & 0x3);
+    bool prefetch = (lo & 0x8) != 0;
 
     if (mem_type == 0x2) {
       // 64-bit Memory BAR consumes slots i and i + 1.
@@ -97,27 +97,27 @@ sys::Result<BarSet> BarSet::probe(const EcamSpace& ecam, Bdf bdf, HeaderKind kin
         continue;
       }
 
-      const std::uint16_t off_hi = bar_offset(i + 1);
-      const auto hi_res = ecam.read<std::uint32_t>(bdf, off_hi);
+      std::uint16_t off_hi = bar_offset(i + 1);
+      auto hi_res = ecam.read<std::uint32_t>(bdf, off_hi);
       if (!hi_res) {
         break;
       }
 
-      const std::uint32_t hi = *hi_res;
+      std::uint32_t hi = *hi_res;
 
       (void)ecam.write<std::uint32_t>(bdf, off, 0xFFFFFFFF);
       (void)ecam.write<std::uint32_t>(bdf, off_hi, 0xFFFFFFFF);
-      const auto mask_lo = ecam.read<std::uint32_t>(bdf, off);
-      const auto mask_hi = ecam.read<std::uint32_t>(bdf, off_hi);
+      auto mask_lo = ecam.read<std::uint32_t>(bdf, off);
+      auto mask_hi = ecam.read<std::uint32_t>(bdf, off_hi);
       (void)ecam.write<std::uint32_t>(bdf, off, lo);
       (void)ecam.write<std::uint32_t>(bdf, off_hi, hi);
 
       if (mask_lo && mask_hi && !(*mask_lo == 0xFFFFFFFF && *mask_hi == 0xFFFFFFFF)) {
-        const auto full_mask =
+        auto full_mask =
             (std::uint64_t{*mask_hi} << 32) | static_cast<std::uint64_t>(*mask_lo & ~0xFu);
-        const std::uint64_t size = ~full_mask + 1;
+        std::uint64_t size = ~full_mask + 1;
         if (full_mask != 0 && full_mask != ~0ul && size != 0 && ulib::maths::is_pow2(size)) {
-          const auto base = (std::uint64_t{hi} << 32) | static_cast<std::uint64_t>(lo & ~0xFu);
+          auto base = (std::uint64_t{hi} << 32) | static_cast<std::uint64_t>(lo & ~0xFu);
           result.bars[i] = BarInfo{
               .base = base,
               .size = size,
@@ -133,15 +133,15 @@ sys::Result<BarSet> BarSet::probe(const EcamSpace& ecam, Bdf bdf, HeaderKind kin
     } else if (mem_type == 0x0) {
       // 32-bit Memory BAR.
       (void)ecam.write<std::uint32_t>(bdf, off, 0xFFFFFFFF);
-      const auto mask_raw = ecam.read<std::uint32_t>(bdf, off);
+      auto mask_raw = ecam.read<std::uint32_t>(bdf, off);
       (void)ecam.write<std::uint32_t>(bdf, off, lo);
 
       if (!mask_raw || *mask_raw == 0xFFFFFFFF) {
         continue;
       }
 
-      const std::uint32_t mask = *mask_raw & ~0xFu;
-      const std::uint32_t size = ~mask + 1;
+      std::uint32_t mask = *mask_raw & ~0xFu;
+      std::uint32_t size = ~mask + 1;
       if (mask != 0 && size != 0 && ulib::maths::is_pow2(size)) {
         result.bars[i] = BarInfo{
             .base = lo & ~0xFu,

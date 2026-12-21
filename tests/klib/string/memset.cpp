@@ -1,7 +1,10 @@
 #include <cstring>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.ktest;
 
 #include "buffers.hpp"
-#include "ktest.hpp"
 
 namespace ktest::strings {
 namespace {
@@ -12,17 +15,17 @@ KTEST(Memset, fills_every_size_and_alignment) {
   // Only the low byte of the value counts: -1 and 256 are 0xFF and 0x00.
   constexpr int VALUES[] = {0x00, 0xFF, 0x55, -1, 256};
 
-  for (const std::size_t count : SIZES) {
-    for (const int value : VALUES) {
+  for (std::size_t count : SIZES) {
+    for (int value : VALUES) {
       for (std::size_t align = 0; align < 8; ++align) {
         fill(g_buffer, BUFFER_BYTES, SENTINEL);
 
         void* ret = std::memset(g_buffer + align, value, count);
         KREQUIRE_EQ(ret, static_cast<void*>(g_buffer + align));
 
-        const auto byte = static_cast<std::uint8_t>(value);
+        auto byte = static_cast<std::uint8_t>(value);
         for (std::size_t i = 0; i < BUFFER_BYTES; ++i) {
-          const bool inside = i >= align && i < align + count;
+          bool inside = i >= align && i < align + count;
           KREQUIRE_EQ(g_buffer[i], inside ? byte : SENTINEL);
         }
       }

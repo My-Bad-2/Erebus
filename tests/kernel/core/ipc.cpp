@@ -1,20 +1,14 @@
 // IPC: endpoints and the threads that meet on them, calls and their answers, capabilities on the
 // way, endpoints that close under waiters, notifications, and a shared ring with doorbells.
-#include <array>
-#include <atomic>
-#include <cstdint>
-#include <time/chrono.hpp>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "../sched/support.hpp"
-#include "core/cspace.hpp"
-#include "core/ipc/endpoint.hpp"
-#include "core/ipc/invoke.hpp"
-#include "core/ipc/io_ring.hpp"
-#include "core/ipc/notification.hpp"
-#include "ktest.hpp"
 #include "probe.hpp"
-#include "sched/sleep.hpp"
-#include "utils/logger.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -97,7 +91,7 @@ KTEST(Ipc, a_sender_and_a_receiver_meet_whoever_comes_first) {
   (void)sched::sleep_for(A_MOMENT);
 
   ThreadIpcContext ctx;
-  const Message sent{0x51, 1, 2, 3, 4, 5, 6};
+  Message sent{0x51, 1, 2, 3, 4, 5, 6};
   KEXPECT(endpoint->send(ctx, sent, 0xBAD9E, CapRights::Write).has_value());
   KEXPECT(wait_for([&] { return receiver.done.load(std::memory_order_acquire); }));
   KEXPECT(receiver.result == Error::Success);
@@ -214,7 +208,7 @@ KTEST(Ipc, servers_answer_many_clients_each_their_own) {
                    std::uint64_t local = 0;
                    bool first = true;
                    while (true) {
-                     const auto got =
+                     auto got =
                          first ? s->endpoint->recv(ctx, request, CapRights::Read)
                                : s->endpoint->reply_recv(ctx, answer, request, CapRights::Read);
                      first = false;
@@ -245,8 +239,8 @@ KTEST(Ipc, servers_answer_many_clients_each_their_own) {
                    ThreadIpcContext ctx;
                    for (std::uint64_t n = 0; n < CALLS; ++n) {
                      Message answer{};
-                     const auto called = c->shared->endpoint->call(
-                         ctx, Message{0x70, c->id, n}, answer, c->id + 1, CapRights::Write);
+                     auto called = c->shared->endpoint->call(ctx, Message{0x70, c->id, n}, answer,
+                                                             c->id + 1, CapRights::Write);
                      if (!called || answer.words[0] != c->id || answer.words[1] != n * 3 + 1) {
                        c->shared->wrong.fetch_add(1, std::memory_order_relaxed);
                      }
@@ -281,8 +275,8 @@ KTEST(Ipc, long_messages_and_capabilities_go_through_the_buffers) {
   auto second = Probe::create(counters);
   KREQUIRE(from && to && endpoint && first && second);
 
-  const auto copied = from->insert(**first, CapRights::All);
-  const auto moved = from->insert(**second, CapRights::All);
+  auto copied = from->insert(**first, CapRights::All);
+  auto moved = from->insert(**second, CapRights::All);
   KREQUIRE(copied && moved);
 
   static ipc::IpcBuffer sent_buffer;
@@ -315,10 +309,10 @@ KTEST(Ipc, long_messages_and_capabilities_go_through_the_buffers) {
   KEXPECT_EQ(got_buffer.received_cap_count, 3u);
 
   {
-    const utils::rcu::ReadGuard rcu;
-    const auto one = to->lookup(got_buffer.recv_caps[0], rcu);
-    const auto two = to->lookup(got_buffer.recv_caps[1], rcu);
-    const auto three = to->lookup(got_buffer.recv_caps[2], rcu);
+    utils::rcu::ReadGuard rcu;
+    auto one = to->lookup(got_buffer.recv_caps[0], rcu);
+    auto two = to->lookup(got_buffer.recv_caps[1], rcu);
+    auto three = to->lookup(got_buffer.recv_caps[2], rcu);
     KEXPECT(one && one->rights() == CapRights::Read && one->object() == first->get());
     KEXPECT(two && ipc::has_cap_flag(two->flags(), CapFlags::Original) &&
             two->object() == second->get());
@@ -344,7 +338,7 @@ KTEST(Ipc, capabilities_need_grant_and_an_answer_needs_grant_reply) {
   auto probe = Probe::create(counters);
   KREQUIRE(from && to && endpoint && probe);
 
-  const auto cap = from->insert(**probe, CapRights::All);
+  auto cap = from->insert(**probe, CapRights::All);
   KREQUIRE(cap.has_value());
 
   static ipc::IpcBuffer client_buffer;
@@ -377,7 +371,7 @@ KTEST(Ipc, capabilities_need_grant_and_an_answer_needs_grant_reply) {
     std::atomic<std::uint32_t> answered{0};
   } server{.endpoint = endpoint.get(), .cspace = to.get(), .buffer = &server_buffer};
 
-  const auto server_cap = to->insert(**probe, CapRights::Read);
+  auto server_cap = to->insert(**probe, CapRights::Read);
   KREQUIRE(server_cap.has_value());
   server_buffer.send_caps[0] = {.src_cap = *server_cap};
 
@@ -431,7 +425,7 @@ KTEST(Ipc, a_saved_reply_is_answered_later_and_a_dropped_one_fails_the_call) {
     std::atomic<bool> done{false};
   };
 
-  const auto caller = [](Caller* c) noexcept {
+  auto caller = [](Caller* c) noexcept {
     ThreadIpcContext ctx;
     c->result =
         result_of(c->endpoint->call(ctx, Message{0xA0, c->value}, c->answer, 0, CapRights::Write));
@@ -449,7 +443,7 @@ KTEST(Ipc, a_saved_reply_is_answered_later_and_a_dropped_one_fails_the_call) {
   KREQUIRE(start("first", +caller, &first) != nullptr);
   KEXPECT(endpoint->recv(ctx, request, CapRights::Read).has_value());
   KEXPECT_EQ(request.words[0], 1u);
-  const auto saved = Endpoint::save_reply(ctx);
+  auto saved = Endpoint::save_reply(ctx);
   KREQUIRE(saved.has_value());
   KEXPECT(!ctx.has_caller());
 
@@ -469,7 +463,7 @@ KTEST(Ipc, a_saved_reply_is_answered_later_and_a_dropped_one_fails_the_call) {
   // A reply capability that goes without an answer.
   KREQUIRE(start("dropped", +caller, &dropped) != nullptr);
   KEXPECT(endpoint->recv(ctx, request, CapRights::Read).has_value());
-  const auto to_drop = Endpoint::save_reply(ctx);
+  auto to_drop = Endpoint::save_reply(ctx);
   KREQUIRE(to_drop.has_value());
   KEXPECT(server_space->copy(*to_drop, *server_space).error() == Error::InvalidArgument);
   KEXPECT(server_space->remove(*to_drop).has_value());
@@ -494,7 +488,7 @@ KTEST(Ipc, waiters_are_woken_when_the_last_capability_goes) {
   auto endpoint = new_endpoint();
   KREQUIRE(cspace && endpoint);
 
-  const auto cap = cspace->insert(*endpoint, CapRights::ReadWrite);
+  auto cap = cspace->insert(*endpoint, CapRights::ReadWrite);
   KREQUIRE(cap.has_value());
 
   Receiver receiver{.cspace = cspace.get(), .cap = *cap};
@@ -518,10 +512,10 @@ KTEST(Ipc, invocations_go_by_the_capability) {
   auto notification = new_notification();
   KREQUIRE(cspace && endpoint && notification);
 
-  const auto read_only = cspace->insert(*endpoint, CapRights::Read);
-  const auto write_only = cspace->insert(*endpoint, CapRights::Write, CapFlags::Original, 0x44);
-  const auto signaller = cspace->insert(*notification, CapRights::Write, CapFlags::Original, 0x30);
-  const auto waiter = cspace->insert(*notification, CapRights::Read);
+  auto read_only = cspace->insert(*endpoint, CapRights::Read);
+  auto write_only = cspace->insert(*endpoint, CapRights::Write, CapFlags::Original, 0x44);
+  auto signaller = cspace->insert(*notification, CapRights::Write, CapFlags::Original, 0x30);
+  auto waiter = cspace->insert(*notification, CapRights::Read);
   KREQUIRE(read_only && write_only && signaller && waiter);
 
   ThreadIpcContext ctx{cspace.get()};
@@ -533,7 +527,7 @@ KTEST(Ipc, invocations_go_by_the_capability) {
   KEXPECT(ipc::send(ctx, *signaller, Message{1}).error() == Error::InvalidArgument);  // not one
 
   KEXPECT(ipc::signal(ctx, *signaller).has_value());
-  const auto bits = ipc::poll(ctx, *waiter);
+  auto bits = ipc::poll(ctx, *waiter);
   KEXPECT(bits && *bits == 0x30);
 
   Receiver receiver{.cspace = cspace.get(), .cap = *read_only};
@@ -553,11 +547,11 @@ KTEST(Notification, signals_add_up_and_a_wait_takes_them_all) {
   notification->signal(4);
   notification->signal(0);  // nothing
   KEXPECT_EQ(notification->peek(), 7u);
-  const auto bits = notification->wait();
+  auto bits = notification->wait();
   KEXPECT(bits && *bits == 7);
   KEXPECT_EQ(notification->poll(), 0u);
 
-  const auto nothing = notification->wait_for(Duration::milliseconds(5));
+  auto nothing = notification->wait_for(Duration::milliseconds(5));
   KEXPECT(!nothing && nothing.error() == Error::Timeout);
 }
 
@@ -579,7 +573,7 @@ KTEST(Notification, every_waiter_gets_a_turn) {
                  "waiter",
                  +[](Shared* s) noexcept {
                    s->ready.fetch_add(1, std::memory_order_release);
-                   if (const auto got = s->notification->wait()) {
+                   if (auto got = s->notification->wait()) {
                      s->bits.fetch_or(*got, std::memory_order_relaxed);
                    }
 
@@ -680,7 +674,7 @@ KTEST(Notification, a_bound_receiver_loses_neither_messages_nor_signals) {
                  ThreadIpcContext ctx;
                  KEXPECT(s->notification->bind(ctx).has_value());
                  s->ready.store(true, std::memory_order_release);
-                 while (s->messages < MESSAGES || s->bits != ~std::uint64_t{0}) {
+                 while (s->messages < MESSAGES || s->bits != ~0ul) {
                    Message got{};
                    if (!s->endpoint->recv(ctx, got, CapRights::Read)) {
                      break;
@@ -725,7 +719,7 @@ KTEST(Notification, a_bound_receiver_loses_neither_messages_nor_signals) {
   KEXPECT(wait_for([&] { return scene.sender_done.load(std::memory_order_acquire); }));
   KEXPECT_EQ(scene.messages, MESSAGES);
   KEXPECT_EQ(scene.out_of_order, 0u);
-  KEXPECT_EQ(scene.bits, ~std::uint64_t{0});
+  KEXPECT_EQ(scene.bits, ~0ul);
   utils::logger::info("Notification: {} messages and {} wakeups for signals\n", scene.messages,
                       scene.wakeups);
 }
@@ -744,7 +738,7 @@ KTEST(Ipc, an_endpoint_closing_under_traffic_lets_everyone_go) {
   auto endpoint = new_endpoint();
   KREQUIRE(cspace && endpoint);
 
-  const auto cap = cspace->insert(*endpoint, CapRights::ReadWrite);
+  auto cap = cspace->insert(*endpoint, CapRights::ReadWrite);
   KREQUIRE(cap.has_value());
 
   struct Shared {
@@ -823,7 +817,7 @@ KTEST(Notification, waiters_are_woken_when_the_last_capability_goes) {
   auto notification = new_notification();
   KREQUIRE(cspace && notification);
 
-  const auto cap = cspace->insert(*notification, CapRights::Read);
+  auto cap = cspace->insert(*notification, CapRights::Read);
   KREQUIRE(cap.has_value());
 
   struct Waiter {
@@ -839,7 +833,7 @@ KTEST(Notification, waiters_are_woken_when_the_last_capability_goes) {
                +[](Waiter* w) noexcept {
                  ThreadIpcContext ctx{w->cspace};
                  w->ready.store(true, std::memory_order_release);
-                 const auto got = ipc::wait(ctx, w->cap);
+                 auto got = ipc::wait(ctx, w->cap);
                  w->result = got ? Error::Success : got.error();
                  w->done.store(true, std::memory_order_release);
                },
@@ -897,7 +891,7 @@ KTEST(IoRing, nothing_is_left_in_a_ring_with_its_consumer_asleep) {
   support::Rng rng{0x10};
   while (next_expected <= REQUESTS) {
     // A burst of up to the ring's size, or one at a time.
-    const std::uint64_t burst = rng.below(2) == 0 ? 1 : 1 + rng.below(16);
+    std::uint64_t burst = rng.below(2) == 0 ? 1 : 1 + rng.below(16);
     for (std::uint64_t i = 0; i < burst && sent < REQUESTS; ++i) {
       while (!ring.submit(sent + 1, driver_bell.get())) {
         sched::Scheduler::yield();

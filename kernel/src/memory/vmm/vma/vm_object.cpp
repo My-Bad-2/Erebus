@@ -1,11 +1,25 @@
-#include "memory/vmm/vma/vm_object.hpp"
+module;
 
-#include <cstring>
+#include <macros/assert.hpp>
 
-#include "memory/pmm.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/assert.hpp"
-#include "utils/rcu/rcu.hpp"
+module erebus.kernel;
+
+import :base;
+import erebus.libc;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::vmm {
 namespace {
@@ -46,7 +60,7 @@ VMObject::VMObject(VMAType type, PageSize page_size, std::size_t max_pages,
 VMObject::~VMObject() noexcept = default;
 
 void VMObject::initialize_cache() noexcept {
-  const auto res = heap::KmemCache::create(sizeof(VMObject), alignof(VMObject));
+  auto res = heap::KmemCache::create(sizeof(VMObject), alignof(VMObject));
   if (!res) {
     utils::logger::fatal("Unable to allocate the VMObject cache!\n");
   }
@@ -56,7 +70,7 @@ void VMObject::initialize_cache() noexcept {
 
 VMObject* VMObject::create(VMAType type, PageSize page_size, std::size_t max_pages,
                            pmm::PageMobility mobility) noexcept {
-  const auto mem = s_cache->alloc();
+  auto mem = s_cache->alloc();
   if (!mem) [[unlikely]] {
     return nullptr;
   }
@@ -77,10 +91,10 @@ void VMObject::release() noexcept {
     // one for the move, so nothing can find the object through them any more.
     KASSERT(curr->m_mappings == nullptr && curr->m_children == nullptr);
 
-    const std::uint8_t order = curr->page_order();
+    std::uint8_t order = curr->page_order();
     curr->m_pages.for_each([order](std::uint64_t, const PhysToken* token) {
       KASSERT(token != migrating());
-      const PhysicalAddress page = unpack(token);
+      PhysicalAddress page = unpack(token);
       pmm::phys_to_page(page)->clear_object();
       pmm::free_pages(page, order);
     });
@@ -89,7 +103,7 @@ void VMObject::release() noexcept {
 
     VMObject* parent = curr->m_shadow_parent;
     if (parent) {
-      const Guard guard{parent->m_lock};
+      Guard guard{parent->m_lock};
       if (curr->m_prev_sibling != nullptr) {
         curr->m_prev_sibling->m_next_sibling = curr->m_next_sibling;
       } else {
@@ -142,7 +156,7 @@ VMObject::Slot VMObject::lookup_local(std::size_t page_offset) const noexcept {
 
 VMObject::Slot VMObject::lookup_inherited(std::size_t page_offset) const noexcept {
   for (const VMObject* obj = m_shadow_parent; obj; obj = obj->m_shadow_parent) {
-    if (const Slot slot = obj->lookup_local(page_offset); slot.state != Slot::State::Absent) {
+    if (Slot slot = obj->lookup_local(page_offset); slot.state != Slot::State::Absent) {
       return slot;
     }
   }
@@ -162,7 +176,7 @@ std::expected<PhysicalAddress, Error> VMObject::install(std::size_t page_offset,
 
   // Either a fault on another CPU installed this offset first, and its page wins, or the map
   // itself could not grow.
-  switch (const Slot slot = lookup_local(page_offset); slot.state) {
+  switch (Slot slot = lookup_local(page_offset); slot.state) {
     case Slot::State::Present:
       return slot.page;
     case Slot::State::Migrating:
@@ -184,7 +198,7 @@ VMObject* VMObject::create_shadow_clone() noexcept {
   add_ref();
   clone->m_shadow_parent = this;
 
-  const Guard guard{m_lock};
+  Guard guard{m_lock};
   clone->m_next_sibling = m_children;
   if (m_children != nullptr) {
     m_children->m_prev_sibling = clone;
@@ -219,7 +233,7 @@ std::expected<PhysicalAddress, Error> VMObject::get_page(std::size_t page_offset
     return std::unexpected(Error::NotImplemented);
   }
 
-  const auto phys_res = pmm::alloc_pages_zeroed(m_mobility, page_order());
+  auto phys_res = pmm::alloc_pages_zeroed(m_mobility, page_order());
   if (!phys_res) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
@@ -234,7 +248,7 @@ std::expected<PhysicalAddress, Error> VMObject::resolve_cow_fault(
   }
 
   // Already copied (or first touched by a read in this very object): nothing is shared.
-  if (const Slot local = lookup_local(page_offset); local.state != Slot::State::Absent) {
+  if (Slot local = lookup_local(page_offset); local.state != Slot::State::Absent) {
     if (local.state == Slot::State::Migrating) [[unlikely]] {
       return std::unexpected(Error::WouldBlock);
     }
@@ -242,12 +256,12 @@ std::expected<PhysicalAddress, Error> VMObject::resolve_cow_fault(
     return local.page;
   }
 
-  const Slot source = lookup_inherited(page_offset);
+  Slot source = lookup_inherited(page_offset);
   if (source.state == Slot::State::Migrating) [[unlikely]] {
     return std::unexpected(Error::WouldBlock);
   }
 
-  const auto new_phys = pmm::alloc_pages(m_mobility, page_order());
+  auto new_phys = pmm::alloc_pages(m_mobility, page_order());
   if (!new_phys) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
@@ -255,7 +269,7 @@ std::expected<PhysicalAddress, Error> VMObject::resolve_cow_fault(
   // The ancestor's page cannot move away while this reads it: the caller is in a read section,
   // which a move waits out before it copies the page and lets the old frame go.
   void* dest = DirectMap::phys_to_virt(*new_phys).as<void>();
-  const std::size_t bytes = get_page_bytes(m_page_size);
+  std::size_t bytes = get_page_bytes(m_page_size);
   if (source.state == Slot::State::Present) {
     std::memcpy(dest, DirectMap::phys_to_virt(source.page).as<void>(), bytes);
   } else {
@@ -268,30 +282,30 @@ std::expected<PhysicalAddress, Error> VMObject::resolve_cow_fault(
 void VMObject::pin() noexcept {
   // Under the lock: a move checks for a pin under it before it puts its marker in a slot, so it
   // either sees this one or is on its way already.
-  const Guard guard{m_lock};
+  Guard guard{m_lock};
   m_pinned.store(true, std::memory_order_release);
 }
 
 void VMObject::attach(VMArea* vma) noexcept {
-  const Guard guard{m_lock};
+  Guard guard{m_lock};
   link_mapping(m_mappings, vma);
 }
 
 void VMObject::detach(VMArea* vma) noexcept {
-  const Guard guard{m_lock};
+  Guard guard{m_lock};
   unlink_mapping(m_mappings, vma);
 }
 
 void VMObject::move_mapping(VMArea* vma, VirtualAddress start, VirtualAddress end,
                             std::size_t object_offset) const noexcept {
-  const Guard guard{m_lock};
+  Guard guard{m_lock};
   vma->start = start;
   vma->end = end;
   vma->object_offset = object_offset;
 }
 
 void VMObject::split_mapping(VMArea* lower, VMArea* upper, VirtualAddress split_point) noexcept {
-  const Guard guard{m_lock};
+  Guard guard{m_lock};
   lower->end = split_point;
   link_mapping(m_mappings, upper);
 }
@@ -300,8 +314,8 @@ void VMObject::hand_mapping_to_shadow(VMArea* vma, VMObject* shadow) noexcept {
   KASSERT(shadow->m_shadow_parent == this);
 
   // Parent before shadow, the order a walker takes them in too, one at a time.
-  const Guard parent_guard{m_lock};
-  const Guard shadow_guard{shadow->m_lock};
+  Guard parent_guard{m_lock};
+  Guard shadow_guard{shadow->m_lock};
   unlink_mapping(m_mappings, vma);
   link_mapping(shadow->m_mappings, vma);
   vma->vm_object = shadow;

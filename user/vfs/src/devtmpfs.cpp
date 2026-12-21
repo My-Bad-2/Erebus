@@ -1,10 +1,8 @@
-#include "vfs/devtmpfs.hpp"
+module erebus.svc.vfs;
 
-#include <array>
-#include <cstring>
-#include <new>
-
-#include "sys/syscalls.hpp"
+import erebus.libc;
+import erebus.sys;
+import std;
 
 namespace user::vfs {
 using rt::vfs::DirEntry;
@@ -19,7 +17,7 @@ DevTmpFs::DevTmpFs() noexcept {
     return;
   }
 
-  const std::uint64_t now = sys::time::now();
+  std::uint64_t now = sys::time::now();
   root->id = ROOT_NODE_ID;
   root->kind = NodeKind::Directory;
   root->mode = 0755;
@@ -32,7 +30,7 @@ DevTmpFs::DevTmpFs() noexcept {
   m_node_count = 1;
 
   auto seed_builtin = [this](std::string_view name, Builtin kind) noexcept -> bool {
-    const auto n = create_node_locked(NodeKind::CharDevice, 0666);
+    auto n = create_node_locked(NodeKind::CharDevice, 0666);
     if (!n) {
       return false;
     }
@@ -137,8 +135,8 @@ sys::Result<DevTmpFs::Node*> DevTmpFs::ensure_dirs_locked(std::string_view dir_p
 
   std::size_t i = 1;
   while (i < dir_path.size()) {
-    const std::size_t next = dir_path.find('/', i);
-    const std::string_view comp =
+    std::size_t next = dir_path.find('/', i);
+    std::string_view comp =
         (next == std::string_view::npos) ? dir_path.substr(i) : dir_path.substr(i, next - i);
     ChildEntry* existing = mem_tree::find_child(*cur, comp);
     if (existing != nullptr && existing->target != nullptr) {
@@ -149,13 +147,13 @@ sys::Result<DevTmpFs::Node*> DevTmpFs::ensure_dirs_locked(std::string_view dir_p
 
       cur = existing->target;
     } else {
-      const auto sub = create_node_locked(NodeKind::Directory, 0755);
+      auto sub = create_node_locked(NodeKind::Directory, 0755);
       if (!sub) {
         prune_empty_dirs_locked(cur, first_created);
         return std::unexpected(sub.error());
       }
 
-      const auto linked = link_child_locked(*cur, comp, **sub);
+      auto linked = link_child_locked(*cur, comp, **sub);
       if (!linked) {
         maybe_reclaim_locked(*sub);
         prune_empty_dirs_locked(cur, first_created);
@@ -187,7 +185,7 @@ void DevTmpFs::prune_empty_dirs_locked(Node* leaf, Node* stop_at) noexcept {
   while (leaf != nullptr && leaf != m_root && leaf->child_count == 0 && leaf->open_refs == 0 &&
          leaf->parent != nullptr && leaf->self_entry != nullptr) {
     Node* parent = leaf->parent;
-    const bool done = (leaf == stop_at);
+    bool done = (leaf == stop_at);
     unlink_child_locked(*parent, leaf->self_entry);
     if (done) {
       break;
@@ -204,7 +202,7 @@ sys::Result<DevTmpFs::Node*> DevTmpFs::create_node_locked(NodeKind kind,
     return std::unexpected(sys::Error::OutOfMemory);
   }
 
-  const std::uint64_t now = sys::time::now();
+  std::uint64_t now = sys::time::now();
   n->id = m_next_id++;
   n->kind = kind;
   n->mode = mode;
@@ -305,7 +303,7 @@ sys::Result<std::uint32_t> DevTmpFs::publish_device(std::uint64_t owner_badge,
   }
 
   // Verify `endpoint` is a live capability carrying ClientCall before mutating the /dev tree.
-  const auto probe =
+  auto probe =
       sys::cap::mint(sys::NULL_CAP, endpoint, sys::NULL_CAP, sys::CapRights::ClientCall, 0);
   if (!probe) [[unlikely]] {
     return std::unexpected(probe.error());
@@ -314,21 +312,21 @@ sys::Result<std::uint32_t> DevTmpFs::publish_device(std::uint64_t owner_badge,
   (void)sys::cap::remove(sys::NULL_CAP, *probe);
 
   std::array<char, rt::vfs::MAX_PATH> canon_buf{};
-  const auto canon_len = rt::vfs::canonicalize_path(dev_rel_path, canon_buf);
+  auto canon_len = rt::vfs::canonicalize_path(dev_rel_path, canon_buf);
   if (!canon_len) [[unlikely]] {
     return std::unexpected(canon_len.error());
   }
 
-  const std::string_view canon{canon_buf.data(), *canon_len};
+  std::string_view canon{canon_buf.data(), *canon_len};
   if (canon == "/") [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const auto [parent_path, leaf] = rt::vfs::split_parent_leaf(canon);
+  auto [parent_path, leaf] = rt::vfs::split_parent_leaf(canon);
 
   rt::LockGuard guard{m_lock};
   Node* first_created = nullptr;
-  const auto parent = ensure_dirs_locked(parent_path, first_created);
+  auto parent = ensure_dirs_locked(parent_path, first_created);
   if (!parent) {
     return std::unexpected(parent.error());
   }
@@ -338,7 +336,7 @@ sys::Result<std::uint32_t> DevTmpFs::publish_device(std::uint64_t owner_badge,
     return std::unexpected(sys::Error::InvalidState);
   }
 
-  const auto node = create_node_locked(kind, mode);
+  auto node = create_node_locked(kind, mode);
   if (!node) {
     prune_empty_dirs_locked(*parent, first_created);
     return std::unexpected(node.error());
@@ -351,7 +349,7 @@ sys::Result<std::uint32_t> DevTmpFs::publish_device(std::uint64_t owner_badge,
   (*node)->block_size = block_size > 0 ? block_size : sys::PAGE_SIZE;
   m_dev_nodes.insert(**node);
 
-  if (const auto linked = link_child_locked(**parent, leaf, **node); !linked) {
+  if (auto linked = link_child_locked(**parent, leaf, **node); !linked) {
     (*node)->endpoint = sys::NULL_CAP;  // Caller owns endpoint on error.
     maybe_reclaim_locked(*node);
     prune_empty_dirs_locked(*parent, first_created);
@@ -420,7 +418,7 @@ sys::Result<vfs_server::BackendOpenResult> DevTmpFs::open(std::uint64_t dir_node
   }
 
   rt::LockGuard guard{m_lock};
-  const auto resolved = resolve_path_locked(dir_node_id, rel_path);
+  auto resolved = resolve_path_locked(dir_node_id, rel_path);
   if (!resolved) {
     return std::unexpected(resolved.error());
   }
@@ -433,7 +431,7 @@ sys::Result<vfs_server::BackendOpenResult> DevTmpFs::open(std::uint64_t dir_node
     }
 
     constexpr auto CLIENT_RIGHTS = sys::CapRights::ClientCall | sys::CapRights::Grant;
-    const auto dup = sys::cap::copy(sys::NULL_CAP, n->endpoint, sys::NULL_CAP, CLIENT_RIGHTS);
+    auto dup = sys::cap::copy(sys::NULL_CAP, n->endpoint, sys::NULL_CAP, CLIENT_RIGHTS);
     if (!dup) [[unlikely]] {
       return std::unexpected(dup.error());
     }
@@ -476,7 +474,7 @@ void DevTmpFs::close(std::uint64_t node_id) noexcept {
 sys::Result<std::uint64_t> DevTmpFs::lookup_node(std::uint64_t dir_node_id,
                                                  std::string_view rel_path) noexcept {
   rt::LockGuard guard{m_lock};
-  const auto n = resolve_path_locked(dir_node_id, rel_path);
+  auto n = resolve_path_locked(dir_node_id, rel_path);
   return n ? sys::Result<std::uint64_t>{(*n)->id} : std::unexpected(n.error());
 }
 
@@ -489,7 +487,7 @@ sys::Result<Stat> DevTmpFs::stat_node(std::uint64_t node_id) noexcept {
 sys::Result<Stat> DevTmpFs::stat_path(std::uint64_t dir_node_id,
                                       std::string_view rel_path) noexcept {
   rt::LockGuard guard{m_lock};
-  const auto n = resolve_path_locked(dir_node_id, rel_path);
+  auto n = resolve_path_locked(dir_node_id, rel_path);
   return n ? sys::Result<Stat>{make_stat(**n)} : std::unexpected(n.error());
 }
 
@@ -566,7 +564,7 @@ sys::Result<vfs_server::ReadDirBatch> DevTmpFs::readdir(std::uint64_t dir_node_i
 sys::Result<void> DevTmpFs::mkdir(std::uint64_t dir_node_id, std::string_view rel_path,
                                   std::uint32_t mode) noexcept {
   rt::LockGuard guard{m_lock};
-  const auto parent_res = resolve_parent_locked(dir_node_id, rel_path);
+  auto parent_res = resolve_parent_locked(dir_node_id, rel_path);
   if (!parent_res) {
     return std::unexpected(parent_res.error());
   }
@@ -576,12 +574,12 @@ sys::Result<void> DevTmpFs::mkdir(std::uint64_t dir_node_id, std::string_view re
     return std::unexpected(sys::Error::InvalidState);
   }
 
-  const auto dir = create_node_locked(NodeKind::Directory, mode);
+  auto dir = create_node_locked(NodeKind::Directory, mode);
   if (!dir) {
     return std::unexpected(dir.error());
   }
 
-  if (const auto linked = link_child_locked(*parent, leaf, **dir); !linked) {
+  if (auto linked = link_child_locked(*parent, leaf, **dir); !linked) {
     maybe_reclaim_locked(*dir);
     return std::unexpected(linked.error());
   }
@@ -591,7 +589,7 @@ sys::Result<void> DevTmpFs::mkdir(std::uint64_t dir_node_id, std::string_view re
 
 sys::Result<void> DevTmpFs::unlink(std::uint64_t dir_node_id, std::string_view rel_path) noexcept {
   rt::LockGuard guard{m_lock};
-  const auto parent_res = resolve_parent_locked(dir_node_id, rel_path);
+  auto parent_res = resolve_parent_locked(dir_node_id, rel_path);
   if (!parent_res) {
     return std::unexpected(parent_res.error());
   }
@@ -618,12 +616,12 @@ sys::Result<void> DevTmpFs::rename(std::uint64_t old_dir_node_id, std::string_vi
                                    std::uint64_t new_dir_node_id,
                                    std::string_view new_path) noexcept {
   rt::LockGuard guard{m_lock};
-  const auto old_p = resolve_parent_locked(old_dir_node_id, old_path);
+  auto old_p = resolve_parent_locked(old_dir_node_id, old_path);
   if (!old_p) {
     return std::unexpected(old_p.error());
   }
 
-  const auto new_p = resolve_parent_locked(new_dir_node_id, new_path);
+  auto new_p = resolve_parent_locked(new_dir_node_id, new_path);
   if (!new_p) {
     return std::unexpected(new_p.error());
   }
@@ -652,7 +650,7 @@ sys::Result<void> DevTmpFs::rename(std::uint64_t old_dir_node_id, std::string_vi
     return std::unexpected(sys::Error::InvalidState);
   }
 
-  const std::uint64_t now = sys::time::now();
+  std::uint64_t now = sys::time::now();
   old_parent->children.erase(*src);
   --old_parent->child_count;
   old_parent->mtime_ns = now;

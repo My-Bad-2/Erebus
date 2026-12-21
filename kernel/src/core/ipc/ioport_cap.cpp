@@ -1,8 +1,24 @@
-#include <cstdint>
-#include <expected>
+module erebus.kernel;
 
-#include "core/ipc/driver_caps.hpp"
-#include "hal/io.hpp"
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::ipc {
 namespace {
@@ -28,7 +44,7 @@ std::expected<CapRef<IoPort>, Error> IoPort::create(std::uint32_t base, std::uin
 
   // Allow the root [0, MAX_PORTS) delegator capability to exist; individual derived ranges and
   // direct I/O accesses still reject kernel-reserved ports.
-  const bool is_root_space = (base == 0 && count == MAX_PORTS);
+  bool is_root_space = (base == 0 && count == MAX_PORTS);
   if (!is_root_space && is_reserved_range(base, count)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
@@ -47,7 +63,7 @@ std::expected<CapRef<IoPort>, Error> IoPort::derive(CapRights rights, std::uint3
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const std::uint32_t sub_base = m_base + offset;
+  std::uint32_t sub_base = m_base + offset;
   if (is_reserved_range(sub_base, count)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
@@ -69,12 +85,12 @@ std::expected<std::uint32_t, Error> IoPort::read(CapRights rights, std::uint32_t
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const std::uint32_t port = m_base + offset;
+  std::uint32_t port = m_base + offset;
   if (is_reserved_range(port, width)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
 
-  const auto hw_port = static_cast<std::uint16_t>(port);
+  auto hw_port = static_cast<std::uint16_t>(port);
   switch (width) {
     case 1:
       return hw::pmio::read<std::uint8_t>(hw_port);
@@ -101,12 +117,12 @@ std::expected<void, Error> IoPort::write(CapRights rights, std::uint32_t offset,
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const std::uint32_t port = m_base + offset;
+  std::uint32_t port = m_base + offset;
   if (is_reserved_range(port, width)) [[unlikely]] {
     return std::unexpected(Error::SecurityViolation);
   }
 
-  const auto hw_port = static_cast<std::uint16_t>(port);
+  auto hw_port = static_cast<std::uint16_t>(port);
   switch (width) {
     case 1:
       hw::pmio::write<std::uint8_t>(hw_port, static_cast<std::uint8_t>(value));

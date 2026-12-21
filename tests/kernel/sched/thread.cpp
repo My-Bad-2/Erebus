@@ -1,21 +1,12 @@
-#include "sched/thread.hpp"
+#include <cstring>
+#include <macros/ktest.hpp>
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <containers/linked_list.hpp>
+import std;
+import erebus.containers;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "../hal/fpu_registers.hpp"
-#include "hal/hal.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "ktest.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm/bootstrap.hpp"
-#include "memory/shrinker.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "sched/fpu_guard.hpp"
-#include "utils/lock.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -129,7 +120,7 @@ struct FpuWorker {
 
 void fpu_worker(void* arg) noexcept {
   auto* me = static_cast<FpuWorker*>(arg);
-  const RegisterFile mine = make_pattern(me->seed);
+  RegisterFile mine = make_pattern(me->seed);
   utils::NullLock lock;
 
   {
@@ -213,8 +204,8 @@ void tile_worker(void* arg) noexcept {
   FpuWorker one{.seed = seed, .rounds = rounds};
   FpuWorker two{.seed = seed + 1, .rounds = rounds};
 
-  const auto first = Thread::create_kernel("fpu-one", &fpu_worker, &one);
-  const auto second = Thread::create_kernel("fpu-two", &fpu_worker, &two);
+  auto first = Thread::create_kernel("fpu-one", &fpu_worker, &one);
+  auto second = Thread::create_kernel("fpu-two", &fpu_worker, &two);
   if (!first || !second) {
     KEXPECT(first.has_value());
     KEXPECT(second.has_value());
@@ -248,7 +239,7 @@ void traveller(void*) noexcept {
   }
 
   for (std::uint64_t leg = 1; !g_journey_over.load(std::memory_order_acquire); ++leg) {
-    const std::uint32_t cpu = hw::percpu::id();
+    std::uint32_t cpu = hw::percpu::id();
     if (sched::current()->cpu_id() != cpu) {
       g_wrong_cpu.fetch_add(1, std::memory_order_relaxed);
     }
@@ -316,15 +307,15 @@ KTEST_ALL_CPUS(Thread, boot_threads_have_ids_of_their_own, cpu) {
 KTEST(Thread, adopting_needs_a_stack_and_a_cpu_without_a_thread) {
   Thread* self = sched::current();
 
-  const auto twice = Thread::adopt_boot_thread(hw::percpu::id(), self->stack_base(), KSTACK_SIZE);
+  auto twice = Thread::adopt_boot_thread(hw::percpu::id(), self->stack_base(), KSTACK_SIZE);
   KREQUIRE(!twice);
   KEXPECT(twice.error() == Error::InvalidState);
 
-  const auto no_stack = Thread::adopt_boot_thread(hw::percpu::id(), VirtualAddress{}, KSTACK_SIZE);
+  auto no_stack = Thread::adopt_boot_thread(hw::percpu::id(), VirtualAddress{}, KSTACK_SIZE);
   KREQUIRE(!no_stack);
   KEXPECT(no_stack.error() == Error::InvalidArgument);
 
-  const auto small = Thread::adopt_boot_thread(hw::percpu::id(), self->stack_base(), 4096);
+  auto small = Thread::adopt_boot_thread(hw::percpu::id(), self->stack_base(), 4096);
   KREQUIRE(!small);
   KEXPECT(small.error() == Error::InvalidArgument);
 
@@ -332,23 +323,23 @@ KTEST(Thread, adopting_needs_a_stack_and_a_cpu_without_a_thread) {
 }
 
 KTEST(Thread, create_rejects_what_it_cannot_run) {
-  const auto no_entry = Thread::create_kernel("bad", nullptr);
+  auto no_entry = Thread::create_kernel("bad", nullptr);
   KREQUIRE(!no_entry);
   KEXPECT(no_entry.error() == Error::InvalidArgument);
 
-  const auto too_small =
+  auto too_small =
       Thread::create_kernel("bad", &do_nothing, nullptr, {.stack_size = MIN_KSTACK_SIZE - 16});
   KREQUIRE(!too_small);
   KEXPECT(too_small.error() == Error::InvalidArgument);
 
-  const auto misaligned =
+  auto misaligned =
       Thread::create_kernel("bad", &do_nothing, nullptr, {.stack_size = MIN_KSTACK_SIZE + 8});
   KREQUIRE(!misaligned);
   KEXPECT(misaligned.error() == Error::InvalidAlignment);
 }
 
 KTEST(Thread, a_new_thread_is_ready_and_has_a_valid_frame) {
-  const auto created =
+  auto created =
       Thread::create_kernel("worker", &do_nothing, nullptr, {.preferred_cpu = 3, .pinned = true});
   KREQUIRE(created.has_value());
   Thread* thread = *created;
@@ -371,7 +362,7 @@ KTEST(Thread, a_new_thread_is_ready_and_has_a_valid_frame) {
   KEXPECT_EQ(frame->rbp, 0u);
 
   // The frame, and the empty return address above it.
-  const std::size_t used = sizeof(SwitchContext) + sizeof(std::uint64_t);
+  std::size_t used = sizeof(SwitchContext) + sizeof(std::uint64_t);
   KEXPECT_EQ(thread->stack_usage_bytes(), used);
   KEXPECT_EQ(thread->stack_free_bytes(), sched::DEFAULT_KSTACK_SIZE - used - sizeof(std::uint64_t));
 
@@ -379,7 +370,7 @@ KTEST(Thread, a_new_thread_is_ready_and_has_a_valid_frame) {
 }
 
 KTEST(Thread, stack_sizes_are_rounded_up_to_whole_pages) {
-  const auto created =
+  auto created =
       Thread::create_kernel("rounded", &do_nothing, nullptr, {.stack_size = MIN_KSTACK_SIZE + 16});
   KREQUIRE(created.has_value());
 
@@ -390,7 +381,7 @@ KTEST(Thread, stack_sizes_are_rounded_up_to_whole_pages) {
 }
 
 KTEST(Thread, long_names_are_cut_short) {
-  const auto created =
+  auto created =
       Thread::create_kernel("a-name-far-too-long-for-the-thread-control-block", &do_nothing);
   KREQUIRE(created.has_value());
 
@@ -400,12 +391,12 @@ KTEST(Thread, long_names_are_cut_short) {
 }
 
 KTEST(Thread, stack_pointers_are_checked_against_the_bounds) {
-  const auto created = Thread::create_kernel("bounds", &do_nothing);
+  auto created = Thread::create_kernel("bounds", &do_nothing);
   KREQUIRE(created.has_value());
   const Thread* thread = *created;
 
-  const VirtualAddress base = thread->stack_base();
-  const VirtualAddress top = thread->stack_top();
+  VirtualAddress base = thread->stack_base();
+  VirtualAddress top = thread->stack_top();
 
   KEXPECT(!thread->is_stack_pointer_valid(base));
   KEXPECT(thread->is_stack_pointer_valid(base + 8));
@@ -417,12 +408,12 @@ KTEST(Thread, stack_pointers_are_checked_against_the_bounds) {
 }
 
 KTEST(Thread, a_trampled_canary_is_noticed) {
-  const auto created = Thread::create_kernel("canary", &do_nothing);
+  auto created = Thread::create_kernel("canary", &do_nothing);
   KREQUIRE(created.has_value());
   const Thread* thread = *created;
 
   auto* slot = thread->stack_base().as<volatile std::uint64_t>();
-  const std::uint64_t canary = *slot;
+  std::uint64_t canary = *slot;
 
   KEXPECT(thread->verify_stack_canary());
   KEXPECT_EQ(canary & 0xFF, 0xA5u);
@@ -436,19 +427,19 @@ KTEST(Thread, a_trampled_canary_is_noticed) {
 }
 
 KTEST(Thread, destroy_refuses_anything_that_is_still_alive) {
-  const auto nothing = Thread::destroy(nullptr);
+  auto nothing = Thread::destroy(nullptr);
   KREQUIRE(!nothing);
   KEXPECT(nothing.error() == Error::InvalidArgument);
 
-  const auto running = Thread::destroy(sched::current());
+  auto running = Thread::destroy(sched::current());
   KREQUIRE(!running);
   KEXPECT(running.error() == Error::InvalidState);
 
-  const auto created = Thread::create_kernel("blocked", &do_nothing);
+  auto created = Thread::create_kernel("blocked", &do_nothing);
   KREQUIRE(created.has_value());
 
   (*created)->set_state(ThreadState::Blocked);
-  const auto blocked = Thread::destroy(*created);
+  auto blocked = Thread::destroy(*created);
   KREQUIRE(!blocked);
   KEXPECT(blocked.error() == Error::InvalidState);
 
@@ -458,7 +449,7 @@ KTEST(Thread, destroy_refuses_anything_that_is_still_alive) {
 
 KTEST(Thread, destroy_refuses_a_thread_stopped_halfway) {
   PingPong game{.parent = sched::current(), .rounds = 1};
-  const auto created = Thread::create_kernel("halfway", &ping_pong_worker, &game);
+  auto created = Thread::create_kernel("halfway", &ping_pong_worker, &game);
   KREQUIRE(created.has_value());
   game.worker = *created;
 
@@ -466,7 +457,7 @@ KTEST(Thread, destroy_refuses_a_thread_stopped_halfway) {
   sched::switch_to(game.parent, game.worker);
   KEXPECT(game.worker->state() == ThreadState::Ready);
 
-  const auto halfway = Thread::destroy(game.worker);
+  auto halfway = Thread::destroy(game.worker);
   KREQUIRE(!halfway);
   KEXPECT(halfway.error() == Error::InvalidState);
 
@@ -487,16 +478,16 @@ void empty_the_stack_cache() noexcept {
 KTEST(Thread, destroy_keeps_a_stack_for_the_next_thread) {
   empty_the_stack_cache();
 
-  const auto created = Thread::create_kernel("stack", &do_nothing);
+  auto created = Thread::create_kernel("stack", &do_nothing);
   KREQUIRE(created.has_value());
-  const VirtualAddress stack = (*created)->stack_base();
+  VirtualAddress stack = (*created)->stack_base();
 
-  const sched::StackCacheStats before = Thread::stack_cache_stats();
+  sched::StackCacheStats before = Thread::stack_cache_stats();
   KEXPECT(Thread::destroy(*created).has_value());
   KEXPECT_GT(Thread::stack_cache_stats().cached, before.cached);
   KEXPECT(memory::vmm::kernel_space()->pagemap().translate(stack).has_value());
 
-  const auto next = Thread::create_kernel("next", &do_nothing);
+  auto next = Thread::create_kernel("next", &do_nothing);
   KREQUIRE(next.has_value());
   KEXPECT_GT(Thread::stack_cache_stats().reused, before.reused);
   KEXPECT(*(*next)->stack_base().as<volatile std::uint64_t>() != 0);
@@ -509,26 +500,26 @@ KTEST(Thread, destroy_gives_an_unusual_stack_back) {
   // With room in the cache, or the stack would go back whatever its size.
   empty_the_stack_cache();
 
-  const auto created =
+  auto created =
       Thread::create_kernel("big", &do_nothing, nullptr,
                             ThreadCreateOptions{.stack_size = 2 * sched::DEFAULT_KSTACK_SIZE});
   KREQUIRE(created.has_value());
-  const VirtualAddress stack = (*created)->stack_base();
+  VirtualAddress stack = (*created)->stack_base();
 
   KEXPECT(Thread::destroy(*created).has_value());
 
-  const auto again = memory::vmm::kernel_space()->free(stack);
+  auto again = memory::vmm::kernel_space()->free(stack);
   KREQUIRE(!again);
   KEXPECT(again.error() == Error::NotMapped);
 }
 
 KTEST(Thread, a_new_thread_starts_preemptible_with_interrupts_on) {
   EntryState entry;
-  const auto created = Thread::create_kernel("entry", &record_entry_state, &entry);
+  auto created = Thread::create_kernel("entry", &record_entry_state, &entry);
   KREQUIRE(created.has_value());
   Thread* thread = *created;
 
-  const std::uint8_t preempt_count = hw::percpu::preempt_count();
+  std::uint8_t preempt_count = hw::percpu::preempt_count();
   run_to_completion(thread);
 
   KEXPECT_EQ(entry.self, thread);
@@ -541,11 +532,11 @@ KTEST(Thread, a_new_thread_starts_preemptible_with_interrupts_on) {
 
 KTEST(Thread, runs_on_its_own_stack_with_the_alignment_the_abi_wants) {
   std::uint64_t rsp = 0;
-  const auto created = Thread::create_kernel("aligned", &record_stack_pointer, &rsp);
+  auto created = Thread::create_kernel("aligned", &record_stack_pointer, &rsp);
   KREQUIRE(created.has_value());
 
-  const std::uint64_t base = (*created)->stack_base().value();
-  const std::uint64_t top = (*created)->stack_top().value();
+  std::uint64_t base = (*created)->stack_base().value();
+  std::uint64_t top = (*created)->stack_top().value();
   run_to_completion(*created);
 
   KEXPECT_GT(rsp, base);
@@ -557,11 +548,11 @@ KTEST(Thread, switches_there_and_back_as_often_as_it_takes) {
   constexpr std::uint32_t ROUNDS = 1000;
 
   PingPong game{.parent = sched::current(), .rounds = ROUNDS};
-  const auto created = Thread::create_kernel("ping-pong", &ping_pong_worker, &game);
+  auto created = Thread::create_kernel("ping-pong", &ping_pong_worker, &game);
   KREQUIRE(created.has_value());
   game.worker = *created;
 
-  const std::uint64_t parent_switches = game.parent->stats().voluntary_switches;
+  std::uint64_t parent_switches = game.parent->stats().voluntary_switches;
 
   for (std::uint32_t round = 0; round < ROUNDS; ++round) {
     sched::switch_to(game.parent, game.worker);
@@ -582,7 +573,7 @@ KTEST(Thread, switches_there_and_back_as_often_as_it_takes) {
 
 KTEST(Thread, switching_to_yourself_changes_nothing) {
   Thread* self = sched::current();
-  const std::uint64_t switches = self->stats().voluntary_switches;
+  std::uint64_t switches = self->stats().voluntary_switches;
 
   sched::switch_to(self, self);
 
@@ -597,7 +588,7 @@ KTEST(Thread, exit_hook_runs_once_the_thread_is_dead) {
     std::uint32_t calls;
   } finished{.parent = sched::current(), .state = ThreadState::Created, .calls = 0};
 
-  const auto created = Thread::create_kernel("exit", &do_nothing);
+  auto created = Thread::create_kernel("exit", &do_nothing);
   KREQUIRE(created.has_value());
 
   (*created)->set_exit_hook(
@@ -620,10 +611,9 @@ KTEST(Thread, fs_base_goes_with_the_thread) {
   constexpr std::uint64_t BASE = 0x0000'7FFF'1234'5000;
 
   std::uint64_t seen = 0;
-  const std::uint64_t before = hw::read::fs_base();
+  std::uint64_t before = hw::read::fs_base();
 
-  const auto created =
-      Thread::create_kernel("fs", &record_fs_base, &seen, {.initial_fs_base = BASE});
+  auto created = Thread::create_kernel("fs", &record_fs_base, &seen, {.initial_fs_base = BASE});
   KREQUIRE(created.has_value());
   run_to_completion(*created);
 
@@ -640,9 +630,9 @@ KTEST(Thread, pkru_goes_with_the_thread) {
   constexpr std::uint32_t RIGHTS = 1u << 2;
 
   std::uint32_t seen = 0;
-  const std::uint32_t before = read_pkru();
+  std::uint32_t before = read_pkru();
 
-  const auto created = Thread::create_kernel("pkru", &record_pkru, &seen);
+  auto created = Thread::create_kernel("pkru", &record_pkru, &seen);
   KREQUIRE(created.has_value());
   (*created)->arch_state().pkru = RIGHTS;
   run_to_completion(*created);
@@ -653,7 +643,7 @@ KTEST(Thread, pkru_goes_with_the_thread) {
 
 KTEST(Thread, spawn_passes_a_typed_payload) {
   Payload payload{.value = 21};
-  const auto spawned = Thread::spawn_kernel("typed", &double_payload, &payload);
+  auto spawned = Thread::spawn_kernel("typed", &double_payload, &payload);
   KREQUIRE(spawned.has_value());
   run_to_completion(*spawned);
 
@@ -664,7 +654,7 @@ KTEST(Thread, spawn_rejects_a_null_entry) {
   Payload payload{.value = 0};
   void (*no_entry)(Payload*) noexcept = nullptr;
 
-  const auto spawned = Thread::spawn_kernel("typed", no_entry, &payload);
+  auto spawned = Thread::spawn_kernel("typed", no_entry, &payload);
   KREQUIRE(!spawned);
   KEXPECT(spawned.error() == Error::InvalidArgument);
 }
@@ -672,7 +662,7 @@ KTEST(Thread, spawn_rejects_a_null_entry) {
 KTEST(Thread, spawn_runs_a_stateless_lambda) {
   g_lambda_runs.store(0, std::memory_order_relaxed);
 
-  const auto spawned = Thread::spawn_kernel(
+  auto spawned = Thread::spawn_kernel(
       "lambda", []() noexcept { g_lambda_runs.fetch_add(1, std::memory_order_relaxed); });
   KREQUIRE(spawned.has_value());
   run_to_completion(*spawned);
@@ -681,8 +671,8 @@ KTEST(Thread, spawn_runs_a_stateless_lambda) {
 }
 
 KTEST(Thread, threads_go_on_intrusive_lists) {
-  const auto first = Thread::create_kernel("first", &do_nothing);
-  const auto second = Thread::create_kernel("second", &do_nothing);
+  auto first = Thread::create_kernel("first", &do_nothing);
+  auto second = Thread::create_kernel("second", &do_nothing);
   KREQUIRE(first.has_value());
   KREQUIRE(second.has_value());
 
@@ -704,7 +694,7 @@ KTEST(Thread, threads_go_on_intrusive_lists) {
 
 KTEST(Thread, survives_many_lives) {
   for (std::uint32_t i = 0; i < 256; ++i) {
-    const auto created =
+    auto created =
         Thread::create_kernel("short-lived", &do_nothing, nullptr, {.allocate_fpu = i % 2 == 0});
     KREQUIRE(created.has_value());
     run_to_completion(*created);
@@ -730,7 +720,7 @@ KTEST_ALL_CPUS(Thread, moves_between_cpus_with_its_fpu_state, cpu) {
     g_wrong_cpu.store(0, std::memory_order_relaxed);
     g_journey_over.store(false, std::memory_order_relaxed);
 
-    const auto created = Thread::create_kernel("traveller", &traveller);
+    auto created = Thread::create_kernel("traveller", &traveller);
     KREQUIRE(created.has_value());
     g_traveller = *created;
   }
@@ -758,7 +748,7 @@ KTEST_ALL_CPUS(Thread, moves_between_cpus_with_its_fpu_state, cpu) {
 }
 
 KTEST(ThreadFpu, context_only_comes_on_request) {
-  const auto created = Thread::create_kernel("no-fpu", &do_nothing);
+  auto created = Thread::create_kernel("no-fpu", &do_nothing);
   KREQUIRE(created.has_value());
   Thread* thread = *created;
 
@@ -794,13 +784,13 @@ KTEST(ThreadFpu, a_new_context_starts_clean_whatever_ran_before) {
     load_registers(make_pattern(5));
   }
 
-  const auto created = Thread::spawn_kernel("clean",
-                                            +[](Report* result) noexcept {
-                                              utils::NullLock inner;
-                                              utils::FpuGuard guard{inner};
-                                              store_registers(result->registers);
-                                            },
-                                            &report, {.allocate_fpu = true});
+  auto created = Thread::spawn_kernel("clean",
+                                      +[](Report* result) noexcept {
+                                        utils::NullLock inner;
+                                        utils::FpuGuard guard{inner};
+                                        store_registers(result->registers);
+                                      },
+                                      &report, {.allocate_fpu = true});
   KREQUIRE(created.has_value());
   run_to_completion(*created);
 
@@ -808,14 +798,14 @@ KTEST(ThreadFpu, a_new_context_starts_clean_whatever_ran_before) {
 }
 
 KTEST(ThreadFpu, a_thread_without_a_context_leaves_the_registers_alone) {
-  const RegisterFile mine = make_pattern(6);
+  RegisterFile mine = make_pattern(6);
   utils::NullLock lock;
   {
     utils::FpuGuard guard{lock};
     load_registers(mine);
   }
 
-  const auto created = Thread::create_kernel("no-fpu", &do_nothing);
+  auto created = Thread::create_kernel("no-fpu", &do_nothing);
   KREQUIRE(created.has_value());
   run_to_completion(*created);
 
@@ -843,7 +833,7 @@ KTEST(ThreadFpu, a_switch_clears_what_it_saved) {
   Thread* self = sched::current();
   KEXPECT(self->flags().get_fpu_dirty());
 
-  const auto created = Thread::create_kernel("clean", &do_nothing);
+  auto created = Thread::create_kernel("clean", &do_nothing);
   KREQUIRE(created.has_value());
   run_to_completion(*created);
 
@@ -855,17 +845,16 @@ KTEST(ThreadFpu, amx_needs_a_cpu_with_amx) {
     KTEST_SKIP("the CPU has AMX");
   }
 
-  const auto created = Thread::create_kernel("no-amx", &do_nothing);
+  auto created = Thread::create_kernel("no-amx", &do_nothing);
   KREQUIRE(created.has_value());
 
-  const auto amx = (*created)->request_amx_context();
+  auto amx = (*created)->request_amx_context();
   KREQUIRE(!amx);
   KEXPECT(amx.error() == Error::NotImplemented);
   KEXPECT(!(*created)->uses_amx());
   KEXPECT(Thread::destroy(*created).has_value());
 
-  const auto refused =
-      Thread::create_kernel("no-amx", &do_nothing, nullptr, {.allocate_amx = true});
+  auto refused = Thread::create_kernel("no-amx", &do_nothing, nullptr, {.allocate_amx = true});
   KREQUIRE(!refused);
   KEXPECT(refused.error() == Error::NotImplemented);
 }
@@ -875,7 +864,7 @@ KTEST(ThreadFpu, amx_extends_the_context_and_keeps_what_was_in_it) {
     KTEST_SKIP("the CPU has no AMX");
   }
 
-  const auto created = Thread::create_kernel("amx", &do_nothing, nullptr, {.allocate_fpu = true});
+  auto created = Thread::create_kernel("amx", &do_nothing, nullptr, {.allocate_fpu = true});
   KREQUIRE(created.has_value());
   Thread* thread = *created;
 
@@ -906,9 +895,8 @@ KTEST(ThreadFpu, tile_configuration_stays_with_the_thread_that_loaded_it) {
   TileWorker loader{.parent = self, .loads_config = true};
   TileWorker bystander{.parent = self};
 
-  const auto first =
-      Thread::create_kernel("tile-loader", &tile_worker, &loader, {.allocate_fpu = true});
-  const auto second =
+  auto first = Thread::create_kernel("tile-loader", &tile_worker, &loader, {.allocate_fpu = true});
+  auto second =
       Thread::create_kernel("tile-bystander", &tile_worker, &bystander, {.allocate_fpu = true});
   KREQUIRE(first.has_value());
   KREQUIRE(second.has_value());
@@ -940,7 +928,7 @@ KTEST(ThreadFpu, xfd_follows_the_amx_thread) {
   }
 
   std::uint64_t seen = ~0ul;
-  const auto created = Thread::spawn_kernel(
+  auto created = Thread::spawn_kernel(
       "amx", +[](std::uint64_t* xfd) noexcept { *xfd = hw::read::msr(fpu::MSR_IA32_XFD); }, &seen,
       {.allocate_amx = true});
   KREQUIRE(created.has_value());
@@ -952,7 +940,7 @@ KTEST(ThreadFpu, xfd_follows_the_amx_thread) {
 
 KTEST(FpuGuard, holds_the_lock_and_keeps_the_cpu_for_as_long_as_it_lives) {
   utils::TicketSpinlock lock;
-  const std::uint8_t preempt_count = hw::percpu::preempt_count();
+  std::uint8_t preempt_count = hw::percpu::preempt_count();
 
   {
     utils::FpuGuard guard{lock};
@@ -976,7 +964,7 @@ KTEST(FpuGuard, gives_a_thread_its_context_on_first_use) {
     bool after{false};
   } report;
 
-  const auto created = Thread::spawn_kernel(
+  auto created = Thread::spawn_kernel(
       "first-use",
       +[](Report* result) noexcept {
         Thread* self = sched::current();
@@ -999,9 +987,9 @@ KTEST(FpuGuard, gives_a_thread_its_context_on_first_use) {
 KTEST(FpuGuard, nested_sections_are_one_section) {
   utils::NullLock lock;
   Thread* self = sched::current();
-  const RegisterFile outer = make_pattern(21);
+  RegisterFile outer = make_pattern(21);
   RegisterFile found{};
-  const std::uint8_t preempt_count = hw::percpu::preempt_count();
+  std::uint8_t preempt_count = hw::percpu::preempt_count();
 
   {
     utils::FpuGuard guard{lock};
@@ -1026,7 +1014,7 @@ KTEST(FpuGuard, nested_sections_are_one_section) {
 KTEST(FpuGuard, what_a_section_leaves_is_there_for_the_next) {
   utils::NullLock lock;
   Thread* self = sched::current();
-  const std::uint64_t seed = 31;
+  std::uint64_t seed = 31;
 
   // More than once: every section has to behave the same, whatever the one before it did.
   for (std::uint64_t round = 0; round < 4; ++round) {

@@ -1,10 +1,24 @@
-#include "crypto/random.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/user.hpp"
-#include "memory/vmm/vma/vm_object.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/assert.hpp"
-#include "utils/rcu/rcu.hpp"
+module;
+
+#include <macros/assert.hpp>
+
+module erebus.kernel;
+
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::vmm {
 namespace {
@@ -39,7 +53,7 @@ void AddressSpace::open_fast_faults() noexcept {
 }
 
 VMArea* AddressSpace::allocate_vma() noexcept {
-  const auto mem = s_vma_cache->alloc();
+  auto mem = s_vma_cache->alloc();
   return mem ? new (*mem) VMArea() : nullptr;
 }
 
@@ -78,14 +92,14 @@ bool AddressSpace::range_is_free(VirtualAddress start, VirtualAddress end) const
 VirtualAddress AddressSpace::first_fit(VirtualAddress from, VirtualAddress limit,
                                        std::size_t size_bytes,
                                        std::size_t alignment) const noexcept {
-  const auto start_opt = from.align_up_checked(alignment);
+  auto start_opt = from.align_up_checked(alignment);
   if (!start_opt) [[unlikely]] {
     return VirtualAddress{};
   }
 
   VirtualAddress candidate = *start_opt;
   while (true) {
-    const auto end_opt = candidate.checked_add(size_bytes);
+    auto end_opt = candidate.checked_add(size_bytes);
     if (!end_opt || *end_opt <= candidate || *end_opt > limit) {
       return VirtualAddress{};
     }
@@ -98,8 +112,8 @@ VirtualAddress AddressSpace::first_fit(VirtualAddress from, VirtualAddress limit
       return candidate;
     }
 
-    const auto next_raw = blocker->end.checked_add(alignment);
-    const auto next_aligned = next_raw ? next_raw->align_up_checked(alignment) : std::nullopt;
+    auto next_raw = blocker->end.checked_add(alignment);
+    auto next_aligned = next_raw ? next_raw->align_up_checked(alignment) : std::nullopt;
     if (!next_aligned) [[unlikely]] {
       return VirtualAddress{};
     }
@@ -122,10 +136,10 @@ VirtualAddress AddressSpace::find_free_gap(std::size_t size_bytes, std::size_t a
   }
 
   // Leave an unmapped guard gap after the range, plus a little randomness for the next one.
-  const std::size_t entropy = enable_aslr ? crypto::random::below(16) * alignment : 0;
-  const auto next1 = found.checked_add(size_bytes);
-  const auto next2 = next1 ? next1->checked_add(alignment) : std::nullopt;
-  const auto next3 = next2 ? next2->checked_add(entropy) : std::nullopt;
+  std::size_t entropy = enable_aslr ? crypto::random::below(16) * alignment : 0;
+  auto next1 = found.checked_add(size_bytes);
+  auto next2 = next1 ? next1->checked_add(alignment) : std::nullopt;
+  auto next3 = next2 ? next2->checked_add(entropy) : std::nullopt;
   region.bump = (next3 && *next3 < region.limit) ? *next3 : region.limit;
   return found;
 }
@@ -241,8 +255,8 @@ std::expected<VMArea*, Error> AddressSpace::isolate_range(VirtualAddress start,
       return std::unexpected(Error::NotMapped);
     }
 
-    const std::size_t bpp = vma->page_bytes();
-    const VirtualAddress chunk_end = std::min(vma->end, end);
+    std::size_t bpp = vma->page_bytes();
+    VirtualAddress chunk_end = std::min(vma->end, end);
     if (!covered.is_aligned(bpp) || !chunk_end.is_aligned(bpp)) {
       return std::unexpected(Error::InvalidAlignment);
     }
@@ -251,7 +265,7 @@ std::expected<VMArea*, Error> AddressSpace::isolate_range(VirtualAddress start,
   }
 
   if (first->start < start) {
-    const auto upper = split_vma(first, start);
+    auto upper = split_vma(first, start);
     if (!upper) [[unlikely]] {
       return std::unexpected(upper.error());
     }
@@ -260,7 +274,7 @@ std::expected<VMArea*, Error> AddressSpace::isolate_range(VirtualAddress start,
   }
 
   if (VMArea* last = find_vma(end - 1); last->end > end) {
-    if (const auto res = split_vma(last, end); !res) [[unlikely]] {
+    if (auto res = split_vma(last, end); !res) [[unlikely]] {
       return std::unexpected(res.error());
     }
   }
@@ -289,7 +303,7 @@ void AddressSpace::absorb_next(VMArea* left) noexcept {
   left->vm_object->detach(right);
 
   unlink_vma(right);
-  [[maybe_unused]] const bool erased = m_vma_tree.erase(right->start.value());
+  [[maybe_unused]] bool erased = m_vma_tree.erase(right->start.value());
 
   right->vm_object->drop_ref();
   release_vma(right);
@@ -317,7 +331,7 @@ void AddressSpace::coalesce_range(VMArea* last, VirtualAddress start) noexcept {
 }
 
 void AddressSpace::initialize() noexcept {
-  const auto vma_res = heap::KmemCache::create(sizeof(VMArea), alignof(VMArea));
+  auto vma_res = heap::KmemCache::create(sizeof(VMArea), alignof(VMArea));
   if (!vma_res) {
     utils::logger::fatal("Unable to allocate memory for VMA cache!\n");
   }
@@ -328,23 +342,23 @@ void AddressSpace::initialize() noexcept {
 
 AddressSpace::AddressSpace(VirtualAddress base_addr) noexcept {
   // A random number of pages, below `limit`, to slide a region by.
-  const auto get_entropy = [](std::uint64_t limit) -> std::uint64_t {
+  auto get_entropy = [](std::uint64_t limit) -> std::uint64_t {
     return enable_aslr ? crypto::random::below(limit) * PAGE_SIZE : 0;
   };
 
   constexpr std::size_t REGION_BYTES = 32ul * 1024 * PAGE_SIZE_1GB;  // 32 TiB each
   constexpr VirtualAddress KERNEL_UPPER_LIMIT{0xFFFFFFFF00000000ul};
-  const VirtualAddress max_limit =
+  VirtualAddress max_limit =
       base_addr.is_upper_half() ? KERNEL_UPPER_LIMIT : VirtualAddress{hw::user::user_space_end()};
 
   // Cap strictly within this half so kernel VMAs never collide with the kernel image or wrap.
-  const auto offset = [base_addr, max_limit](std::size_t bytes) {
-    const auto addr = base_addr.checked_add(bytes);
+  auto offset = [base_addr, max_limit](std::size_t bytes) {
+    auto addr = base_addr.checked_add(bytes);
     return (addr && *addr <= max_limit) ? *addr : max_limit;
   };
 
-  const VirtualAddress heap_start = offset(get_entropy(1024));
-  const VirtualAddress mmap_start = offset(REGION_BYTES + get_entropy(4096));
+  VirtualAddress heap_start = offset(get_entropy(1024));
+  VirtualAddress mmap_start = offset(REGION_BYTES + get_entropy(4096));
 
   m_heap_region = {.start = heap_start, .limit = offset(REGION_BYTES), .bump = heap_start};
   m_mmap_region = {.start = mmap_start, .limit = offset(2 * REGION_BYTES), .bump = mmap_start};
@@ -423,11 +437,11 @@ std::expected<void, Error> AddressSpace::clone_into(AddressSpace& child) noexcep
 
   std::fill_n(parent_shadows, vma_count, nullptr);
 
-  const auto abort = [&](Error error = Error::OutOfMemory) -> std::expected<void, Error> {
+  auto abort = [&](Error error = Error::OutOfMemory) -> std::expected<void, Error> {
     for (VMArea* c = child.m_vma_list_head; c;) {
       VMArea* next = c->next_vma;
       [[maybe_unused]] auto _ = child.m_pagemap.unmap_range(c->start, c->size_bytes());
-      [[maybe_unused]] const bool erased = child.m_vma_tree.erase(c->start.value());
+      [[maybe_unused]] bool erased = child.m_vma_tree.erase(c->start.value());
       if (c->vm_object) {
         c->vm_object->detach(c);
         c->vm_object->drop_ref();
@@ -471,10 +485,10 @@ std::expected<void, Error> AddressSpace::clone_into(AddressSpace& child) noexcep
 
     // Wired VMAs have no object to fault from, so the child gets the same translations now.
     if (!curr->vm_object) {
-      const std::size_t bpp = curr->page_bytes();
+      std::size_t bpp = curr->page_bytes();
       for (VirtualAddress page = curr->start; page < curr->end;
            page += static_cast<VirtualAddress::OffsetType>(bpp)) {
-        const auto trans = m_pagemap.translate(page);
+        auto trans = m_pagemap.translate(page);
         if (!trans) {
           continue;
         }
@@ -488,7 +502,7 @@ std::expected<void, Error> AddressSpace::clone_into(AddressSpace& child) noexcep
       continue;
     }
 
-    const AccessFlags access = curr->flags.get_access();
+    AccessFlags access = curr->flags.get_access();
     if (has_flag(access, AccessFlags::Shared) || has_flag(access, AccessFlags::Mmio)) {
       curr->vm_object->add_ref();
       child_vma->vm_object = curr->vm_object;

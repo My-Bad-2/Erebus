@@ -1,19 +1,16 @@
-#include "rt/log.hpp"
+module erebus.rt;
 
-#include <algorithm>
-#include <cstring>
-
-#include "rt/fb.hpp"
-#include "rt/registry.hpp"
+import std;
+import erebus.libc;
 
 namespace user::rt::log {
 namespace {
 constinit Logger g_default_logger{};
 
 void ensure_trailing_newline(ulib::StringBuffer& buf) noexcept {
-  const std::span<char> active = buf.active_span();
+  std::span<char> active = buf.active_span();
   if (active.empty()) {
-    if (const auto slot = buf.advance(1); !slot.empty()) {
+    if (auto slot = buf.advance(1); !slot.empty()) {
       slot.front() = '\n';
     }
 
@@ -21,7 +18,7 @@ void ensure_trailing_newline(ulib::StringBuffer& buf) noexcept {
   }
 
   if (active.back() != '\n') {
-    if (const auto slot = buf.advance(1); !slot.empty()) {
+    if (auto slot = buf.advance(1); !slot.empty()) {
       slot.front() = '\n';
     } else {
       active.back() = '\n';
@@ -35,10 +32,10 @@ void write_debug(std::string_view text) noexcept {
   }
 
   while (!text.empty()) {
-    const std::size_t nl = text.find('\n');
+    std::size_t nl = text.find('\n');
     std::string_view line = (nl == std::string_view::npos) ? text : text.substr(0, nl);
     while (!line.empty()) {
-      const std::size_t chunk_len = std::min(line.size(), sys::MAX_LOG_BYTES);
+      std::size_t chunk_len = std::min(line.size(), sys::MAX_LOG_BYTES);
       (void)sys::debug::log(line.substr(0, chunk_len));
       line.remove_prefix(chunk_len);
     }
@@ -65,8 +62,8 @@ void format_origin(ulib::StringBuffer& buf, std::string_view tag, std::string_vi
                                                   std::string_view tag, std::string_view file,
                                                   std::uint_least32_t line,
                                                   std::string_view msg) noexcept {
-  const ulib::log::LogStyle style = ulib::log::get_level_style(level);
-  const std::string_view name = ulib::log::level_name(level);
+  ulib::log::LogStyle style = ulib::log::get_level_style(level);
+  std::string_view name = ulib::log::level_name(level);
   ulib::format_to(buf, "[{}] ", ulib::styled(name, style.f, style.b, style.s));
   format_origin(buf, tag, file, line);
   ulib::format_to(buf, "{}", msg);
@@ -110,18 +107,18 @@ bool Logger::try_probe_fb_locked(bool force) noexcept {
     return true;
   }
 
-  const std::uint64_t now = (m_retry_interval_ns == 0 || force) ? 0 : sys::time::now();
+  std::uint64_t now = (m_retry_interval_ns == 0 || force) ? 0 : sys::time::now();
   if (!force && m_retry_interval_ns != 0 && now < m_next_probe_ns) {
     return false;
   }
 
-  const sys::CapId reg_ep = !m_registry_ep.is_null() ? m_registry_ep : registry::default_endpoint();
+  sys::CapId reg_ep = !m_registry_ep.is_null() ? m_registry_ep : registry::default_endpoint();
   if (reg_ep.is_null()) {
     m_next_probe_ns = (m_retry_interval_ns == 0) ? 0 : (now + m_retry_interval_ns);
     return false;
   }
 
-  const auto client = fb::Client::try_connect(reg_ep);
+  auto client = fb::Client::try_connect(reg_ep);
   if (!client) {
     m_next_probe_ns = (m_retry_interval_ns == 0) ? 0 : (sys::time::now() + m_retry_interval_ns);
     return false;
@@ -145,7 +142,7 @@ Level Logger::min_level() const noexcept {
 
 void Logger::set_tag(std::string_view tag) noexcept {
   LockGuard guard{m_lock};
-  const std::size_t n = std::min(tag.size(), MAX_TAG_LEN);
+  std::size_t n = std::min(tag.size(), MAX_TAG_LEN);
   if (n > 0) {
     std::memcpy(m_tag.data(), tag.data(), n);
   }
@@ -228,7 +225,7 @@ Sink Logger::write(std::string_view text) noexcept {
   }
 
   if (!fb_ep.is_null()) {
-    const bool ok = static_cast<bool>(fb::Client{fb_ep}.console_write(text));
+    bool ok = static_cast<bool>(fb::Client{fb_ep}.console_write(text));
     {
       LockGuard guard{m_lock};
       --m_fb_users;
@@ -277,9 +274,9 @@ Sink Logger::write_leveled(Level level, std::string_view file, std::uint_least32
   if (!fb_ep.is_null()) {
     char styled_mem[LINE_BUFFER_SIZE + 32];
     ulib::StringBuffer styled_buf{styled_mem, sizeof(styled_mem)};
-    const std::string_view styled_line = format_styled_line(
+    std::string_view styled_line = format_styled_line(
         styled_buf, level, std::string_view{tag_copy.data(), tag_len}, file, line, msg);
-    const bool ok = static_cast<bool>(fb::Client{fb_ep}.console_write(styled_line));
+    bool ok = static_cast<bool>(fb::Client{fb_ep}.console_write(styled_line));
 
     {
       LockGuard guard{m_lock};
@@ -301,7 +298,7 @@ Sink Logger::write_leveled(Level level, std::string_view file, std::uint_least32
 
   char plain_mem[LINE_BUFFER_SIZE + 32];
   ulib::StringBuffer plain_buf{plain_mem, sizeof(plain_mem)};
-  const std::string_view plain_line = format_plain_line(
+  std::string_view plain_line = format_plain_line(
       plain_buf, level, std::string_view{tag_copy.data(), tag_len}, file, line, msg);
   write_debug(plain_line);
   return Sink::Debug;

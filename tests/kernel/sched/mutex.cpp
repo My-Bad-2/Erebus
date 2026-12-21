@@ -1,14 +1,12 @@
 // The Mutex. First that it excludes, then who gets it next, and then the part that takes the most
 // machinery: that what a waiter is worth reaches the thread standing in its way, wherever that is.
-#include "sched/mutex.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <atomic>
-#include <cstdint>
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
-#include "ktest.hpp"
 #include "support.hpp"
-#include "utils/lock.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -136,8 +134,8 @@ struct Timed {
 void lock_with_a_limit(Timed* timed) noexcept {
   timed->self.store(sched::current(), std::memory_order_release);
 
-  const klib::TimePoint before = drivers::SystemClock::now();
-  const bool acquired = timed->mutex->try_lock_for(timed->timeout);
+  klib::TimePoint before = drivers::SystemClock::now();
+  bool acquired = timed->mutex->try_lock_for(timed->timeout);
 
   timed->took_ns.store((drivers::SystemClock::now() - before).to_ns(), std::memory_order_release);
   timed->acquired.store(acquired, std::memory_order_release);
@@ -181,7 +179,7 @@ void increment(Crowd* crowd) noexcept {
   for (std::uint32_t round = 0; round < crowd->rounds; ++round) {
     utils::NakedGuard guard{crowd->mutex};
 
-    const std::uint64_t value = crowd->counter;
+    std::uint64_t value = crowd->counter;
     if (round % 256 == 0) {
       sched::Scheduler::yield();  // A long critical section, now and then, so that they queue up.
     }
@@ -221,7 +219,7 @@ struct Latecomer {
 
 void count_the_wakeups(Latecomer* latecomer) noexcept {
   const Thread* self = sched::current();
-  const std::uint64_t before = self->stats().switch_count;
+  std::uint64_t before = self->stats().switch_count;
 
   latecomer->mutex->lock();
 
@@ -287,7 +285,7 @@ void cross_over(Crossing* crossing) noexcept {
     (void)sched::sleep_for(Duration::microseconds(50));
   }
 
-  const bool got = crossing->second->try_lock_for(Duration::milliseconds(20));
+  bool got = crossing->second->try_lock_for(Duration::milliseconds(20));
   crossing->got_second.store(got, std::memory_order_release);
 
   if (got) {
@@ -386,7 +384,7 @@ void contest(Traveller* traveller) noexcept {
 }  // namespace
 
 KTEST(Mutex, starts_out_free) {
-  const Mutex mutex;
+  Mutex mutex;
   KEXPECT(mutex.owner() == nullptr);
 }
 
@@ -631,7 +629,7 @@ KTEST(Mutex, a_woken_thread_loses_the_race_only_once) {
   KREQUIRE(start("latecomer", &count_the_wakeups, &latecomer,
                  support::pinned_to(support::last_cpu() - 1)) != nullptr);
 
-  const bool finished = wait_for([&] { return latecomer.done.load(std::memory_order_acquire); });
+  bool finished = wait_for([&] { return latecomer.done.load(std::memory_order_acquire); });
 
   hog_payload.stop.store(true, std::memory_order_release);
   KEXPECT(finished);
@@ -649,8 +647,8 @@ KTEST(Mutex, running_out_of_time_still_takes_a_lock_that_is_there) {
     KTEST_SKIP("needs a CPU for each of the threads and the test");
   }
 
-  const std::uint32_t busy_cpu = support::last_cpu();
-  const std::uint32_t other_cpu = support::last_cpu() - 1;
+  std::uint32_t busy_cpu = support::last_cpu();
+  std::uint32_t other_cpu = support::last_cpu() - 1;
 
   Mutex mutex;
   Holder owner{.mutex = &mutex};
@@ -942,7 +940,7 @@ KTEST(MutexInheritance, a_thread_in_between_cannot_hold_up_a_more_important_one)
     KTEST_SKIP("the test itself needs a CPU to run on");
   }
 
-  const std::uint32_t cpu = support::last_cpu();
+  std::uint32_t cpu = support::last_cpu();
   Mutex mutex;
 
   // Not one of the hold() threads: this one needs to run to get anywhere.
@@ -960,7 +958,7 @@ KTEST(MutexInheritance, a_thread_in_between_cannot_hold_up_a_more_important_one)
   let_go(low);
 
   Timed high{.mutex = &mutex, .timeout = Duration::seconds(60)};
-  const sched::ThreadCreateOptions runner = of_class(PriorityClass::TestRunner, cpu);
+  sched::ThreadCreateOptions runner = of_class(PriorityClass::TestRunner, cpu);
   KREQUIRE(start("high", &lock_with_a_limit, &high, runner) != nullptr);
 
   KEXPECT(wait_for([&] { return high.done.load(std::memory_order_acquire); }));
@@ -1028,7 +1026,7 @@ KTEST(MutexInheritance, reaches_an_owner_stuck_on_another_cpu) {
     KTEST_SKIP("needs a CPU each for the two sides, and one for the test");
   }
 
-  const std::uint32_t cpu = support::last_cpu();
+  std::uint32_t cpu = support::last_cpu();
 
   Mutex mutex;
   Holder low{.mutex = &mutex};
@@ -1063,7 +1061,7 @@ KTEST(MutexInheritance, losing_what_it_inherited_gives_up_the_cpu_at_once) {
     KTEST_SKIP("needs a CPU each for the two sides, and one for the test");
   }
 
-  const std::uint32_t cpu = support::last_cpu();
+  std::uint32_t cpu = support::last_cpu();
 
   Mutex mutex;
   Bystander next{.time = Duration::milliseconds(1)};
@@ -1101,14 +1099,14 @@ KTEST(MutexInheritance, reaches_a_thread_on_its_way_between_two_cpus) {
   }
 
   Traveller traveller;
-  const std::uint32_t contenders = 3;
+  std::uint32_t contenders = 3;
   traveller.running.store(2 + contenders, std::memory_order_release);
 
   KREQUIRE(start("travel", &travel, &traveller) != nullptr);
   KREQUIRE(start("travel", &travel, &traveller) != nullptr);
 
   for (std::uint32_t i = 0; i < contenders; ++i) {
-    const PriorityClass priority = i == 0 ? PriorityClass::RealTime : PriorityClass::High;
+    PriorityClass priority = i == 0 ? PriorityClass::RealTime : PriorityClass::High;
     KREQUIRE(start("contest", &contest, &traveller, of_class(priority)) != nullptr);
   }
 
@@ -1142,7 +1140,7 @@ KTEST(MutexInheritance, everything_is_back_to_normal_after_a_lot_of_turmoil) {
 
   // Every lock taken shows up exactly twice, once on the way in and once on the way out. Being
   // plain counters, they only add up if each was protected the whole time.
-  for (const std::uint64_t counter : turmoil.counters) {
+  for (std::uint64_t counter : turmoil.counters) {
     KEXPECT_EQ(counter % 2, 0ull);
   }
 }

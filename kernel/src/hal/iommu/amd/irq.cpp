@@ -1,14 +1,36 @@
-#include <algorithm>
-#include <math/maths.hpp>
+module;
 
-#include "drivers/pci.hpp"
-#include "internal.hpp"
+#include "hal/iommu/backend_macros.hpp"
+
+module erebus.kernel;
+
+import erebus.base;
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_amd_iommu;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::hw::iommu::amd {
 namespace detail {
 void write_irte_basic(const RemapTable& table, std::uint32_t index, const Interrupt& irq) noexcept {
   auto* entry = reinterpret_cast<std::uint32_t*>(table.entries) + index;
-  const auto val = static_cast<std::uint32_t>(
+  auto val = static_cast<std::uint32_t>(
       regs::IRTE_REMAP_EN | (irq.level_triggered ? regs::IRTE_RQ_EOI : 0) |
       ((irq.destination & 0xFF) << 8) | (std::uint32_t{irq.vector} << 16));
   __atomic_store_n(entry, val, __ATOMIC_RELEASE);
@@ -16,25 +38,25 @@ void write_irte_basic(const RemapTable& table, std::uint32_t index, const Interr
 
 void write_irte_wide(const RemapTable& table, std::uint32_t index, const Interrupt& irq) noexcept {
   std::uint64_t* entry = &table.entries[std::size_t{index} * 2];
-  const std::uint64_t low = regs::IRTE_REMAP_EN | (irq.level_triggered ? regs::IRTE_RQ_EOI : 0) |
-                            (std::uint64_t{irq.destination & 0xFFFFFF} << 8);
-  const std::uint64_t high = irq.vector | (std::uint64_t{irq.destination >> 24} << 56);
+  std::uint64_t low = regs::IRTE_REMAP_EN | (irq.level_triggered ? regs::IRTE_RQ_EOI : 0) |
+                      (std::uint64_t{irq.destination & 0xFFFFFF} << 8);
+  std::uint64_t high = irq.vector | (std::uint64_t{irq.destination >> 24} << 56);
   store_both(entry, low, high);
 }
 
 void move_irte_basic(const RemapTable& table, std::uint32_t index, const Interrupt& irq) noexcept {
   auto* entry = reinterpret_cast<std::uint32_t*>(table.entries) + index;
-  const std::uint32_t moved = (*entry & ~((0xFFu << 8) | (0xFFu << 16))) |
-                              ((irq.destination & 0xFF) << 8) | (std::uint32_t{irq.vector} << 16);
+  std::uint32_t moved = (*entry & ~((0xFFu << 8) | (0xFFu << 16))) |
+                        ((irq.destination & 0xFF) << 8) | (std::uint32_t{irq.vector} << 16);
   __atomic_store_n(entry, moved, __ATOMIC_RELEASE);
 }
 
 void move_irte_wide(const RemapTable& table, std::uint32_t index, const Interrupt& irq) noexcept {
   std::uint64_t* entry = &table.entries[std::size_t{index} * 2];
-  const std::uint64_t low = (entry[0] & ~(std::uint64_t{0xFFFFFF} << 8)) |
-                            (std::uint64_t{irq.destination & 0xFFFFFF} << 8);
-  const std::uint64_t high = (entry[1] & ~(std::uint64_t{0xFF} | (std::uint64_t{0xFF} << 56))) |
-                             irq.vector | (std::uint64_t{irq.destination >> 24} << 56);
+  std::uint64_t low = (entry[0] & ~(std::uint64_t{0xFFFFFF} << 8)) |
+                      (std::uint64_t{irq.destination & 0xFFFFFF} << 8);
+  std::uint64_t high = (entry[1] & ~(std::uint64_t{0xFF} | (std::uint64_t{0xFF} << 56))) |
+                       irq.vector | (std::uint64_t{irq.destination >> 24} << 56);
   store_both(entry, low, high);
 }
 
@@ -52,7 +74,7 @@ namespace {
 }
 
 [[nodiscard]] std::uint8_t table_order(std::uint8_t length) noexcept {
-  const std::uint8_t bytes = table_bytes_log2(length);
+  std::uint8_t bytes = table_bytes_log2(length);
   return static_cast<std::uint8_t>(bytes > 12 ? bytes - 12 : 0);
 }
 
@@ -63,11 +85,11 @@ struct Outgrown {
 
 void point_device_at(const RemapTable& table) noexcept {
   std::uint64_t* dte = entry_of(table.segment, table.device);
-  const std::uint64_t word = (dte[2] & ~((std::uint64_t{0xF} << regs::DTE_TABLE_LENGTH_SHIFT) |
-                                         0x000FFFFFFFFFFFC0ul | (3ul << 60))) |
-                             regs::DTE_INTERRUPTS_VALID |
-                             (std::uint64_t{table.length} << regs::DTE_TABLE_LENGTH_SHIFT) |
-                             phys_of(table.entries).value() | regs::DTE_REMAP;
+  std::uint64_t word = (dte[2] & ~((std::uint64_t{0xF} << regs::DTE_TABLE_LENGTH_SHIFT) |
+                                   0x000FFFFFFFFFFFC0ul | (3ul << 60))) |
+                       regs::DTE_INTERRUPTS_VALID |
+                       (std::uint64_t{table.length} << regs::DTE_TABLE_LENGTH_SHIFT) |
+                       phys_of(table.entries).value() | regs::DTE_REMAP;
   __atomic_store_n(&dte[2], word, __ATOMIC_RELEASE);
 }
 
@@ -105,14 +127,14 @@ void point_device_at(const RemapTable& table) noexcept {
     return std::nullopt;
   }
 
-  const auto length = static_cast<std::uint8_t>(table.length + 1);
+  auto length = static_cast<std::uint8_t>(table.length + 1);
   std::uint64_t* bigger = new_table(table_order(length));
   if (bigger == nullptr) [[unlikely]] {
     return std::nullopt;
   }
 
   std::memcpy(bigger, table.entries, std::size_t{1} << table_bytes_log2(table.length));
-  const Outgrown old{.entries = table.entries, .order = table_order(table.length)};
+  Outgrown old{.entries = table.entries, .order = table_order(table.length)};
   table.entries = bigger;
   table.length = length;
   point_device_at(table);
@@ -128,7 +150,7 @@ void give_back(const Outgrown& old) noexcept {
 [[nodiscard]] std::expected<std::uint32_t, Error> take_indices(RemapTable& table,
                                                                std::uint32_t limit,
                                                                std::uint32_t count) noexcept {
-  const std::uint64_t block = klib::maths::bit_mask<std::uint64_t>(count);
+  std::uint64_t block = klib::maths::bit_mask<std::uint64_t>(count);
   for (std::uint32_t word = 0; word * 64 < limit; ++word) {
     for (std::uint32_t bit = 0; bit < 64; bit += count) {
       if ((table.used[word] & (block << bit)) == 0) {
@@ -153,7 +175,7 @@ void give_back(const Outgrown& old) noexcept {
   std::array<Outgrown, regs::MAX_IRT_LENGTH> outgrown{};
   std::size_t grown = 0;
   {
-    const Guard guard{g_table_lock};
+    Guard guard{g_table_lock};
     RemapTable* table = table_for(segment, device);
     if (table == nullptr) [[unlikely]] {
       return std::unexpected(Error::OutOfMemory);
@@ -165,7 +187,7 @@ void give_back(const Outgrown& old) noexcept {
         break;
       }
 
-      const auto old = grow(*table);
+      auto old = grow(*table);
       if (!old) [[unlikely]] {
         break;
       }
@@ -202,14 +224,14 @@ void give_back(const Outgrown& old) noexcept {
   constexpr std::uint16_t MSI_MULTIPLE = 0x7u << 4;
   constexpr std::uint16_t MSI_64BIT = 1u << 7;
 
-  const auto at_res = drivers::pci::find_capability(function, MSI_CAP_ID);
+  auto at_res = drivers::pci::find_capability(function, MSI_CAP_ID);
   if (!at_res) {
     return false;
   }
 
-  const std::uint16_t at = *at_res;
-  const std::uint16_t control = drivers::pci::read<std::uint16_t>(function, at + 2).value_or(0);
-  const bool wide = (control & MSI_64BIT) != 0;
+  std::uint16_t at = *at_res;
+  std::uint16_t control = drivers::pci::read<std::uint16_t>(function, at + 2).value_or(0);
+  bool wide = (control & MSI_64BIT) != 0;
   (void)drivers::pci::write<std::uint32_t>(function, at + 4, address);
   if (wide) {
     (void)drivers::pci::write<std::uint32_t>(function, at + 8, 0);
@@ -232,14 +254,14 @@ std::expected<IoApicRoute, Error> remap_ioapic(std::uint8_t ioapic_id,
 
     constexpr std::uint32_t IOAPIC_INDICES = 256;
     std::size_t table = 0;
-    const auto index = detail::remap(detail::g_ioapics[i].segment, detail::g_ioapics[i].device, irq,
-                                     IOAPIC_INDICES, 1, table);
+    auto index = detail::remap(detail::g_ioapics[i].segment, detail::g_ioapics[i].device, irq,
+                               IOAPIC_INDICES, 1, table);
     if (!index) {
       return std::unexpected(index.error());
     }
 
-    const std::uint64_t entry = *index | (irq.active_low ? std::uint64_t{1} << 13 : 0) |
-                                (irq.level_triggered ? std::uint64_t{1} << 15 : 0);
+    std::uint64_t entry = *index | (irq.active_low ? std::uint64_t{1} << 13 : 0) |
+                          (irq.level_triggered ? std::uint64_t{1} << 15 : 0);
     return IoApicRoute{
         .handle = {.unit = static_cast<std::uint32_t>(table), .index = *index},
         .redirection_entry = entry,
@@ -256,7 +278,7 @@ std::expected<MsiRoute, Error> remap_msi(Source source, const Interrupt& irq,
   }
 
   std::size_t table = 0;
-  const auto index =
+  auto index =
       detail::remap(source.segment, source.requester_id, irq, regs::MAX_IRT_ENTRIES, count, table);
   if (!index) {
     return std::unexpected(index.error());
@@ -278,7 +300,7 @@ std::expected<void, Error> retarget(Remapped handle, const Interrupt& irq) noexc
   std::uint16_t segment;
   std::uint16_t device;
   {
-    const detail::Guard guard{detail::g_table_lock};
+    detail::Guard guard{detail::g_table_lock};
     if (handle.unit >= detail::g_table_count || handle.count == 0) [[unlikely]] {
       return std::unexpected(Error::NotFound);
     }
@@ -290,7 +312,7 @@ std::expected<void, Error> retarget(Remapped handle, const Interrupt& irq) noexc
     }
 
     for (std::uint32_t i = 0; i < handle.count; ++i) {
-      const std::uint32_t index = handle.index + i;
+      std::uint32_t index = handle.index + i;
       if ((table.used[index / 64] & (std::uint64_t{1} << (index % 64))) == 0) [[unlikely]] {
         return std::unexpected(Error::NotFound);
       }
@@ -314,7 +336,7 @@ void release(Remapped handle) noexcept {
   std::uint16_t segment;
   std::uint16_t device;
   {
-    const detail::Guard guard{detail::g_table_lock};
+    detail::Guard guard{detail::g_table_lock};
     if (handle.unit >= detail::g_table_count || handle.count == 0 || handle.count > 32 ||
         handle.index % handle.count != 0 ||
         handle.index >= detail::entries_of(detail::g_tables[handle.unit])) [[unlikely]] {
@@ -322,8 +344,7 @@ void release(Remapped handle) noexcept {
     }
 
     detail::RemapTable& table = detail::g_tables[handle.unit];
-    const std::uint64_t bits = klib::maths::bit_mask<std::uint64_t>(handle.count)
-                               << (handle.index % 64);
+    std::uint64_t bits = klib::maths::bit_mask<std::uint64_t>(handle.count) << (handle.index % 64);
     if ((table.used[handle.index / 64] & bits) != bits) [[unlikely]] {
       return;
     }
@@ -343,18 +364,17 @@ void release(Remapped handle) noexcept {
 void poll_faults() noexcept {
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     detail::Unit& unit = detail::g_units[i];
-    const utils::IrqSaveGuard guard{unit.fault_lock};
-    const std::uint64_t status = unit.regs.read<std::uint64_t>(regs::STATUS);
-    const auto tail =
-        static_cast<std::uint32_t>(unit.regs.read<std::uint64_t>(regs::EVENT_TAIL) >> 4) %
-        regs::RING_ENTRIES;
+    utils::IrqSaveGuard guard{unit.fault_lock};
+    std::uint64_t status = unit.regs.read<std::uint64_t>(regs::STATUS);
+    auto tail = static_cast<std::uint32_t>(unit.regs.read<std::uint64_t>(regs::EVENT_TAIL) >> 4) %
+                regs::RING_ENTRIES;
 
     while (unit.event_head != tail) {
       const std::uint64_t* event = &unit.events[unit.event_head * 2];
-      const auto d0 = static_cast<std::uint32_t>(event[0]);
-      const auto d1 = static_cast<std::uint32_t>(event[0] >> 32);
-      const std::uint32_t code = d1 >> 28;
-      const auto flags = static_cast<std::uint16_t>((d1 >> 16) & 0xFFF);
+      auto d0 = static_cast<std::uint32_t>(event[0]);
+      auto d1 = static_cast<std::uint32_t>(event[0] >> 32);
+      std::uint32_t code = d1 >> 28;
+      auto flags = static_cast<std::uint16_t>((d1 >> 16) & 0xFFF);
       constexpr std::uint16_t FLAG_WRITE = 1u << 5;
 
       iommu::detail::record_fault(Fault{
@@ -372,7 +392,7 @@ void poll_faults() noexcept {
     }
 
     unit.regs.write<std::uint64_t>(regs::EVENT_HEAD, std::uint64_t{unit.event_head} << 4);
-    const std::uint64_t w1c = status & (regs::STATUS_EVENT_OVERFLOW | regs::STATUS_EVENT_LOG_INT);
+    std::uint64_t w1c = status & (regs::STATUS_EVENT_OVERFLOW | regs::STATUS_EVENT_LOG_INT);
     if (w1c != 0) {
       unit.regs.write<std::uint64_t>(regs::STATUS, w1c);
     }
@@ -380,7 +400,7 @@ void poll_faults() noexcept {
     // Re-arm event logging if an overflow stopped EventLogRun.
     if ((status & regs::STATUS_EVENT_OVERFLOW) != 0 &&
         (unit.regs.read<std::uint64_t>(regs::STATUS) & regs::STATUS_EVENT_LOG_RUN) == 0) {
-      const std::uint64_t ctrl = unit.regs.read<std::uint64_t>(regs::CONTROL);
+      std::uint64_t ctrl = unit.regs.read<std::uint64_t>(regs::CONTROL);
       unit.regs.write<std::uint64_t>(regs::CONTROL, ctrl & ~regs::EVENT_LOG_ENABLE);
       unit.regs.write<std::uint64_t>(regs::EVENT_HEAD, 0);
       unit.regs.write<std::uint64_t>(regs::EVENT_TAIL, 0);
@@ -391,8 +411,8 @@ void poll_faults() noexcept {
 }
 
 bool enable_fault_interrupts(std::uint32_t destination, std::uint8_t vector) noexcept {
-  const bool x2apic = percpu::lapic().mode() == apic::ApicMode::x2APIC;
-  const auto uses_xt = [x2apic](const detail::Unit& unit) {
+  bool x2apic = percpu::lapic().mode() == apic::ApicMode::x2APIC;
+  auto uses_xt = [x2apic](const detail::Unit& unit) {
     return x2apic && (unit.features & regs::EFR_X2APIC) != 0;
   };
 
@@ -402,8 +422,8 @@ bool enable_fault_interrupts(std::uint32_t destination, std::uint8_t vector) noe
     }
   }
 
-  const std::uint64_t xt = (std::uint64_t{destination & 0xFF'FFFFu} << 8) |
-                           (std::uint64_t{vector} << 32) | (std::uint64_t{destination >> 24} << 56);
+  std::uint64_t xt = (std::uint64_t{destination & 0xFF'FFFFu} << 8) |
+                     (std::uint64_t{vector} << 32) | (std::uint64_t{destination >> 24} << 56);
 
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     detail::Unit& unit = detail::g_units[i];
@@ -413,7 +433,7 @@ bool enable_fault_interrupts(std::uint32_t destination, std::uint8_t vector) noe
       unit.regs.write<std::uint64_t>(regs::EVENT_INTERRUPT_XT, xt);
       control |= regs::INTCAPXT_ENABLE;
     } else {
-      const auto function = drivers::pci::Address::from_requester_id(unit.segment, unit.device_id);
+      auto function = drivers::pci::Address::from_requester_id(unit.segment, unit.device_id);
       if (!detail::point_msi(function, 0xFEE00000u | (destination << 12), vector)) {
         return false;
       }

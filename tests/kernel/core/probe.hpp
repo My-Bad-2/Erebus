@@ -3,13 +3,7 @@
 // dead object is caught the moment anyone looks at it.
 #pragma once
 
-#include <atomic>
-#include <cstdint>
-#include <time/chrono.hpp>
 
-#include "../sched/support.hpp"
-#include "core/cap.hpp"
-#include "utils/rcu/rcu.hpp"
 
 namespace kernel::testing::core_probe {
 namespace ipc = core::ipc;

@@ -1,7 +1,10 @@
 #include <cstring>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.ktest;
 
 #include "buffers.hpp"
-#include "ktest.hpp"
 
 namespace ktest::strings {
 namespace {
@@ -75,13 +78,13 @@ KTEST(Strchr, agrees_with_a_plain_loop_on_random_strings) {
 
   for (std::uint32_t round = 0; round < 2000; ++round) {
     char* str = g_buffer + 128 + round % 8;
-    const std::size_t length = round % 41;
+    std::size_t length = round % 41;
     for (std::size_t i = 0; i < length; ++i) {
       str[i] = ALPHABET[rng.below(sizeof(ALPHABET))];
     }
     str[length] = '\0';
 
-    for (const char ch : WANTED) {
+    for (char ch : WANTED) {
       KREQUIRE_EQ(static_cast<const char*>(std::strchr(str, ch)), first_of(str, ch));
       KREQUIRE_EQ(static_cast<const char*>(std::strrchr(str, ch)), last_of(str, ch));
     }

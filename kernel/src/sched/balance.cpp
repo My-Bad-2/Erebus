@@ -1,19 +1,19 @@
-#include "sched/balance.hpp"
+module erebus.kernel;
 
-#include <algorithm>
-#include <bit>
-#include <span>
-#include <tuple>
-
-#include "drivers/clock.hpp"
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "memory/heap.hpp"
-#include "memory/pmm/bootstrap.hpp"
-#include "sched/scheduler.hpp"
-#include "utils/lock.hpp"
-#include "utils/logger.hpp"
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::sched {
 namespace {
@@ -39,7 +39,7 @@ struct CpuRecord {
 };
 
 [[nodiscard]] std::uint32_t claim_in(NumaDomain& domain) noexcept {
-  const std::uint32_t cpu = domain.claim_idle_core();
+  std::uint32_t cpu = domain.claim_idle_core();
   return cpu != NumaDomain::NO_CPU ? cpu : domain.claim_idle_cpu();
 }
 
@@ -51,16 +51,16 @@ struct CpuRecord {
     return smp::is_online(favorite) ? favorite : self.cpu_id();
   }
 
-  const auto sample = [&] {
-    const auto idx = static_cast<std::uint32_t>(
+  auto sample = [&] {
+    auto idx = static_cast<std::uint32_t>(
         (static_cast<std::uint64_t>(static_cast<std::uint32_t>(self.next_random())) *
          home.cpu_count()) >>
         32);
     return home.cpu_at(idx);
   };
 
-  const std::uint32_t first = smp::is_online(favorite) ? favorite : sample();
-  const std::uint32_t second = sample();
+  std::uint32_t first = smp::is_online(favorite) ? favorite : sample();
+  std::uint32_t second = sample();
 
   if (!smp::is_online(first)) {
     return smp::is_online(second) ? second : self.cpu_id();
@@ -136,9 +136,9 @@ SharingShifts sharing_shifts(std::span<const hw::TopologyInfo> levels,
       continue;
     }
 
-    const auto shift = cache.threads_sharing > 1
-                           ? static_cast<std::uint32_t>(std::bit_width(cache.threads_sharing - 1))
-                           : 0u;
+    auto shift = cache.threads_sharing > 1
+                     ? static_cast<std::uint32_t>(std::bit_width(cache.threads_sharing - 1))
+                     : 0u;
     if (cache.level == 2) {
       mid_level_shift = shift;
     }
@@ -161,9 +161,9 @@ namespace balance {
 // Every node's domain, with slots sorted by what the CPUs share, so that any group of them ends up
 // in one piece.
 void build_domains() noexcept {
-  const std::uint32_t cpus = smp::possible_cpus();
-  const std::uint32_t nodes = smp::node_count();
-  const SharingShifts shifts = sharing_shifts(*hw::percpu::self()->info);
+  std::uint32_t cpus = smp::possible_cpus();
+  std::uint32_t nodes = smp::node_count();
+  SharingShifts shifts = sharing_shifts(*hw::percpu::self()->info);
 
   auto* records = static_cast<CpuRecord*>(memory::heap::kmalloc(sizeof(CpuRecord) * cpus));
   auto* placements = static_cast<CpuPlacement*>(memory::heap::kmalloc(sizeof(CpuPlacement) * cpus));
@@ -187,7 +187,7 @@ void build_domains() noexcept {
     ++node_cpus[entry.numa_node];
   }
 
-  const std::span sorted{records, cpus};
+  std::span sorted{records, cpus};
   std::ranges::sort(sorted, [](const CpuRecord& a, const CpuRecord& b) {
     return std::tie(a.node, a.package, a.cache, a.cluster, a.core, a.cpu) <
            std::tie(b.node, b.package, b.cache, b.cluster, b.core, b.cpu);
@@ -195,7 +195,7 @@ void build_domains() noexcept {
 
   std::uint32_t next_record = 0;
   for (std::uint32_t node = 0; node < nodes; ++node) {
-    const std::uint32_t count = node_cpus[node];
+    std::uint32_t count = node_cpus[node];
     for (std::uint32_t slot = 0; slot < count; ++slot) {
       const CpuRecord& record = records[next_record++];
       placements[slot] = {.cpu = record.cpu,
@@ -214,7 +214,7 @@ void build_domains() noexcept {
       }
     }
 
-    const std::span nearby{neighbors, neighbor_count};
+    std::span nearby{neighbors, neighbor_count};
     std::ranges::sort(nearby, {}, [node](std::uint32_t other) {
       return memory::pmm::g_topology.get_latency(node, other);
     });
@@ -240,7 +240,7 @@ void build_domains() noexcept {
 }
 
 void publish_capacities() noexcept {
-  const std::uint32_t cpus = smp::possible_cpus();
+  std::uint32_t cpus = smp::possible_cpus();
 
   std::uint32_t fastest = 0;
   for (std::uint32_t cpu = 0; cpu < cpus; ++cpu) {
@@ -252,7 +252,7 @@ void publish_capacities() noexcept {
   for (std::uint32_t cpu = 0; cpu < cpus; ++cpu) {
     if (smp::is_online(cpu)) {
       RunQueue& rq = Scheduler::cpu_runqueue(cpu);
-      const std::uint32_t capacity = scale_capacity(rq.capacity(), fastest);
+      std::uint32_t capacity = scale_capacity(rq.capacity(), fastest);
 
       rq.set_capacity(capacity);
       if (NumaDomain* domain = rq.domain(); domain != nullptr) {
@@ -263,12 +263,12 @@ void publish_capacities() noexcept {
 }
 
 std::uint32_t select_cpu(const Thread& thread) noexcept {
-  const std::uint32_t last = thread.cpu_id();
+  std::uint32_t last = thread.cpu_id();
   if (thread.is_pinned()) {
     return last;
   }
 
-  const bool last_online = smp::is_online(last);
+  bool last_online = smp::is_online(last);
 
   std::uint32_t node = thread.preferred_numa_node();
   if (node >= smp::node_count()) {
@@ -277,25 +277,24 @@ std::uint32_t select_cpu(const Thread& thread) noexcept {
 
   NumaDomain& home = Scheduler::numa_domain(node);
 
-  const bool last_is_home = last_online && smp::entry(last).numa_node == node;
+  bool last_is_home = last_online && smp::entry(last).numa_node == node;
   if (last_is_home) {
-    const std::uint32_t slot = smp::entry(last).node_slot;
+    std::uint32_t slot = smp::entry(last).node_slot;
     if (home.claim_cpu(slot)) {
       return last;
     }
 
-    if (const std::uint32_t cpu = home.claim_near(slot); cpu != NumaDomain::NO_CPU) {
+    if (std::uint32_t cpu = home.claim_near(slot); cpu != NumaDomain::NO_CPU) {
       return cpu;
     }
   }
 
-  if (const std::uint32_t cpu = claim_in(home); cpu != NumaDomain::NO_CPU) {
+  if (std::uint32_t cpu = claim_in(home); cpu != NumaDomain::NO_CPU) {
     return cpu;
   }
 
-  for (const std::uint32_t neighbor : home.neighbors()) {
-    if (const std::uint32_t cpu = claim_in(Scheduler::numa_domain(neighbor));
-        cpu != NumaDomain::NO_CPU) {
+  for (std::uint32_t neighbor : home.neighbors()) {
+    if (std::uint32_t cpu = claim_in(Scheduler::numa_domain(neighbor)); cpu != NumaDomain::NO_CPU) {
       return cpu;
     }
   }
@@ -306,7 +305,7 @@ std::uint32_t select_cpu(const Thread& thread) noexcept {
 // A CPU only looks for work on its way to sleep, so a sleeping one must be told. This needs a
 // real IPI even under MWAIT: the work is on another CPU's queue, not the one it watches.
 void offer_spare_work(RunQueue& rq) noexcept {
-  const std::uint32_t spare = rq.spare();
+  std::uint32_t spare = rq.spare();
   NumaDomain* home = rq.domain();
   if (spare == 0 || home == nullptr) {
     return;
@@ -324,7 +323,7 @@ void offer_spare_work(RunQueue& rq) noexcept {
   }
 
   if (helper == NumaDomain::NO_CPU && spare >= REMOTE_STEAL_THRESHOLD) {
-    for (const std::uint32_t node : home->neighbors()) {
+    for (std::uint32_t node : home->neighbors()) {
       helper = Scheduler::numa_domain(node).claim_idle_cpu();
       if (helper != NumaDomain::NO_CPU) {
         break;
@@ -348,7 +347,7 @@ bool steal_work(RunQueue& rq) noexcept {
   const NumaDomain& home = *rq.domain();
   Thread* stolen = steal_near(home, rq.slot(), rq.cpu_id(), attempts);
 
-  for (const std::uint32_t node : home.neighbors()) {
+  for (std::uint32_t node : home.neighbors()) {
     if (stolen != nullptr || attempts == 0) {
       break;
     }

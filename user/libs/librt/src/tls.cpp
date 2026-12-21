@@ -1,12 +1,10 @@
-#include "tls.hpp"
+module erebus.rt;
 
-#include <bit>
-#include <cstdint>
-#include <cstring>
-#include <math/maths.hpp>
-#include <new>
-
-#include "sys/syscalls.hpp"
+import std;
+import erebus.base;
+import erebus.libc;
+import erebus.sys;
+import :tls;
 
 extern "C" {
 [[gnu::visibility("hidden")]] extern const std::byte __tdata_start[];
@@ -35,11 +33,11 @@ struct Layout {
 }
 
 [[nodiscard]] Layout layout(std::size_t alignment) noexcept {
-  const auto start = reinterpret_cast<std::uintptr_t>(__tdata_start);
+  auto start = reinterpret_cast<std::uintptr_t>(__tdata_start);
 
-  const std::size_t tls_bytes =
+  std::size_t tls_bytes =
       ulib::maths::align_up(reinterpret_cast<std::uintptr_t>(__tbss_end) - start, alignment);
-  const std::size_t tp_offset = ulib::maths::align_up(tls_bytes, alignof(Tcb));
+  std::size_t tp_offset = ulib::maths::align_up(tls_bytes, alignof(Tcb));
   return Layout{
       .file_bytes = reinterpret_cast<std::uintptr_t>(__tdata_end) - start,
       .tls_bytes = tls_bytes,
@@ -50,13 +48,13 @@ struct Layout {
 }  // namespace
 
 sys::Result<Tcb*> create() noexcept {
-  const std::size_t alignment = tls_alignment();
+  std::size_t alignment = tls_alignment();
   if (!std::has_single_bit(alignment) || alignment > PAGE_SIZE) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidAlignment);
   }
 
-  const Layout layout = tls::layout(alignment);
-  const auto block = sys::mem::allocate(layout.block_bytes, sys::AccessFlags::ReadWrite);
+  Layout layout = tls::layout(alignment);
+  auto block = sys::mem::allocate(layout.block_bytes, sys::AccessFlags::ReadWrite);
   if (!block) [[unlikely]] {
     return std::unexpected(block.error());
   }
@@ -94,7 +92,7 @@ sys::CapId park_notification() noexcept {
   asm("movq %%fs:0, %0" : "=r"(tcb));
 
   if (tcb->park.is_null()) [[unlikely]] {
-    if (const auto created = sys::cap::create_notification()) {
+    if (auto created = sys::cap::create_notification()) {
       tcb->park = *created;
     }
   }

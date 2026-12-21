@@ -6,27 +6,15 @@
 // What it shows: a function reaches the memory its domain maps, as mapped, and nothing else, not
 // even with the physical address of a frame; a mapping that is gone is gone for the device too, at
 // once; and an MSI arrives through the remapping table, and stops arriving when its entry goes.
-#include "hal/iommu/iommu.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <atomic>
-#include <cstdint>
-#include <optional>
-#include <time/chrono.hpp>
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "../sched/support.hpp"
-#include "core/ipc/driver_caps.hpp"
-#include "drivers/pci.hpp"
-#include "hal/apic/ioapic.hpp"
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/io.hpp"
-#include "hal/smp/percpu.hpp"
-#include "ktest.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm.hpp"
-#include "memory/vmm/vma/vma.hpp"
 #include "pci_support.hpp"
-#include "sched/sleep.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -75,18 +63,18 @@ struct Edu {
     return found;
   }
 
-  const auto function = pci_support::find(EDU_VENDOR, EDU_DEVICE);
+  auto function = pci_support::find(EDU_VENDOR, EDU_DEVICE);
   if (!function) {
     return std::nullopt;
   }
 
-  const auto bar = pci_support::memory_bar(*function, 0);
+  auto bar = pci_support::memory_bar(*function, 0);
   if (!bar) {
     return std::nullopt;
   }
 
   // Not map_device_registers(): that would keep the BAR from the user tests' driver for good.
-  const auto mapped = memory::vmm::kernel_space()->map_mmio(bar->base, bar->size);
+  auto mapped = memory::vmm::kernel_space()->map_mmio(bar->base, bar->size);
   if (!mapped) {
     return std::nullopt;
   }
@@ -134,7 +122,7 @@ class Frame {
     static std::array<PhysicalAddress, 4096> passed{};
     std::size_t held = 0;
     while (held < passed.size()) {
-      const auto page = memory::pmm::alloc_pages_zeroed(memory::pmm::PageMobility::Unmovable, 0);
+      auto page = memory::pmm::alloc_pages_zeroed(memory::pmm::PageMobility::Unmovable, 0);
       if (!page) {
         break;
       }
@@ -200,8 +188,8 @@ class TestDomain {
 
 // Puts @p seed's pattern into the edu's own buffer, through a domain of its own for the moment.
 [[nodiscard]] bool load_device_buffer(const Edu& device, std::uint8_t seed) noexcept {
-  const Frame source;
-  const TestDomain domain;
+  Frame source;
+  TestDomain domain;
   if (!source.valid() || !domain.valid()) {
     return false;
   }
@@ -231,8 +219,8 @@ class TestDomain {
 // 00:00.0, a function that is not there reads as all ones, and what no window covers, or does not
 // fit in a function's 4 KiB, is refused.
 KTEST(Pci, configuration_space_answers_through_ecam) {
-  const pci::Address host{};
-  const auto class_code = pci::read<std::uint32_t>(host, pci_support::CLASS);
+  pci::Address host{};
+  auto class_code = pci::read<std::uint32_t>(host, pci_support::CLASS);
   if (!class_code) {
     KTEST_SKIP("no ECAM (MCFG) on this machine");
   }
@@ -251,7 +239,7 @@ KTEST(Pci, configuration_space_answers_through_ecam) {
 // The edu's registers through BAR 0: its ID, and the liveness register, which hands back the
 // complement of what was written.
 KTEST(Pci, the_edu_answers_through_its_bar) {
-  const auto device = edu();
+  auto device = edu();
   if (!device) {
     KTEST_SKIP("no edu device (-device edu)");
   }
@@ -269,8 +257,8 @@ KTEST(Iommu, a_domain_maps_and_unmaps) {
     KTEST_SKIP("no IOMMU translating DMA");
   }
 
-  const TestDomain domain;
-  const Frame frame;
+  TestDomain domain;
+  Frame frame;
   KREQUIRE(domain.valid() && frame.valid());
 
   KEXPECT(iommu::map(*domain, IOVA, frame.phys(), PAGE_SIZE, IoAccess::ReadWrite));
@@ -295,9 +283,9 @@ KTEST(Iommu, a_domain_maps_and_unmaps) {
 KTEST(Iommu, a_device_reaches_what_its_domain_maps) {
   REQUIRE_DMA_REMAPPING_AND_EDU(device);
 
-  const TestDomain domain;
-  const Frame from;
-  const Frame to;
+  TestDomain domain;
+  Frame from;
+  Frame to;
   KREQUIRE(domain.valid() && from.valid() && to.valid());
   from.fill(0x31);
 
@@ -310,7 +298,7 @@ KTEST(Iommu, a_device_reaches_what_its_domain_maps) {
   KEXPECT(to.holds(0x31));
 
   // One domain at a time.
-  const TestDomain other;
+  TestDomain other;
   KREQUIRE(other.valid());
   KEXPECT_EQ(iommu::attach(*other, device->source()).error_or(Error::Success), Error::InvalidState);
   KEXPECT(iommu::detach(*domain, device->source()));
@@ -322,7 +310,7 @@ KTEST(Iommu, a_device_reaches_what_its_domain_maps) {
 KTEST(Iommu, a_device_in_no_domain_reaches_nothing) {
   REQUIRE_DMA_REMAPPING_AND_EDU(device);
 
-  const Frame target{Frame::Low{}};
+  Frame target{Frame::Low{}};
   if (!target.valid()) {
     KTEST_SKIP("no free page below 256 MiB for the edu to aim at");
   }
@@ -330,12 +318,12 @@ KTEST(Iommu, a_device_in_no_domain_reaches_nothing) {
   KREQUIRE(load_device_buffer(*device, 0x47));
   target.fill(0x99);
 
-  const std::uint64_t faults = iommu::fault_count();
+  std::uint64_t faults = iommu::fault_count();
   KEXPECT(dma(*device, target.phys().value(), PAGE_SIZE, true));
   KEXPECT(target.holds(0x99));
   KEXPECT_GT(iommu::fault_count(), faults);
 
-  const auto fault = iommu::last_fault();
+  auto fault = iommu::last_fault();
   KREQUIRE(fault.has_value());
   KEXPECT(fault->source == device->source());
   KEXPECT(fault->write || !faults_say_where());
@@ -348,13 +336,13 @@ KTEST(Iommu, a_fault_raises_an_interrupt) {
     KTEST_SKIP("the IOMMU cannot interrupt the CPU that set it up");
   }
 
-  const Frame target{Frame::Low{}};
+  Frame target{Frame::Low{}};
   if (!target.valid()) {
     KTEST_SKIP("no free page below 256 MiB for the edu to aim at");
   }
 
   (void)iommu::fault_count();  // What the IOMMU recorded so far is out of the way.
-  const std::uint64_t interrupts = iommu::fault_interrupts();
+  std::uint64_t interrupts = iommu::fault_interrupts();
   KEXPECT(dma(*device, target.phys().value(), PAGE_SIZE, true));
   KEXPECT(support::wait_for([&] { return iommu::fault_interrupts() > interrupts; },
                             Duration::seconds(2)));
@@ -365,8 +353,8 @@ KTEST(Iommu, a_fault_raises_an_interrupt) {
 KTEST(Iommu, a_device_gets_only_what_is_mapped_as_mapped) {
   REQUIRE_DMA_REMAPPING_AND_EDU(device);
 
-  const TestDomain domain;
-  const Frame read_only;
+  TestDomain domain;
+  Frame read_only;
   KREQUIRE(domain.valid() && read_only.valid());
   KREQUIRE(load_device_buffer(*device, 0x10));
   read_only.fill(0xC3);
@@ -382,7 +370,7 @@ KTEST(Iommu, a_device_gets_only_what_is_mapped_as_mapped) {
   faults = iommu::fault_count();
   KEXPECT(dma(*device, IOVA + 16 * PAGE_SIZE, PAGE_SIZE, true));
   KEXPECT_GT(iommu::fault_count(), faults);
-  const auto fault = iommu::last_fault();
+  auto fault = iommu::last_fault();
   KREQUIRE(fault.has_value());
   KEXPECT(fault->source == device->source());
   if (faults_say_where()) {
@@ -397,9 +385,9 @@ KTEST(Iommu, a_device_gets_only_what_is_mapped_as_mapped) {
 KTEST(Iommu, an_unmapped_page_is_gone_for_the_device_at_once) {
   REQUIRE_DMA_REMAPPING_AND_EDU(device);
 
-  const TestDomain domain;
-  const Frame frame;
-  const Frame next;
+  TestDomain domain;
+  Frame frame;
+  Frame next;
   KREQUIRE(domain.valid() && frame.valid() && next.valid());
   KREQUIRE(load_device_buffer(*device, 0x55));
   next.fill(0x66);
@@ -413,7 +401,7 @@ KTEST(Iommu, an_unmapped_page_is_gone_for_the_device_at_once) {
   // Something else in the device's buffer, for a write that went through to show.
   KEXPECT(dma(*device, IOVA + PAGE_SIZE, PAGE_SIZE, false));
   iommu::unmap(*domain, IOVA, PAGE_SIZE);
-  const std::uint64_t faults = iommu::fault_count();
+  std::uint64_t faults = iommu::fault_count();
   KEXPECT(dma(*device, IOVA, PAGE_SIZE, true));
   KEXPECT(frame.holds(0x55));
   KEXPECT_GT(iommu::fault_count(), faults);
@@ -437,12 +425,11 @@ KTEST(Iommu, a_pool_buffer_in_a_domain_is_reached_at_its_iovas) {
 
   memory::vmm::AddressSpace& space = *memory::vmm::kernel_space();
   std::array<core::ipc::DmaSegment, 2> segments{};
-  const auto buffer =
-      (*pool)->allocate(space, ALL, 2 * PAGE_SIZE, false, memory::vmm::CacheMode::WriteBack,
-                        segments, &**domain, ALL);
+  auto buffer = (*pool)->allocate(space, ALL, 2 * PAGE_SIZE, false,
+                                  memory::vmm::CacheMode::WriteBack, segments, &**domain, ALL);
   KREQUIRE(buffer.has_value());
 
-  const std::uint64_t first = segments[0].phys_addr;
+  std::uint64_t first = segments[0].phys_addr;
   KEXPECT_EQ(buffer->first_phys_addr.value(), first);
   KEXPECT_EQ(segments[1].phys_addr, first + PAGE_SIZE);
   KEXPECT(first >= (std::uint64_t{1} << 20) && first + 2 * PAGE_SIZE <= EDU_REACH);
@@ -466,7 +453,7 @@ KTEST(Iommu, a_pool_buffer_in_a_domain_is_reached_at_its_iovas) {
   KEXPECT((*pool)->free(space, ALL, buffer->virt_addr));
   KEXPECT(!iommu::translate((*domain)->domain(), first).has_value());
 
-  const std::uint64_t faults = iommu::fault_count();
+  std::uint64_t faults = iommu::fault_count();
   KEXPECT(dma(*device, first, PAGE_SIZE, true));
   KEXPECT_GT(iommu::fault_count(), faults);
   KEXPECT(iommu::detach((*domain)->domain(), device->source()));
@@ -475,7 +462,7 @@ KTEST(Iommu, a_pool_buffer_in_a_domain_is_reached_at_its_iovas) {
 // The edu's MSI, through an entry of the remapping table, arrives at the vector and CPU the entry
 // names. Once the entry is released, the same message is refused.
 KTEST(Iommu, an_msi_arrives_through_its_remapping_entry) {
-  const auto device = edu();
+  auto device = edu();
   if (!device || !iommu::status().interrupt_remapping) {
     KTEST_SKIP("needs the edu device and interrupt remapping");
   }
@@ -490,7 +477,7 @@ KTEST(Iommu, an_msi_arrives_through_its_remapping_entry) {
       nullptr};
   hw::interrupts::InterruptManager::register_handler(EDU_VECTOR, &registration);
 
-  const auto route = iommu::remap_msi(
+  auto route = iommu::remap_msi(
       device->source(),
       iommu::Interrupt{.destination = hw::percpu::lapic().id(), .vector = EDU_VECTOR});
   KREQUIRE(route.has_value());
@@ -504,8 +491,8 @@ KTEST(Iommu, an_msi_arrives_through_its_remapping_entry) {
                                          device->registers.read<std::uint32_t>(EDU_IRQ_STATUS));
 
   iommu::release(route->handle);
-  const std::uint32_t before = arrived.load();
-  const std::uint64_t faults = iommu::fault_count();
+  std::uint32_t before = arrived.load();
+  std::uint64_t faults = iommu::fault_count();
   device->registers.write<std::uint32_t>(EDU_IRQ_RAISE, RAISED);
   (void)sched::sleep_for(Duration::milliseconds(100));
   KEXPECT_EQ(arrived.load(), before);
@@ -525,15 +512,15 @@ KTEST(Iommu, an_msi_arrives_through_its_remapping_entry) {
 // so it stands in for a function with four by sending each number in turn, which is all a
 // function with Multiple Message Enable does to the data.
 KTEST(Iommu, each_message_of_a_multi_message_msi_has_an_entry_of_its_own) {
-  const auto device = edu();
+  auto device = edu();
   if (!device || !iommu::status().interrupt_remapping) {
     KTEST_SKIP("needs the edu device and interrupt remapping");
   }
 
   using hw::interrupts::InterruptManager;
   constexpr std::uint32_t MESSAGES = 4;
-  const std::uint32_t cpu = hw::percpu::id();
-  const auto first = InterruptManager::allocate_vectors(cpu, MESSAGES);
+  std::uint32_t cpu = hw::percpu::id();
+  auto first = InterruptManager::allocate_vectors(cpu, MESSAGES);
   KREQUIRE(first.has_value());
 
   static std::array<std::atomic<std::uint32_t>, MESSAGES> arrived{};
@@ -551,7 +538,7 @@ KTEST(Iommu, each_message_of_a_multi_message_msi_has_an_entry_of_its_own) {
       nullptr};
   InterruptManager::register_handler(cpu, *first, MESSAGES, &registration);
 
-  const auto route = iommu::remap_msi(
+  auto route = iommu::remap_msi(
       device->source(), iommu::Interrupt{.destination = hw::percpu::lapic().id(), .vector = *first},
       MESSAGES);
   KREQUIRE(route.has_value());
@@ -587,13 +574,13 @@ KTEST(Iommu, each_message_of_a_multi_message_msi_has_an_entry_of_its_own) {
 // once the move returns, so an interrupt the edu raises after it arrives only if the entries took
 // it to the new ones.
 KTEST(Iommu, an_msi_moves_to_another_cpu_with_its_message_unchanged) {
-  const auto device = edu();
+  auto device = edu();
   if (!device || !iommu::status().interrupt_remapping) {
     KTEST_SKIP("needs the edu device and interrupt remapping");
   }
 
-  const std::uint32_t self = hw::percpu::id();
-  const std::uint32_t other = support::last_cpu();
+  std::uint32_t self = hw::percpu::id();
+  std::uint32_t other = support::last_cpu();
   if (other == self) {
     KTEST_SKIP("needs a second CPU");
   }
@@ -604,13 +591,13 @@ KTEST(Iommu, an_msi_moves_to_another_cpu_with_its_message_unchanged) {
   KREQUIRE(
       (*handler)->set_notification(core::ipc::CapRights::Manage, **notification, 1).has_value());
 
-  const auto message = (*handler)->msi_message();
+  auto message = (*handler)->msi_message();
   KREQUIRE(pci_support::enable_msi(device->address, message.address, message.data));
 
   constexpr std::uint32_t RAISED = 0x77;
-  const auto raise = [&] {
+  auto raise = [&] {
     device->registers.write<std::uint32_t>(EDU_IRQ_RAISE, RAISED);
-    const auto bits = (*notification)->wait_for(Duration::seconds(2));
+    auto bits = (*notification)->wait_for(Duration::seconds(2));
     device->registers.write<std::uint32_t>(EDU_IRQ_ACK,
                                            device->registers.read<std::uint32_t>(EDU_IRQ_STATUS));
     return bits && *bits == 1;
@@ -621,11 +608,11 @@ KTEST(Iommu, an_msi_moves_to_another_cpu_with_its_message_unchanged) {
   // The lowest free vector of the other CPU taken first, which is likely the number the handler
   // has here, so that the entries have to change their vector as well as their CPU.
   using hw::interrupts::InterruptManager;
-  const std::uint8_t old_vector = (*handler)->vector();
-  const auto in_the_way = InterruptManager::allocate_vectors(other);
+  std::uint8_t old_vector = (*handler)->vector();
+  auto in_the_way = InterruptManager::allocate_vectors(other);
   KREQUIRE(in_the_way.has_value());
 
-  const auto moved = (*handler)->move_to(core::ipc::CapRights::Manage, other);
+  auto moved = (*handler)->move_to(core::ipc::CapRights::Manage, other);
   KREQUIRE(moved.has_value());
   KEXPECT(moved->address == message.address && moved->data == message.data);
   KEXPECT(!(*handler)->is_moving());
@@ -643,14 +630,14 @@ KTEST(Iommu, an_msi_moves_to_another_cpu_with_its_message_unchanged) {
 // the last entry arrives as any other: on AMD-Vi, that is the device table entry having moved
 // with the table as it grew.
 KTEST(Iommu, a_device_takes_as_many_remapping_entries_as_it_needs) {
-  const auto device = edu();
+  auto device = edu();
   if (!device || !iommu::status().interrupt_remapping) {
     KTEST_SKIP("needs the edu device and interrupt remapping");
   }
 
   using hw::interrupts::InterruptManager;
-  const std::uint32_t cpu = hw::percpu::id();
-  const auto vector = InterruptManager::allocate_vectors(cpu);
+  std::uint32_t cpu = hw::percpu::id();
+  auto vector = InterruptManager::allocate_vectors(cpu);
   KREQUIRE(vector.has_value());
 
   static std::atomic<std::uint32_t> arrived{0};
@@ -665,12 +652,12 @@ KTEST(Iommu, a_device_takes_as_many_remapping_entries_as_it_needs) {
 
   // Every entry the device can have, each pointing at the one vector; too many for the stack.
   static std::array<iommu::Remapped, 2048> taken{};
-  const iommu::Interrupt target{.destination = hw::percpu::lapic().id(), .vector = *vector};
+  iommu::Interrupt target{.destination = hw::percpu::lapic().id(), .vector = *vector};
   std::size_t count = 0;
   iommu::MsiRoute last{};
   Error stopped = Error::Success;
   while (count < taken.size()) {
-    const auto route = iommu::remap_msi(device->source(), target);
+    auto route = iommu::remap_msi(device->source(), target);
     if (!route) {
       stopped = route.error();
       break;
@@ -703,7 +690,7 @@ KTEST(Iommu, a_device_takes_as_many_remapping_entries_as_it_needs) {
   }
 
   // All back: the device can have one again.
-  const auto again = iommu::remap_msi(device->source(), target);
+  auto again = iommu::remap_msi(device->source(), target);
   KEXPECT(again.has_value());
   if (again) {
     iommu::release(again->handle);
@@ -720,12 +707,12 @@ KTEST(Iommu, ioapic_pins_name_cpus_through_the_table) {
   constexpr std::uint32_t GSI = 22;  // A PCI interrupt line on q35 that nothing here routes.
   constexpr std::uint32_t WIDE_APIC_ID = 300;
 
-  const bool extended = iommu::status().interrupt_remapping
-                            ? iommu::status().x2apic_destinations
-                            : WIDE_APIC_ID <= hw::apic::max_direct_destination();
-  const auto routed = hw::apic::io_apic_manager.route_direct_gsi(
-      GSI, EDU_VECTOR, WIDE_APIC_ID, hw::apic::PinPolarity::Low, hw::apic::TriggerMode::Level,
-      true);
+  bool extended = iommu::status().interrupt_remapping
+                      ? iommu::status().x2apic_destinations
+                      : WIDE_APIC_ID <= hw::apic::max_direct_destination();
+  auto routed = hw::apic::io_apic_manager.route_direct_gsi(GSI, EDU_VECTOR, WIDE_APIC_ID,
+                                                           hw::apic::PinPolarity::Low,
+                                                           hw::apic::TriggerMode::Level, true);
   if (routed.error_or(Error::Success) == Error::UnmappedGSI) {
     KTEST_SKIP("no IOAPIC pin 22 on this machine");
   }

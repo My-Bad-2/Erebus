@@ -1,10 +1,10 @@
-#include <bit>
-#include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <type_traits>
+#include <macros/compiler.h>
 
-#include "simd/simd.hpp"
+#include <cstdlib>
+
+import std;
+import erebus.base;
+import erebus.simd;
 
 namespace {
 namespace simd = KLIB_NAMESPACE::simd;
@@ -13,7 +13,7 @@ constexpr std::size_t kInsertionThreshold = 16;
 
 template <typename T>
 [[gnu::always_inline]] void swap_val(void* a, void* b) noexcept {
-  const auto tmp = simd::load<T>(a);
+  auto tmp = simd::load<T>(a);
   simd::store<T>(a, simd::load<T>(b));
   simd::store<T>(b, tmp);
 }
@@ -22,7 +22,7 @@ template <std::size_t W>
 [[gnu::always_inline]] void swap_simd_loop(char*& p1, char*& p2, std::size_t& size) noexcept {
   using S = simd::Simd<W>;
   for (; size >= W; size -= W, p1 += W, p2 += W) {
-    const auto t = S::load(p1);
+    auto t = S::load(p1);
     S::store(p1, S::load(p2));
     S::store(p2, t);
   }
@@ -35,9 +35,9 @@ template <std::size_t W>
   if constexpr (simd::isa::kCurrent.avx512) {
     if (size > 0) {
       using S = simd::Simd<W>;
-      const auto m = simd::low_bits(static_cast<std::uint32_t>(size));
-      const auto t1 = S::load_masked(p1, m);
-      const auto t2 = S::load_masked(p2, m);
+      auto m = simd::low_bits(static_cast<std::uint32_t>(size));
+      auto t1 = S::load_masked(p1, m);
+      auto t2 = S::load_masked(p2, m);
       S::store_masked(p1, t2, m);
       S::store_masked(p2, t1, m);
       size = 0;
@@ -113,7 +113,7 @@ class Sorter {
   }
 
   void sift_down(std::size_t root, std::size_t first, std::size_t end) const noexcept {
-    const std::size_t sz = elem_size();
+    std::size_t sz = elem_size();
     char* base = m_base + first * sz;
     while (true) {
       std::size_t child = 2 * root + 1;
@@ -139,7 +139,7 @@ class Sorter {
       sift_down(i, first, count);
     }
 
-    const std::size_t sz = elem_size();
+    std::size_t sz = elem_size();
     char* base = m_base + first * sz;
     for (std::size_t end = count - 1; end > 0; --end) {
       swap_ptr(base, base + end * sz);
@@ -148,7 +148,7 @@ class Sorter {
   }
 
   [[nodiscard]] std::size_t partition(std::size_t first, std::size_t count) const noexcept {
-    const std::size_t sz = elem_size();
+    std::size_t sz = elem_size();
     char* p_first = m_base + first * sz;
     char* p_mid = m_base + (first + count / 2) * sz;
     char* p_last = m_base + (first + count - 1) * sz;
@@ -187,9 +187,9 @@ class Sorter {
         return;
       }
 
-      const std::size_t pivot = partition(first, count);
-      const std::size_t left_count = pivot - first;
-      const std::size_t right_count = count - left_count - 1;
+      std::size_t pivot = partition(first, count);
+      std::size_t left_count = pivot - first;
+      std::size_t right_count = count - left_count - 1;
 
       if (left_count < right_count) {
         introsort(first, left_count, depth_limit);
@@ -203,7 +203,7 @@ class Sorter {
   }
 
   void insertion_sort(std::size_t count) const noexcept {
-    const std::size_t sz = elem_size();
+    std::size_t sz = elem_size();
     if constexpr (kIsFixedScalar) {
       for (std::size_t i = 1; i < count; ++i) {
         char* cur = m_base + i * FixedSize;
@@ -212,7 +212,7 @@ class Sorter {
         }
 
         char* j = cur;
-        const auto saved = simd::load<FixedElem>(cur);
+        auto saved = simd::load<FixedElem>(cur);
         do {
           simd::store<FixedElem>(j, simd::load<FixedElem>(j - FixedSize));
           j -= FixedSize;
@@ -235,7 +235,7 @@ class Sorter {
 template <std::size_t FixedSize>
 void run_sort(void* ptr, std::size_t count, std::size_t size, Compare compare,
               std::size_t depth) noexcept {
-  const Sorter<FixedSize> sorter{ptr, size, compare};
+  Sorter<FixedSize> sorter{ptr, size, compare};
   sorter.introsort(0, count, depth);
   sorter.insertion_sort(count);
 }
@@ -247,7 +247,7 @@ void qsort(void* ptr, std::size_t count, std::size_t size, Compare compare) noex
     return;
   }
 
-  const std::size_t depth = 2 * static_cast<std::size_t>(std::bit_width(count));
+  std::size_t depth = 2 * static_cast<std::size_t>(std::bit_width(count));
   if (size == 8) {
     run_sort<8>(ptr, count, 8, compare, depth);
   } else if (size == 4) {

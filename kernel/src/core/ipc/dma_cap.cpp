@@ -1,20 +1,31 @@
-#include <algorithm>
-#include <bit>
-#include <containers/vector.hpp>
-#include <cstdint>
-#include <expected>
-#include <math/maths.hpp>
-#include <span>
-#include <utility>
+module;
 
-#include "core/ipc/driver_caps.hpp"
-#include "driver_caps_internal.hpp"
-#include "hal/hal.hpp"
-#include "hal/iommu/iommu.hpp"
-#include "memory/heap.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm.hpp"
-#include "utils/assert.hpp"
+#include <macros/assert.hpp>
+
+module erebus.kernel;
+
+import erebus.base;
+import erebus.containers;
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_driver_caps;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::ipc {
 DmaPool::~DmaPool() noexcept {
@@ -30,7 +41,7 @@ DmaPool::~DmaPool() noexcept {
 }
 
 std::expected<CapRef<DmaPool>, Error> DmaPool::create(std::size_t quota) noexcept {
-  if (quota == 0 || quota > ~std::size_t{0} - memory::PAGE_SIZE) [[unlikely]] {
+  if (quota == 0 || quota > ~0ul - memory::PAGE_SIZE) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
@@ -50,8 +61,8 @@ std::expected<DmaBufferAllocation, Error> DmaPool::allocate(
     return std::unexpected(size == 0 ? Error::InvalidArgument : Error::OutOfMemory);
   }
 
-  const std::size_t bytes = klib::maths::align_up(size, memory::PAGE_SIZE);
-  const std::size_t pages = bytes / memory::PAGE_SIZE;
+  std::size_t bytes = klib::maths::align_up(size, memory::PAGE_SIZE);
+  std::size_t pages = bytes / memory::PAGE_SIZE;
 
   std::size_t taken = m_allocated.load(std::memory_order_relaxed);
   do {
@@ -61,7 +72,7 @@ std::expected<DmaBufferAllocation, Error> DmaPool::allocate(
   } while (!m_allocated.compare_exchange_weak(taken, taken + bytes, std::memory_order_acq_rel,
                                               std::memory_order_relaxed));
 
-  const auto give_back = [&] { m_allocated.fetch_sub(bytes, std::memory_order_acq_rel); };
+  auto give_back = [&] { m_allocated.fetch_sub(bytes, std::memory_order_acq_rel); };
 
   auto* buffer = static_cast<Buffer*>(memory::heap::kmalloc(sizeof(Buffer), alignof(Buffer)));
   memory::vmm::VMObject* object =
@@ -84,7 +95,7 @@ std::expected<DmaBufferAllocation, Error> DmaPool::allocate(
   }
 
   for (std::size_t i = 0; i < pages; ++i) {
-    const auto page = object->get_page(i);
+    auto page = object->get_page(i);
     if (!page) [[unlikely]] {
       object->drop_ref();
       memory::heap::kfree(buffer);
@@ -112,7 +123,7 @@ std::expected<DmaBufferAllocation, Error> DmaPool::allocate(
 
   std::uint64_t iova = 0;
   if (domain != nullptr) {
-    const auto at = domain->map_anywhere(domain_rights, std::span{frames.data(), frames.size()}, 0);
+    auto at = domain->map_anywhere(domain_rights, std::span{frames.data(), frames.size()}, 0);
     if (!at) [[unlikely]] {
       (void)space.free(*mapped);
       object->drop_ref();
@@ -126,7 +137,7 @@ std::expected<DmaBufferAllocation, Error> DmaPool::allocate(
   }
 
   for (std::size_t i = 0; i < std::min(pages, segments.size()); ++i) {
-    const memory::PhysicalAddress addr =
+    memory::PhysicalAddress addr =
         domain != nullptr ? memory::PhysicalAddress{iova + i * memory::PAGE_SIZE} : frames[i];
 
     segments[i] = DmaSegment{
@@ -230,7 +241,7 @@ std::expected<DmaDomain::Mapping, Error> DmaDomain::hold(
       .charge = std::move(charge),
   };
 
-  for (const memory::PhysicalAddress frame : frames) {
+  for (memory::PhysicalAddress frame : frames) {
     if (!memory::pmm::phys_to_page(frame)->try_get_ref()) [[unlikely]] {
       release(mapping);
       return std::unexpected(Error::InvalidState);
@@ -248,11 +259,11 @@ std::expected<void, Error> DmaDomain::install(Mapping&& mapping, bool writable) 
     return std::unexpected(Error::OutOfMemory);
   }
 
-  const std::size_t page_bytes = memory::PAGE_SIZE << mapping.order;
-  const auto access = writable ? memory::vmm::IoAccess::ReadWrite : memory::vmm::IoAccess::Read;
+  std::size_t page_bytes = memory::PAGE_SIZE << mapping.order;
+  auto access = writable ? memory::vmm::IoAccess::ReadWrite : memory::vmm::IoAccess::Read;
   for (std::size_t i = 0; i < mapping.frame_count; ++i) {
-    const auto mapped = hw::iommu::map(*m_domain, mapping.iova + i * page_bytes, mapping.frames[i],
-                                       page_bytes, access);
+    auto mapped = hw::iommu::map(*m_domain, mapping.iova + i * page_bytes, mapping.frames[i],
+                                 page_bytes, access);
     if (!mapped) [[unlikely]] {
       if (i != 0) {
         hw::iommu::unmap(*m_domain, mapping.iova, i * page_bytes);
@@ -263,7 +274,7 @@ std::expected<void, Error> DmaDomain::install(Mapping&& mapping, bool writable) 
     }
   }
 
-  [[maybe_unused]] const auto kept = m_mappings.push_back(std::move(mapping));
+  [[maybe_unused]] auto kept = m_mappings.push_back(std::move(mapping));
   KASSERT(kept.has_value());
   return {};
 }
@@ -271,7 +282,7 @@ std::expected<void, Error> DmaDomain::install(Mapping&& mapping, bool writable) 
 std::expected<std::uint64_t, Error> DmaDomain::free_iova(std::size_t bytes,
                                                          std::size_t alignment) const noexcept {
   constexpr std::uint64_t FIRST = 1ul << 20;
-  const std::uint64_t limit = hw::iommu::iova_limit(*m_domain);
+  std::uint64_t limit = hw::iommu::iova_limit(*m_domain);
   if (bytes == 0 || alignment == 0 || !std::has_single_bit(alignment) || bytes > limit)
       [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
@@ -287,7 +298,7 @@ std::expected<std::uint64_t, Error> DmaDomain::free_iova(std::size_t bytes,
     for (std::size_t i = 0; i < m_mappings.size(); ++i) {
       const Mapping& mapping = m_mappings[i];
       if (candidate < mapping.iova + mapping.bytes && mapping.iova < candidate + bytes) {
-        const auto next = klib::maths::align_up_checked(mapping.iova + mapping.bytes, alignment);
+        auto next = klib::maths::align_up_checked(mapping.iova + mapping.bytes, alignment);
         if (!next) [[unlikely]] {
           return std::unexpected(Error::OutOfMemory);
         }
@@ -320,25 +331,25 @@ std::expected<void, Error> DmaDomain::map(CapRights rights, const SharedVmObject
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const std::size_t window = object.pages();
+  std::size_t window = object.pages();
   if (first_page >= window || pages > window - first_page) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
   memory::vmm::VMObject* vm_obj = object.vm_object();
-  const memory::vmm::PageSize size = vm_obj->page_size();
-  const std::size_t page_bytes = memory::vmm::get_page_bytes(size);
-  const std::uint8_t order = memory::vmm::get_page_order(size);
+  memory::vmm::PageSize size = vm_obj->page_size();
+  std::size_t page_bytes = memory::vmm::get_page_bytes(size);
+  std::uint8_t order = memory::vmm::get_page_order(size);
   if (!klib::maths::is_aligned(iova, page_bytes)) [[unlikely]] {
     return std::unexpected(Error::InvalidAlignment);
   }
 
-  const auto total_bytes = pages_to_bytes(pages, page_bytes);
+  auto total_bytes = pages_to_bytes(pages, page_bytes);
   if (!total_bytes) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const std::uint64_t limit = hw::iommu::iova_limit(*m_domain);
+  std::uint64_t limit = hw::iommu::iova_limit(*m_domain);
   if (iova >= limit || *total_bytes > limit - iova) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
@@ -358,7 +369,7 @@ std::expected<void, Error> DmaDomain::map(CapRights rights, const SharedVmObject
   vm_obj->pin();
   for (std::size_t i = 0; i < pages; ++i) {
     while (true) {
-      const auto phys = vm_obj->get_page(object.first_page() + first_page + i);
+      auto phys = vm_obj->get_page(object.first_page() + first_page + i);
       if (phys) {
         (void)frames.push_back(*phys);
         break;
@@ -377,7 +388,7 @@ std::expected<void, Error> DmaDomain::map(CapRights rights, const SharedVmObject
     return std::unexpected(mapping.error());
   }
 
-  const utils::NakedGuard guard{m_lock};
+  utils::NakedGuard guard{m_lock};
   return install(std::move(*mapping), writable);
 }
 
@@ -392,14 +403,14 @@ std::expected<std::uint64_t, Error> DmaDomain::map_anywhere(
     return std::unexpected(Error::InvalidArgument);
   }
 
-  const std::size_t page_bytes = memory::PAGE_SIZE << order;
-  const auto total_bytes = pages_to_bytes(frames.size(), page_bytes);
+  std::size_t page_bytes = memory::PAGE_SIZE << order;
+  auto total_bytes = pages_to_bytes(frames.size(), page_bytes);
   if (!total_bytes) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
-  const utils::NakedGuard guard{m_lock};
-  const auto iova = free_iova(*total_bytes, page_bytes);
+  utils::NakedGuard guard{m_lock};
+  auto iova = free_iova(*total_bytes, page_bytes);
   if (!iova) [[unlikely]] {
     return iova;
   }
@@ -417,7 +428,7 @@ std::expected<void, Error> DmaDomain::unmap(CapRights rights, std::uint64_t iova
     return std::unexpected(Error::AccessDenied);
   }
 
-  const utils::NakedGuard guard{m_lock};
+  utils::NakedGuard guard{m_lock};
   for (std::size_t i = 0; i < m_mappings.size(); ++i) {
     Mapping& mapping = m_mappings[i];
     if (mapping.iova != iova) {
@@ -453,7 +464,7 @@ std::expected<CapRef<DmaDomain>, Error> IommuControl::create_domain(CapRights ri
     return std::unexpected(Error::AccessDenied);
   }
 
-  const auto domain = hw::iommu::create_domain(first_stage);
+  auto domain = hw::iommu::create_domain(first_stage);
   if (!domain) [[unlikely]] {
     return std::unexpected(domain.error());
   }

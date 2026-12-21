@@ -1,8 +1,8 @@
-#include "fb/console.hpp"
+module erebus.svc.fb;
 
-#include <time/chrono.hpp>
-
-#include "sys/syscalls.hpp"
+import erebus.base;
+import erebus.sys;
+import std;
 
 namespace user::fb::console {
 namespace {
@@ -19,8 +19,8 @@ bool Console::init(const BitmapFont& font, std::uint32_t phys_w_mm, std::uint32_
 
   m_font_renderer = FontRenderer{font};
 
-  const auto info = m_backend.info();
-  const std::uint32_t scale = compute_hidpi_scale(info.width, info.height, phys_w_mm, phys_h_mm);
+  auto info = m_backend.info();
+  std::uint32_t scale = compute_hidpi_scale(info.width, info.height, phys_w_mm, phys_h_mm);
   if (!m_renderer.init(info.width, info.height, scale, m_font_renderer, theme)) {
     return false;
   }
@@ -70,7 +70,7 @@ void Console::write(std::string_view text) noexcept {
 }
 
 void Console::set_active(bool active) noexcept {
-  const bool prev = m_active.exchange(active, std::memory_order_acq_rel);
+  bool prev = m_active.exchange(active, std::memory_order_acq_rel);
   if (active && !prev) {
     rt::LockGuard guard{m_lock};
     m_need_bg_clear = true;

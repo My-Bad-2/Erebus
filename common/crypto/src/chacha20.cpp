@@ -1,11 +1,12 @@
-#include "crypto/chacha20.hpp"
+module;
 
-#include <algorithm>
-#include <bit>
-#include <utility>
+#include <macros/compiler.h>
 
-#include "crypto/bytes.hpp"
-#include "simd/simd.hpp"
+module erebus.crypto;
+
+import std;
+import erebus.libc;
+import erebus.simd;
 
 namespace KLIB_NAMESPACE::crypto {
 namespace {
@@ -75,10 +76,10 @@ struct SimdBackend {
       x.r3 = S::template rotate_lanes_u32<-3>(x.r3);
     }
 
-    const Vec o0 = S::add_u32(x.r0, input.r0);
-    const Vec o1 = S::add_u32(x.r1, input.r1);
-    const Vec o2 = S::add_u32(x.r2, input.r2);
-    const Vec o3 = S::add_u32(x.r3, input.r3);
+    Vec o0 = S::add_u32(x.r0, input.r0);
+    Vec o1 = S::add_u32(x.r1, input.r1);
+    Vec o2 = S::add_u32(x.r2, input.r2);
+    Vec o3 = S::add_u32(x.r3, input.r3);
 
     std::byte* dst = out.data();
     if constexpr (Xor) {
@@ -151,7 +152,7 @@ struct ScalarBackend {
     }
 
     for (std::size_t i = 0; i < 16; ++i) {
-      const auto word_out = out.subspan(4 * i).template first<4>();
+      auto word_out = out.subspan(4 * i).template first<4>();
       std::uint32_t val = x[i] + input[i];
       if constexpr (Xor) {
         val ^= load_le32(word_out);
@@ -253,12 +254,12 @@ ChaChaRng& ChaChaRng::operator=(ChaChaRng&& other) noexcept {
 }
 
 void ChaChaRng::take_buffered(std::span<std::byte>& out) noexcept {
-  const std::size_t n = std::min<std::size_t>(out.size(), m_available);
+  std::size_t n = std::min<std::size_t>(out.size(), m_available);
   if (n == 0) {
     return;
   }
 
-  const auto taken = std::span{m_buffer}.subspan(m_buffer.size() - m_available, n);
+  auto taken = std::span{m_buffer}.subspan(m_buffer.size() - m_available, n);
   std::memcpy(out.data(), taken.data(), n);
   secure_zero(taken);
 
@@ -294,7 +295,7 @@ void ChaChaRng::fill(std::span<std::byte> out) noexcept {
     chacha20::block(key, 0, RNG_NONCE, first);
     std::memcpy(m_key.data(), first.data(), chacha20::KEY_BYTES);
 
-    const auto output = std::span{first}.subspan<chacha20::KEY_BYTES>();
+    auto output = std::span{first}.subspan<chacha20::KEY_BYTES>();
     if (out.size() <= output.size()) {
       std::memcpy(out.data(), output.data(), out.size());
 
@@ -309,7 +310,7 @@ void ChaChaRng::fill(std::span<std::byte> out) noexcept {
       std::memcpy(out.data(), output.data(), output.size());
       out = out.subspan(output.size());
 
-      const std::size_t chunk = std::min(out.size(), MAX_BYTES_PER_KEY - output.size());
+      std::size_t chunk = std::min(out.size(), MAX_BYTES_PER_KEY - output.size());
       chacha20::keystream(key, 1, RNG_NONCE, out.first(chunk));
       out = out.subspan(chunk);
     }

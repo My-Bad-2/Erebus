@@ -7,19 +7,10 @@
 // and so does one added on both with different values. One added on both and not listed here is
 // the gap: whoever adds a call, an error or a field adds a line here too.
 #include <cstddef>
-#include <utility>
 
-#include "core/cap.hpp"
-#include "core/errors.hpp"
-#include "core/ipc/driver_caps.hpp"
-#include "core/ipc/message.hpp"
-#include "core/ipc/object_cap.hpp"
-#include "core/syscall/abi.hpp"
-#include "memory/vmm/pagemap/flags.hpp"
-#include "proc/process.hpp"
-#include "sched/thread.hpp"
-#include "sys/abi.hpp"
-#include "sys/errors.hpp"
+import std;
+import erebus.sys.abi;
+import erebus.kernel;
 
 namespace {
 namespace kipc = kernel::core::ipc;

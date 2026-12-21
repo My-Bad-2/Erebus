@@ -1,6 +1,8 @@
 #include <cstring>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
+import std;
+import erebus.ktest;
 
 namespace ktest::strings {
 KTEST(StrtokR, splits_on_any_delimiter) {

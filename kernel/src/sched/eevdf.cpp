@@ -1,15 +1,27 @@
-#include "sched/eevdf.hpp"
+module;
 
-#include <algorithm>
+#include <macros/assert.hpp>
 
-#include "utils/assert.hpp"
+module erebus.kernel;
+
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::sched {
 namespace {
 // `divq` handles 128-by-64 division in one instruction whenever quotient < 2^64.
 [[nodiscard, gnu::always_inline]] std::uint64_t div128_by_64(__uint128_t num,
                                                              std::uint64_t den) noexcept {
-  const auto hi = static_cast<std::uint64_t>(num >> 64);
+  auto hi = static_cast<std::uint64_t>(num >> 64);
   if (hi < den) [[likely]] {
     auto lo = static_cast<std::uint64_t>(num);
     std::uint64_t rem;
@@ -45,9 +57,9 @@ void EevdfQueue::account_join(const Entity& entity) noexcept {
 }
 
 void EevdfQueue::account_leave(Entity& entity) noexcept {
-  const std::uint64_t now = virtual_time();
-  const __int128 limit = entity.to_virtual(MAX_LAG_SLICES * entity.m_slice_ns);
-  const auto lag = static_cast<__int128>(now) - static_cast<__int128>(entity.m_vruntime);
+  std::uint64_t now = virtual_time();
+  __int128 limit = entity.to_virtual(MAX_LAG_SLICES * entity.m_slice_ns);
+  auto lag = static_cast<__int128>(now) - static_cast<__int128>(entity.m_vruntime);
 
   entity.m_vlag = static_cast<std::int64_t>(std::clamp(lag, -limit, limit));
   m_weighted_vruntime -= static_cast<__uint128_t>(entity.m_weight) * entity.m_vruntime;
@@ -56,30 +68,29 @@ void EevdfQueue::account_leave(Entity& entity) noexcept {
 }
 
 void EevdfQueue::place(Entity& entity) noexcept {
-  const std::uint64_t now = virtual_time();
+  std::uint64_t now = virtual_time();
 
   if (m_total_weight == 0 || entity.m_vlag == 0) {
     entity.m_vruntime = now;
   } else {
     // Joining drags V towards the newcomer, which would shrink the very lag being restored. Scaling
     // the lag up by (W + w) / W leaves it with exactly what it had once it is in the average.
-    const std::uint64_t magnitude = entity.m_vlag < 0 ? -static_cast<std::uint64_t>(entity.m_vlag)
-                                                      : static_cast<std::uint64_t>(entity.m_vlag);
-    const auto numer = static_cast<__uint128_t>(magnitude) * (m_total_weight + entity.m_weight);
-    const std::uint64_t lag = static_cast<std::uint64_t>(numer >> 64) >= m_total_weight
-                                  ? ~std::uint64_t{0}
-                                  : div128_by_64(numer, m_total_weight);
+    std::uint64_t magnitude = entity.m_vlag < 0 ? -static_cast<std::uint64_t>(entity.m_vlag)
+                                                : static_cast<std::uint64_t>(entity.m_vlag);
+    auto numer = static_cast<__uint128_t>(magnitude) * (m_total_weight + entity.m_weight);
+    std::uint64_t lag = static_cast<std::uint64_t>(numer >> 64) >= m_total_weight
+                            ? ~0ul
+                            : div128_by_64(numer, m_total_weight);
 
     if (entity.m_vlag < 0) {
-      entity.m_vruntime = lag > ~std::uint64_t{0} - now ? ~std::uint64_t{0} : now + lag;
+      entity.m_vruntime = lag > ~0ul - now ? ~0ul : now + lag;
     } else {
       entity.m_vruntime = now - std::min(now, lag);
     }
   }
 
-  const std::uint64_t slice = entity.to_virtual(entity.m_slice_ns);
-  entity.m_vdeadline =
-      slice > ~std::uint64_t{0} - entity.m_vruntime ? ~std::uint64_t{0} : entity.m_vruntime + slice;
+  std::uint64_t slice = entity.to_virtual(entity.m_slice_ns);
+  entity.m_vdeadline = slice > ~0ul - entity.m_vruntime ? ~0ul : entity.m_vruntime + slice;
   account_join(entity);
 }
 
@@ -142,7 +153,7 @@ bool EevdfQueue::charge(std::uint64_t delta_ns) noexcept {
   }
 
   Entity& entity = *m_current;
-  const std::uint64_t delta = entity.to_virtual(delta_ns);
+  std::uint64_t delta = entity.to_virtual(delta_ns);
   entity.m_vruntime += delta;
   m_weighted_vruntime += static_cast<__uint128_t>(entity.m_weight) * delta;
 
@@ -165,29 +176,29 @@ void EevdfQueue::yield_current() const noexcept {
 void EevdfQueue::reweight(Entity& entity, std::uint32_t weight) noexcept {
   KASSERT(entity.is_queued() || &entity == m_current);
 
-  const bool queued = entity.is_queued();
+  bool queued = entity.is_queued();
   if (queued) {
     erase_tree(entity);
   }
 
-  const std::uint64_t now = virtual_time();
-  const std::uint32_t old_weight = entity.m_weight;
+  std::uint64_t now = virtual_time();
+  std::uint32_t old_weight = entity.m_weight;
 
   m_weighted_vruntime -= static_cast<__uint128_t>(old_weight) * entity.m_vruntime;
   m_total_weight -= old_weight;
 
-  const auto old_lag = static_cast<__int128>(now) - entity.m_vruntime;
-  const auto old_left = static_cast<__int128>(entity.m_vdeadline) - entity.m_vruntime;
+  auto old_lag = static_cast<__int128>(now) - entity.m_vruntime;
+  auto old_left = static_cast<__int128>(entity.m_vdeadline) - entity.m_vruntime;
 
   entity.set_weight(weight);
 
-  const __int128 lag = old_lag * old_weight / entity.m_weight;
-  const __int128 left = old_left * old_weight / entity.m_weight;
-  const __int128 vruntime = static_cast<__int128>(now) - lag;
+  __int128 lag = old_lag * old_weight / entity.m_weight;
+  __int128 left = old_left * old_weight / entity.m_weight;
+  __int128 vruntime = static_cast<__int128>(now) - lag;
 
-  constexpr __int128 U64_MAX = ~std::uint64_t{0};
+  constexpr __int128 U64_MAX = ~0ul;
   entity.m_vruntime = static_cast<std::uint64_t>(std::clamp<__int128>(vruntime, 0, U64_MAX));
-  const auto deadline = static_cast<__int128>(entity.m_vruntime) + left;
+  auto deadline = static_cast<__int128>(entity.m_vruntime) + left;
   entity.m_vdeadline = static_cast<std::uint64_t>(std::clamp<__int128>(deadline, 0, U64_MAX));
 
   account_join(entity);
@@ -256,7 +267,7 @@ bool EevdfQueue::TreeTraits::update(Entity& entity) noexcept {
     }
   }
 
-  const bool changed = lowest != entity.m_subtree_min_vruntime;
+  bool changed = lowest != entity.m_subtree_min_vruntime;
   entity.m_subtree_min_vruntime = lowest;
   return changed;
 }

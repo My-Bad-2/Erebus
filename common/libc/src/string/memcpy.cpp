@@ -1,6 +1,10 @@
+#include <macros/compiler.h>
+
 #include <cstring>
 
-#include "simd/simd.hpp"
+import std;
+import erebus.base;
+import erebus.simd;
 
 namespace {
 namespace simd = KLIB_NAMESPACE::simd;
@@ -10,12 +14,12 @@ template <std::size_t W, bool NonTemporal>
   using S = simd::Simd<W>;
   constexpr std::size_t kStride = 4 * W;
 
-  const std::uintptr_t d_end = d + count;
-  const std::uintptr_t s_end = s + count;
+  std::uintptr_t d_end = d + count;
+  std::uintptr_t s_end = s + count;
 
   // Copy unaligned head, then advance `d` to a W-byte boundary.
   S::copy(d, s, 0);
-  const std::size_t step = W - (d & (W - 1));
+  std::size_t step = W - (d & (W - 1));
   d += step;
   s += step;
   std::size_t rem = count - step;
@@ -29,7 +33,7 @@ template <std::size_t W, bool NonTemporal>
   };
 
   for (; rem >= kStride; d += kStride, s += kStride, rem -= kStride) {
-    const std::array v = {
+    std::array v = {
         S::load(reinterpret_cast<const void*>(s + 0 * W)),
         S::load(reinterpret_cast<const void*>(s + 1 * W)),
         S::load(reinterpret_cast<const void*>(s + 2 * W)),
@@ -92,8 +96,9 @@ template <std::size_t W>
   }
 }
 
-[[gnu::always_inline]] void memcpy_scalar(void* dest, const void* src, std::uintptr_t d,
-                                          std::uintptr_t s, std::size_t count) noexcept {
+[[maybe_unused, gnu::always_inline]] void memcpy_scalar(void* dest, const void* src,
+                                                        std::uintptr_t d, std::uintptr_t s,
+                                                        std::size_t count) noexcept {
   using simd::copy_chunk;
 
   if (count <= 32) {
@@ -117,10 +122,10 @@ template <std::size_t W>
   }
 
   if (count <= 256) {
-    const std::uintptr_t d_end = d + count;
-    const std::uintptr_t s_end = s + count;
+    std::uintptr_t d_end = d + count;
+    std::uintptr_t s_end = s + count;
     for (std::size_t rem = count; rem > 32; d += 32, s += 32, rem -= 32) {
-      const std::array v = {
+      std::array v = {
           simd::load<std::uint64_t>(reinterpret_cast<const void*>(s + 0)),
           simd::load<std::uint64_t>(reinterpret_cast<const void*>(s + 8)),
           simd::load<std::uint64_t>(reinterpret_cast<const void*>(s + 16)),
@@ -148,8 +153,8 @@ extern "C" {
 void* memcpy(void* __restrict dest, const void* __restrict src, std::size_t count) noexcept {
   using simd::copy_chunk;
 
-  const auto d = reinterpret_cast<std::uintptr_t>(dest);
-  const auto s = reinterpret_cast<std::uintptr_t>(src);
+  auto d = reinterpret_cast<std::uintptr_t>(dest);
+  auto s = reinterpret_cast<std::uintptr_t>(src);
 
   if (count <= 16) [[likely]] {
     if (count >= 8) {

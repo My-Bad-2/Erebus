@@ -1,11 +1,9 @@
-#include <containers/bplus_tree.hpp>
-#include <containers/hashmap.hpp>
-#include <cstddef>
-#include <cstdint>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
-#include "rt/heap.hpp"
-#include "rt/sync.hpp"
+import std;
+import erebus.containers;
+import erebus.rt;
+import erebus.ktest.user;
 
 namespace user::testing {
 namespace {
@@ -13,7 +11,7 @@ struct AllocStats {
   std::size_t live_bytes = 0;
   std::size_t allocs = 0;
   std::size_t frees = 0;
-  std::size_t fail_after = ~std::size_t{0};
+  std::size_t fail_after = ~0ul;
 };
 
 struct CountingAllocator {

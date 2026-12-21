@@ -7,17 +7,7 @@
 // to stay around pin it to another CPU, or have it sleep between looks.
 #pragma once
 
-#include <atomic>
-#include <cstdint>
-#include <string_view>
-#include <time/chrono.hpp>
 
-#include "drivers/clock.hpp"
-#include "hal/hal.hpp"
-#include "hal/smp/smp.hpp"
-#include "sched/scheduler.hpp"
-#include "sched/sleep.hpp"
-#include "sched/thread.hpp"
 
 namespace kernel::testing::support {
 inline constexpr klib::Duration PATIENCE = klib::Duration::seconds(30);
@@ -28,7 +18,7 @@ inline constexpr klib::Duration A_MOMENT = klib::Duration::milliseconds(5);
 /// Gives the CPU to whatever wants it until @p done says so.
 template <typename Pred>
 [[nodiscard]] bool wait_for(Pred&& done, klib::Duration timeout = PATIENCE) noexcept {
-  const klib::TimePoint deadline = drivers::SystemClock::now() + timeout;
+  klib::TimePoint deadline = drivers::SystemClock::now() + timeout;
 
   while (!done()) {
     if (drivers::SystemClock::now() > deadline) {
@@ -51,7 +41,7 @@ inline void sleep_until_set(const std::atomic<bool>& flag) noexcept {
 }
 
 inline void spin_for(klib::Duration time) noexcept {
-  const klib::TimePoint end = drivers::SystemClock::now() + time;
+  klib::TimePoint end = drivers::SystemClock::now() + time;
   while (drivers::SystemClock::now() < end) {
     hw::pause();
   }
@@ -74,7 +64,7 @@ inline void spin_for(klib::Duration time) noexcept {
 template <typename Payload>
 sched::Thread* start(std::string_view name, void (*entry)(Payload*) noexcept, Payload* payload,
                      const sched::ThreadCreateOptions& opts = {}) noexcept {
-  const auto created = sched::Thread::spawn_kernel(name, entry, payload, opts);
+  auto created = sched::Thread::spawn_kernel(name, entry, payload, opts);
   if (!created || !sched::Scheduler::enqueue(*created)) {
     return nullptr;
   }

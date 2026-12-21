@@ -1,13 +1,11 @@
-#include "rt/process_builder.hpp"
+module erebus.proc;
 
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
-#include <math/maths.hpp>
-#include <utility>
-
-#include "sys/syscalls.hpp"
+import std;
+import erebus.base;
+import erebus.containers;
+import erebus.libc;
+import erebus.rt;
+import erebus.sys;
 
 namespace user::rt {
 namespace {
@@ -112,7 +110,7 @@ ProcessBuilder& ProcessBuilder::with_registry(sys::CapId endpoint, sys::CapRight
     return *this;
   }
 
-  const auto granted = sys::proc::grant(m_process, endpoint, mask, badge);
+  auto granted = sys::proc::grant(m_process, endpoint, mask, badge);
   if (!granted) [[unlikely]] {
     m_error = granted.error();
     return *this;
@@ -179,11 +177,11 @@ ProcessBuilder& ProcessBuilder::grant_pci_configs(const sys::BootInfo& bi,
     return *this;
   }
 
-  const auto pci_bytes = ulib::maths::checked_mul<std::uint64_t>(bi.pci_config_count,
-                                                                 sizeof(sys::BootInfo::PciConfig));
-  const auto pci_end =
-      pci_bytes ? ulib::maths::checked_add<std::uint64_t>(bi.pci_config_offset, *pci_bytes)
-                : std::nullopt;
+  auto pci_bytes = ulib::maths::checked_mul<std::uint64_t>(bi.pci_config_count,
+                                                           sizeof(sys::BootInfo::PciConfig));
+  auto pci_end = pci_bytes
+                     ? ulib::maths::checked_add<std::uint64_t>(bi.pci_config_offset, *pci_bytes)
+                     : std::nullopt;
   if (bi.magic != sys::BootInfo::MAGIC || bi.version != sys::BootInfo::VERSION ||
       bi.size < sizeof(sys::BootInfo) || bi.pci_config_offset < sizeof(sys::BootInfo) ||
       !ulib::maths::is_aligned(bi.pci_config_offset, alignof(sys::BootInfo::PciConfig)) ||
@@ -192,8 +190,8 @@ ProcessBuilder& ProcessBuilder::grant_pci_configs(const sys::BootInfo& bi,
     return *this;
   }
 
-  const std::span<const sys::BootInfo::PciConfig> configs = bi.pci_config();
-  const auto needed = maths::checked_add(m_pci.size(), configs.size());
+  std::span<const sys::BootInfo::PciConfig> configs = bi.pci_config();
+  auto needed = maths::checked_add(m_pci.size(), configs.size());
   if (!needed || !m_pci.reserve(*needed)) [[unlikely]] {
     m_error = sys::Error::OutOfMemory;
     return *this;
@@ -205,7 +203,7 @@ ProcessBuilder& ProcessBuilder::grant_pci_configs(const sys::BootInfo& bi,
       return *this;
     }
 
-    const auto granted = sys::proc::grant(m_process, cfg.mmio, mask);
+    auto granted = sys::proc::grant(m_process, cfg.mmio, mask);
     if (!granted) [[unlikely]] {
       m_error = granted.error();
       return *this;
@@ -229,19 +227,18 @@ sys::Result<elf::Spawned> ProcessBuilder::spawn() && noexcept {
   }
 
   constexpr std::size_t cap_offset = sizeof(StartupInfo);
-  const auto cap_bytes = maths::checked_mul(m_caps.size(), sizeof(StartupInfo::NamedCap));
-  const auto pci_offset = cap_bytes ? maths::checked_add(cap_offset, *cap_bytes) : std::nullopt;
-  const auto pci_bytes = maths::checked_mul(m_pci.size(), sizeof(sys::BootInfo::PciConfig));
-  const auto total_bytes =
+  auto cap_bytes = maths::checked_mul(m_caps.size(), sizeof(StartupInfo::NamedCap));
+  auto pci_offset = cap_bytes ? maths::checked_add(cap_offset, *cap_bytes) : std::nullopt;
+  auto pci_bytes = maths::checked_mul(m_pci.size(), sizeof(sys::BootInfo::PciConfig));
+  auto total_bytes =
       (pci_offset && pci_bytes) ? maths::checked_add(*pci_offset, *pci_bytes) : std::nullopt;
 
-  const auto vmo_bytes =
-      total_bytes ? maths::align_up_checked(*total_bytes, PAGE_SIZE) : std::nullopt;
+  auto vmo_bytes = total_bytes ? maths::align_up_checked(*total_bytes, PAGE_SIZE) : std::nullopt;
   if (!vmo_bytes || *total_bytes > ~0u) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfMemory);
   }
 
-  const StartupInfo info{
+  StartupInfo info{
       .magic = StartupInfo::MAGIC,
       .version = StartupInfo::VERSION,
       .size = static_cast<std::uint32_t>(*total_bytes),
@@ -284,8 +281,8 @@ sys::Result<elf::Spawned> ProcessBuilder::spawn() && noexcept {
     return std::unexpected(child_info.error());
   }
 
-  const std::string_view name{m_name.data(), m_name_len};
-  const auto entry_fn = reinterpret_cast<void (*)(std::uint64_t)>(m_entry);
+  std::string_view name{m_name.data(), m_name_len};
+  auto entry_fn = reinterpret_cast<void (*)(std::uint64_t)>(m_entry);
   auto thread =
       sys::thread::spawn(name, entry_fn, reinterpret_cast<std::uint64_t>(*child_info), m_process);
   if (!thread) [[unlikely]] {
@@ -341,7 +338,7 @@ ProcessBuilder& ProcessBuilder::with_framebuffer(const sys::BootInfo& bi,
     return *this;
   }
 
-  const auto granted = sys::proc::grant(m_process, fb.mmio, mask);
+  auto granted = sys::proc::grant(m_process, fb.mmio, mask);
   if (!granted) [[unlikely]] {
     m_error = granted.error();
     return *this;

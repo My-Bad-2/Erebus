@@ -1,8 +1,15 @@
-#include "drivers/uart.hpp"
+module erebus.kernel;
 
-#include <limits>
-
-#include "hal/hal.hpp"
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::drivers::uart {
 namespace {
@@ -15,9 +22,9 @@ bool SerialPort::probe() const noexcept {
   }
 
   write<Ier>(IER{0x00});
-  const bool cleared = (read<Ier>().raw() & 0x0F) == 0x00;
+  bool cleared = (read<Ier>().raw() & 0x0F) == 0x00;
   write<Ier>(IER{0x0F});
-  const bool set = (read<Ier>().raw() & 0x0F) == 0x0F;
+  bool set = (read<Ier>().raw() & 0x0F) == 0x0F;
   write<Ier>(IER{0x00});
 
   return cleared && set;
@@ -42,8 +49,8 @@ std::expected<void, std::string_view> SerialPort::initialize(std::uint32_t baud_
     }
 
     // The UART samples every bit 16 times. Round to the nearest divisor.
-    const std::uint64_t bit_clock = 16ull * baud_rate;
-    const std::uint64_t divisor = (base_clock_hz + bit_clock / 2) / bit_clock;
+    std::uint64_t bit_clock = 16ull * baud_rate;
+    std::uint64_t divisor = (base_clock_hz + bit_clock / 2) / bit_clock;
     if (divisor == 0 || divisor > std::numeric_limits<std::uint16_t>::max()) {
       write<Lcr>(LCR{}.with_word_length(3));
       return std::unexpected("baud rate unsupported by the UART clock");
@@ -67,7 +74,7 @@ std::expected<void, std::string_view> SerialPort::initialize(std::uint32_t baud_
 
   // IIR[7:6] == 3 means working FIFOs (16550A and later); a plain 16550 reports 2 because its
   // FIFO is broken, so explicitly disable it in that case.
-  const auto iir = read<Iir>();
+  auto iir = read<Iir>();
   if (iir.get_fifo_status() == 3) {
     m_fifo_depth = iir.get_fifo_64byte_enabled() ? 64 : 16;
   } else {
@@ -83,7 +90,7 @@ std::expected<void, std::string_view> SerialPort::initialize(std::uint32_t baud_
 }
 
 bool SerialPort::wait_for_tx_room() noexcept {
-  const std::uint32_t limit = m_stalled ? 1 : TX_WAIT_LIMIT;
+  std::uint32_t limit = m_stalled ? 1 : TX_WAIT_LIMIT;
   for (std::uint32_t i = 0; i < limit; ++i) {
     if (read<Lsr>().get_thr_empty()) {
       m_tx_room = m_fifo_depth;
@@ -116,7 +123,7 @@ void SerialPort::push(char c) noexcept {
 }
 
 void SerialPort::append(std::string_view str) noexcept {
-  for (const char c : str) {
+  for (char c : str) {
     push(c);
   }
 }
@@ -134,7 +141,7 @@ void SerialPort::flush() const noexcept {
 }
 
 std::expected<char, ReceiveError> SerialPort::take(LSR lsr) const noexcept {
-  const auto byte = static_cast<char>(read<RBR>());
+  auto byte = static_cast<char>(read<RBR>());
 
   if (lsr.get_break_interrupt()) return std::unexpected(ReceiveError::BreakInterrupt);
   if (lsr.get_framing_error()) return std::unexpected(ReceiveError::Framing);
@@ -155,7 +162,7 @@ std::expected<char, ReceiveError> SerialPort::read_char() const noexcept {
 }
 
 std::expected<char, ReceiveError> SerialPort::try_read_char() const noexcept {
-  const LSR lsr = read<Lsr>();
+  LSR lsr = read<Lsr>();
   if (!lsr.get_data_ready()) {
     return std::unexpected(ReceiveError::Empty);
   }

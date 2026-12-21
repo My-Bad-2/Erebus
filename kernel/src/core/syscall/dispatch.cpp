@@ -1,16 +1,29 @@
-#include <algorithm>
-#include <array>
-#include <cstddef>
-#include <cstdint>
-#include <type_traits>
-#include <utility>
+module;
 
-#include "core/syscall/abi.hpp"
-#include "core/syscall/syscall.hpp"
-#include "hal/hal.hpp"
-#include "hal/smp/percpu.hpp"
-#include "handlers.hpp"
-#include "utils/assert.hpp"
+#include <macros/assert.hpp>
+
+module erebus.kernel;
+
+import :base;
+import std;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_syscall_handlers;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::syscall {
 namespace handlers {
@@ -196,13 +209,13 @@ constexpr std::array<Handler, HANDLER_COUNT> HANDLERS = build_handlers();
 
 [[nodiscard]] Handler find(std::uint64_t number) noexcept {
   // Bits above the family make it one no table has, so they need no check of their own.
-  const std::uint64_t family = number >> FUNCTION_BITS;
-  const std::uint64_t function = number & FUNCTION_MASK;
+  std::uint64_t family = number >> FUNCTION_BITS;
+  std::uint64_t function = number & FUNCTION_MASK;
   if (family >= FAMILY_COUNT) [[unlikely]] {
     return &handlers::not_implemented;
   }
 
-  const Span span = SPANS[clamp_index(family, FAMILY_COUNT)];
+  Span span = SPANS[clamp_index(family, FAMILY_COUNT)];
   if (function >= span.count) [[unlikely]] {
     return &handlers::not_implemented;
   }
@@ -212,8 +225,8 @@ constexpr std::array<Handler, HANDLER_COUNT> HANDLERS = build_handlers();
 }  // namespace
 
 void handle(hw::interrupts::RegisterContext& regs, const UserReturn& from) noexcept {
-  const Frame frame{regs, from};
-  const std::uint64_t number = frame.number();
+  Frame frame{regs, from};
+  std::uint64_t number = frame.number();
 
   hw::irq::enable();
   KASSERT(hw::percpu::can_sleep());

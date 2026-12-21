@@ -3,13 +3,10 @@
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
 
-#include "acpi/osal.hpp"
-#include "acpi/pci_bridge.hpp"
-#include "acpi/service.hpp"
-#include "rt/acpi.hpp"
-#include "rt/log.hpp"
-#include "rt/startup.hpp"
-#include "sys/syscalls.hpp"
+import erebus.rt;
+import erebus.svc.acpi;
+import erebus.sys;
+import std;
 
 namespace user {
 namespace {
@@ -46,7 +43,7 @@ int main() noexcept {
     return 1;
   }
 
-  const auto res = acpi::osal::init(*info);
+  auto res = acpi::osal::init(*info);
   if (!res) {
     rt::log::error("osal init failed: {}.", sys::to_string(res.error()));
     return 1;
@@ -91,7 +88,7 @@ int main() noexcept {
   sys::CapId ep = info->find_cap("service_ep");
   bool owns_ep = false;
   if (ep.is_null()) {
-    const auto created = sys::cap::create_endpoint();
+    auto created = sys::cap::create_endpoint();
     if (!created) {
       rt::log::error("failed to create service endpoint: {}.", sys::to_string(created.error()));
       return 1;
@@ -103,9 +100,9 @@ int main() noexcept {
 
   // Publish with PerClientBadge (with Grant for SubscribeEvents) so unprivileged registry
   // callers cannot invoke power/eval ops.
-  const auto pub = rt::registry::publish_service(rt::acpi::SERVICE_NAME, rt::acpi::PROTOCOL_ID, ep,
-                                                 sys::CapRights::ClientCall | sys::CapRights::Grant,
-                                                 rt::registry::ServiceFlags::PerClientBadge);
+  auto pub = rt::registry::publish_service(rt::acpi::SERVICE_NAME, rt::acpi::PROTOCOL_ID, ep,
+                                           sys::CapRights::ClientCall | sys::CapRights::Grant,
+                                           rt::registry::ServiceFlags::PerClientBadge);
   if (!pub) {
     rt::log::error("failed to publish service: {}", sys::to_string(pub.error()));
     if (owns_ep) {

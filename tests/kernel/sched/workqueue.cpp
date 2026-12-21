@@ -1,18 +1,11 @@
 // Work items: where they run, how often, and that they cannot get in each other's way.
-#include "sched/workqueue.hpp"
+#include <macros/ktest.hpp>
 
-#include <atomic>
-#include <cstdint>
-#include <time/chrono.hpp>
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "hal/timer/timer.hpp"
-#include "ktest.hpp"
-#include "memory/heap.hpp"
-#include "sched/completion.hpp"
-#include "sched/mutex.hpp"
-#include "sched/sleep.hpp"
 #include "support.hpp"
 
 namespace kernel::testing {
@@ -82,8 +75,8 @@ KTEST(Workqueue, an_item_waiting_already_is_not_queued_again) {
   // Every worker of the pool could be idle, so the item may start before anything else is tried.
   // What has to hold is that it does not run more often than queue() said yes.
   KEXPECT(workqueue::queue(blocker));
-  const bool first = workqueue::queue(item);
-  const bool second = workqueue::queue(item);
+  bool first = workqueue::queue(item);
+  bool second = workqueue::queue(item);
   KEXPECT(first);
 
   scene.release.complete_all();
@@ -108,7 +101,7 @@ KTEST(Workqueue, an_item_never_runs_twice_at_once) {
 
   WorkItem item{[](void* s) noexcept {
                   auto* scene = static_cast<Scene*>(s);
-                  const std::uint32_t now = scene->inside.fetch_add(1) + 1;
+                  std::uint32_t now = scene->inside.fetch_add(1) + 1;
                   std::uint32_t most = scene->most_inside.load();
                   while (most < now && !scene->most_inside.compare_exchange_weak(most, now)) {
                   }

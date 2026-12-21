@@ -1,20 +1,16 @@
-#include "root/registry.hpp"
+module erebus.svc.root;
 
-#include <algorithm>
-#include <array>
-#include <new>
-#include <span>
-
-#include "rt/log.hpp"
-#include "sys/syscalls.hpp"
+import erebus.rt;
+import erebus.sys;
+import std;
 
 namespace user::root {
 namespace {
 constexpr auto ALLOWED_CLIENT_RIGHTS = sys::CapRights::ClientCall | sys::CapRights::Grant;
 
 [[nodiscard]] bool is_valid_wire_name(const rt::registry::NamePayload& payload) noexcept {
-  const std::string_view raw{payload.name, rt::registry::MAX_SERVICE_NAME};
-  const std::size_t nul = raw.find('\0');
+  std::string_view raw{payload.name, rt::registry::MAX_SERVICE_NAME};
+  std::size_t nul = raw.find('\0');
   return nul != std::string_view::npos && nul > 0;
 }
 
@@ -52,7 +48,7 @@ constexpr auto ALLOWED_CLIENT_RIGHTS = sys::CapRights::ClientCall | sys::CapRigh
     return {};
   }
 
-  const auto copy_probe = sys::cap::copy(sys::NULL_CAP, ep, sys::NULL_CAP, client_rights);
+  auto copy_probe = sys::cap::copy(sys::NULL_CAP, ep, sys::NULL_CAP, client_rights);
   if (!copy_probe) [[unlikely]] {
     return std::unexpected(copy_probe.error());
   }
@@ -138,11 +134,11 @@ void ServiceRegistry::erase_waiter(Waiter* waiter, bool send_abort) noexcept {
   m_waiters_by_owner.erase(*waiter);
   --m_waiter_count;
 
-  const sys::CapId reply_cap = waiter->reply_cap;
+  sys::CapId reply_cap = waiter->reply_cap;
   delete waiter;
 
   if (send_abort) {
-    if (const auto staged = rt::rpc::Reply::error(sys::Error::InvalidState).stage()) {
+    if (auto staged = rt::rpc::Reply::error(sys::Error::InvalidState).stage()) {
       (void)sys::ipc::reply(*staged, reply_cap);
     }
   }
@@ -151,25 +147,24 @@ void ServiceRegistry::erase_waiter(Waiter* waiter, bool send_abort) noexcept {
 }
 
 void ServiceRegistry::wake_waiters_for(const Entry& entry) noexcept {
-  const std::string_view name = entry.name.view();
+  std::string_view name = entry.name.view();
   Waiter* nw = m_name_waiters.lower_bound(
       name,
       [](const Waiter& item, std::string_view key) noexcept { return item.name.view() < key; });
 
   while (nw != nullptr && nw->name.view() == name) {
     Waiter* next = NameWaiterTree::next(*nw);
-    const sys::CapId reply_cap = nw->reply_cap;
-    const std::uint64_t caller_badge = nw->owner_badge;
+    sys::CapId reply_cap = nw->reply_cap;
+    std::uint64_t caller_badge = nw->owner_badge;
     m_name_waiters.erase(*nw);
     m_waiters_by_owner.erase(*nw);
     --m_waiter_count;
     delete nw;
 
     // Reuses this thread's IpcBuffer for deferred replies; caller must not read `req` after.
-    const auto xfer =
-        make_client_cap(caller_badge, entry.endpoint, entry.client_rights, entry.flags);
-    const auto reply = rt::rpc::Reply::ok_cap(xfer.src_cap, xfer.rights_mask, xfer.new_badge);
-    if (const auto staged = reply.stage()) {
+    auto xfer = make_client_cap(caller_badge, entry.endpoint, entry.client_rights, entry.flags);
+    auto reply = rt::rpc::Reply::ok_cap(xfer.src_cap, xfer.rights_mask, xfer.new_badge);
+    if (auto staged = reply.stage()) {
       (void)sys::ipc::reply(*staged, reply_cap);
     }
 
@@ -191,8 +186,8 @@ void ServiceRegistry::wake_waiters_for(const Entry& entry) noexcept {
     if (entry.version >= pw->min_version) {
       const Entry* match = find_by_protocol(pw->protocol_id, pw->min_version, pw->instance_index);
       if (match != nullptr) {
-        const sys::CapId reply_cap = pw->reply_cap;
-        const std::uint64_t caller_badge = pw->owner_badge;
+        sys::CapId reply_cap = pw->reply_cap;
+        std::uint64_t caller_badge = pw->owner_badge;
         m_proto_waiters.erase(*pw);
         m_waiters_by_owner.erase(*pw);
         --m_waiter_count;
@@ -215,7 +210,7 @@ void ServiceRegistry::wake_waiters_for(const Entry& entry) noexcept {
 
 rt::rpc::Reply ServiceRegistry::register_entry(
     const rt::rpc::Request& req, const rt::registry::RegisterServiceReq& spec) noexcept {
-  const sys::CapId ep = req.cap(0);
+  sys::CapId ep = req.cap(0);
   req.release_caps(1);
 
   if (!is_valid_wire_name(spec.name)) [[unlikely]] {
@@ -235,7 +230,7 @@ rt::rpc::Reply ServiceRegistry::register_entry(
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
 
-  const auto valid = validate_endpoint_cap(ep, spec.client_rights, spec.flags);
+  auto valid = validate_endpoint_cap(ep, spec.client_rights, spec.flags);
   if (!valid) [[unlikely]] {
     if (!ep.is_null()) {
       (void)sys::cap::remove(sys::NULL_CAP, ep);
@@ -244,7 +239,7 @@ rt::rpc::Reply ServiceRegistry::register_entry(
     return rt::rpc::Reply::error(valid.error());
   }
 
-  const std::string_view name = spec.name.view();
+  std::string_view name = spec.name.view();
   if (find_by_name(name) != nullptr) {
     (void)sys::cap::remove(sys::NULL_CAP, ep);
     return rt::rpc::Reply::error(sys::Error::InvalidState);
@@ -284,13 +279,13 @@ rt::rpc::Reply ServiceRegistry::register_entry(
 }
 
 rt::rpc::Reply ServiceRegistry::handle_register(const rt::rpc::Request& req) noexcept {
-  const auto payload = req.read<rt::registry::NamePayload>();
+  auto payload = req.read<rt::registry::NamePayload>();
   if (!payload) [[unlikely]] {
     req.release_caps(0);
     return rt::rpc::Reply::error(payload.error());
   }
 
-  const rt::registry::RegisterServiceReq rq{
+  rt::registry::RegisterServiceReq rq{
       .name = *payload,
       .protocol_id = rt::registry::PROTOCOL_NONE,
       .version = 1,
@@ -302,7 +297,7 @@ rt::rpc::Reply ServiceRegistry::handle_register(const rt::rpc::Request& req) noe
 }
 
 rt::rpc::Reply ServiceRegistry::handle_register_service(const rt::rpc::Request& req) noexcept {
-  const auto body = req.read<rt::registry::RegisterServiceReq>();
+  auto body = req.read<rt::registry::RegisterServiceReq>();
   if (!body) [[unlikely]] {
     req.release_caps(0);
     return rt::rpc::Reply::error(body.error());
@@ -314,7 +309,7 @@ rt::rpc::Reply ServiceRegistry::handle_register_service(const rt::rpc::Request& 
 rt::rpc::Reply ServiceRegistry::handle_lookup_protocol(const rt::rpc::Request& req,
                                                        bool wait) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::registry::ProtocolReq>();
+  auto body = req.read<rt::registry::ProtocolReq>();
   if (!body || body->protocol_id == rt::registry::PROTOCOL_NONE) [[unlikely]] {
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
@@ -338,7 +333,7 @@ rt::rpc::Reply ServiceRegistry::handle_lookup_protocol(const rt::rpc::Request& r
     return rt::rpc::Reply::error(sys::Error::OutOfMemory);
   }
 
-  const auto saved = sys::ipc::save_reply();
+  auto saved = sys::ipc::save_reply();
   if (!saved) [[unlikely]] {
     delete waiter;
     return rt::rpc::Reply::error(saved.error());
@@ -359,7 +354,7 @@ rt::rpc::Reply ServiceRegistry::handle_lookup_protocol(const rt::rpc::Request& r
 
 rt::rpc::Reply ServiceRegistry::handle_list_services(const rt::rpc::Request& req) noexcept {
   req.release_caps(0);
-  const auto body = req.read<rt::registry::ListReq>();
+  auto body = req.read<rt::registry::ListReq>();
   if (!body) [[unlikely]] {
     return rt::rpc::Reply::error(body.error());
   }
@@ -389,7 +384,7 @@ rt::rpc::Reply ServiceRegistry::handle_query_trackers(const rt::rpc::Request& re
     return rt::rpc::Reply::error(sys::Error::AccessDenied);
   }
 
-  const auto body = req.read<rt::registry::ListReq>();
+  auto body = req.read<rt::registry::ListReq>();
   if (!body) [[unlikely]] {
     return rt::rpc::Reply::error(body.error());
   }
@@ -400,7 +395,7 @@ rt::rpc::Reply ServiceRegistry::handle_query_trackers(const rt::rpc::Request& re
   std::uint32_t idx = 0;
   for (const Entry* e = m_trackers.first(); e != nullptr; e = TrackerTree::next(*e)) {
     if (idx >= body->start_index && reply.count < rt::registry::MAX_TRACKER_BATCH) {
-      const std::uint32_t slot = reply.count++;
+      std::uint32_t slot = reply.count++;
       reply.entries[slot] = {
           .owner_badge = e->owner_badge,
           .release_owner_op = e->release_owner_op,
@@ -425,7 +420,7 @@ rt::rpc::Reply ServiceRegistry::handle_unregister_owner(const rt::rpc::Request& 
     return rt::rpc::Reply::error(sys::Error::AccessDenied);
   }
 
-  const auto owner = req.read<rt::rpc::OwnerReq>();
+  auto owner = req.read<rt::rpc::OwnerReq>();
   if (!owner || owner->owner_badge == 0) [[unlikely]] {
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
@@ -480,13 +475,13 @@ rt::rpc::Reply ServiceRegistry::handle(const rt::rpc::Request& req) noexcept {
       return rt::rpc::Reply::error(sys::Error::NotImplemented);
   }
 
-  const auto payload = req.read<NamePayload>();
+  auto payload = req.read<NamePayload>();
   if (!payload || !is_valid_wire_name(*payload)) [[unlikely]] {
     req.release_caps(0);
     return rt::rpc::Reply::error(sys::Error::InvalidArgument);
   }
 
-  const std::string_view name = payload->view();
+  std::string_view name = payload->view();
   req.release_caps(0);
 
   switch (static_cast<Op>(req.label())) {
@@ -518,7 +513,7 @@ rt::rpc::Reply ServiceRegistry::handle(const rt::rpc::Request& req) noexcept {
         return rt::rpc::Reply::error(sys::Error::OutOfMemory);
       }
 
-      const auto saved = sys::ipc::save_reply();
+      auto saved = sys::ipc::save_reply();
       if (!saved) [[unlikely]] {
         delete waiter;
         return rt::rpc::Reply::error(saved.error());

@@ -1,16 +1,27 @@
-#include "proc/process.hpp"
+module;
 
-#include <algorithm>
-#include <cstring>
-#include <memory>
+#include <cstdint>
 
-#include "drivers/clock.hpp"
-#include "hal/interrupts/interrupt_manager.hpp"
-#include "hal/smp/percpu.hpp"
-#include "memory/heap.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "sched/scheduler.hpp"
-#include "utils/logger.hpp"
+module erebus.kernel;
+
+import erebus.libc;
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::proc {
 namespace {
@@ -48,7 +59,7 @@ void on_user_fault(const hw::interrupts::Event& event) noexcept {
     return;
   }
 
-  if (const FaultForwarder forward = g_fault_forwarder.load(std::memory_order_acquire);
+  if (FaultForwarder forward = g_fault_forwarder.load(std::memory_order_acquire);
       (forward != nullptr && forward(event)) || self->exit_requested()) {
     return;
   }
@@ -74,13 +85,13 @@ Process* current_process() noexcept {
 }
 
 Process* Process::allocate(std::string_view name) noexcept {
-  const auto memory = g_process_cache->alloc();
+  auto memory = g_process_cache->alloc();
   if (!memory) {
     return nullptr;
   }
 
   auto* process = new (*memory) Process();
-  const std::size_t length = std::min(name.size(), MAX_NAME_LEN - 1);
+  std::size_t length = std::min(name.size(), MAX_NAME_LEN - 1);
   std::memcpy(process->m_name.data(), name.data(), length);
   return process;
 }
@@ -149,7 +160,7 @@ auto Process::create(std::string_view name, Process* parent) noexcept
     return std::unexpected(Error::OutOfMemory);
   }
 
-  const auto space = memory::vmm::AddressSpace::create(memory::VirtualAddress{USER_SPACE_BASE});
+  auto space = memory::vmm::AddressSpace::create(memory::VirtualAddress{USER_SPACE_BASE});
   if (!space) [[unlikely]] {
     free(process);
     return std::unexpected(space.error());
@@ -191,7 +202,7 @@ auto Process::spawn_thread(std::string_view name, memory::VirtualAddress entry, 
 auto Process::spawn_thread(std::string_view name, memory::VirtualAddress entry, std::uint64_t arg,
                            const sched::UserThreadCreateOptions& opts, ThreadSetup setup,
                            void* setup_context) noexcept -> std::expected<sched::Thread*, Error> {
-  if (const auto reserved = reserve_thread(); !reserved) {
+  if (auto reserved = reserve_thread(); !reserved) {
     return std::unexpected(reserved.error());
   }
 
@@ -202,7 +213,7 @@ auto Process::spawn_thread(std::string_view name, memory::VirtualAddress entry, 
 auto Process::spawn_thread_copy(std::string_view name, const hw::user::ResumeFrame& at,
                                 ThreadSetup setup, void* setup_context) noexcept
     -> std::expected<sched::Thread*, Error> {
-  if (const auto reserved = reserve_thread(); !reserved) {
+  if (auto reserved = reserve_thread(); !reserved) {
     return std::unexpected(reserved.error());
   }
 
@@ -244,7 +255,7 @@ auto Process::launch_thread(const std::expected<sched::Thread*, Error>& created,
 
   // Destroying it takes care of the count, as below.
   if (setup != nullptr) {
-    if (const auto ready = setup(*thread, setup_context); !ready) {
+    if (auto ready = setup(*thread, setup_context); !ready) {
       (void)sched::Thread::destroy(thread);
       return std::unexpected(ready.error());
     }
@@ -274,13 +285,13 @@ auto Process::fork_address_space(std::string_view name) noexcept -> std::expecte
     return std::unexpected(Error::InvalidState);
   }
 
-  const auto child = create(name, this);
+  auto child = create(name, this);
   if (!child) {
     release_address_space();
     return child;
   }
 
-  const auto cloned = src->clone_into(*(*child)->m_address_space);
+  auto cloned = src->clone_into(*(*child)->m_address_space);
   release_address_space();
   if (!cloned) {
     (*child)->discard();
@@ -293,13 +304,12 @@ auto Process::fork_address_space(std::string_view name) noexcept -> std::expecte
 auto Process::fork(std::string_view name, memory::VirtualAddress entry, std::uint64_t arg,
                    const sched::UserThreadCreateOptions& opts, ThreadSetup setup,
                    void* setup_context) noexcept -> std::expected<Process*, Error> {
-  const auto child = fork_address_space(name);
+  auto child = fork_address_space(name);
   if (!child) {
     return child;
   }
 
-  if (const auto thread = (*child)->spawn_thread(name, entry, arg, opts, setup, setup_context);
-      !thread) {
+  if (auto thread = (*child)->spawn_thread(name, entry, arg, opts, setup, setup_context); !thread) {
     (*child)->discard();
     return std::unexpected(thread.error());
   }
@@ -315,12 +325,12 @@ auto Process::fork_here(std::string_view name, const hw::user::ResumeFrame& at, 
 
   // The address space is copied first, with the calling thread's stack as it is now, and the
   // thread that carries on in the child takes everything else from the caller right after.
-  const auto child = fork_address_space(name);
+  auto child = fork_address_space(name);
   if (!child) {
     return child;
   }
 
-  if (const auto thread = (*child)->spawn_thread_copy(name, at, setup, setup_context); !thread) {
+  if (auto thread = (*child)->spawn_thread_copy(name, at, setup, setup_context); !thread) {
     (*child)->discard();
     return std::unexpected(thread.error());
   }
@@ -336,7 +346,7 @@ void Process::exit(int status) noexcept {
   bool finish_now;
   {
     utils::IrqSaveGuard guard{m_lock};
-    const ProcessState state = m_state.load(std::memory_order_relaxed);
+    ProcessState state = m_state.load(std::memory_order_relaxed);
     if (state != ProcessState::Running && state != ProcessState::Stopped) {
       return;
     }
@@ -490,13 +500,12 @@ auto Process::wait_child(ProcessId target, int* out_status) noexcept
 
 auto Process::wait_child_for(ProcessId target, klib::Duration timeout, int* out_status) noexcept
     -> std::expected<ProcessId, Error> {
-  const bool forever = timeout == klib::Duration::nanoseconds(INT64_MAX);
-  const klib::TimePoint deadline =
-      forever ? klib::TimePoint{} : drivers::SystemClock::now() + timeout;
+  bool forever = timeout == klib::Duration::nanoseconds(INT64_MAX);
+  klib::TimePoint deadline = forever ? klib::TimePoint{} : drivers::SystemClock::now() + timeout;
 
   // A thread told to exit stops waiting for children: it ends on its way back to ring 3.
-  const sched::KillableWait exit_ends;
-  const auto settled = [&] {
+  sched::KillableWait exit_ends;
+  auto settled = [&] {
     if (exit_ends.killed()) {
       return true;
     }
@@ -541,8 +550,8 @@ auto Process::wait_child_for(ProcessId target, klib::Duration timeout, int* out_
 void initialize() noexcept {
   // A process can go away while something still has a pointer to it, which is a bug that would
   // otherwise read whatever the freed memory held and carry on.
-  const auto cache = memory::heap::KmemCache::create(sizeof(Process), alignof(Process),
-                                                     memory::heap::CacheFlags::Poison);
+  auto cache = memory::heap::KmemCache::create(sizeof(Process), alignof(Process),
+                                               memory::heap::CacheFlags::Poison);
   if (!cache) {
     utils::logger::fatal("proc: cannot create the process cache: {:#x}\n",
                          std::to_underlying(cache.error()));

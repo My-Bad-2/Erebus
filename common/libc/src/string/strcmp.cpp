@@ -1,23 +1,24 @@
-#include <concepts>
-#include <cstddef>
-#include <cstdint>
+#include <macros/compiler.h>
+
 #include <cstring>
 
-#include "simd/simd.hpp"
+import std;
+import erebus.base;
+import erebus.simd;
 
 namespace {
 namespace simd = KLIB_NAMESPACE::simd;
 [[nodiscard, gnu::always_inline]] std::size_t page_safe_bytes(std::uintptr_t p1,
                                                               std::uintptr_t p2) noexcept {
-  const std::size_t off1 = p1 & 4095;
-  const std::size_t off2 = p2 & 4095;
+  std::size_t off1 = p1 & 4095;
+  std::size_t off2 = p2 & 4095;
   return 4096 - (off1 > off2 ? off1 : off2);
 }
 
-[[nodiscard, gnu::always_inline]] int diff_at(std::uintptr_t p1, std::uintptr_t p2,
-                                              std::size_t offset) noexcept {
-  const auto c1 = *reinterpret_cast<const std::uint8_t*>(p1 + offset);
-  const auto c2 = *reinterpret_cast<const std::uint8_t*>(p2 + offset);
+[[maybe_unused, nodiscard, gnu::always_inline]] int diff_at(std::uintptr_t p1, std::uintptr_t p2,
+                                                            std::size_t offset) noexcept {
+  auto c1 = *reinterpret_cast<const std::uint8_t*>(p1 + offset);
+  auto c2 = *reinterpret_cast<const std::uint8_t*>(p2 + offset);
   return static_cast<int>(c1) - static_cast<int>(c2);
 }
 
@@ -26,15 +27,15 @@ namespace simd = KLIB_NAMESPACE::simd;
 template <std::unsigned_integral Mask>
 [[nodiscard, gnu::always_inline]] int resolve_simd_diff(std::uintptr_t p1, std::uintptr_t p2,
                                                         Mask neq, Mask nul) noexcept {
-  const auto neq_idx = simd::first_set_bit(neq);
+  auto neq_idx = simd::first_set_bit(neq);
   return simd::first_set_bit(nul) < neq_idx ? 0 : diff_at(p1, p2, neq_idx);
 }
 
 [[nodiscard, gnu::always_inline]] int resolve_scalar_diff(std::uint64_t v1, std::uint64_t v2,
                                                           std::uint64_t diff,
                                                           std::uint64_t nulls) noexcept {
-  const auto diff_byte = simd::first_set_bit(diff) & ~7u;
-  const auto nul_byte = simd::first_set_bit(nulls) & ~7u;
+  auto diff_byte = simd::first_set_bit(diff) & ~7u;
+  auto nul_byte = simd::first_set_bit(nulls) & ~7u;
   return nul_byte < diff_byte ? 0 : simd::diff_bytes(v1, v2);
 }
 
@@ -42,8 +43,8 @@ template <std::unsigned_integral Mask>
 [[nodiscard, gnu::always_inline]] bool compare_bytes(std::uintptr_t& p1, std::uintptr_t& p2,
                                                      std::size_t n, int& out) noexcept {
   for (; n > 0; --n, ++p1, ++p2) {
-    const auto c1 = *reinterpret_cast<const std::uint8_t*>(p1);
-    const auto c2 = *reinterpret_cast<const std::uint8_t*>(p2);
+    auto c1 = *reinterpret_cast<const std::uint8_t*>(p1);
+    auto c2 = *reinterpret_cast<const std::uint8_t*>(p2);
     if (c1 != c2 || c1 == '\0') {
       out = static_cast<int>(c1) - static_cast<int>(c2);
       return true;
@@ -58,14 +59,14 @@ template <std::size_t W>
   using S = simd::Simd<W>;
 
   while (count >= W) {
-    const std::size_t safe = page_safe_bytes(p1, p2);
+    std::size_t safe = page_safe_bytes(p1, p2);
     std::size_t chunk = count < safe ? count : safe;
 
     while (chunk >= W) {
-      const auto v1 = S::load(reinterpret_cast<const void*>(p1));
-      const auto v2 = S::load(reinterpret_cast<const void*>(p2));
-      const auto neq = S::neq_mask(v1, v2);
-      const auto nul = S::zero_mask(v1);
+      auto v1 = S::load(reinterpret_cast<const void*>(p1));
+      auto v2 = S::load(reinterpret_cast<const void*>(p2));
+      auto neq = S::neq_mask(v1, v2);
+      auto nul = S::zero_mask(v1);
       if ((neq | nul) != 0) [[unlikely]] {
         return resolve_simd_diff(p1, p2, neq, nul);
       }
@@ -80,8 +81,8 @@ template <std::size_t W>
       break;
     }
 
-    const std::size_t step = page_safe_bytes(p1, p2);
-    const std::size_t n = count < step ? count : step;
+    std::size_t step = page_safe_bytes(p1, p2);
+    std::size_t n = count < step ? count : step;
     int out = 0;
     if (compare_bytes(p1, p2, n, out)) {
       return out;
@@ -95,20 +96,20 @@ template <std::size_t W>
   }
 
   if constexpr (simd::isa::kCurrent.avx512) {
-    const auto valid = simd::low_bits(static_cast<std::uint32_t>(count));
-    const auto v1 = S::load_masked(reinterpret_cast<const void*>(p1), valid);
-    const auto v2 = S::load_masked(reinterpret_cast<const void*>(p2), valid);
-    const auto neq = S::neq_mask(v1, v2);
-    const auto nul = S::zero_mask(v1) & valid;
+    auto valid = simd::low_bits(static_cast<std::uint32_t>(count));
+    auto v1 = S::load_masked(reinterpret_cast<const void*>(p1), valid);
+    auto v2 = S::load_masked(reinterpret_cast<const void*>(p2), valid);
+    auto neq = S::neq_mask(v1, v2);
+    auto nul = S::zero_mask(v1) & valid;
     return (neq | nul) == 0 ? 0 : resolve_simd_diff(p1, p2, neq, nul);
   }
 
   // Drain 8-byte chunks
   while (count >= 8 && page_safe_bytes(p1, p2) >= 8) {
-    const auto v1 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p1));
-    const auto v2 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p2));
-    const auto diff = v1 ^ v2;
-    const auto nulls = simd::has_zero_byte(v1);
+    auto v1 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p1));
+    auto v2 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p2));
+    auto diff = v1 ^ v2;
+    auto nulls = simd::has_zero_byte(v1);
     if ((diff | nulls) != 0) {
       return resolve_scalar_diff(v1, v2, diff, nulls);
     }
@@ -122,16 +123,17 @@ template <std::size_t W>
   return compare_bytes(p1, p2, count, out) ? out : 0;
 }
 
-[[nodiscard]] int strncmp_scalar(std::uintptr_t p1, std::uintptr_t p2, std::size_t count) noexcept {
+[[maybe_unused, nodiscard]] int strncmp_scalar(std::uintptr_t p1, std::uintptr_t p2,
+                                               std::size_t count) noexcept {
   while (count >= 8) {
-    const std::size_t safe = page_safe_bytes(p1, p2);
+    std::size_t safe = page_safe_bytes(p1, p2);
     std::size_t chunk = count < safe ? count : safe;
 
     while (chunk >= 8) {
-      const auto v1 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p1));
-      const auto v2 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p2));
-      const auto diff = v1 ^ v2;
-      const auto nulls = simd::has_zero_byte(v1);
+      auto v1 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p1));
+      auto v2 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p2));
+      auto diff = v1 ^ v2;
+      auto nulls = simd::has_zero_byte(v1);
       if ((diff | nulls) != 0) [[unlikely]] {
         return resolve_scalar_diff(v1, v2, diff, nulls);
       }
@@ -146,8 +148,8 @@ template <std::size_t W>
       break;
     }
 
-    const std::size_t step = page_safe_bytes(p1, p2);
-    const std::size_t n = count < step ? count : step;
+    std::size_t step = page_safe_bytes(p1, p2);
+    std::size_t n = count < step ? count : step;
     int out = 0;
     if (compare_bytes(p1, p2, n, out)) {
       return out;
@@ -167,10 +169,10 @@ template <std::size_t W>
   while (true) {
     std::size_t safe = page_safe_bytes(p1, p2);
     while (safe >= W) {
-      const auto v1 = S::load(reinterpret_cast<const void*>(p1));
-      const auto v2 = S::load(reinterpret_cast<const void*>(p2));
-      const auto neq = S::neq_mask(v1, v2);
-      const auto nul = S::zero_mask(v1);
+      auto v1 = S::load(reinterpret_cast<const void*>(p1));
+      auto v2 = S::load(reinterpret_cast<const void*>(p2));
+      auto neq = S::neq_mask(v1, v2);
+      auto nul = S::zero_mask(v1);
       if ((neq | nul) != 0) [[unlikely]] {
         return resolve_simd_diff(p1, p2, neq, nul);
       }
@@ -191,14 +193,14 @@ template <bool Bounded>
 [[nodiscard]] int compare_scalar(std::uintptr_t p1, std::uintptr_t p2,
                                  std::size_t count = 0) noexcept {
   while (!Bounded || count >= 8) {
-    const std::size_t safe = page_safe_bytes(p1, p2);
+    std::size_t safe = page_safe_bytes(p1, p2);
     std::size_t chunk = (Bounded && count < safe) ? count : safe;
 
     while (chunk >= 8) {
-      const auto v1 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p1));
-      const auto v2 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p2));
-      const auto diff = v1 ^ v2;
-      const auto nulls = simd::has_zero_byte(v1);
+      auto v1 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p1));
+      auto v2 = simd::load<std::uint64_t>(reinterpret_cast<const void*>(p2));
+      auto diff = v1 ^ v2;
+      auto nulls = simd::has_zero_byte(v1);
       if ((diff | nulls) != 0) [[unlikely]] {
         return resolve_scalar_diff(v1, v2, diff, nulls);
       }
@@ -218,8 +220,8 @@ template <bool Bounded>
       }
     }
 
-    const std::size_t step = page_safe_bytes(p1, p2);
-    const std::size_t n = (Bounded && count < step) ? count : step;
+    std::size_t step = page_safe_bytes(p1, p2);
+    std::size_t n = (Bounded && count < step) ? count : step;
     int out = 0;
     if (compare_bytes(p1, p2, n, out)) {
       return out;
@@ -244,14 +246,14 @@ template <std::size_t W, bool Bounded>
   using S = simd::Simd<W>;
 
   while (!Bounded || count >= W) {
-    const std::size_t safe = page_safe_bytes(p1, p2);
+    std::size_t safe = page_safe_bytes(p1, p2);
     std::size_t chunk = (Bounded && count < safe) ? count : safe;
 
     while (chunk >= W) {
-      const auto v1 = S::load(reinterpret_cast<const void*>(p1));
-      const auto v2 = S::load(reinterpret_cast<const void*>(p2));
-      const auto neq = S::neq_mask(v1, v2);
-      const auto nul = S::zero_mask(v1);
+      auto v1 = S::load(reinterpret_cast<const void*>(p1));
+      auto v2 = S::load(reinterpret_cast<const void*>(p2));
+      auto neq = S::neq_mask(v1, v2);
+      auto nul = S::zero_mask(v1);
       if ((neq | nul) != 0) [[unlikely]] {
         return resolve_simd_diff(p1, p2, neq, nul);
       }
@@ -270,8 +272,8 @@ template <std::size_t W, bool Bounded>
       }
     }
 
-    const std::size_t step = page_safe_bytes(p1, p2);
-    const std::size_t n = (Bounded && count < step) ? count : step;
+    std::size_t step = page_safe_bytes(p1, p2);
+    std::size_t n = (Bounded && count < step) ? count : step;
     int out = 0;
     if (compare_bytes(p1, p2, n, out)) {
       return out;
@@ -288,11 +290,11 @@ template <std::size_t W, bool Bounded>
     }
 
     if constexpr (simd::isa::kCurrent.avx512) {
-      const auto valid = simd::low_bits(static_cast<std::uint32_t>(count));
-      const auto v1 = S::load_masked(reinterpret_cast<const void*>(p1), valid);
-      const auto v2 = S::load_masked(reinterpret_cast<const void*>(p2), valid);
-      const auto neq = S::neq_mask(v1, v2);
-      const auto nul = S::zero_mask(v1) & valid;
+      auto valid = simd::low_bits(static_cast<std::uint32_t>(count));
+      auto v1 = S::load_masked(reinterpret_cast<const void*>(p1), valid);
+      auto v2 = S::load_masked(reinterpret_cast<const void*>(p2), valid);
+      auto neq = S::neq_mask(v1, v2);
+      auto nul = S::zero_mask(v1) & valid;
       return (neq | nul) == 0 ? 0 : resolve_simd_diff(p1, p2, neq, nul);
     }
 
@@ -309,8 +311,8 @@ int strncmp(const char* s1, const char* s2, std::size_t count) noexcept {
     return 0;
   }
 
-  const auto p1 = reinterpret_cast<std::uintptr_t>(s1);
-  const auto p2 = reinterpret_cast<std::uintptr_t>(s2);
+  auto p1 = reinterpret_cast<std::uintptr_t>(s1);
+  auto p2 = reinterpret_cast<std::uintptr_t>(s2);
 
   if constexpr (simd::isa::kTuning.vec_width >= 16) {
     return compare_simd<simd::isa::kTuning.vec_width, true>(p1, p2, count);
@@ -324,8 +326,8 @@ int strcmp(const char* s1, const char* s2) noexcept {
     return 0;
   }
 
-  const auto p1 = reinterpret_cast<std::uintptr_t>(s1);
-  const auto p2 = reinterpret_cast<std::uintptr_t>(s2);
+  auto p1 = reinterpret_cast<std::uintptr_t>(s1);
+  auto p2 = reinterpret_cast<std::uintptr_t>(s2);
 
   if constexpr (simd::isa::kTuning.vec_width >= 16) {
     return compare_simd<simd::isa::kTuning.vec_width, false>(p1, p2);

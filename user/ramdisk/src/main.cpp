@@ -1,8 +1,7 @@
-#include <span>
-
-#include "blk_server/server.hpp"
-#include "ramdisk/backend.hpp"
-#include "rt/log.hpp"
+import erebus.blk_server;
+import erebus.rt;
+import erebus.svc.ramdisk;
+import std;
 
 namespace user {
 int main() noexcept {

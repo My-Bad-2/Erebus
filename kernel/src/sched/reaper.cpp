@@ -1,11 +1,16 @@
-#include "sched/reaper.hpp"
+module erebus.kernel;
 
-#include <atomic>
-
-#include "sched/scheduler.hpp"
-#include "sched/wait_queue.hpp"
-#include "utils/lock.hpp"
-#include "utils/logger.hpp"
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::sched::reaper {
 namespace {
@@ -29,9 +34,9 @@ void reaper_loop() noexcept {
     std::uint32_t destroyed_ok = 0;
     while (!dead.empty()) {
       Thread* thread = dead.pop_front();
-      const ThreadId tid = thread->tid();
+      ThreadId tid = thread->tid();
 
-      if (const auto destroyed = Thread::destroy(thread); !destroyed) [[unlikely]] {
+      if (auto destroyed = Thread::destroy(thread); !destroyed) [[unlikely]] {
         utils::logger::warn("kreaperd: cannot destroy thread {}: {:#x}\n", tid,
                             std::to_underlying(destroyed.error()));
       } else {
@@ -48,7 +53,7 @@ void reaper_loop() noexcept {
 }  // namespace
 
 void initialize() noexcept {
-  const auto thread = Thread::spawn_kernel(
+  auto thread = Thread::spawn_kernel(
       "kreaperd", [] noexcept { reaper_loop(); },
       ThreadCreateOptions{.priority = PriorityClass::Background});
   if (!thread || !Scheduler::enqueue(*thread)) {

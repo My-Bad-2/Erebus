@@ -1,17 +1,13 @@
 // Unit tests for AHCI register wrappers, FIS factories, IDENTIFY parsing, PRDT building, and
 // DSM TRIM range packing.
-#include <array>
-#include <cstddef>
-#include <cstdint>
 #include <cstring>
-#include <span>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "ahci/controller.hpp"
-#include "ahci/regs.hpp"
-#include "ktest.hpp"
-#include "support.hpp"
-#include "sys/abi.hpp"
-#include "sys/errors.hpp"
+import std;
+import erebus.sys;
+import erebus.svc.ahci;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -21,8 +17,8 @@ void set_ident_model(std::span<std::uint16_t, 256> words, const char* ascii) noe
   }
 
   for (std::size_t i = 0; i < 40 && ascii[i] != '\0'; ++i) {
-    const std::size_t w = 27 + (i / 2);
-    const auto ch = static_cast<std::uint16_t>(static_cast<unsigned char>(ascii[i]));
+    std::size_t w = 27 + (i / 2);
+    auto ch = static_cast<std::uint16_t>(static_cast<unsigned char>(ascii[i]));
     if ((i & 1u) == 0) {
       words[w] = static_cast<std::uint16_t>((words[w] & 0x00FFu) | (ch << 8));
     } else {
@@ -33,7 +29,7 @@ void set_ident_model(std::span<std::uint16_t, 256> words, const char* ascii) noe
 }  // namespace
 
 KTEST(Ahci, registers_and_fis_factories) {
-  const ahci::HbaCapReg cap{(1u << 31) | (1u << 30) | (1u << 27) | (3u << 20) | (31u << 8) | 5u};
+  ahci::HbaCapReg cap{(1u << 31) | (1u << 30) | (1u << 27) | (3u << 20) | (31u << 8) | 5u};
   KEXPECT(cap.get_s64a());
   KEXPECT(cap.get_sncq());
   KEXPECT(cap.get_sss());
@@ -47,23 +43,23 @@ KTEST(Ahci, registers_and_fis_factories) {
   KEXPECT(cmd.get_st());
   KEXPECT_EQ(cmd.get_icc(), ahci::PXCMD_ICC_ACTIVE);
 
-  const ahci::PortSstsReg gen3{0x133u};
+  ahci::PortSstsReg gen3{0x133u};
   KEXPECT_EQ(gen3.get_det(), ahci::SSTS_DET_PRESENT_PHY);
   KEXPECT_EQ(gen3.get_spd(), 3u);
   KEXPECT_EQ(gen3.get_ipm(), ahci::SSTS_IPM_ACTIVE);
   KEXPECT_EQ(gen3.speed_str(), "6.0 Gbps");
 
-  const ahci::PortIsReg non_fatal{1u << 0};
+  ahci::PortIsReg non_fatal{1u << 0};
   KEXPECT(!non_fatal.has_fatal_error());
-  const ahci::PortIsReg fatal{1u << 30};
+  ahci::PortIsReg fatal{1u << 30};
   KEXPECT(fatal.has_fatal_error());
 
-  const auto id = ahci::FisRegH2D::identify();
+  auto id = ahci::FisRegH2D::identify();
   KEXPECT_EQ(id.fis_type, ahci::FIS_TYPE_REG_H2D);
   KEXPECT_EQ(id.pmport_c, 0x80u);
   KEXPECT_EQ(id.command, ahci::ATA_CMD_IDENTIFY);
 
-  const auto rd48 = ahci::FisRegH2D::dma_rw(false, 0x112233445566ull, 0x1234u, true);
+  auto rd48 = ahci::FisRegH2D::dma_rw(false, 0x112233445566ull, 0x1234u, true);
   KEXPECT_EQ(rd48.command, ahci::ATA_CMD_READ_DMA_EXT);
   KEXPECT_EQ(rd48.device, 1u << 6);
   KEXPECT_EQ(rd48.lba0, 0x66u);
@@ -75,7 +71,7 @@ KTEST(Ahci, registers_and_fis_factories) {
   KEXPECT_EQ(rd48.countl, 0x34u);
   KEXPECT_EQ(rd48.counth, 0x12u);
 
-  const auto wr28 = ahci::FisRegH2D::dma_rw(true, 0x0A123456ull, 128u, false);
+  auto wr28 = ahci::FisRegH2D::dma_rw(true, 0x0A123456ull, 128u, false);
   KEXPECT_EQ(wr28.command, ahci::ATA_CMD_WRITE_DMA);
   KEXPECT_EQ(wr28.device, 0xEAu);
   KEXPECT_EQ(wr28.lba0, 0x56u);
@@ -84,12 +80,12 @@ KTEST(Ahci, registers_and_fis_factories) {
   KEXPECT_EQ(wr28.countl, 128u);
   KEXPECT_EQ(wr28.counth, 0u);
 
-  const auto fl_ext = ahci::FisRegH2D::flush(true);
+  auto fl_ext = ahci::FisRegH2D::flush(true);
   KEXPECT_EQ(fl_ext.command, ahci::ATA_CMD_FLUSH_CACHE_EXT);
-  const auto fl_std = ahci::FisRegH2D::flush(false);
+  auto fl_std = ahci::FisRegH2D::flush(false);
   KEXPECT_EQ(fl_std.command, ahci::ATA_CMD_FLUSH_CACHE);
 
-  const auto trim = ahci::FisRegH2D::dsm_trim(3u);
+  auto trim = ahci::FisRegH2D::dsm_trim(3u);
   KEXPECT_EQ(trim.command, ahci::ATA_CMD_DSM);
   KEXPECT_EQ(trim.featurel, ahci::ATA_DSM_FEATURE_TRIM);
   KEXPECT_EQ(trim.countl, 3u);
@@ -111,7 +107,7 @@ KTEST(Ahci, parse_identify_lba48_lba28_4kn_and_capabilities) {
   words[75] = 31u;
   set_ident_model(words, "  QEMU HARDDISK  ");
 
-  const auto parsed = ahci::parse_identify(words);
+  auto parsed = ahci::parse_identify(words);
   KREQUIRE_OK(parsed);
   KEXPECT(parsed->lba48);
   KEXPECT_EQ(parsed->sector_count, 0x0000'0002'0010'1000ull);
@@ -134,7 +130,7 @@ KTEST(Ahci, parse_identify_lba48_lba28_4kn_and_capabilities) {
   legacy[118] = 0xFFFFu;
   legacy[169] = 1u;
 
-  const auto parsed_legacy = ahci::parse_identify(legacy);
+  auto parsed_legacy = ahci::parse_identify(legacy);
   KREQUIRE_OK(parsed_legacy);
   KEXPECT(!parsed_legacy->lba48);
   KEXPECT_EQ(parsed_legacy->sector_count, 0x00010800ull);
@@ -152,13 +148,13 @@ KTEST(Ahci, build_prdt_splitting_and_validation) {
   std::array<ahci::PrdtEntry, 8> prdt{};
 
   // Zero-byte command produces 0 PRDT entries.
-  const auto zero = ahci::build_prdt(prdt, {}, 0, true);
+  auto zero = ahci::build_prdt(prdt, {}, 0, true);
   KREQUIRE_OK(zero);
   KEXPECT_EQ(*zero, 0u);
 
   // Single 6 MiB segment splits into 4 MiB + 2 MiB with IOC only on the last entry.
-  const sys::DmaSegment big_seg{.phys_addr = 0x1'0000'0000ull, .size_bytes = 6u * 1024u * 1024u};
-  const auto split = ahci::build_prdt(prdt, std::span{&big_seg, 1}, 6u * 1024u * 1024u, true);
+  sys::DmaSegment big_seg{.phys_addr = 0x1'0000'0000ull, .size_bytes = 6u * 1024u * 1024u};
+  auto split = ahci::build_prdt(prdt, std::span{&big_seg, 1}, 6u * 1024u * 1024u, true);
   KREQUIRE_OK(split);
   KEXPECT_EQ(*split, 2u);
   KEXPECT_EQ(prdt[0].dba, 0u);
@@ -169,22 +165,22 @@ KTEST(Ahci, build_prdt_splitting_and_validation) {
   KEXPECT_EQ(prdt[1].dbc, ((2u * 1024u * 1024u) - 1u) | ahci::PRDT_IOC);
 
   // 32-bit controller rejects segments above or crossing 4 GiB.
-  const sys::DmaSegment cross_4g{.phys_addr = 0xFFFF'F000ull, .size_bytes = 8192u};
+  sys::DmaSegment cross_4g{.phys_addr = 0xFFFF'F000ull, .size_bytes = 8192u};
   KEXPECT_ERROR(ahci::build_prdt(prdt, std::span{&cross_4g, 1}, 8192u, false),
                 sys::Error::OutOfBounds);
 
   // Odd byte count and unaligned physical address are rejected.
-  const sys::DmaSegment aligned_seg{.phys_addr = 0x2000u, .size_bytes = 4096u};
+  sys::DmaSegment aligned_seg{.phys_addr = 0x2000u, .size_bytes = 4096u};
   KEXPECT_ERROR(ahci::build_prdt(prdt, std::span{&aligned_seg, 1}, 513u, true),
                 sys::Error::InvalidArgument);
 
-  const sys::DmaSegment odd_addr{.phys_addr = 0x2001u, .size_bytes = 4096u};
+  sys::DmaSegment odd_addr{.phys_addr = 0x2001u, .size_bytes = 4096u};
   KEXPECT_ERROR(ahci::build_prdt(prdt, std::span{&odd_addr, 1}, 512u, true),
                 sys::Error::InvalidArgument);
 
   // Exceeding PRDT capacity fails with OutOfBounds.
   std::array<ahci::PrdtEntry, 1> tiny_prdt{};
-  const std::array<sys::DmaSegment, 2> two_segs{{
+  std::array<sys::DmaSegment, 2> two_segs{{
       {.phys_addr = 0x1000u, .size_bytes = 4096u},
       {.phys_addr = 0x5000u, .size_bytes = 4096u},
   }};
@@ -196,7 +192,7 @@ KTEST(Ahci, fill_dsm_trim_ranges_packs_and_pads) {
   std::memset(buf.data(), 0xAA, buf.size());
 
   // 70000 blocks splits into 65535 + 4465 entries inside 1 sector (512 B).
-  const auto res = ahci::fill_dsm_trim_ranges(1024ull, 70000u, buf, 2u);
+  auto res = ahci::fill_dsm_trim_ranges(1024ull, 70000u, buf, 2u);
   KEXPECT_EQ(res.blocks_packed, 70000u);
   KEXPECT_EQ(res.range_blocks_512b, 1u);
 

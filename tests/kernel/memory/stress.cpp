@@ -1,9 +1,9 @@
-#include <atomic>
 #include <cstring>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
-#include "memory/heap.hpp"
-#include "memory/vmm/vma/vma.hpp"
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -22,7 +22,7 @@ constexpr std::size_t LAZY_PAGES = 4096;
 
 // Each object is filled with its size, which also sits in its first word.
 void put_object(Rng& rng) noexcept {
-  const auto size = static_cast<std::uint32_t>(8 + rng.below(3000));
+  auto size = static_cast<std::uint32_t>(8 + rng.below(3000));
   void* p = memory::heap::kmalloc(size);
   KEXPECT_NE(p, nullptr);
   if (p == nullptr) {
@@ -43,7 +43,7 @@ void take_object(Rng& rng) noexcept {
     return;
   }
 
-  const auto size = *static_cast<std::uint32_t*>(p);
+  auto size = *static_cast<std::uint32_t*>(p);
   const auto* bytes = static_cast<const std::uint8_t*>(p);
   bool intact = true;
   for (std::size_t b = 4; b < size; b += 61) {
@@ -62,7 +62,7 @@ KTEST_ALL_CPUS(MemoryStress, survives_every_cpu_allocating_and_unmapping, cpu) {
   memory::vmm::AddressSpace* ks = memory::vmm::kernel_space();
 
   if (cpu == 0) {
-    const auto lazy = ks->alloc(LAZY_PAGES * PAGE_SIZE, RW);
+    auto lazy = ks->alloc(LAZY_PAGES * PAGE_SIZE, RW);
     KEXPECT(lazy.has_value());
     g_lazy = lazy.value_or(VirtualAddress{});
     g_stop.store(false, std::memory_order_relaxed);
@@ -77,7 +77,7 @@ KTEST_ALL_CPUS(MemoryStress, survives_every_cpu_allocating_and_unmapping, cpu) {
       put_object(rng);
 
       if (round % 32 == 0) {
-        const std::size_t page = (round / 32) % LAZY_PAGES;
+        std::size_t page = (round / 32) % LAZY_PAGES;
         auto* w = (g_lazy + page * PAGE_SIZE).as<volatile std::uint64_t>();
         *w = page;
         KEXPECT_EQ(*w, page);
@@ -93,10 +93,10 @@ KTEST_ALL_CPUS(MemoryStress, survives_every_cpu_allocating_and_unmapping, cpu) {
       }
 
       if (rng.below(64) == 0) {
-        const auto v = ks->alloc(2 * PAGE_SIZE, RW | AccessFlags::Populate);
+        auto v = ks->alloc(2 * PAGE_SIZE, RW | AccessFlags::Populate);
         KEXPECT(v.has_value());
         if (v) {
-          const std::uint64_t mark = rng.next();
+          std::uint64_t mark = rng.next();
           v->as<volatile std::uint64_t>()[0] = mark;
           KEXPECT_EQ(v->as<volatile std::uint64_t>()[0], mark);
           KEXPECT(ks->free(*v).has_value());

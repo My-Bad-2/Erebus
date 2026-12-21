@@ -1,13 +1,19 @@
-#include "hal/interrupts/interrupts.hpp"
+module;
 
-#include <atomic>
-#include <utility>
+#include <macros/bitfield.hpp>
 
-#include "hal/hal.hpp"
-#include "hal/smp/cpu_info.hpp"
-#include "hal/smp/gdt.hpp"
-#include "memory/memory.hpp"
-#include "utils/logger.hpp"
+module erebus.kernel;
+
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::hw::interrupts {
 namespace {
@@ -68,7 +74,7 @@ struct FredStklvls {
                                                            FredStackLevel level) const noexcept {
     FredStklvls copy = *this;
     if (vector < InterruptVector::ExternalInterruptStart) [[likely]] {
-      const auto shift = static_cast<std::uint64_t>(std::to_underlying(vector)) * 2;
+      auto shift = static_cast<std::uint64_t>(std::to_underlying(vector)) * 2;
       copy.m_data =
           (copy.m_data & ~(3ul << shift)) | ((static_cast<std::uint64_t>(level) & 0x3) << shift);
     }
@@ -88,11 +94,11 @@ void initialize(memory::VirtualAddress ring0_rsp, memory::VirtualAddress nmi_rsp
   constexpr std::size_t FRED_RSP_ALIGN = 64;
   ring0_rsp = ring0_rsp.align_down(FRED_RSP_ALIGN);
 
-  const auto config = FredConfig{}
-                          .with_entrypoint_base(entrypoint_addr.value() >> memory::PAGE_SHIFT_4KB)
-                          .with_current_stack_level(FredStackLevel::Level0)
-                          .with_maskable_int_stack_level(FredStackLevel::Level0)
-                          .with_redzone_reservation(FredRedzone::Disabled);
+  auto config = FredConfig{}
+                    .with_entrypoint_base(entrypoint_addr.value() >> memory::PAGE_SHIFT_4KB)
+                    .with_current_stack_level(FredStackLevel::Level0)
+                    .with_maskable_int_stack_level(FredStackLevel::Level0)
+                    .with_redzone_reservation(FredRedzone::Disabled);
   write::msr(std::to_underlying(FredMsr::Config), config.raw());
 
   constexpr auto stklvls =
@@ -128,7 +134,7 @@ struct [[gnu::packed]] IDTEntry {
 
   void set_handler(void* handler, gdt::Selector sel, GateType type, EventCpl dpl,
                    std::uint8_t ist_idx = 0) noexcept {
-    const auto addr = reinterpret_cast<std::uint64_t>(handler);
+    auto addr = reinterpret_cast<std::uint64_t>(handler);
 
     offset_low = static_cast<std::uint16_t>(addr & 0xFFFFu);
     offset_mid = static_cast<std::uint16_t>((addr >> 16) & 0xFFFFu);
@@ -156,7 +162,7 @@ constinit std::atomic<std::uint8_t> g_idt_state{0};
 
 void build_idt() noexcept {
   for (std::size_t vec = 0; vec < IDT_SIZE; ++vec) {
-    const auto handler = reinterpret_cast<void*>(legacy_idt_stubs[vec]);
+    auto handler = reinterpret_cast<void*>(legacy_idt_stubs[vec]);
 
     auto ist = gdt::IstIndex::None;
     switch (static_cast<InterruptVector>(vec)) {

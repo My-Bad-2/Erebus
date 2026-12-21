@@ -1,10 +1,8 @@
-#include "sched/numa_domain.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <atomic>
-#include <cstdint>
-
-#include "ktest.hpp"
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -22,7 +20,7 @@ void build_two_thread_domain(NumaDomain& domain) noexcept {
     cpus[slot] = {.cpu = CPU_BASE + slot, .core = slot / 2};
   }
 
-  const std::array<std::uint32_t, 2> neighbors{5, 3};
+  std::array<std::uint32_t, 2> neighbors{5, 3};
   (void)domain.initialize(0, cpus, neighbors);
 }
 
@@ -111,7 +109,7 @@ KTEST(NumaDomain, a_core_is_idle_when_all_of_it_is) {
   KEXPECT_EQ(domain->claim_idle_core(), NO_CPU);
 
   domain->mark_idle(5);
-  const std::uint32_t cpu = domain->claim_idle_core();
+  std::uint32_t cpu = domain->claim_idle_core();
   KEXPECT(cpu == CPU_BASE + 4 || cpu == CPU_BASE + 5);
 
   // The sibling is still free, but the core is taken now.
@@ -126,7 +124,7 @@ KTEST(NumaDomain, a_whole_core_beats_half_a_core) {
   domain->mark_idle(8);
   domain->mark_idle(9);
 
-  const std::uint32_t cpu = domain->claim_idle_core();
+  std::uint32_t cpu = domain->claim_idle_core();
   KEXPECT(cpu == CPU_BASE + 8 || cpu == CPU_BASE + 9);
 }
 
@@ -166,7 +164,7 @@ KTEST(NumaDomain, a_core_can_go_around_as_often_as_it_likes) {
     domain->mark_idle(20);
     domain->mark_idle(21);
 
-    const std::uint32_t first = domain->claim_idle_core();
+    std::uint32_t first = domain->claim_idle_core();
     KREQUIRE_NE(first, NO_CPU);
     KEXPECT_NE(domain->claim_idle_cpu(), NO_CPU);
     KEXPECT_EQ(domain->claim_idle_cpu(), NO_CPU);
@@ -241,7 +239,7 @@ KTEST_ALL_CPUS(NumaDomain, every_idle_cpu_goes_to_exactly_one_claimer, cpu) {
     sync_cpus();
 
     while (true) {
-      const std::uint32_t claimed = g_shared.claim_idle_cpu();
+      std::uint32_t claimed = g_shared.claim_idle_cpu();
       if (claimed == NO_CPU) {
         break;
       }

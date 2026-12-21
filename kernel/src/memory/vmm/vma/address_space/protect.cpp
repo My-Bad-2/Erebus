@@ -1,5 +1,20 @@
-#include "memory/vmm/pagemap/tlb.hpp"
-#include "memory/vmm/vma/vma.hpp"
+module erebus.kernel;
+
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::vmm {
 std::expected<void, Error> AddressSpace::protect(VirtualAddress addr, std::size_t size_bytes,
@@ -12,15 +27,15 @@ std::expected<void, Error> AddressSpace::protect(VirtualAddress addr, std::size_
     return {};
   }
 
-  const auto end_opt = addr.checked_add(size_bytes);
+  auto end_opt = addr.checked_add(size_bytes);
   if (!end_opt) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
   WriteGuard guard{*this};
 
-  const VirtualAddress end_addr = *end_opt;
-  const auto first = isolate_range(addr, end_addr);
+  VirtualAddress end_addr = *end_opt;
+  auto first = isolate_range(addr, end_addr);
   if (!first) {
     return std::unexpected(first.error());
   }
@@ -30,11 +45,10 @@ std::expected<void, Error> AddressSpace::protect(VirtualAddress addr, std::size_
   VMArea* end_vma = nullptr;
   bool cannot_grant = false;
   for (VMArea* vma = *first; vma && vma->start < end_addr; vma = vma->next_vma) {
-    const AccessFlags gained = new_flags & PROTECTION_FLAGS & ~vma->flags.get_access();
-    const bool wired_unrecoverable =
-        vma->flags.get_is_wired() && !vma->vm_object &&
-        (vma->flags.get_access() & PROTECTION_FLAGS) == AccessFlags::None &&
-        (new_flags & PROTECTION_FLAGS) != AccessFlags::None;
+    AccessFlags gained = new_flags & PROTECTION_FLAGS & ~vma->flags.get_access();
+    bool wired_unrecoverable = vma->flags.get_is_wired() && !vma->vm_object &&
+                               (vma->flags.get_access() & PROTECTION_FLAGS) == AccessFlags::None &&
+                               (new_flags & PROTECTION_FLAGS) != AccessFlags::None;
     cannot_grant |= (gained != AccessFlags::None && vma->flags.get_type() != VMAType::Anonymous) ||
                     wired_unrecoverable;
     end_vma = vma;
@@ -45,15 +59,15 @@ std::expected<void, Error> AddressSpace::protect(VirtualAddress addr, std::size_
     return std::unexpected(Error::AccessDenied);
   }
 
-  const bool multi_vma = (*first)->next_vma != nullptr && (*first)->next_vma->start < end_addr;
+  bool multi_vma = (*first)->next_vma != nullptr && (*first)->next_vma->start < end_addr;
   VirtualAddress flushed_end = addr;
   std::expected<void, Error> result{};
 
   for (VMArea* vma = *first; vma && vma->start < end_addr; vma = vma->next_vma) {
     // Only the permissions change. Copy-on-write, sharing, user access and the like describe
     // what the mapping is, and a protection change must not quietly turn them off.
-    const AccessFlags old_access = vma->flags.get_access();
-    const AccessFlags updated = (old_access & ~PROTECTION_FLAGS) | (new_flags & PROTECTION_FLAGS);
+    AccessFlags old_access = vma->flags.get_access();
+    AccessFlags updated = (old_access & ~PROTECTION_FLAGS) | (new_flags & PROTECTION_FLAGS);
 
     // Page tables first, so that a failure leaves this VMA consistent with its mappings.
     result = m_pagemap.protect_virtual_range(vma->start, vma->size_bytes(), updated, !multi_vma);
@@ -84,15 +98,15 @@ std::expected<void, Error> AddressSpace::lock_memory(VirtualAddress addr,
     return {};
   }
 
-  const auto end_opt = addr.checked_add(size_bytes);
+  auto end_opt = addr.checked_add(size_bytes);
   if (!end_opt) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
   WriteGuard guard{*this};
 
-  const VirtualAddress end_addr = *end_opt;
-  const auto first = isolate_range(addr, end_addr);
+  VirtualAddress end_addr = *end_opt;
+  auto first = isolate_range(addr, end_addr);
   if (!first) {
     return std::unexpected(first.error());
   }
@@ -109,10 +123,10 @@ std::expected<void, Error> AddressSpace::lock_memory(VirtualAddress addr,
       continue;
     }
 
-    const AccessFlags fault_type = has_flag(vma->flags.get_access(), AccessFlags::Write)
-                                       ? AccessFlags::Write
-                                       : AccessFlags::Read;
-    const std::size_t bpp = vma->page_bytes();
+    AccessFlags fault_type = has_flag(vma->flags.get_access(), AccessFlags::Write)
+                                 ? AccessFlags::Write
+                                 : AccessFlags::Read;
+    std::size_t bpp = vma->page_bytes();
 
     for (VirtualAddress page = vma->start; page < vma->end;
          page += static_cast<VirtualAddress::OffsetType>(bpp)) {
@@ -139,15 +153,15 @@ auto AddressSpace::unlock_memory(VirtualAddress addr, std::size_t size_bytes) no
     return {};
   }
 
-  const auto end_opt = addr.checked_add(size_bytes);
+  auto end_opt = addr.checked_add(size_bytes);
   if (!end_opt) [[unlikely]] {
     return std::unexpected(Error::OutOfBounds);
   }
 
   WriteGuard guard{*this};
 
-  const VirtualAddress end_addr = *end_opt;
-  const auto first = isolate_range(addr, end_addr);
+  VirtualAddress end_addr = *end_opt;
+  auto first = isolate_range(addr, end_addr);
   if (!first) {
     return std::unexpected(first.error());
   }
@@ -174,7 +188,7 @@ auto AddressSpace::evict_page(VirtualAddress addr) noexcept -> std::expected<voi
     return std::unexpected(Error::SecurityViolation);
   }
 
-  const std::size_t bytes_per_page = vma->page_bytes();
+  std::size_t bytes_per_page = vma->page_bytes();
   return m_pagemap.unmap_range(addr.align_down(bytes_per_page), bytes_per_page);
 }
 }  // namespace kernel::memory::vmm

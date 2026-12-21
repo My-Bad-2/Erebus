@@ -1,8 +1,10 @@
-#include <cstddef>
-#include <cstdint>
+#include <macros/compiler.h>
+
 #include <cstring>
 
-#include "simd/simd.hpp"
+import std;
+import erebus.base;
+import erebus.simd;
 
 namespace {
 namespace simd = KLIB_NAMESPACE::simd;
@@ -92,8 +94,8 @@ template <std::size_t W>
   }
 }
 
-[[gnu::always_inline]] void memmove_overlap_scalar(std::uintptr_t d, std::uintptr_t s,
-                                                   std::size_t count) noexcept {
+[[maybe_unused, gnu::always_inline]] void memmove_overlap_scalar(std::uintptr_t d, std::uintptr_t s,
+                                                                 std::size_t count) noexcept {
   using simd::transfer;
 
   std::size_t rem = count;
@@ -124,8 +126,8 @@ void* memmove(void* dest, const void* src, std::size_t count) noexcept {
     return dest;
   }
 
-  const auto d = reinterpret_cast<std::uintptr_t>(dest);
-  const auto s = reinterpret_cast<std::uintptr_t>(src);
+  auto d = reinterpret_cast<std::uintptr_t>(dest);
+  auto s = reinterpret_cast<std::uintptr_t>(src);
 
   if (count <= 16) [[likely]] {
     transfer_tiny(d, s, count);
@@ -145,7 +147,7 @@ void* memmove(void* dest, const void* src, std::size_t count) noexcept {
   }
 
   // Disjoint buffers delegate directly to memcpy (aligned stores + non-temporal path).
-  const std::uintptr_t dist = d >= s ? (d - s) : (s - d);
+  std::uintptr_t dist = d >= s ? (d - s) : (s - d);
   if (dist >= count) [[likely]] {
     return memcpy(dest, src, count);
   }

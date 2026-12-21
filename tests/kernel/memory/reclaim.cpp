@@ -1,22 +1,13 @@
 // What reclaim can get back without taking anything from anyone: empty slabs, cached pages and
 // stacks, and the shrinker list that leads the daemons to all of it.
-#include <array>
-#include <atomic>
-#include <cstdint>
-#include <time/chrono.hpp>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "../sched/support.hpp"
-#include "drivers/clock.hpp"
-#include "hal/smp/percpu.hpp"
-#include "ktest.hpp"
-#include "memory/heap.hpp"
-#include "memory/pmm.hpp"
-#include "memory/pmm/bootstrap.hpp"
-#include "memory/pmm/daemon.hpp"
-#include "memory/shrinker.hpp"
-#include "sched/reaper.hpp"
-#include "sched/sleep.hpp"
-#include "utils/logger.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -49,11 +40,11 @@ std::size_t count_call(std::uint32_t node_id, void* context) noexcept {
 // A burst of objects leaves a trail of empty slabs once it is over. Some stay with the node for
 // the next burst, which a shrink takes back; a second shrink finds nothing.
 KTEST(Reclaim, a_shrink_takes_back_the_empty_slabs) {
-  const auto cache = KmemCache::create(256, 8);
+  auto cache = KmemCache::create(256, 8);
   KREQUIRE(cache.has_value());
 
   for (void*& object : g_objects) {
-    const auto got = (*cache)->alloc();
+    auto got = (*cache)->alloc();
     KREQUIRE(got.has_value());
     object = *got;
   }
@@ -66,7 +57,7 @@ KTEST(Reclaim, a_shrink_takes_back_the_empty_slabs) {
   KEXPECT_EQ((*cache)->shrink_node(here()), 0u);
 
   // And the cache works as before.
-  const auto again = (*cache)->alloc();
+  auto again = (*cache)->alloc();
   KREQUIRE(again.has_value());
   (*cache)->free(*again);
 
@@ -81,7 +72,7 @@ KTEST(Reclaim, a_shrink_gets_slabs_another_cpu_filled) {
     KTEST_SKIP("takes two CPUs");
   }
 
-  const auto cache = KmemCache::create(512, 8);
+  auto cache = KmemCache::create(512, 8);
   KREQUIRE(cache.has_value());
 
   struct Scene {
@@ -91,12 +82,12 @@ KTEST(Reclaim, a_shrink_gets_slabs_another_cpu_filled) {
 
   // Allocated over there, freed here: every slab ends up frozen on the other CPU's partial list,
   // or empty on the node's.
-  const std::uint32_t other = support::last_cpu();
+  std::uint32_t other = support::last_cpu();
   KREQUIRE(support::start(
                "alloc",
                +[](Scene* s) noexcept {
                  for (void*& object : g_objects) {
-                   const auto got = s->cache->alloc();
+                   auto got = s->cache->alloc();
                    object = got ? *got : nullptr;
                  }
 
@@ -111,7 +102,7 @@ KTEST(Reclaim, a_shrink_gets_slabs_another_cpu_filled) {
     }
   }
 
-  const std::uint32_t node = hw::smp::entry(other).numa_node;
+  std::uint32_t node = hw::smp::entry(other).numa_node;
   KEXPECT_GT((*cache)->shrink_node(node), 0u);
   (*cache)->destroy();
 }
@@ -155,11 +146,10 @@ KTEST_ALL_CPUS(Reclaim, caches_come_and_go_while_the_heap_shrinks, cpu) {
   sync_cpus();
 
   if (cpu == 0) {
-    const klib::TimePoint end = drivers::SystemClock::now() + RUN;
+    klib::TimePoint end = drivers::SystemClock::now() + RUN;
     std::uint64_t local_made = 0;
     while (drivers::SystemClock::now() < end) {
-      const auto cache =
-          KmemCache::create(128 + 64 * static_cast<std::uint32_t>(local_made % 8), 8);
+      auto cache = KmemCache::create(128 + 64 * static_cast<std::uint32_t>(local_made % 8), 8);
       if (!cache.has_value()) {
         KEXPECT(cache.has_value());
         break;
@@ -167,7 +157,7 @@ KTEST_ALL_CPUS(Reclaim, caches_come_and_go_while_the_heap_shrinks, cpu) {
 
       std::array<void*, PER_CACHE> objects{};
       for (void*& object : objects) {
-        const auto got = (*cache)->alloc();
+        auto got = (*cache)->alloc();
         object = got ? *got : nullptr;
       }
 
@@ -216,12 +206,12 @@ KTEST(Reclaim, a_drain_gives_cached_pages_back_to_the_zones) {
   PhysicalAddress pages[PAGES];
 
   for (PhysicalAddress& page : pages) {
-    const auto got = memory::pmm::alloc_pages(PageMobility::Movable, 0);
+    auto got = memory::pmm::alloc_pages(PageMobility::Movable, 0);
     KREQUIRE(got.has_value());
     page = *got;
   }
 
-  for (const PhysicalAddress page : pages) {
+  for (PhysicalAddress page : pages) {
     memory::pmm::free_pages(page, 0);
   }
 
@@ -300,7 +290,7 @@ KTEST(Reclaim, cached_stacks_go_back_under_pressure) {
     std::atomic<std::uint32_t> count{0};
   } done;
 
-  const std::uint64_t reaped = sched::reaper::reaped_count();
+  std::uint64_t reaped = sched::reaper::reaped_count();
   for (int i = 0; i < 2; ++i) {
     KREQUIRE(support::start(
                  "stack", +[](Done* d) noexcept { d->count.fetch_add(1); }, &done) != nullptr);
@@ -319,15 +309,15 @@ KTEST(Reclaim, cached_stacks_go_back_under_pressure) {
 
 // Waking a daemon for nothing costs a look, not a pass, and certainly not a CPU.
 KTEST(Reclaim, a_daemon_with_nothing_to_do_stays_quiet) {
-  const memory::pmm::DaemonStats before = memory::pmm::daemon_stats(0);
+  memory::pmm::DaemonStats before = memory::pmm::daemon_stats(0);
 
   memory::pmm::wake_reclaim_daemon(0);
   memory::pmm::wake_compaction_daemon(0, 9);
   (void)sched::sleep_for(Duration::milliseconds(50));
-  const memory::pmm::DaemonStats woken = memory::pmm::daemon_stats(0);
+  memory::pmm::DaemonStats woken = memory::pmm::daemon_stats(0);
 
   (void)sched::sleep_for(Duration::milliseconds(200));
-  const memory::pmm::DaemonStats later = memory::pmm::daemon_stats(0);
+  memory::pmm::DaemonStats later = memory::pmm::daemon_stats(0);
 
   // Compaction may well have something to try, or move, for a 2 MiB block. What it must not do is
   // keep at it.
@@ -341,18 +331,18 @@ KTEST(Reclaim, a_daemon_with_nothing_to_do_stays_quiet) {
 KTEST(Reclaim, pressure_wakes_reclaim_and_relief_quiets_it) {
   memory::pmm::MobilityZone& zone =
       memory::pmm::g_router.get_node(here()).get_zone(PageMobility::Movable);
-  const std::uint64_t low = zone.get_watermarks().low;
+  std::uint64_t low = zone.get_watermarks().low;
   if (low == 0 || zone.get_free_pages() <= low) {
     KTEST_SKIP("the zone is too small, or below its watermark already");
   }
 
-  const memory::pmm::DaemonStats before = memory::pmm::daemon_stats(here());
+  memory::pmm::DaemonStats before = memory::pmm::daemon_stats(here());
 
   // Chained through their own first word, so that this needs no memory of its own.
   PhysicalAddress chain{};
   std::size_t taken = 0;
   while (zone.get_free_pages() > low / 2) {
-    const auto page = memory::pmm::alloc_pages_on_node(here(), PageMobility::Movable, 0);
+    auto page = memory::pmm::alloc_pages_on_node(here(), PageMobility::Movable, 0);
     if (!page) {
       break;
     }
@@ -370,12 +360,12 @@ KTEST(Reclaim, pressure_wakes_reclaim_and_relief_quiets_it) {
   // off, not go round and round: a pass every few hundred milliseconds at most, nowhere near the
   // thousands a loop would make.
   (void)sched::sleep_for(Duration::milliseconds(200));
-  const std::uint64_t held = memory::pmm::daemon_stats(here()).reclaim_passes;
+  std::uint64_t held = memory::pmm::daemon_stats(here()).reclaim_passes;
   (void)sched::sleep_for(Duration::milliseconds(400));
   KEXPECT_LE(memory::pmm::daemon_stats(here()).reclaim_passes - held, 10u);
 
   while (chain.value() != 0) {
-    const PhysicalAddress next{*memory::DirectMap::phys_to_virt(chain).as<std::uint64_t>()};
+    PhysicalAddress next{*memory::DirectMap::phys_to_virt(chain).as<std::uint64_t>()};
     memory::pmm::free_pages(chain, 0);
     chain = next;
   }
@@ -383,7 +373,7 @@ KTEST(Reclaim, pressure_wakes_reclaim_and_relief_quiets_it) {
   // A pass that was under way when the pages came back may still finish, and one more look may
   // follow the pause after it. After that, nothing.
   (void)sched::sleep_for(Duration::milliseconds(1500));
-  const std::uint64_t settled = memory::pmm::daemon_stats(here()).reclaim_passes;
+  std::uint64_t settled = memory::pmm::daemon_stats(here()).reclaim_passes;
   (void)sched::sleep_for(Duration::milliseconds(300));
   KEXPECT_EQ(memory::pmm::daemon_stats(here()).reclaim_passes, settled);
 }

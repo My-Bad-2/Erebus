@@ -1,18 +1,12 @@
 // What is built on top of WaitQueue. The queue itself has its own tests next door, so these are
 // about the promises each of these makes on top of it.
-#include <array>
-#include <atomic>
-#include <cstddef>
-#include <cstdint>
+#include <macros/ktest.hpp>
 
-#include "hal/timer/timer.hpp"
-#include "ktest.hpp"
-#include "sched/completion.hpp"
-#include "sched/condvar.hpp"
-#include "sched/mutex.hpp"
-#include "sched/semaphore.hpp"
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
+
 #include "support.hpp"
-#include "utils/lock.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -394,7 +388,7 @@ KTEST(CondVar, wait_lets_go_of_the_mutex) {
 // the instant the waiter lets go of the lock. If the waiter was not on the queue by then, that
 // notification goes nowhere and the waiter sleeps through it for good.
 KTEST(CondVar, a_notification_right_after_letting_go_is_not_lost) {
-  const std::uint32_t cpu = support::last_cpu();
+  std::uint32_t cpu = support::last_cpu();
 
   Mailbox box;
   LastMoment moment{.box = &box};

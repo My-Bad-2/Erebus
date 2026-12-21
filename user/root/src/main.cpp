@@ -1,13 +1,10 @@
-#include "root/launcher.hpp"
-#include "root/service_policy.hpp"
-#include "root/supervisors.hpp"
-#include "rt/log.hpp"
-#include "rt/runtime.hpp"
-#include "sys/abi.hpp"
-#include "sys/syscalls.hpp"
+import erebus.rt;
+import erebus.svc.root;
+import erebus.sys;
+import std;
 
 #ifdef EREBUS_USER_TESTS
-#include "ktest.hpp"
+import erebus.ktest.user;
 #endif
 
 namespace user {
@@ -15,13 +12,13 @@ namespace user {
 namespace {
 void boot_services(const sys::BootInfo& bi) noexcept {
   root::Supervisors sup{};
-  if (const auto started = sup.start(); !started) {
+  if (auto started = sup.start(); !started) {
     rt::log::error("failed to start supervisors: {}", sys::to_string(started.error()));
     return;
   }
 
   root::ServiceContext ctx{};
-  if (const auto init = ctx.init(bi); !init) {
+  if (auto init = ctx.init(bi); !init) {
     rt::log::error("failed to initialize service context: {}", sys::to_string(init.error()));
     return;
   }
@@ -39,8 +36,8 @@ int main() noexcept {
 
   rt::log::info("Hello, World!");
 
-  if (const auto info = sys::mem::info()) {
-    const auto [total_bytes, free_bytes, quota_used, quota_limit, quota_available] = *info;
+  if (auto info = sys::mem::info()) {
+    auto [total_bytes, free_bytes, quota_used, quota_limit, quota_available] = *info;
     rt::log::info("total_memory    = {} MiB", total_bytes / 1024 / 1024);
     rt::log::info("free_memory     = {} MiB", free_bytes / 1024 / 1024);
     rt::log::info("quota_used      = {} MiB", quota_used / 1024 / 1024);

@@ -1,17 +1,37 @@
-file(GLOB_RECURSE erebus_format_headers CONFIGURE_DEPENDS "include/*.h" "include/*.hpp")
+set(erebus_format_modules
+    interface/string_buffer.cppm
+    interface/format_string.cppm
+    interface/formatters.cppm
+    interface/kformat.cppm
+    interface/fixed_point.cppm
+    interface/log.cppm
+    interface/format.cppm
+)
 
-add_library(erebus_format INTERFACE)
-add_library(erebus::format ALIAS erebus_format)
-
+add_library(erebus_kformat STATIC)
+add_library(erebus::kformat ALIAS erebus_kformat)
 target_sources(
-  erebus_format
-  INTERFACE FILE_SET HEADERS BASE_DIRS include FILES ${erebus_format_headers}
+  erebus_kformat
+  PUBLIC FILE_SET CXX_MODULES BASE_DIRS interface FILES ${erebus_format_modules}
 )
-set_target_properties(erebus_format PROPERTIES SYSTEM TRUE)
-target_link_libraries(erebus_format INTERFACE erebus::base)
-target_precompile_headers(
-  erebus_format
-  INTERFACE $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/include/format/kformat.hpp>
+target_link_libraries(
+  erebus_kformat
+  PRIVATE erebus::kernel_abi erebus::warnings
+  PUBLIC erebus::klibc
 )
+set_target_properties(erebus_kformat PROPERTIES SYSTEM TRUE)
 
-erebus_code_quality(erebus_format)
+add_library(erebus_uformat STATIC)
+add_library(erebus::uformat ALIAS erebus_uformat)
+target_sources(
+  erebus_uformat
+  PUBLIC FILE_SET CXX_MODULES BASE_DIRS interface FILES ${erebus_format_modules}
+)
+target_link_libraries(
+  erebus_uformat
+  PRIVATE erebus::user_abi erebus::warnings
+  PUBLIC erebus::ulibc
+)
+set_target_properties(erebus_uformat PROPERTIES SYSTEM TRUE)
+
+erebus_code_quality(erebus_kformat)

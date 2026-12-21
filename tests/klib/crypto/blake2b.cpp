@@ -1,7 +1,12 @@
-#include <crypto/blake2b.hpp>
+#include <macros/compiler.h>
+
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.crypto;
+import erebus.ktest;
 
 #include "hex.hpp"
-#include "ktest.hpp"
 
 // Reference digests computed with Python's hashlib.blake2b.
 namespace ktest::crypto {
@@ -29,7 +34,7 @@ KTEST(Blake2b, matches_rfc7693) {
 }
 
 KTEST(Blake2b, keyed_matches_the_reference) {
-  const auto key = counting(64);
+  auto key = counting(64);
   KEXPECT_STREQ(digest({}, 64, key),
                 "10ebb67700b1868efb4417987acf4690ae9d972fb7a590c2f02871799aaa4786"
                 "b5e996e8f0f4eb981fc214b005f42d2ff4233499391653df7aefcbc13fc51568");
@@ -56,8 +61,8 @@ KTEST(Blake2b, handles_block_boundaries) {
 }
 
 KTEST(Blake2b, gives_the_same_digest_however_the_input_is_split) {
-  const auto data = counting(300);
-  const Hex expected = digest(data);
+  auto data = counting(300);
+  Hex expected = digest(data);
 
   for (std::size_t split = 0; split <= data.size(); split += 7) {
     Blake2b state;
@@ -77,7 +82,7 @@ KTEST(Blake2b, hashes_a_megabyte) {
   Blake2b state;
   constexpr std::size_t TOTAL = 1'000'000;
   for (std::size_t done = 0; done < TOTAL; done += sizeof(g_megabyte)) {
-    const std::size_t n = TOTAL - done < sizeof(g_megabyte) ? TOTAL - done : sizeof(g_megabyte);
+    std::size_t n = TOTAL - done < sizeof(g_megabyte) ? TOTAL - done : sizeof(g_megabyte);
     state.update(std::span{g_megabyte}.first(n));
   }
 

@@ -1,12 +1,11 @@
-#include <array>
-#include <cctype>
-#include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <limits>
-#include <type_traits>
+#include <macros/compiler.h>
 
-#include "simd/simd.hpp"
+#include <cctype>
+#include <cstdlib>
+
+import std;
+import erebus.base;
+import erebus.simd;
 
 namespace {
 namespace simd = KLIB_NAMESPACE::simd;
@@ -75,9 +74,9 @@ template <typename U>
 void scan_decimal(const char*& s, U limit, U cutoff, std::uint8_t cutlim, U& acc, bool& any_digits,
                   bool& overflow) noexcept {
   if constexpr (sizeof(U) >= 8) {
-    const U chunk_limit = limit / 100'000'000;
+    U chunk_limit = limit / 100'000'000;
     while (acc < chunk_limit && (reinterpret_cast<std::uintptr_t>(s) & 4095) <= 4088) {
-      const auto raw = simd::load<std::uint64_t>(s);
+      auto raw = simd::load<std::uint64_t>(s);
       if (!is_8_digits(raw)) {
         break;
       }
@@ -89,7 +88,7 @@ void scan_decimal(const char*& s, U limit, U cutoff, std::uint8_t cutlim, U& acc
   }
 
   while (true) {
-    const auto d = static_cast<unsigned>(static_cast<unsigned char>(*s)) - '0';
+    auto d = static_cast<unsigned>(static_cast<unsigned char>(*s)) - '0';
     if (d >= 10) {
       return;
     }
@@ -111,11 +110,11 @@ void scan_decimal(const char*& s, U limit, U cutoff, std::uint8_t cutlim, U& acc
 
 template <typename U>
 void scan_hex(const char*& s, U limit, U& acc, bool& any_digits, bool& overflow) noexcept {
-  const U cutoff = limit >> 4;
-  const unsigned cutlim = static_cast<unsigned>(limit & 0xFu);
+  U cutoff = limit >> 4;
+  unsigned cutlim = static_cast<unsigned>(limit & 0xFu);
 
   while (true) {
-    const unsigned val = kDigitLut[static_cast<unsigned char>(*s)];
+    unsigned val = kDigitLut[static_cast<unsigned char>(*s)];
     if (val >= 16) {
       return;
     }
@@ -139,7 +138,7 @@ template <typename U>
 void scan_radix(const char*& s, unsigned ubase, U cutoff, std::uint8_t cutlim, U& acc,
                 bool& any_digits, bool& overflow) noexcept {
   while (true) {
-    const unsigned val = kDigitLut[static_cast<unsigned char>(*s)];
+    unsigned val = kDigitLut[static_cast<unsigned char>(*s)];
     if (val >= ubase) {
       return;
     }
@@ -204,11 +203,11 @@ constexpr T strtoX(const char* __restrict nptr, char** __restrict endptr, int ba
     base = (*s == '0') ? 8 : 10;
   }
 
-  const bool use_neg = kSigned && neg;
-  const U limit = use_neg ? kNegLimit : kPosLimit;
+  bool use_neg = kSigned && neg;
+  U limit = use_neg ? kNegLimit : kPosLimit;
   const auto& tables = use_neg ? kNegTables : kPosTables;
-  const U cutoff = tables.cutoff[static_cast<std::size_t>(base)];
-  const std::uint8_t cutlim = tables.cutlim[static_cast<std::size_t>(base)];
+  U cutoff = tables.cutoff[static_cast<std::size_t>(base)];
+  std::uint8_t cutlim = tables.cutlim[static_cast<std::size_t>(base)];
 
   U acc = 0;
   bool any_digits = false;

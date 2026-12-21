@@ -45,6 +45,7 @@ option(EREBUS_WERROR "Treat every warning in Erebus's own code as an error" OFF)
 add_library(erebus_freestanding INTERFACE)
 add_library(erebus::freestanding ALIAS erebus_freestanding)
 
+target_compile_features(erebus_freestanding INTERFACE cxx_std_26)
 target_compile_options(
   erebus_freestanding
   INTERFACE
@@ -57,7 +58,6 @@ target_compile_options(
     -fcolor-diagnostics
     -ftemplate-backtrace-limit=0
     $<$<COMPILE_LANGUAGE:C>:-std=gnu23>
-    $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++26>
     $<$<COMPILE_LANGUAGE:CXX>:-nostdlibinc>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>

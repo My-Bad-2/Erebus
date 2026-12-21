@@ -2,10 +2,12 @@
 // boot information, makes DMA domains with it, and maps VM objects into them. A device doing DMA
 // is pci.cpp's business; this is the calls, and the rights and rules around them. Without an
 // IOMMU the capability is null, and these skip.
-#include <cstdint>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "rt/runtime.hpp"
-#include "support.hpp"
+import std;
+import erebus.rt;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -38,8 +40,8 @@ constexpr std::uint64_t NOWHERE = sys::dev::pci_function(0x7FFF, 0, 0, 0);
 KTEST(Iommu, a_domain_maps_pages_of_an_object) {
   REQUIRE_IOMMU();
 
-  const auto domain = sys::dev::domain_create(iommu());
-  const auto object = sys::cap::create_vmo(4 * PAGE);
+  auto domain = sys::dev::domain_create(iommu());
+  auto object = sys::cap::create_vmo(4 * PAGE);
   KREQUIRE_OK(domain);
   KREQUIRE_OK(object);
 
@@ -69,8 +71,8 @@ KTEST(Iommu, a_domain_maps_pages_of_an_object) {
 KTEST(Iommu, functions_are_attached_by_the_iommu_holder) {
   REQUIRE_IOMMU();
 
-  const auto domain = sys::dev::domain_create(iommu());
-  const auto other = sys::dev::domain_create(iommu());
+  auto domain = sys::dev::domain_create(iommu());
+  auto other = sys::dev::domain_create(iommu());
   KREQUIRE_OK(domain);
   KREQUIRE_OK(other);
 
@@ -96,9 +98,9 @@ KTEST(Iommu, functions_are_attached_by_the_iommu_holder) {
 KTEST(Iommu, each_call_takes_its_rights) {
   REQUIRE_IOMMU();
 
-  const auto weak_iommu = sys::cap::copy(NULL_CAP, iommu(), NULL_CAP, CapRights::Read);
-  const auto domain = sys::dev::domain_create(iommu());
-  const auto object = sys::cap::create_vmo(PAGE);
+  auto weak_iommu = sys::cap::copy(NULL_CAP, iommu(), NULL_CAP, CapRights::Read);
+  auto domain = sys::dev::domain_create(iommu());
+  auto object = sys::cap::create_vmo(PAGE);
   KREQUIRE_OK(weak_iommu);
   KREQUIRE_OK(domain);
   KREQUIRE_OK(object);
@@ -106,10 +108,10 @@ KTEST(Iommu, each_call_takes_its_rights) {
   KEXPECT_ERROR(sys::dev::domain_create(*weak_iommu), Error::AccessDenied);
   KEXPECT_ERROR(sys::dev::domain_attach(*domain, *weak_iommu, HOST_BRIDGE), Error::AccessDenied);
 
-  const auto read_only_domain = sys::cap::copy(NULL_CAP, *domain, NULL_CAP, CapRights::Read);
-  const auto unmanaged_object =
+  auto read_only_domain = sys::cap::copy(NULL_CAP, *domain, NULL_CAP, CapRights::Read);
+  auto unmanaged_object =
       sys::cap::copy(NULL_CAP, *object, NULL_CAP, CapRights::Read | CapRights::Write);
-  const auto read_only_object =
+  auto read_only_object =
       sys::cap::copy(NULL_CAP, *object, NULL_CAP, CapRights::Read | CapRights::Manage);
   KREQUIRE_OK(read_only_domain);
   KREQUIRE_OK(unmanaged_object);
@@ -125,7 +127,7 @@ KTEST(Iommu, each_call_takes_its_rights) {
                 Error::AccessDenied);
   KEXPECT_OK(sys::dev::domain_map(*domain, *read_only_object, 0, 1, IOVA, false));
 
-  for (const CapId cap :
+  for (CapId cap :
        {*weak_iommu, *read_only_domain, *unmanaged_object, *read_only_object, *object, *domain}) {
     KEXPECT_OK(sys::cap::remove(NULL_CAP, cap));
   }

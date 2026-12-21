@@ -1,11 +1,20 @@
-#include "hal/user.hpp"
+module;
 
 #include <cstddef>
+#include <macros/static_call.hpp>
 
-#include "hal/hal.hpp"
-#include "hal/msr.hpp"
-#include "hal/smp/cpu_info.hpp"
-#include "patch/static_call.hpp"
+module erebus.kernel;
+
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::hw::user {
 namespace details {
@@ -150,7 +159,7 @@ std::uint64_t msr_read_gs_base() noexcept { return read::msr(MSR_IA32_KERNEL_GS_
 void msr_write_gs_base(std::uint64_t base) noexcept { write::msr(MSR_IA32_KERNEL_GS_BASE, base); }
 
 std::uint64_t rdgsbase_kernel() noexcept {
-  const auto flags = irq::save();
+  auto flags = irq::save();
   std::uint64_t base;
   asm volatile("swapgs; rdgsbase %0; swapgs" : "=r"(base) : : "memory");
   irq::restore(flags);
@@ -158,7 +167,7 @@ std::uint64_t rdgsbase_kernel() noexcept {
 }
 
 void wrgsbase_kernel(std::uint64_t base) noexcept {
-  const auto flags = irq::save();
+  auto flags = irq::save();
   asm volatile("swapgs; wrgsbase %0; swapgs" : : "r"(base) : "memory");
   irq::restore(flags);
 }

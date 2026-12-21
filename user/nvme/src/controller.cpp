@@ -1,14 +1,10 @@
-#include "nvme/controller.hpp"
+module erebus.svc.nvme;
 
-#include <algorithm>
-#include <atomic>
-#include <cstring>
-#include <format/kformat.hpp>
-#include <math/maths.hpp>
-#include <time/chrono.hpp>
-#include <utility>
-
-#include "sys/syscalls.hpp"
+import erebus.base;
+import erebus.format;
+import erebus.libc;
+import erebus.sys;
+import std;
 
 namespace user::nvme {
 namespace {
@@ -24,7 +20,7 @@ template <typename Pred>
     return true;
   }
 
-  const std::uint64_t deadline = sys::time::now() + timeout_ns;
+  std::uint64_t deadline = sys::time::now() + timeout_ns;
   std::uint64_t sleep_ns = (50_us).to_ns();
 
   while (true) {
@@ -107,9 +103,9 @@ NvmeController::~NvmeController() noexcept { release(); }
 
 void NvmeController::release() noexcept {
   if (m_regs.valid()) {
-    const CstsReg csts{read32(reg::CSTS)};
+    CstsReg csts{read32(reg::CSTS)};
     if (csts.get_rdy() && !csts.get_cfs()) {
-      const CcReg cc{read32(reg::CC)};
+      CcReg cc{read32(reg::CC)};
       write32(reg::CC, cc.with_shn(CC_SHN_NORMAL).raw());
       (void)poll_until(SHUTDOWN_TIMEOUT_NS, [this]() noexcept {
         return CstsReg{read32(reg::CSTS)}.get_shst() == CSTS_SHST_COMPLETE;
@@ -174,8 +170,8 @@ const NamespaceInfo* NvmeController::find_namespace(std::uint32_t nsid) const no
 
 sys::Result<void> NvmeController::wait_ready(bool expected_ready) const noexcept {
   bool fatal = false;
-  const bool ok = poll_until(m_timeout_ns, [this, expected_ready, &fatal]() noexcept {
-    const CstsReg csts{read32(reg::CSTS)};
+  bool ok = poll_until(m_timeout_ns, [this, expected_ready, &fatal]() noexcept {
+    CstsReg csts{read32(reg::CSTS)};
     if (expected_ready && csts.get_cfs()) {
       fatal = true;
       return true;
@@ -197,7 +193,7 @@ sys::Result<void> NvmeController::wait_ready(bool expected_ready) const noexcept
 
 sys::Result<std::uint32_t> NvmeController::submit_sync(QueuePair& qp, SqEntry& cmd,
                                                        bool use_irq) noexcept {
-  const std::uint16_t cid = qp.next_cid++;
+  std::uint16_t cid = qp.next_cid++;
   if (qp.next_cid == 0) {
     qp.next_cid = 1;
   }
@@ -212,19 +208,19 @@ sys::Result<std::uint32_t> NvmeController::submit_sync(QueuePair& qp, SqEntry& c
   write32(sq_doorbell_off(qp.qid), qp.sq_tail);
 
   auto* cq = reinterpret_cast<volatile CqEntry*>(qp.cq_buf.virt());
-  const std::uint64_t deadline = sys::time::now() + m_timeout_ns;
+  std::uint64_t deadline = sys::time::now() + m_timeout_ns;
   std::uint64_t sleep_ns = (50_us).to_ns();
   std::uint32_t spin_iters = 0;
   constexpr std::uint32_t FAST_SPIN_ITERS = 64;
 
   while (true) {
-    const std::uint16_t raw_status = cq[qp.cq_head].status;
+    std::uint16_t raw_status = cq[qp.cq_head].status;
     if ((raw_status & 1u) == qp.phase) {
       std::atomic_thread_fence(std::memory_order_acquire);
 
-      const std::uint32_t result = cq[qp.cq_head].result;
-      const std::uint16_t cqe_cid = cq[qp.cq_head].cid;
-      const std::uint16_t status_field = static_cast<std::uint16_t>(raw_status >> 1);
+      std::uint32_t result = cq[qp.cq_head].result;
+      std::uint16_t cqe_cid = cq[qp.cq_head].cid;
+      std::uint16_t status_field = static_cast<std::uint16_t>(raw_status >> 1);
 
       qp.cq_head = static_cast<std::uint16_t>(qp.cq_head + 1u);
       if (qp.cq_head == qp.depth) {
@@ -260,7 +256,7 @@ sys::Result<std::uint32_t> NvmeController::submit_sync(QueuePair& qp, SqEntry& c
     }
 
     if (use_irq && !m_irq_notif.is_null()) {
-      const auto waited = sys::ipc::wait(m_irq_notif, deadline - now);
+      auto waited = sys::ipc::wait(m_irq_notif, deadline - now);
       if (!waited) [[unlikely]] {
         if (waited.error() == sys::Error::Timeout) {
           break;
@@ -306,12 +302,12 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
   // Identify Controller (CNS = 0x01) into first 4 KiB of m_bounce_buf.
   std::memset(m_bounce_buf.virt(), 0, sys::PAGE_SIZE);
   SqEntry id_ctrl = SqEntry::identify_controller(m_bounce_prp1);
-  if (const auto res = submit_sync(m_admin, id_ctrl, false); !res) [[unlikely]] {
+  if (auto res = submit_sync(m_admin, id_ctrl, false); !res) [[unlikely]] {
     return std::unexpected(res.error());
   }
 
-  const std::span<const std::byte, 4096> ctrl_raw{m_bounce_buf.virt(), sys::PAGE_SIZE};
-  const IdentifyControllerInfo ctrl_info = parse_identify_controller(ctrl_raw, mpsmin);
+  std::span<const std::byte, 4096> ctrl_raw{m_bounce_buf.virt(), sys::PAGE_SIZE};
+  IdentifyControllerInfo ctrl_info = parse_identify_controller(ctrl_raw, mpsmin);
   m_supports_flush = ctrl_info.supports_flush;
   m_supports_dsm = ctrl_info.supports_dsm;
   m_model = ctrl_info.model;
@@ -329,8 +325,8 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
       return {};
     }
 
-    const std::span<const std::byte, 4096> ns_raw{m_bounce_buf.virt(), sys::PAGE_SIZE};
-    const auto ns_info = parse_identify_namespace(ns_raw);
+    std::span<const std::byte, 4096> ns_raw{m_bounce_buf.virt(), sys::PAGE_SIZE};
+    auto ns_info = parse_identify_namespace(ns_raw);
     if (!ns_info || ns_info->block_size > m_max_transfer_bytes) {
       return {};
     }
@@ -347,12 +343,11 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
     };
 
     char name_buf[rt::blk::MAX_NAME_LEN]{};
-    const std::size_t len =
-        ulib::kprint(name_buf, sizeof(name_buf) - 1, "nvme{}n{}", ctrl_index, nsid);
+    std::size_t len = ulib::kprint(name_buf, sizeof(name_buf) - 1, "nvme{}n{}", ctrl_index, nsid);
     name_buf[len] = '\0';
     info.set_name({name_buf, len});
 
-    const NamespaceInfo namespace_info{
+    NamespaceInfo namespace_info{
         .nsid = nsid,
         .dev_info = info,
         .model = m_model,
@@ -408,14 +403,14 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
   }
 
   if (used_list) {
-    for (const std::uint32_t nsid : nsids) {
-      if (const auto r = probe_one_namespace(nsid); !r) [[unlikely]] {
+    for (std::uint32_t nsid : nsids) {
+      if (auto r = probe_one_namespace(nsid); !r) [[unlikely]] {
         return r;
       }
     }
   } else {
     for (std::uint32_t nsid = 1; nsid <= ctrl_info.nn; ++nsid) {
-      if (const auto r = probe_one_namespace(nsid); !r) [[unlikely]] {
+      if (auto r = probe_one_namespace(nsid); !r) [[unlikely]] {
         return r;
       }
     }
@@ -445,13 +440,13 @@ sys::Result<void> NvmeController::execute_zero_copy(std::uint32_t nsid, std::uin
 
   std::uint32_t done_blocks = 0;
   while (done_blocks < block_count) {
-    const std::uint32_t chunk_blocks = std::min(max_blocks_per_cmd, block_count - done_blocks);
-    const std::size_t chunk_bytes = static_cast<std::size_t>(chunk_blocks) * block_size;
-    const std::size_t byte_off = static_cast<std::size_t>(done_blocks) * block_size;
-    const std::size_t cur_vmo_off = req.vmo_offset + byte_off;
-    const std::size_t first_page = cur_vmo_off / sys::PAGE_SIZE;
-    const std::size_t page_off = cur_vmo_off % sys::PAGE_SIZE;
-    const std::size_t num_pages = ulib::maths::div_round_up(page_off + chunk_bytes, sys::PAGE_SIZE);
+    std::uint32_t chunk_blocks = std::min(max_blocks_per_cmd, block_count - done_blocks);
+    std::size_t chunk_bytes = static_cast<std::size_t>(chunk_blocks) * block_size;
+    std::size_t byte_off = static_cast<std::size_t>(done_blocks) * block_size;
+    std::size_t cur_vmo_off = req.vmo_offset + byte_off;
+    std::size_t first_page = cur_vmo_off / sys::PAGE_SIZE;
+    std::size_t page_off = cur_vmo_off % sys::PAGE_SIZE;
+    std::size_t num_pages = ulib::maths::div_round_up(page_off + chunk_bytes, sys::PAGE_SIZE);
 
     if (num_pages == 0 || num_pages > page_addrs.size()) [[unlikely]] {
       return std::unexpected(sys::Error::OutOfBounds);
@@ -467,7 +462,7 @@ sys::Result<void> NvmeController::execute_zero_copy(std::uint32_t nsid, std::uin
       }
 
       // Avoid returning AccessDenied after partial commit or execute_io would replay from block 0.
-      const sys::Error err =
+      sys::Error err =
           mapping.error() == sys::Error::AccessDenied ? sys::Error::HardwareError : mapping.error();
       return std::unexpected(err);
     }
@@ -507,7 +502,7 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
   }
 
   // Enable Memory Space first; defer Bus Master until IOMMU domain attachment completes.
-  if (const auto mm = dev.enable_bus_master(false, true); !mm) [[unlikely]] {
+  if (auto mm = dev.enable_bus_master(false, true); !mm) [[unlikely]] {
     return std::unexpected(mm.error());
   }
 
@@ -515,7 +510,7 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
   out.m_dev = std::move(dev);
 
   // Map only [0, min(0x2000, bar0.size)) so we never overlap BAR0 MSI-X Table/PBA.
-  const std::uint64_t map_len = std::min(pci_info.bars[0].size, BAR0_REG_WINDOW);
+  std::uint64_t map_len = std::min(pci_info.bars[0].size, BAR0_REG_WINDOW);
   auto regs = dma::MmioWindow::map_bar(out.m_dev, 0, 0, map_len);
   if (!regs) [[unlikely]] {
     return std::unexpected(regs.error());
@@ -526,7 +521,7 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const CapReg cap{out.read64(reg::CAP)};
+  CapReg cap{out.read64(reg::CAP)};
   out.m_version = VsReg{out.read32(reg::VS)};
 
   if (!cap.get_css_nvm() || cap.get_mpsmin() != 0 || cap.max_queue_entries() < 2) [[unlikely]] {
@@ -542,7 +537,7 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
 
   // Disable controller and wait for CSTS.RDY == 0.
   out.write32(reg::CC, 0);
-  if (const auto rdy0 = out.wait_ready(false); !rdy0) [[unlikely]] {
+  if (auto rdy0 = out.wait_ready(false); !rdy0) [[unlikely]] {
     return std::unexpected(rdy0.error());
   }
 
@@ -554,11 +549,11 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
 
   out.m_dma = std::move(*dma_ctx);
 
-  if (const auto bm = out.m_dev.enable_bus_master(true, true); !bm) [[unlikely]] {
+  if (auto bm = out.m_dev.enable_bus_master(true, true); !bm) [[unlikely]] {
     return std::unexpected(bm.error());
   }
 
-  const std::uint32_t max_entries = cap.max_queue_entries();
+  std::uint32_t max_entries = cap.max_queue_entries();
   out.m_admin.qid = 0;
   out.m_admin.depth =
       static_cast<std::uint16_t>(std::min<std::uint32_t>(ADMIN_Q_DEPTH, max_entries));
@@ -616,7 +611,7 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
   cc.set_iocqes(4);  // 2^4 = 16 B
   out.write32(reg::CC, cc.raw());
 
-  const auto rdy1 = out.wait_ready(true);
+  auto rdy1 = out.wait_ready(true);
   if (!rdy1) [[unlikely]] {
     return std::unexpected(rdy1.error());
   }
@@ -660,7 +655,7 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
     }
 
     out.m_irq_notif = *notif;
-    const auto bound = sys::dev::irq_bind(out.m_irq, out.m_irq_notif, 1);
+    auto bound = sys::dev::irq_bind(out.m_irq, out.m_irq_notif, 1);
     if (!bound) [[unlikely]] {
       return std::unexpected(bound.error());
     }
@@ -681,7 +676,7 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
     return std::unexpected(res.error());
   }
 
-  const bool ien = !out.m_irq.is_null();
+  bool ien = !out.m_irq.is_null();
   SqEntry create_cq = SqEntry::create_io_cq(out.m_io.qid, out.m_io.depth,
                                             out.m_io.cq_buf.device_addr(), out.m_io_iv, ien);
   res = out.submit_sync(out.m_admin, create_cq, false);
@@ -696,7 +691,7 @@ sys::Result<NvmeController> NvmeController::create(rt::pci::DeviceHandle dev,
     return std::unexpected(res.error());
   }
 
-  const auto probed = out.probe_namespaces(ctrl_index, cap.get_mpsmin());
+  auto probed = out.probe_namespaces(ctrl_index, cap.get_mpsmin());
   if (!probed) [[unlikely]] {
     return std::unexpected(probed.error());
   }
@@ -719,7 +714,7 @@ sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
     return std::unexpected(sys::Error::NotFound);
   }
 
-  const bool use_irq = !m_irq.is_null();
+  bool use_irq = !m_irq.is_null();
 
   if (req.op == rt::blk::IoOp::Flush) {
     if (!m_supports_flush) {
@@ -730,7 +725,7 @@ sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
     return submit_sync(m_io, cmd, use_irq).transform([](std::uint32_t) { return 0; });
   }
 
-  const std::uint64_t total_blocks = ns->dev_info.block_count;
+  std::uint64_t total_blocks = ns->dev_info.block_count;
   if (req.op == rt::blk::IoOp::Discard) {
     if (!m_supports_dsm) {
       return std::unexpected(sys::Error::NotImplemented);
@@ -744,7 +739,7 @@ sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
       return std::unexpected(sys::Error::OutOfBounds);
     }
 
-    const DsmRange range{
+    DsmRange range{
         .context_attrs = 0,
         .nlb = req.block_count,
         .slba = req.lba,
@@ -769,20 +764,20 @@ sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const std::uint32_t block_size = ns->dev_info.block_size;
-  const auto total_bytes = ulib::maths::checked_mul<std::size_t>(req.block_count, block_size);
+  std::uint32_t block_size = ns->dev_info.block_size;
+  auto total_bytes = ulib::maths::checked_mul<std::size_t>(req.block_count, block_size);
   if (!total_bytes || *total_bytes > req.data.size()) [[unlikely]] {
     return std::unexpected(sys::Error::OutOfBounds);
   }
 
-  const auto max_blocks_per_cmd =
+  auto max_blocks_per_cmd =
       std::min(static_cast<std::uint32_t>(m_max_transfer_bytes / block_size), MAX_NLB_PER_CMD);
   if (max_blocks_per_cmd == 0) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  const bool is_write = (req.op == rt::blk::IoOp::Write);
-  const bool fua = is_write && rt::blk::has_flag(req.flags, rt::blk::IoFlags::Fua);
+  bool is_write = (req.op == rt::blk::IoOp::Write);
+  bool fua = is_write && rt::blk::has_flag(req.flags, rt::blk::IoFlags::Fua);
   std::uint32_t done_blocks = 0;
   if (!req.vmo.is_null() && (req.vmo_offset & 3u) == 0) {
     auto zc =
@@ -798,10 +793,10 @@ sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
   }
 
   while (done_blocks < req.block_count) {
-    const std::uint32_t chunk_blocks = std::min(max_blocks_per_cmd, req.block_count - done_blocks);
-    const auto chunk_bytes = static_cast<std::size_t>(chunk_blocks) * block_size;
-    const auto byte_off = static_cast<std::size_t>(done_blocks) * block_size;
-    const std::uint64_t lba = req.lba + done_blocks;
+    std::uint32_t chunk_blocks = std::min(max_blocks_per_cmd, req.block_count - done_blocks);
+    auto chunk_bytes = static_cast<std::size_t>(chunk_blocks) * block_size;
+    auto byte_off = static_cast<std::size_t>(done_blocks) * block_size;
+    std::uint64_t lba = req.lba + done_blocks;
 
     if (is_write) {
       std::memcpy(m_bounce_buf.virt(), req.data.data() + byte_off, chunk_bytes);
@@ -810,7 +805,7 @@ sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
     SqEntry cmd = SqEntry::rw(is_write, nsid, lba, chunk_blocks, 0, 0, fua);
     set_bounce_prps(cmd, chunk_bytes);
 
-    const auto res = submit_sync(m_io, cmd, use_irq);
+    auto res = submit_sync(m_io, cmd, use_irq);
     if (!res) [[unlikely]] {
       return std::unexpected(res.error());
     }

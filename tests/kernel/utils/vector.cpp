@@ -1,6 +1,8 @@
-#include <containers/vector.hpp>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
+import std;
+import erebus.containers;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {

@@ -1,9 +1,10 @@
-#include <array>
-#include <cstddef>
-#include <cstdint>
+#include <macros/compiler.h>
+
 #include <cstring>
 
-#include "simd/simd.hpp"
+import std;
+import erebus.base;
+import erebus.simd;
 
 namespace {
 namespace simd = KLIB_NAMESPACE::simd;
@@ -26,19 +27,19 @@ template <std::size_t W, bool Accept>
   using Mask = typename S::Mask;
   constexpr Mask kFullMask = W == 16 ? Mask{0xFFFFu} : ~Mask{0};
 
-  const auto b0 = static_cast<std::uint8_t>(chars[0]);
-  const auto d0 = S::broadcast(b0);
-  const auto d1 = S::broadcast(set_len > 1 ? static_cast<std::uint8_t>(chars[1]) : b0);
-  const auto d2 = S::broadcast(set_len > 2 ? static_cast<std::uint8_t>(chars[2]) : b0);
-  const auto d3 = S::broadcast(set_len > 3 ? static_cast<std::uint8_t>(chars[3]) : b0);
+  auto b0 = static_cast<std::uint8_t>(chars[0]);
+  auto d0 = S::broadcast(b0);
+  auto d1 = S::broadcast(set_len > 1 ? static_cast<std::uint8_t>(chars[1]) : b0);
+  auto d2 = S::broadcast(set_len > 2 ? static_cast<std::uint8_t>(chars[2]) : b0);
+  auto d3 = S::broadcast(set_len > 3 ? static_cast<std::uint8_t>(chars[3]) : b0);
 
-  const auto stop_mask = [&](typename S::Vec v) noexcept -> Mask {
+  auto stop_mask = [&](typename S::Vec v) noexcept -> Mask {
     if constexpr (Accept) {
       if (set_len == 1) {
         return S::neq_mask(v, d0);
       }
 
-      const Mask matched =
+      Mask matched =
           (S::eq_mask(v, d0) | S::eq_mask(v, d1)) | (S::eq_mask(v, d2) | S::eq_mask(v, d3));
       return ~matched & kFullMask;
     } else {
@@ -51,11 +52,11 @@ template <std::size_t W, bool Accept>
     }
   };
 
-  const auto base = reinterpret_cast<std::uintptr_t>(str);
-  const auto misalign = static_cast<std::uint32_t>(base & (W - 1));
+  auto base = reinterpret_cast<std::uintptr_t>(str);
+  auto misalign = static_cast<std::uint32_t>(base & (W - 1));
   auto addr = base & ~(W - 1);
 
-  if (const Mask m = stop_mask(S::load_aligned(reinterpret_cast<const void*>(addr))) >> misalign) {
+  if (Mask m = stop_mask(S::load_aligned(reinterpret_cast<const void*>(addr))) >> misalign) {
     return simd::first_set_bit(m);
   }
 
@@ -63,7 +64,7 @@ template <std::size_t W, bool Accept>
   addr += W;
 
   for (;; addr += W, len += W) {
-    if (const Mask m = stop_mask(S::load_aligned(reinterpret_cast<const void*>(addr)))) {
+    if (Mask m = stop_mask(S::load_aligned(reinterpret_cast<const void*>(addr)))) {
       return len + simd::first_set_bit(m);
     }
   }
@@ -80,7 +81,7 @@ template <bool Accept, std::size_t W = 16>
     set_buf[i] = chars[i];
   }
 
-  const auto set_vec = S16::load_aligned(set_buf.data());
+  auto set_vec = S16::load_aligned(set_buf.data());
 
   ByteSet fallback{};
   auto p = reinterpret_cast<std::uintptr_t>(str);
@@ -90,14 +91,14 @@ template <bool Accept, std::size_t W = 16>
   while (true) {
     std::size_t safe = 4096 - (p & 4095);
     while (safe >= 16) {
-      const auto v = S16::load(reinterpret_cast<const void*>(p));
-      const int idx = S16::template pcmpistri<kMode>(set_vec, v);
+      auto v = S16::load(reinterpret_cast<const void*>(p));
+      int idx = S16::template pcmpistri<kMode>(set_vec, v);
       if (idx < 16) {
         return len + static_cast<std::size_t>(idx);
       }
 
       if constexpr (!Accept) {
-        if (const auto nul = S16::zero_mask(v)) {
+        if (auto nul = S16::zero_mask(v)) {
           return len + simd::first_set_bit(nul);
         }
       }

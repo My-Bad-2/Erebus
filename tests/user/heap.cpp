@@ -1,17 +1,12 @@
 // Userspace heap allocator: size classes, aligned/large paths, caching, C/C++ operators,
 // cross-thread remote frees, abandoned-page adoption, and multi-CPU contention.
-#include "rt/heap.hpp"
-
-#include <array>
-#include <atomic>
-#include <cstddef>
-#include <cstdint>
 #include <cstring>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "ktest.hpp"
-#include "rt/sync.hpp"
-#include "rt/thread.hpp"
-#include "support.hpp"
+import std;
+import erebus.rt;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -52,7 +47,7 @@ KTEST(Heap, small_size_classes_align_and_reuse_slots) {
   std::array<void*, SMALL_SIZES.size()> ptrs{};
 
   for (std::size_t i = 0; i < SMALL_SIZES.size(); ++i) {
-    const std::size_t sz = SMALL_SIZES[i];
+    std::size_t sz = SMALL_SIZES[i];
     ptrs[i] = rt::heap::alloc(sz);
     KREQUIRE(ptrs[i] != nullptr);
     KEXPECT_EQ(reinterpret_cast<std::uintptr_t>(ptrs[i]) % 16, 0u);
@@ -78,7 +73,7 @@ KTEST(Heap, spans_multiple_pages_and_retires_empty_pages) {
   constexpr std::size_t COUNT = 256;  // > 4 pages of 64-byte objects (62/page)
   std::array<void*, COUNT> ptrs{};
 
-  const std::size_t pages_before = rt::heap::stats().active_pages;
+  std::size_t pages_before = rt::heap::stats().active_pages;
   for (std::size_t i = 0; i < COUNT; ++i) {
     ptrs[i] = rt::heap::alloc(64);
     KREQUIRE(ptrs[i] != nullptr);
@@ -98,7 +93,7 @@ KTEST(Heap, spans_multiple_pages_and_retires_empty_pages) {
 
 KTEST(Heap, large_allocations_use_cache_and_purge) {
   rt::heap::purge();
-  const auto before = rt::heap::stats();
+  auto before = rt::heap::stats();
 
   constexpr std::array<std::size_t, 5> SIZES = {1985, 4096, 8192, 32768, 131072};
   std::array<void*, SIZES.size()> ptrs{};
@@ -129,8 +124,8 @@ KTEST(Heap, aligned_alloc_honors_power_of_two_and_rejects_invalid) {
       1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 4096, 8192,
   };
 
-  for (const std::size_t al : ALIGNMENTS) {
-    for (const std::size_t sz : {1uz, 37uz, 128uz, 3000uz}) {
+  for (std::size_t al : ALIGNMENTS) {
+    for (std::size_t sz : {1uz, 37uz, 128uz, 3000uz}) {
       void* p = rt::heap::alloc_aligned(al, sz);
       KREQUIRE(p != nullptr);
       KEXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % al, 0u);
@@ -141,7 +136,7 @@ KTEST(Heap, aligned_alloc_honors_power_of_two_and_rejects_invalid) {
     }
   }
 
-  for (const std::size_t bad : {0uz, 3uz, 24uz, 48uz, 4097uz}) {
+  for (std::size_t bad : {0uz, 3uz, 24uz, 48uz, 4097uz}) {
     KEXPECT_EQ(rt::heap::alloc_aligned(bad, 64), nullptr);
   }
 }
@@ -368,7 +363,7 @@ KTEST_ALL_CPUS(Heap, concurrent_mixed_allocations_across_cpus, cpu) {
 
   for (std::uint32_t round = 0; round < 24; ++round) {
     for (std::size_t i = 0; i < SLOTS; ++i) {
-      const std::size_t sz = (i % 8 == 0) ? (4096 + (i * 64)) : ((i + 1) * 48);
+      std::size_t sz = (i % 8 == 0) ? (4096 + (i * 64)) : ((i + 1) * 48);
       sizes[i] = sz;
       ptrs[i] = (i % 5 == 0) ? rt::heap::calloc(1, sz) : rt::heap::alloc(sz);
       KREQUIRE(ptrs[i] != nullptr);
@@ -376,16 +371,16 @@ KTEST_ALL_CPUS(Heap, concurrent_mixed_allocations_across_cpus, cpu) {
         KEXPECT(all_bytes(ptrs[i], sz, 0));
       }
 
-      const auto seed = static_cast<std::uint8_t>(round + i + cpu);
+      auto seed = static_cast<std::uint8_t>(round + i + cpu);
       fill_pattern(ptrs[i], sz, seed);
     }
 
     for (std::size_t i = 0; i < SLOTS; ++i) {
-      const auto seed = static_cast<std::uint8_t>(round + i + cpu);
+      auto seed = static_cast<std::uint8_t>(round + i + cpu);
 
       KEXPECT(check_pattern(ptrs[i], sizes[i], seed));
       if (i % 4 == 0) {
-        const std::size_t grown = sizes[i] + 256;
+        std::size_t grown = sizes[i] + 256;
         ptrs[i] = rt::heap::realloc(ptrs[i], grown);
         KREQUIRE(ptrs[i] != nullptr);
 

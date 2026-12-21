@@ -1,14 +1,8 @@
-#include <containers/vector.hpp>
-#include <new>
-#include <span>
-
-#include "blk_server/server.hpp"
-#include "nvme/controller.hpp"
-#include "nvme/regs.hpp"
-#include "rt/blk.hpp"
-#include "rt/cap.hpp"
-#include "rt/log.hpp"
-#include "rt/pci.hpp"
+import erebus.blk_server;
+import erebus.containers;
+import erebus.rt;
+import erebus.svc.nvme;
+import std;
 
 namespace user {
 namespace {
@@ -32,7 +26,7 @@ struct CleanupGuard {
 int main() noexcept {
   rt::log::set_tag("nvme");
 
-  const auto pci = rt::pci::Client::connect();
+  auto pci = rt::pci::Client::connect();
   if (!pci) {
     rt::log::error("failed to connect to pci: {}", sys::to_string(pci.error()));
     return 1;
@@ -43,13 +37,13 @@ int main() noexcept {
 
   CleanupGuard guard{backends, controllers, rt::UniqueCap{pci->endpoint()}};
 
-  const auto count = pci->count();
+  auto count = pci->count();
   if (!count) {
     return 1;
   }
 
   for (std::uint32_t i = 0; i < *count; ++i) {
-    const auto info = pci->get(i);
+    auto info = pci->get(i);
     if (!info || info->claimed != 0 || info->class_code != nvme::PCI_CLASS_STORAGE ||
         info->subclass != nvme::PCI_SUBCLASS_NVME || info->prog_if != nvme::PCI_PROGIF_NVME) {
       continue;

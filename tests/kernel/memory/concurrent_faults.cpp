@@ -2,20 +2,14 @@
 // is about, and writers wait for the faults that got in before they change anything; these would
 // show a writer that went ahead anyway. The faults are driven by hand, as in fork.cpp: these page
 // maps are never loaded into CR3.
-#include <atomic>
-#include <cstdint>
-#include <optional>
-#include <time/chrono.hpp>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "../sched/support.hpp"
-#include "core/errors.hpp"
-#include "drivers/clock.hpp"
-#include "hal/hal.hpp"
-#include "ktest.hpp"
-#include "memory/memory.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/logger.hpp"
-#include "utils/rcu/rcu.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -89,16 +83,16 @@ struct Faulted {
 void read_fault_all(AddressSpace& space, VirtualAddress base, std::size_t pages, Rng& rng,
                     Faulted& out) noexcept {
   // Any odd stride visits every page of a power of two once.
-  const std::size_t first = rng.next() % pages;
-  const std::size_t stride = (rng.next() % (pages / 2)) * 2 + 1;
+  std::size_t first = rng.next() % pages;
+  std::size_t stride = (rng.next() % (pages / 2)) * 2 + 1;
   for (std::size_t k = 0; k < pages; ++k) {
-    const VirtualAddress page = page_of(base, (first + k * stride) % pages);
+    VirtualAddress page = page_of(base, (first + k * stride) % pages);
     if (!space.handle_page_fault(page, AccessFlags::Read)) {
       ++out.failed;
       continue;
     }
 
-    const auto found = space.pagemap().translate(page);
+    auto found = space.pagemap().translate(page);
     if (found && has_flag(found->flags, AccessFlags::Write)) {
       ++out.writable;
     } else {
@@ -132,13 +126,13 @@ KTEST_ALL_CPUS(ConcurrentFaults, nothing_in_a_protected_range_is_left_writable, 
 
   sync_cpus();
 
-  const std::uint32_t readers = cpu_count() - 1;
+  std::uint32_t readers = cpu_count() - 1;
   Rng rng{0x9F + cpu};
   if (cpu == 0) {
-    const klib::TimePoint end = drivers::SystemClock::now() + RUN;
+    klib::TimePoint end = drivers::SystemClock::now() + RUN;
     std::uint64_t round = 0;
     while (drivers::SystemClock::now() < end) {
-      const auto range = space->alloc(PAGES * PAGE_SIZE, RW);
+      auto range = space->alloc(PAGES * PAGE_SIZE, RW);
       if (!range.has_value()) {
         KEXPECT(range.has_value());
         break;
@@ -147,7 +141,7 @@ KTEST_ALL_CPUS(ConcurrentFaults, nothing_in_a_protected_range_is_left_writable, 
       rounds.start(++round, *range);
       support::spin_for(Duration::microseconds(static_cast<std::int64_t>(rng.next() % 40)));
 
-      const VirtualAddress middle = page_of(*range, EDGE);
+      VirtualAddress middle = page_of(*range, EDGE);
       constexpr std::size_t MIDDLE_BYTES = (PAGES - 2 * EDGE) * PAGE_SIZE;
       KEXPECT(space->protect(middle, MIDDLE_BYTES, AccessFlags::Read).has_value());
 
@@ -159,7 +153,7 @@ KTEST_ALL_CPUS(ConcurrentFaults, nothing_in_a_protected_range_is_left_writable, 
 
       rounds.wait_for(readers);
       for (std::size_t i = EDGE; i < PAGES - EDGE; ++i) {
-        const auto found = space->pagemap().translate(page_of(*range, i));
+        auto found = space->pagemap().translate(page_of(*range, i));
         if (found && has_flag(found->flags, AccessFlags::Write)) {
           left_writable.fetch_add(1, std::memory_order_relaxed);
         }
@@ -222,13 +216,13 @@ KTEST_ALL_CPUS(ConcurrentFaults, a_fork_leaves_every_page_of_the_parent_copy_on_
 
   sync_cpus();
 
-  const std::uint32_t readers = cpu_count() - 1;
+  std::uint32_t readers = cpu_count() - 1;
   Rng rng{0x4F + cpu};
   if (cpu == 0) {
-    const klib::TimePoint end = drivers::SystemClock::now() + RUN;
+    klib::TimePoint end = drivers::SystemClock::now() + RUN;
     std::uint64_t round = 0;
     while (drivers::SystemClock::now() < end) {
-      const auto range = space->alloc(PAGES * PAGE_SIZE, RW);
+      auto range = space->alloc(PAGES * PAGE_SIZE, RW);
       if (!range.has_value()) {
         KEXPECT(range.has_value());
         break;
@@ -248,7 +242,7 @@ KTEST_ALL_CPUS(ConcurrentFaults, a_fork_leaves_every_page_of_the_parent_copy_on_
 
       rounds.wait_for(readers);
       for (std::size_t i = 0; i < PAGES; ++i) {
-        const auto found = space->pagemap().translate(page_of(*range, i));
+        auto found = space->pagemap().translate(page_of(*range, i));
         if (found && has_flag(found->flags, AccessFlags::Write)) {
           left_writable.fetch_add(1, std::memory_order_relaxed);
         }
@@ -312,20 +306,20 @@ KTEST_ALL_CPUS(ConcurrentFaults, faults_and_writers_in_one_space_keep_every_page
 
   sync_cpus();
 
-  const auto one_pass = [&](std::uint64_t pass) noexcept {
-    const auto range = space->alloc(PAGES * PAGE_SIZE, RW);
+  auto one_pass = [&](std::uint64_t pass) noexcept {
+    auto range = space->alloc(PAGES * PAGE_SIZE, RW);
     if (!range.has_value()) {
       failed.fetch_add(1, std::memory_order_relaxed);
       return;
     }
 
-    const auto tag = [&](std::size_t i) { return (std::uint64_t{cpu} << 48) | (pass << 16) | i; };
+    auto tag = [&](std::size_t i) { return (std::uint64_t{cpu} << 48) | (pass << 16) | i; };
 
     for (std::size_t i = 0; i < PAGES; ++i) {
-      const VirtualAddress page = page_of(*range, i);
-      const auto found = space->handle_page_fault(page, AccessFlags::Write).has_value()
-                             ? space->pagemap().translate(page)
-                             : std::nullopt;
+      VirtualAddress page = page_of(*range, i);
+      auto found = space->handle_page_fault(page, AccessFlags::Write).has_value()
+                       ? space->pagemap().translate(page)
+                       : std::nullopt;
       if (!found) {
         failed.fetch_add(1, std::memory_order_relaxed);
         continue;
@@ -335,7 +329,7 @@ KTEST_ALL_CPUS(ConcurrentFaults, faults_and_writers_in_one_space_keep_every_page
     }
 
     for (std::size_t i = 0; i < PAGES; ++i) {
-      const auto found = space->pagemap().translate(page_of(*range, i));
+      auto found = space->pagemap().translate(page_of(*range, i));
       if (found &&
           *DirectMap::phys_to_virt(found->phys_address).as<volatile std::uint64_t>() != tag(i)) {
         wrong.fetch_add(1, std::memory_order_relaxed);
@@ -349,11 +343,11 @@ KTEST_ALL_CPUS(ConcurrentFaults, faults_and_writers_in_one_space_keep_every_page
   };
 
   if (cpu == 0) {
-    const klib::TimePoint end = drivers::SystemClock::now() + RUN;
+    klib::TimePoint end = drivers::SystemClock::now() + RUN;
     std::uint64_t pass = 0;
     while (drivers::SystemClock::now() < end) {
       // A range cut in three and put together again: the tree changes twice.
-      const auto scratch = space->alloc(16 * PAGE_SIZE, RW);
+      auto scratch = space->alloc(16 * PAGE_SIZE, RW);
       if (scratch.has_value()) {
         KEXPECT(space->protect(page_of(*scratch, 4), 8 * PAGE_SIZE, AccessFlags::Read).has_value());
         KEXPECT(space->protect(page_of(*scratch, 4), 8 * PAGE_SIZE, RW).has_value());
@@ -391,13 +385,13 @@ KTEST_ALL_CPUS(ConcurrentFaults, faults_and_writers_in_one_space_keep_every_page
 // would wait for itself. It says so instead, and grows as usual from outside.
 KTEST(ConcurrentFaults, a_stack_does_not_grow_from_inside_a_read_section) {
   auto* space = new AddressSpace(USER_BASE);
-  const auto stack = space->alloc(4 * PAGE_SIZE, RW | AccessFlags::Stack);
+  auto stack = space->alloc(4 * PAGE_SIZE, RW | AccessFlags::Stack);
   KREQUIRE(stack.has_value());
 
-  const VirtualAddress below = *stack - static_cast<VirtualAddress::OffsetType>(PAGE_SIZE);
+  VirtualAddress below = *stack - static_cast<VirtualAddress::OffsetType>(PAGE_SIZE);
   {
     utils::rcu::ReadGuard rcu;
-    const auto grown = space->handle_page_fault(below, AccessFlags::Write);
+    auto grown = space->handle_page_fault(below, AccessFlags::Write);
     KEXPECT(!grown.has_value() && grown.error() == Error::DeadlockDetected);
   }
 

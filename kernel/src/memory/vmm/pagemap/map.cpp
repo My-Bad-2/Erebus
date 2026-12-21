@@ -1,8 +1,24 @@
-#include "internal.hpp"
-#include "memory/memory.hpp"
-#include "memory/pmm.hpp"
-#include "memory/vmm/pagemap/pagemap.hpp"
-#include "patch/static_call.hpp"
+module;
+
+#include <macros/static_call.hpp>
+
+module erebus.kernel;
+
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::vmm {
 namespace {
@@ -25,7 +41,7 @@ std::expected<void, Error> PageMap::map_1gb_native(VirtualAddress virt, Physical
   }
 
   PageTableEntry* pte = *pte_res;
-  const PTEntry desired =
+  PTEntry desired =
       PageTableEntry::build_schema(phys, leaf_flags(virt, flags), cache, PageSize::Size1G, pkey);
 
   PTEntry expected = pte->load(std::memory_order_acquire);
@@ -51,9 +67,9 @@ std::expected<void, Error> PageMap::map_1gb_as_2mb(VirtualAddress virt, Physical
     return std::unexpected(pdpte_res.error());
   }
 
-  const AccessFlags lflags = leaf_flags(virt, flags);
-  const auto entry_for = [&](std::uint32_t i) {
-    const PhysicalAddress offset_phys =
+  AccessFlags lflags = leaf_flags(virt, flags);
+  auto entry_for = [&](std::uint32_t i) {
+    PhysicalAddress offset_phys =
         phys + static_cast<PhysicalAddress::OffsetType>(i * PAGE_SIZE_2MB);
     return PageTableEntry::build_schema(offset_phys, lflags, cache, PageSize::Size2M, pkey);
   };
@@ -64,7 +80,7 @@ std::expected<void, Error> PageMap::map_1gb_as_2mb(VirtualAddress virt, Physical
 
     // Nothing there yet: build a complete page directory and install it in one go.
     if (!pdpte_entry.get_present()) [[likely]] {
-      const auto new_page_res = pmm::alloc_pages_zeroed(pmm::PageMobility::Unmovable, 0);
+      auto new_page_res = pmm::alloc_pages_zeroed(pmm::PageMobility::Unmovable, 0);
       if (!new_page_res) [[unlikely]] {
         return std::unexpected(Error::OutOfMemory);
       }
@@ -74,8 +90,7 @@ std::expected<void, Error> PageMap::map_1gb_as_2mb(VirtualAddress virt, Physical
         pd_table[i].store(entry_for(i), std::memory_order_relaxed);
       }
 
-      const PTEntry dir_schema =
-          PageTableEntry::build_directory(*new_page_res, !virt.is_upper_half());
+      PTEntry dir_schema = PageTableEntry::build_directory(*new_page_res, !virt.is_upper_half());
       if (pdpte->cas(pdpte_entry, dir_schema, std::memory_order_release, std::memory_order_acquire))
           [[likely]] {
         return {};
@@ -123,7 +138,7 @@ std::expected<void, Error> PageMap::map_1gb_as_2mb(VirtualAddress virt, Physical
 std::expected<void, Error> PageMap::map(VirtualAddress virt, PhysicalAddress phys,
                                         AccessFlags flags, CacheMode cache, std::uint8_t pkey,
                                         PageSize size) noexcept {
-  const std::size_t page_size_bytes = get_page_bytes(size);
+  std::size_t page_size_bytes = get_page_bytes(size);
   if (!is_valid_range(virt, page_size_bytes)) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -146,8 +161,7 @@ std::expected<void, Error> PageMap::map(VirtualAddress virt, PhysicalAddress phy
   }
 
   PageTableEntry* pte = *pte_res;
-  const PTEntry desired =
-      PageTableEntry::build_schema(phys, leaf_flags(virt, flags), cache, size, pkey);
+  PTEntry desired = PageTableEntry::build_schema(phys, leaf_flags(virt, flags), cache, size, pkey);
 
   PTEntry expected = pte->load(std::memory_order_acquire);
   while (!expected.get_present()) {
@@ -176,27 +190,27 @@ std::expected<void, Error> PageMap::map_range(VirtualAddress start_virt, Physica
     return std::unexpected(Error::InvalidAlignment);
   }
 
-  const AccessFlags lflags = leaf_flags(start_virt, flags);
+  AccessFlags lflags = leaf_flags(start_virt, flags);
 
   VirtualAddress curr_virt = start_virt;
   PhysicalAddress curr_phys = start_phys;
   std::size_t remaining = size_bytes;
 
-  const auto fail = [&](Error err) -> std::expected<void, Error> {
+  auto fail = [&](Error err) -> std::expected<void, Error> {
     [[maybe_unused]] auto _ = unmap_range(start_virt, size_bytes - remaining);
     return std::unexpected(err);
   };
 
-  const auto advance = [&](std::size_t bytes) {
+  auto advance = [&](std::size_t bytes) {
     curr_virt += static_cast<VirtualAddress::OffsetType>(bytes);
     curr_phys += static_cast<PhysicalAddress::OffsetType>(bytes);
     remaining -= bytes;
   };
 
   // The biggest page that both addresses are aligned for and that still fits.
-  const auto best_size = [&]() {
-    for (const PageSize size : {PageSize::Size1G, PageSize::Size2M}) {
-      const std::size_t bytes = get_page_bytes(size);
+  auto best_size = [&]() {
+    for (PageSize size : {PageSize::Size1G, PageSize::Size2M}) {
+      std::size_t bytes = get_page_bytes(size);
       if (remaining >= bytes && curr_virt.is_aligned(bytes) && curr_phys.is_aligned(bytes)) {
         return size;
       }
@@ -206,8 +220,8 @@ std::expected<void, Error> PageMap::map_range(VirtualAddress start_virt, Physica
   };
 
   while (remaining > 0) {
-    if (const PageSize huge = best_size(); huge != PageSize::Size4K) {
-      if (const auto res = map(curr_virt, curr_phys, flags, cache, pkey, huge); !res) [[unlikely]] {
+    if (PageSize huge = best_size(); huge != PageSize::Size4K) {
+      if (auto res = map(curr_virt, curr_phys, flags, cache, pkey, huge); !res) [[unlikely]] {
         return fail(res.error());
       }
 
@@ -216,19 +230,19 @@ std::expected<void, Error> PageMap::map_range(VirtualAddress start_virt, Physica
     }
 
     // 4 KiB pages up to the end of the current page table: one walk for the whole batch.
-    const std::size_t bytes_to_table_end = PAGE_SIZE_2MB - curr_virt.page_offset(PAGE_SIZE_2MB);
-    const std::size_t batch_bytes = std::min(remaining, bytes_to_table_end);
+    std::size_t bytes_to_table_end = PAGE_SIZE_2MB - curr_virt.page_offset(PAGE_SIZE_2MB);
+    std::size_t batch_bytes = std::min(remaining, bytes_to_table_end);
 
-    const auto pt_res = walk(curr_virt, true, PageSize::Size4K);
+    auto pt_res = walk(curr_virt, true, PageSize::Size4K);
     if (!pt_res) [[unlikely]] {
       return fail(pt_res.error());
     }
 
     PageTableEntry* pte = *pt_res;
     for (std::size_t i = 0; i < batch_bytes / PAGE_SIZE; ++i) {
-      const PhysicalAddress offset_phys =
+      PhysicalAddress offset_phys =
           curr_phys + static_cast<PhysicalAddress::OffsetType>(i * PAGE_SIZE);
-      const PTEntry desired =
+      PTEntry desired =
           PageTableEntry::build_schema(offset_phys, lflags, cache, PageSize::Size4K, pkey);
 
       PTEntry expected = pte[i].load(std::memory_order_acquire);

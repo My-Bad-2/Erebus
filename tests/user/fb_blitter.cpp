@@ -1,16 +1,12 @@
-#include <array>
-#include <containers/vector.hpp>
-#include <cstddef>
-#include <cstdint>
 #include <cstring>
-#include <math/maths.hpp>
-#include <simd/simd.hpp>
-#include <span>
+#include <macros/ktest.hpp>
 
-#include "fb/backend.hpp"
-#include "fb/blitter.hpp"
-#include "fb/dirty.hpp"
-#include "ktest.hpp"
+import std;
+import erebus.base;
+import erebus.simd;
+import erebus.containers;
+import erebus.svc.fb;
+import erebus.ktest.user;
 
 namespace user::testing {
 namespace {
@@ -42,20 +38,20 @@ void fill_pattern(std::span<std::uint8_t> buf, std::uint32_t seed) noexcept {
 }  // namespace
 
 KTEST(FbBlitter, rect_clip_and_unite) {
-  const Rect inside = Rect{10, 20, 30, 40}.clip(100, 100);
+  Rect inside = Rect{10, 20, 30, 40}.clip(100, 100);
   KEXPECT_EQ(inside.x, 10u);
   KEXPECT_EQ(inside.y, 20u);
   KEXPECT_EQ(inside.w, 30u);
   KEXPECT_EQ(inside.h, 40u);
 
-  const Rect clamped = Rect{90, 80, 50, 50}.clip(100, 100);
+  Rect clamped = Rect{90, 80, 50, 50}.clip(100, 100);
   KEXPECT_EQ(clamped.x, 90u);
   KEXPECT_EQ(clamped.y, 80u);
   KEXPECT_EQ(clamped.w, 10u);
   KEXPECT_EQ(clamped.h, 20u);
 
   // Near-UINT32_MAX width/height must not wrap around.
-  const Rect overflow = Rect{50, 50, ~std::uint32_t{0}, ~std::uint32_t{0}}.clip(100, 80);
+  Rect overflow = Rect{50, 50, ~0u, ~0u}.clip(100, 80);
   KEXPECT_EQ(overflow.w, 50u);
   KEXPECT_EQ(overflow.h, 30u);
 
@@ -63,7 +59,7 @@ KTEST(FbBlitter, rect_clip_and_unite) {
   KEXPECT((Rect{.x = 0, .y = 100, .w = 10, .h = 10}.clip(100, 100).empty()));
   KEXPECT((Rect{.x = 10, .y = 10, .w = 0, .h = 10}.clip(100, 100).empty()));
 
-  const Rect u = Rect{10, 20, 30, 40}.unite(Rect{25, 5, 50, 10});
+  Rect u = Rect{10, 20, 30, 40}.unite(Rect{25, 5, 50, 10});
   KEXPECT_EQ(u.x, 10u);
   KEXPECT_EQ(u.y, 5u);
   KEXPECT_EQ(u.w, 65u);
@@ -89,7 +85,7 @@ KTEST(FbBlitter, pixel_format_classification_and_packing) {
   KEXPECT_EQ(make_fb(24, 8, 16, 8, 8, 8, 0).kind, PixelKind::Bgr888);
   KEXPECT_EQ(make_fb(24, 8, 0, 8, 8, 8, 16).kind, PixelKind::Rgb888);
 
-  const PixelFormat rgb565 = make_fb(16, 5, 11, 6, 5, 5, 0);
+  PixelFormat rgb565 = make_fb(16, 5, 11, 6, 5, 5, 0);
   KEXPECT_EQ(rgb565.kind, PixelKind::CustomMask);
   KEXPECT_EQ(rgb565.bytes_per_pixel(), 2u);
   KEXPECT_EQ(rgb565.pack_from_bgrx(0x00FF0000u), 0xF800u);  // Pure red
@@ -167,8 +163,8 @@ KTEST(FbBlitter, stream_copy_alignment_and_lengths) {
   constexpr std::array<std::size_t, 19> LENGTHS = {0,  1,  3,  4,  7,  8,   15,  16,  17,  31,
                                                    32, 33, 63, 64, 65, 127, 128, 257, 1024};
 
-  for (const std::size_t dst_off : OFFSETS) {
-    for (const std::size_t len : LENGTHS) {
+  for (std::size_t dst_off : OFFSETS) {
+    for (std::size_t len : LENGTHS) {
       std::memset(dst.data(), static_cast<int>(CANARY), dst.size());
 
       std::uint8_t* target = dst.data() + GUARD + dst_off;
@@ -193,8 +189,8 @@ KTEST(FbBlitter, stream_swap_rb_alignment_and_lengths) {
   alignas(64) std::array<std::uint8_t, GUARD + (MAX_PX + 16) * 4 + GUARD> dst{};
 
   for (std::size_t i = 0; i < src.size(); ++i) {
-    const std::uint32_t px = static_cast<std::uint32_t>(
-        0xAB000000u | ((i * 7u & 0xFFu) << 16) | ((i * 13u & 0xFFu) << 8) | (i * 29u & 0xFFu));
+    std::uint32_t px = static_cast<std::uint32_t>(0xAB000000u | ((i * 7u & 0xFFu) << 16) |
+                                                  ((i * 13u & 0xFFu) << 8) | (i * 29u & 0xFFu));
     src[i] = px;
     expected[i] = swap_rb_ref(px);
   }
@@ -202,13 +198,13 @@ KTEST(FbBlitter, stream_swap_rb_alignment_and_lengths) {
   constexpr std::array<std::size_t, 8> BYTE_OFFSETS = {0, 4, 8, 12, 16, 20, 28, 60};
   constexpr std::array<std::size_t, 14> PIXELS = {0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 32, 65, 256};
 
-  for (const std::size_t off : BYTE_OFFSETS) {
-    for (const std::size_t count : PIXELS) {
+  for (std::size_t off : BYTE_OFFSETS) {
+    for (std::size_t count : PIXELS) {
       std::memset(dst.data(), static_cast<int>(CANARY), dst.size());
 
       std::uint8_t* target = dst.data() + GUARD + off;
       const auto* source = reinterpret_cast<const std::uint8_t*>(src.data());
-      const std::size_t bytes = count * 4;
+      std::size_t bytes = count * 4;
 
       fb::blitter::stream_swap_rb(target, source, count);
       ulib::simd::sfence();
@@ -237,10 +233,10 @@ KTEST(FbBlitter, partial_2d_blit_unaligned_pitch) {
   fill_pattern(src_buf.view(), 0xCAFEu);
   std::memset(dst_buf.view().data(), static_cast<int>(CANARY), dst_buf.size());
 
-  const Rect dirty = {.x = 19, .y = 5, .w = 43, .h = 11};
-  const std::uint32_t x0 = ulib::maths::align_down(dirty.x, 16u);
-  const std::uint32_t x1 = std::min(ulib::maths::align_up(dirty.x + dirty.w, 16u), W);
-  const std::size_t span_bytes = static_cast<std::size_t>(x1 - x0) * 4;
+  Rect dirty = {.x = 19, .y = 5, .w = 43, .h = 11};
+  std::uint32_t x0 = ulib::maths::align_down(dirty.x, 16u);
+  std::uint32_t x1 = std::min(ulib::maths::align_up(dirty.x + dirty.w, 16u), W);
+  std::size_t span_bytes = static_cast<std::size_t>(x1 - x0) * 4;
 
   for (std::uint32_t row = dirty.y; row < dirty.y + dirty.h; ++row) {
     const std::uint8_t* s =

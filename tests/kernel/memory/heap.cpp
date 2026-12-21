@@ -1,9 +1,9 @@
-#include "memory/heap.hpp"
-
 #include <cstring>
-#include <new>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -56,12 +56,12 @@ KTEST(Kmalloc, honours_aligned_new) {
 }
 
 KTEST(KmemCache, survives_red_zones_and_poison) {
-  const auto cache = KmemCache::create(72, 8, CacheFlags::RedZone | CacheFlags::Poison);
+  auto cache = KmemCache::create(72, 8, CacheFlags::RedZone | CacheFlags::Poison);
   KREQUIRE(cache.has_value());
 
   for (int round = 0; round < 4; ++round) {
     for (void*& object : g_cache_objects) {
-      const auto r = (*cache)->alloc();
+      auto r = (*cache)->alloc();
       KREQUIRE(r.has_value());
       object = *r;
       std::memset(object, 0x5A, 72);

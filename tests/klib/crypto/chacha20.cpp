@@ -1,8 +1,12 @@
-#include <algorithm>
-#include <crypto/chacha20.hpp>
+#include <macros/compiler.h>
+
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.crypto;
+import erebus.ktest;
 
 #include "hex.hpp"
-#include "ktest.hpp"
 
 namespace ktest::crypto {
 namespace {
@@ -58,7 +62,7 @@ KTEST(ChaCha20, matches_the_rfc8439_encryption) {
 KTEST(ChaCha20, gives_the_same_keystream_whatever_the_length) {
   chacha20::keystream(counting_key(), 7, chacha20::Nonce{}, g_stream);
 
-  for (const std::size_t n : {1u, 63u, 64u, 65u, 128u, 299u}) {
+  for (std::size_t n : {1u, 63u, 64u, 65u, 128u, 299u}) {
     chacha20::keystream(counting_key(), 7, chacha20::Nonce{}, std::span{g_part}.first(n));
     KEXPECT_BYTES_EQ(std::span{g_part}.first(n), std::span{g_stream}.first(n));
   }

@@ -1,6 +1,8 @@
 #include <cstdlib>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
+import std;
+import erebus.ktest;
 
 namespace ktest {
 namespace {
@@ -8,8 +10,8 @@ std::size_t g_comparisons = 0;
 
 int compare_ints(const void* a, const void* b) noexcept {
   ++g_comparisons;
-  const int x = *static_cast<const int*>(a);
-  const int y = *static_cast<const int*>(b);
+  int x = *static_cast<const int*>(a);
+  int y = *static_cast<const int*>(b);
   return (x > y) - (x < y);
 }
 
@@ -17,7 +19,7 @@ constexpr std::size_t LARGE = 100'000;
 int g_data[LARGE];
 std::uint32_t g_counts[1024];
 
-[[nodiscard]] bool is_sorted(const int* data, const std::size_t n) noexcept {
+[[nodiscard]] bool is_sorted(const int* data, std::size_t n) noexcept {
   for (std::size_t i = 1; i < n; ++i) {
     if (data[i - 1] > data[i]) {
       return false;
@@ -28,14 +30,14 @@ std::uint32_t g_counts[1024];
 }
 
 // Values below 1024, counted, so that a sort that loses or invents an element shows up.
-void count_values(const int* data, const std::size_t n, const int sign) noexcept {
+void count_values(const int* data, std::size_t n, int sign) noexcept {
   for (std::size_t i = 0; i < n; ++i) {
     g_counts[data[i]] += static_cast<std::uint32_t>(sign);
   }
 }
 
 [[nodiscard]] bool counts_balance() noexcept {
-  for (const std::uint32_t count : g_counts) {
+  for (std::uint32_t count : g_counts) {
     if (count != 0) {
       return false;
     }
@@ -46,7 +48,7 @@ void count_values(const int* data, const std::size_t n, const int sign) noexcept
 
 // Sorts data[0, n) and checks that the result is sorted and holds the same values, using at
 // most `budget` comparisons.
-void sort_and_check(const std::size_t n, const std::size_t budget) noexcept {
+void sort_and_check(std::size_t n, std::size_t budget) noexcept {
   for (std::uint32_t& count : g_counts) {
     count = 0;
   }
@@ -105,8 +107,8 @@ KTEST(Qsort, stays_n_log_n_on_ordered_input) {
   // Ascending, descending, and up then down again (an "organ pipe").
   for (int shape = 0; shape < 3; ++shape) {
     for (std::size_t i = 0; i < N; ++i) {
-      const auto up = static_cast<int>(i * 1024 / N);
-      const auto down = static_cast<int>((N - 1 - i) * 1024 / N);
+      auto up = static_cast<int>(i * 1024 / N);
+      auto down = static_cast<int>((N - 1 - i) * 1024 / N);
       g_data[i] = shape == 0 ? up : shape == 1 ? down : (i < N / 2 ? up : down);
     }
     sort_and_check(N, 3 * N * 13);
@@ -136,7 +138,7 @@ KTEST(Bsearch, finds_present_keys_only) {
     }
   }
 
-  const int key = 30;
+  int key = 30;
   KEXPECT_EQ(std::bsearch(&key, data, 0, sizeof(int), compare_ints), nullptr);
 }
 
@@ -146,11 +148,11 @@ KTEST(Bsearch, handles_both_ends_of_a_large_array) {
     g_data[i] = static_cast<int>(i * 2);
   }
 
-  const int first = 0;
-  const int last = 1998;
-  const int beyond = 2000;
-  const int odd = 999;
-  const auto find = [](const int& key) {
+  int first = 0;
+  int last = 1998;
+  int beyond = 2000;
+  int odd = 999;
+  auto find = [](const int& key) {
     return static_cast<const int*>(std::bsearch(&key, g_data, 1000, sizeof(int), compare_ints));
   };
 

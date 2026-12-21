@@ -1,8 +1,8 @@
-#include <atomic>
+#include <macros/ktest.hpp>
 
-#include "drivers/clock.hpp"
-#include "ktest.hpp"
-#include "utils/lock.hpp"
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -36,7 +36,7 @@ KTEST_ALL_CPUS(RWLock, keeps_a_writer_out_while_a_reader_holds_it, cpu) {
 
   if (cpu == 0) {
     drivers::SystemClock::spin_wait(klib::Duration::milliseconds(50));
-    const bool writer_got_in = g_writer_in.load(std::memory_order_acquire);
+    bool writer_got_in = g_writer_in.load(std::memory_order_acquire);
     g_rw.read_unlock();
     KEXPECT(!writer_got_in);
   }

@@ -4,9 +4,9 @@
 # kernel_test is the kernel with its tests built in: the same objects as the
 # kernel, its own build of main.cpp, and the tests under kernel/ and klib/.
 # user_test is the root task with its tests built in: the same objects as the
-# user image, its own build of user/src/main.cpp, and the tests under user/ and
-# klib/. Both run on framework/ (see framework/ktest.hpp), each with its own
-# half of the runner.
+# user image, its own build of user/root/src/main.cpp, and the tests under
+# user/ and klib/. Both run on framework/ (erebus.ktest), each with its own
+# half of the runner (erebus.ktest.kernel / erebus.ktest.user).
 #
 # The test ISO boots kernel_test with user_test as its root task. The kernel
 # runs its own tests, then the user image's, and reports on the serial console.
@@ -27,11 +27,10 @@ set(
   "I/O port of QEMU's isa-debug-exit device, where the test kernel reports its result; empty for none"
 )
 
-file(GLOB_RECURSE framework_headers CONFIGURE_DEPENDS "framework/*.hpp")
-file(GLOB_RECURSE kernel_tests CONFIGURE_DEPENDS "kernel/*.cpp" "kernel/*.hpp")
-file(GLOB_RECURSE user_tests CONFIGURE_DEPENDS "user/*.cpp" "user/*.hpp")
+file(GLOB_RECURSE kernel_tests CONFIGURE_DEPENDS "kernel/*.cpp")
+file(GLOB_RECURSE user_tests CONFIGURE_DEPENDS "user/*.cpp")
 # klib is in both images, built for each one's ABI, so its tests run in both.
-file(GLOB_RECURSE klib_tests CONFIGURE_DEPENDS "klib/*.cpp" "klib/*.hpp")
+file(GLOB_RECURSE klib_tests CONFIGURE_DEPENDS "klib/*.cpp")
 
 # ------------------------------------------------------------------------------
 # kernel_test
@@ -40,12 +39,22 @@ add_kernel_image(
   kernel_test
   "${PROJECT_SOURCE_DIR}/kernel/src/main.cpp"
   framework/ktest.cpp
+  framework/kernel_platform.cpp
   framework/kernel.cpp
-  ${framework_headers}
   ${kernel_tests}
   ${klib_tests}
 )
+target_sources(
+  kernel_test
+  PRIVATE
+    FILE_SET CXX_MODULES
+      BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/framework/interface"
+      FILES
+        framework/interface/ktest.cppm
+        framework/interface/kernel_runner.cppm
+)
 target_include_directories(kernel_test PRIVATE framework)
+target_link_libraries(kernel_test PRIVATE sys_abi_kernel)
 target_compile_definitions(
   kernel_test
   PRIVATE
@@ -61,12 +70,6 @@ elseif(NOT EREBUS_ARCH_LEVEL MATCHES "^x86-64(-v2)?$")
   target_compile_definitions(kernel_test PRIVATE EREBUS_USER_REQUIRES_AVX)
 endif()
 
-# Compares the user ABI headers with the kernel's, so it sees both.
-set_source_files_properties(
-  kernel/core/user_abi.cpp
-  PROPERTIES INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/user/libs/libsys/include"
-)
-
 erebus_code_quality(kernel_test)
 
 # ------------------------------------------------------------------------------
@@ -76,12 +79,24 @@ add_user_image(
   user_test
   "${PROJECT_SOURCE_DIR}/user/root/src/main.cpp"
   framework/ktest.cpp
+  framework/user_platform.cpp
   framework/user.cpp
-  ${framework_headers}
   ${user_tests}
   ${klib_tests}
 )
-target_include_directories(user_test PRIVATE framework)
+target_sources(
+  user_test
+  PRIVATE
+    FILE_SET CXX_MODULES
+      BASE_DIRS
+        "${CMAKE_CURRENT_SOURCE_DIR}/framework/interface"
+        "${CMAKE_CURRENT_SOURCE_DIR}/user/interface"
+      FILES
+        framework/interface/ktest.cppm
+        framework/interface/user_runner.cppm
+        user/interface/support.cppm
+)
+target_include_directories(user_test PRIVATE framework user)
 target_link_libraries(
   user_test
   PRIVATE

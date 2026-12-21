@@ -1,11 +1,25 @@
-#include "memory/pmm.hpp"
+module;
 
-#include <cstring>
+#include <boot/limine.h>
 
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/percpu.hpp"
-#include "memory/pmm/bootstrap.hpp"
-#include "memory/pmm/router.hpp"
+module erebus.kernel;
+
+import erebus.libc;
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::pmm {
 namespace {
@@ -19,13 +33,13 @@ struct EarlyBumpAllocator {
       utils::logger::fatal("Early allocator ran out of memory!\n");
     }
 
-    const PhysicalAddress next = (curr - size).align_down(alignment);
+    PhysicalAddress next = (curr - size).align_down(alignment);
     if (next < bottom) [[unlikely]] {
       utils::logger::fatal("Early allocator ran out of memory!\n");
     }
 
     curr = next;
-    const VirtualAddress virt = DirectMap::phys_to_virt(curr);
+    VirtualAddress virt = DirectMap::phys_to_virt(curr);
     std::memset(virt.as<void>(), 0, size);
     return virt;
   }
@@ -129,8 +143,8 @@ void setup_early_allocator(std::span<limine_memmap_entry*> memmap,
       continue;
     }
 
-    const PhysicalAddress bottom{klib::maths::align_up(entry->base, PAGE_SIZE)};
-    const PhysicalAddress top{klib::maths::align_down(entry->base + entry->length, PAGE_SIZE)};
+    PhysicalAddress bottom{klib::maths::align_up(entry->base, PAGE_SIZE)};
+    PhysicalAddress top{klib::maths::align_down(entry->base + entry->length, PAGE_SIZE)};
     if (bottom < top && static_cast<std::size_t>(top - bottom) >= required_bytes) {
       s_early_alloc.bottom = bottom;
       s_early_alloc.top = top;
@@ -143,7 +157,7 @@ void setup_early_allocator(std::span<limine_memmap_entry*> memmap,
 }
 
 [[nodiscard]] NumaNode** create_nodes(std::uint32_t total_cpus) noexcept {
-  const std::uint32_t active_nodes = g_topology.active_nodes();
+  std::uint32_t active_nodes = g_topology.active_nodes();
   auto** nodes = early_array<NumaNode*>(active_nodes);
 
   for (std::uint32_t i = 0; i < active_nodes; ++i) {
@@ -151,7 +165,7 @@ void setup_early_allocator(std::span<limine_memmap_entry*> memmap,
     void* node_mem = early_alloc(sizeof(NumaNode), alignof(NumaNode)).as<void>();
     nodes[i] = new (node_mem) NumaNode(i, tier, bandwidth_mbps, base_latency_ns);
 
-    for (const PageMobility mobility : ALL_MOBILITIES) {
+    for (PageMobility mobility : ALL_MOBILITIES) {
       nodes[i]->get_zone(mobility).allocate_pcp(early_array<PcpCache>(total_cpus));
     }
   }
@@ -190,15 +204,15 @@ template <typename Fn>
 void for_each_chunk(std::span<limine_memmap_entry*> memmap, PhysicalAddress max_phys,
                     Fn&& fn) noexcept {
   for (const auto* entry : memmap) {
-    const bool trim_inward = entry->type == LIMINE_MEMMAP_USABLE ||
-                             entry->type == LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE ||
-                             entry->type == LIMINE_MEMMAP_ACPI_RECLAIMABLE;
+    bool trim_inward = entry->type == LIMINE_MEMMAP_USABLE ||
+                       entry->type == LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE ||
+                       entry->type == LIMINE_MEMMAP_ACPI_RECLAIMABLE;
     PhysicalAddress curr{trim_inward ? klib::maths::align_up(entry->base, PAGE_SIZE)
                                      : klib::maths::align_down(entry->base, PAGE_SIZE)};
-    const PhysicalAddress raw_end{
-        trim_inward ? klib::maths::align_down(entry->base + entry->length, PAGE_SIZE)
-                    : klib::maths::align_up(entry->base + entry->length, PAGE_SIZE)};
-    const PhysicalAddress end = std::min(raw_end, max_phys);
+    PhysicalAddress raw_end{trim_inward
+                                ? klib::maths::align_down(entry->base + entry->length, PAGE_SIZE)
+                                : klib::maths::align_up(entry->base + entry->length, PAGE_SIZE)};
+    PhysicalAddress end = std::min(raw_end, max_phys);
 
     while (curr < end) {
       auto [chunk_end, node_id] = chunk_bound(curr, end);
@@ -231,14 +245,14 @@ void inject_free_range(PhysicalAddress curr, PhysicalAddress end, std::uint32_t 
   }
 
   while (curr < end) {
-    const std::uint64_t pfn = curr.value() / PAGE_SIZE;
-    const std::uint64_t remaining_pages = (end.value() - curr.value()) / PAGE_SIZE;
+    std::uint64_t pfn = curr.value() / PAGE_SIZE;
+    std::uint64_t remaining_pages = (end.value() - curr.value()) / PAGE_SIZE;
     if (remaining_pages == 0) {
       return;
     }
 
-    const auto align_order = static_cast<std::uint8_t>(std::min(std::countr_zero(pfn), 63));
-    const auto size_order = static_cast<std::uint8_t>(std::bit_width(remaining_pages) - 1);
+    auto align_order = static_cast<std::uint8_t>(std::min(std::countr_zero(pfn), 63));
+    auto size_order = static_cast<std::uint8_t>(std::bit_width(remaining_pages) - 1);
     std::uint8_t order = std::min({align_order, size_order, MAX_ORDER});
 
     auto mobility = PageMobility::Movable;
@@ -246,7 +260,7 @@ void inject_free_range(PhysicalAddress curr, PhysicalAddress end, std::uint32_t 
       mobility = PageMobility::Unmovable;
 
       // Do not let a single 1 GiB block blow straight through the quota.
-      const std::uint64_t missing_pages =
+      std::uint64_t missing_pages =
           klib::maths::div_round_up(quota.unmovable_quota - quota.unmovable_injected, PAGE_SIZE);
       order = std::min(order, static_cast<std::uint8_t>(std::bit_width(missing_pages) - 1));
       quota.unmovable_injected += PAGE_SIZE << order;
@@ -280,7 +294,7 @@ AllocResult alloc_pages(PageMobility mobility, std::uint8_t order) noexcept {
 }
 
 AllocResult alloc_pages_zeroed(PageMobility mobility, std::uint8_t order) noexcept {
-  if (const auto res = alloc_pages(mobility, order)) [[likely]] {
+  if (auto res = alloc_pages(mobility, order)) [[likely]] {
     std::memset(DirectMap::phys_to_virt(*res).as<void>(), 0, PAGE_SIZE << order);
     return res;
   }
@@ -309,15 +323,15 @@ std::size_t alloc_pages_bulk(PageMobility mobility, std::uint8_t order,
 
   // The router works on descriptors; translate in fixed-size chunks to keep the stack small.
   constexpr std::size_t CHUNK_SIZE = 64;
-  const std::uint32_t numa_node_id = hw::percpu::numa_node_id();
+  std::uint32_t numa_node_id = hw::percpu::numa_node_id();
 
   std::array<Page*, CHUNK_SIZE> page_chunk{};
   std::size_t total_allocated = 0;
 
   while (total_allocated < out_buffer.size()) {
-    const std::size_t batch_size = std::min(out_buffer.size() - total_allocated, CHUNK_SIZE);
-    const std::size_t allocated = g_router.alloc_bulk(numa_node_id, mobility, order,
-                                                      std::span{page_chunk.data(), batch_size});
+    std::size_t batch_size = std::min(out_buffer.size() - total_allocated, CHUNK_SIZE);
+    std::size_t allocated = g_router.alloc_bulk(numa_node_id, mobility, order,
+                                                std::span{page_chunk.data(), batch_size});
 
     for (std::size_t i = 0; i < allocated; ++i) {
       out_buffer[total_allocated++] = page_to_phys(claim(page_chunk[i]));
@@ -338,7 +352,7 @@ void free_pages(PhysicalAddress phys, std::uint8_t order) noexcept {
 
   Page* page = phys_to_page(phys);
 
-  const std::uint32_t prev = page->ref_count.fetch_sub(1, std::memory_order_acq_rel);
+  std::uint32_t prev = page->ref_count.fetch_sub(1, std::memory_order_acq_rel);
   if (prev == 1) [[likely]] {
     g_router.free_single(page, order);
   } else if (prev == 0) [[unlikely]] {
@@ -365,7 +379,7 @@ void free_pages_bulk(std::span<const PhysicalAddress> addresses, std::uint8_t or
     }
 
     Page* page = phys_to_page(phys);
-    const std::uint32_t prev = page->ref_count.fetch_sub(1, std::memory_order_acq_rel);
+    std::uint32_t prev = page->ref_count.fetch_sub(1, std::memory_order_acq_rel);
     if (prev == 1) [[likely]] {
       page_chunk[chunk_count++] = page;
       if (chunk_count == CHUNK_SIZE) {
@@ -392,10 +406,10 @@ std::size_t drain_cpu_caches(std::uint32_t node_id) noexcept {
     std::atomic<std::size_t> pages{0};
   } drain{.node = &g_router.get_node(node_id)};
 
-  const auto drain_here = [](void* arg) {
+  auto drain_here = [](void* arg) {
     auto* d = static_cast<Drain*>(arg);
     std::size_t pages = 0;
-    for (const PageMobility mobility :
+    for (PageMobility mobility :
          {PageMobility::Unmovable, PageMobility::Movable, PageMobility::Reclaimable}) {
       pages += d->node->get_zone(mobility).drain_pcp_local();
     }
@@ -442,7 +456,7 @@ MemoryInfo node_memory_info(std::uint32_t node_id) noexcept {
 
 void print_stats() noexcept {
   auto to_units = [](std::uint64_t pages) -> std::pair<std::uint64_t, const char*> {
-    const std::uint64_t bytes = pages * PAGE_SIZE;
+    std::uint64_t bytes = pages * PAGE_SIZE;
     if (bytes >= (1ul << 30)) {
       return {bytes >> 30, "GB"};
     }
@@ -459,7 +473,7 @@ void print_stats() noexcept {
   };
 
   std::uint64_t global_free_pages = 0;
-  const std::uint32_t active_nodes = g_router.get_active_nodes();
+  std::uint32_t active_nodes = g_router.get_active_nodes();
 
   utils::logger::info("PMM Statistics:\n");
   utils::logger::info("NUMA Topology: {} Active Node(s)\n", active_nodes);
@@ -472,29 +486,29 @@ void print_stats() noexcept {
     std::uint64_t node_free_pages = 0;
 
     for (std::size_t z = 0; z < ALL_MOBILITIES.size(); ++z) {
-      const PageMobility mobility = ALL_MOBILITIES[z];
+      PageMobility mobility = ALL_MOBILITIES[z];
       const MobilityZone& zone = node.get_zone(mobility);
 
-      const std::uint64_t free_pages = zone.get_free_pages();
-      const std::uint32_t frag_index = zone.calculate_fragmentation_index();
-      const std::uint32_t active_bitmap = zone.get_active_orders_bitmap();
-      const auto [min, low, high] = zone.get_watermarks();
+      std::uint64_t free_pages = zone.get_free_pages();
+      std::uint32_t frag_index = zone.calculate_fragmentation_index();
+      std::uint32_t active_bitmap = zone.get_active_orders_bitmap();
+      auto [min, low, high] = zone.get_watermarks();
 
       node_free_pages += free_pages;
 
-      const bool is_last = (z == ALL_MOBILITIES.size() - 1);
+      bool is_last = (z == ALL_MOBILITIES.size() - 1);
       const char* prefix = is_last ? "    \\--" : "    |--";
       const char* wm_prefix = is_last ? "        " : "    |   ";
 
-      const auto [val, unit] = to_units(free_pages);
+      auto [val, unit] = to_units(free_pages);
 
       utils::logger::info("{} Zone {} | Free: {:>4} {} | Frag: {:>2}% | Bitmap: 0x{:05X}\n", prefix,
                           mobility_to_string(mobility), val, unit, frag_index, active_bitmap);
 
       if (min > 0) {
-        const auto [min_v, min_u] = to_units(min);
-        const auto [low_v, low_u] = to_units(low);
-        const auto [high_v, high_u] = to_units(high);
+        auto [min_v, min_u] = to_units(min);
+        auto [low_v, low_u] = to_units(low);
+        auto [high_v, high_u] = to_units(high);
         const char* health = (free_pages < low) ? "[WARNING: LOW]" : "[HEALTHY]";
 
         utils::logger::info("{} Watermarks: Min: {}{} | Low: {}{} | High: {}{} {}\n", wm_prefix,
@@ -503,30 +517,30 @@ void print_stats() noexcept {
     }
 
     global_free_pages += node_free_pages;
-    const auto [node_val, node_unit] = to_units(node_free_pages);
-    const auto [managed_val, managed_unit] = to_units(node.managed_pages());
+    auto [node_val, node_unit] = to_units(node_free_pages);
+    auto [managed_val, managed_unit] = to_units(node.managed_pages());
     utils::logger::info("    Total Node Free: {} {} of {} {}\n", node_val, node_unit, managed_val,
                         managed_unit);
   }
 
-  const auto [global_val, global_unit] = to_units(global_free_pages);
-  const auto [total_val, total_unit] = to_units(g_total_pages);
+  auto [global_val, global_unit] = to_units(global_free_pages);
+  auto [total_val, total_unit] = to_units(g_total_pages);
   utils::logger::info("Global Free RAM: {} {} of {} {}\n", global_val, global_unit, total_val,
                       total_unit);
 }
 
 void initialize(std::span<limine_memmap_entry*> memmap, std::uint32_t total_cpus) noexcept {
-  const std::uint64_t max_phys_addr = find_max_phys(memmap);
-  const std::uint64_t total_pages = max_phys_addr / PAGE_SIZE;
+  std::uint64_t max_phys_addr = find_max_phys(memmap);
+  std::uint64_t total_pages = max_phys_addr / PAGE_SIZE;
   detail::g_max_pfn = total_pages;
 
   // Size early-allocator headroom dynamically from CPU & SRAT node count.
-  const std::size_t vmemmap_size = total_pages * sizeof(Page);
-  const std::size_t est_nodes = TopologyParser::estimate_max_nodes();
-  const std::size_t per_node = static_cast<std::size_t>(total_cpus) * sizeof(PcpCache) * 3 +
-                               sizeof(NumaNode) + sizeof(NodeQuota) + sizeof(NumaNode*);
-  const std::size_t matrix_bytes = est_nodes * est_nodes * sizeof(std::uint32_t) * 2;
-  const std::size_t topology_headroom = klib::maths::align_up(
+  std::size_t vmemmap_size = total_pages * sizeof(Page);
+  std::size_t est_nodes = TopologyParser::estimate_max_nodes();
+  std::size_t per_node = static_cast<std::size_t>(total_cpus) * sizeof(PcpCache) * 3 +
+                         sizeof(NumaNode) + sizeof(NodeQuota) + sizeof(NumaNode*);
+  std::size_t matrix_bytes = est_nodes * est_nodes * sizeof(std::uint32_t) * 2;
+  std::size_t topology_headroom = klib::maths::align_up(
       per_node * est_nodes + matrix_bytes + (4 * PAGE_SIZE_2MB), PAGE_SIZE_2MB);
   setup_early_allocator(memmap, vmemmap_size + std::max(topology_headroom, 8 * PAGE_SIZE_2MB));
 
@@ -534,13 +548,13 @@ void initialize(std::span<limine_memmap_entry*> memmap, std::uint32_t total_cpus
   detail::g_vmemmap_base = s_early_alloc.alloc(vmemmap_size, PAGE_SIZE).as<Page>();
 
   g_topology.parse(early_alloc);
-  const std::uint32_t active_nodes = g_topology.active_nodes();
+  std::uint32_t active_nodes = g_topology.active_nodes();
   NumaNode** nodes = create_nodes(total_cpus);
 
   // First pass: how much usable RAM does each node have? That sizes the unmovable quota.
   auto* quotas = early_array<NodeQuota>(active_nodes);
   s_early_alloc.curr = s_early_alloc.curr.align_down(PAGE_SIZE);
-  const PhysicalAddress max_phys{max_phys_addr};
+  PhysicalAddress max_phys{max_phys_addr};
 
   for_each_chunk(memmap, max_phys,
                  [&](const limine_memmap_entry& entry, PhysicalAddress start, PhysicalAddress end,
@@ -583,7 +597,7 @@ void initialize(std::span<limine_memmap_entry*> memmap, std::uint32_t total_cpus
                  });
 
   for (std::uint32_t i = 0; i < active_nodes; ++i) {
-    for (const PageMobility mobility : ALL_MOBILITIES) {
+    for (PageMobility mobility : ALL_MOBILITIES) {
       MobilityZone& zone = nodes[i]->get_zone(mobility);
       zone.set_watermarks(zone.get_free_pages());
 

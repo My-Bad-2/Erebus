@@ -1,8 +1,8 @@
-#include "hal/hal.hpp"
+#include <macros/ktest.hpp>
 
-#include "hal/smp/cpu_info.hpp"
-#include "hal/smp/percpu.hpp"
-#include "ktest.hpp"
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -22,8 +22,8 @@ KTEST_ALL_CPUS(Hal, gs_base_points_at_the_per_cpu_area, cpu) {
 }
 
 KTEST_ALL_CPUS(Hal, fs_base_reads_back_what_was_written, cpu) {
-  const std::uint64_t before = hw::read::fs_base();
-  const std::uint64_t base = 0x0000'7FFF'0000'0000 + cpu * memory::PAGE_SIZE;
+  std::uint64_t before = hw::read::fs_base();
+  std::uint64_t base = 0x0000'7FFF'0000'0000 + cpu * memory::PAGE_SIZE;
 
   hw::write::fs_base(base);
   KEXPECT_EQ(hw::read::fs_base(), base);
@@ -40,7 +40,7 @@ KTEST(Hal, xsave_variants_are_what_cpuid_says) {
     return;
   }
 
-  const auto leaf = CpuInfo::query(0xD, 1);
+  auto leaf = CpuInfo::query(0xD, 1);
   KEXPECT(info.has<Feature::XSAVEOPT>() == bit(leaf.eax, 0));
   KEXPECT(info.has<Feature::XSAVEC>() == bit(leaf.eax, 1));
   KEXPECT(info.has<Feature::XSS>() == bit(leaf.eax, 3));

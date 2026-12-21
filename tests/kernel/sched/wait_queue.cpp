@@ -1,13 +1,11 @@
 // Threads that wait and threads that wake them, on real CPUs. What makes these hard to get right is
 // what the two can do at the same moment, so most of the time here goes to making that happen.
-#include "sched/wait_queue.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <atomic>
-#include <cstdint>
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
-#include "hal/timer/timer.hpp"
-#include "ktest.hpp"
 #include "support.hpp"
 
 namespace kernel::testing {
@@ -33,7 +31,7 @@ struct Waiter {
 
 void wait_on_the_gate(Waiter* waiter) noexcept {
   waiter->queue->wait([waiter] {
-    const bool open = waiter->gate->load(std::memory_order_acquire) >= waiter->wanted;
+    bool open = waiter->gate->load(std::memory_order_acquire) >= waiter->wanted;
     waiter->checks.fetch_add(1, std::memory_order_release);
     return open;
   });
@@ -56,9 +54,9 @@ struct TimedWaiter {
 };
 
 void wait_with_a_limit(TimedWaiter* waiter) noexcept {
-  const klib::TimePoint before = drivers::SystemClock::now();
+  klib::TimePoint before = drivers::SystemClock::now();
 
-  const bool result = waiter->queue->wait_for(
+  bool result = waiter->queue->wait_for(
       waiter->timeout, [waiter] { return waiter->condition->load(std::memory_order_acquire); });
 
   waiter->took_ns.store((drivers::SystemClock::now() - before).to_ns(), std::memory_order_release);
@@ -77,7 +75,7 @@ struct Rally {
 template <std::uint32_t Side>
 void play(Rally* rally) noexcept {
   for (std::uint32_t round = 0; round < rally->rounds; ++round) {
-    const std::uint32_t mine = round * 2 + Side;
+    std::uint32_t mine = round * 2 + Side;
 
     rally->queues[Side].wait([&] { return rally->turn.load(std::memory_order_acquire) == mine; });
 
@@ -99,7 +97,7 @@ struct Churn {
 
 void wait_and_time_out(Churn* churn) noexcept {
   while (drivers::SystemClock::now() < churn->until) {
-    const std::uint64_t wait = churn->waits.fetch_add(1, std::memory_order_relaxed);
+    std::uint64_t wait = churn->waits.fetch_add(1, std::memory_order_relaxed);
 
     (void)churn->queue.wait_for(Duration::microseconds(1 + wait % 50), [] { return false; });
   }
@@ -204,7 +202,7 @@ KTEST(WaitQueue, waiters_leave_in_the_order_they_came) {
   std::atomic<std::uint32_t> tickets{0};
   std::array<Waiter, WAITERS> waiters;
 
-  const std::uint32_t cpu = support::last_cpu();
+  std::uint32_t cpu = support::last_cpu();
   for (std::uint32_t i = 0; i < WAITERS; ++i) {
     waiters[i].queue = &queue;
     waiters[i].gate = &gate;

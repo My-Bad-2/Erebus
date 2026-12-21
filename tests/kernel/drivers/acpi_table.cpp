@@ -1,9 +1,10 @@
-#include <cstdint>
-#include <initializer_list>
-#include <utility>
+#include <uacpi/acpi.h>
 
-#include "drivers/acpi/table.hpp"
-#include "ktest.hpp"
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -19,8 +20,8 @@ struct Table {
   std::size_t size = 0;
 
   constexpr Table(std::initializer_list<std::pair<std::uint8_t, std::uint8_t>> entries) noexcept {
-    for (const auto [type, length] : entries) {
-      const std::size_t room = std::max<std::size_t>(length, sizeof(acpi_entry_hdr));
+    for (auto [type, length] : entries) {
+      std::size_t room = std::max<std::size_t>(length, sizeof(acpi_entry_hdr));
       if (room > kCapacity - size) [[unlikely]] {
         break;
       }
@@ -65,58 +66,58 @@ static_assert(std::ranges::borrowed_range<SubtableView>);
 }  // namespace
 
 KTEST(SubtableView, walks_well_formed_entries) {
-  const Table table{{0, 8}, {1, 12}, {2, 10}};
-  const auto view = table.view();
+  Table table{{0, 8}, {1, 12}, {2, 10}};
+  auto view = table.view();
 
   KEXPECT(!view.empty());
   KEXPECT_EQ(view.front()->type, 0);
   KEXPECT(yields(view, {0, 1, 2}));
 
-  const auto empty = table.view(0);
+  auto empty = table.view(0);
   KEXPECT(empty.empty());
   KEXPECT(yields(empty, {}));
 }
 
 KTEST(SubtableView, handles_default_and_null_views) {
-  const SubtableView empty{};
+  SubtableView empty{};
   KEXPECT(empty.empty());
   KEXPECT(yields(empty, {}));
 
-  const SubtableView null_view{nullptr, nullptr};
+  SubtableView null_view{nullptr, nullptr};
   KEXPECT(null_view.empty());
   KEXPECT(yields(null_view, {}));
 }
 
 KTEST(SubtableView, accepts_exact_header_sized_entries) {
-  const Table table{{0, sizeof(acpi_entry_hdr)}, {1, 8}};
+  Table table{{0, sizeof(acpi_entry_hdr)}, {1, 8}};
   KEXPECT(yields(table.view(), {0, 1}));
 }
 
 KTEST(SubtableView, stops_at_an_entry_running_past_the_end) {
   // The table claims to end in the middle of the second entry.
-  const Table table{{0, 8}, {1, 12}};
+  Table table{{0, 8}, {1, 12}};
   KEXPECT(yields(table.view(14), {0}));
 }
 
 // A length below the header size would loop forever or walk backwards.
 KTEST(SubtableView, stops_at_a_length_shorter_than_the_header) {
-  const Table zero{{0, 8}, {7, 0}, {1, 8}};
+  Table zero{{0, 8}, {7, 0}, {1, 8}};
   KEXPECT(yields(zero.view(), {0}));
 
-  const Table one{{0, 8}, {7, 1}, {1, 8}};
+  Table one{{0, 8}, {7, 1}, {1, 8}};
   KEXPECT(yields(one.view(), {0}));
 }
 
 KTEST(SubtableView, stops_at_a_truncated_header) {
   // One byte of the second header is inside the table, its length byte is not.
-  const Table table{{0, 8}, {1, 8}};
+  Table table{{0, 8}, {1, 8}};
   KEXPECT(yields(table.view(9), {0}));
 }
 
 KTEST(EntryAs, refuses_null_and_entries_shorter_than_the_struct) {
   constexpr auto full = static_cast<std::uint8_t>(sizeof(acpi_madt_ioapic));
-  const Table table{{ACPI_MADT_ENTRY_TYPE_IOAPIC, full},
-                    {ACPI_MADT_ENTRY_TYPE_IOAPIC, static_cast<std::uint8_t>(full - 1)}};
+  Table table{{ACPI_MADT_ENTRY_TYPE_IOAPIC, full},
+              {ACPI_MADT_ENTRY_TYPE_IOAPIC, static_cast<std::uint8_t>(full - 1)}};
   const auto* first = reinterpret_cast<const acpi_entry_hdr*>(table.bytes.data());
   const auto* second = reinterpret_cast<const acpi_entry_hdr*>(table.bytes.data() + full);
 

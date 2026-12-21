@@ -1,26 +1,15 @@
 // RCU: the read side, what waits for whom, where things are reclaimed, and stress that would show
 // an object freed under a reader. Retired nodes come from a poisoned cache (nodes.hpp), so an early
 // free breaks what a reader is looking at instead of going unnoticed.
-#include "utils/rcu/rcu.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <atomic>
-#include <cstdint>
-#include <time/chrono.hpp>
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "../../sched/support.hpp"
-#include "drivers/clock.hpp"
-#include "hal/hal.hpp"
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "hal/timer/timer.hpp"
-#include "ktest.hpp"
 #include "nodes.hpp"
-#include "utils/lock.hpp"
-#include "utils/logger.hpp"
-#include "utils/rcu/hyaline.hpp"
-#include "utils/rcu/rcu_ptr.hpp"
-#include "utils/rcu/srcu.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -75,7 +64,7 @@ struct HeldReader {
 
 void hold_a_reader(HeldReader* reader) noexcept {
   {
-    const rcu::ReadGuard rcu;
+    rcu::ReadGuard rcu;
     const Node* node = reader->slot->load(rcu);
     reader->found.store(node != nullptr, std::memory_order_relaxed);
     reader->inside.store(true, std::memory_order_release);
@@ -115,7 +104,7 @@ struct Tracked {
 // support::wait_for() for inside a read section, where giving the CPU away is not allowed.
 template <typename Pred>
 [[nodiscard]] bool spin_until(Pred&& done, Duration timeout) noexcept {
-  const klib::TimePoint deadline = drivers::SystemClock::now() + timeout;
+  klib::TimePoint deadline = drivers::SystemClock::now() + timeout;
   while (!done()) {
     if (drivers::SystemClock::now() > deadline) {
       return false;
@@ -191,14 +180,14 @@ constexpr std::uint64_t LOCKSTEP_ROUNDS = 1000;
 // For the writer, before each round.
 [[nodiscard]] bool keep_going(klib::TimePoint start, std::uint64_t rounds,
                               std::uint64_t less_likely) noexcept {
-  const klib::TimePoint now = drivers::SystemClock::now();
-  const bool enough = rounds > LOCKSTEP_ROUNDS && less_likely > 0;
+  klib::TimePoint now = drivers::SystemClock::now();
+  bool enough = rounds > LOCKSTEP_ROUNDS && less_likely > 0;
   return now < start + LOCKSTEP_RUN || (!enough && now < start + LOCKSTEP_LONGEST);
 }
 }  // namespace
 
 KTEST(Rcu, a_read_section_nests_and_counts_as_one) {
-  const std::uint8_t preempt = percpu::preempt_count();
+  std::uint8_t preempt = percpu::preempt_count();
   KEXPECT_EQ(percpu::rcu_depth(), 0u);
   KEXPECT(percpu::can_sleep());
 
@@ -327,7 +316,7 @@ KTEST(Rcu, a_reschedule_held_off_by_a_section_happens_when_it_ends) {
     std::atomic<bool> done{false};
   } scene;
 
-  const std::uint32_t cpu = support::last_cpu();
+  std::uint32_t cpu = support::last_cpu();
   KREQUIRE(support::start(
                "reader",
                +[](Scene* s) noexcept {
@@ -368,13 +357,13 @@ KTEST(Rcu, with_nobody_reading_a_flush_frees_at_once) {
 
   bool at_once = false;
   for (std::uint32_t attempt = 0; attempt < 50 && !at_once; ++attempt) {
-    const rcu::Stats before = rcu::stats();
+    rcu::Stats before = rcu::stats();
     for (std::uint64_t i = 0; i < 5; ++i) {
       rcu::retire_raw(pool.make(i));
     }
 
     rcu::flush_local_batch();
-    const rcu::Stats after = rcu::stats();
+    rcu::Stats after = rcu::stats();
 
     KEXPECT_GE(after.objects_retired - before.objects_retired, 5u);
     at_once = after.fastpath_batches > before.fastpath_batches &&
@@ -488,7 +477,7 @@ KTEST(Rcu, retiring_from_a_read_section_waits_for_that_section) {
   {
     rcu::ReadGuard rcu;
     const Node* node = slot.load(rcu);
-    const std::uint64_t waited_before = rcu::stats().hyaline_batches;
+    std::uint64_t waited_before = rcu::stats().hyaline_batches;
     rcu::retire_raw(slot.exchange(nullptr));
     rcu::flush_local_batch();
     KEXPECT_GT(rcu::stats().hyaline_batches, waited_before);
@@ -497,7 +486,7 @@ KTEST(Rcu, retiring_from_a_read_section_waits_for_that_section) {
     rcu::call_after_grace_period(&set_mark, &mark);
     rcu::flush_local_batch();
 
-    const klib::TimePoint end = drivers::SystemClock::now() + Duration::milliseconds(10);
+    klib::TimePoint end = drivers::SystemClock::now() + Duration::milliseconds(10);
     while (drivers::SystemClock::now() < end) {
       whole &= intact(node);
       hw::pause();
@@ -539,13 +528,13 @@ KTEST(Rcu, callbacks_run_in_a_deferred_call_in_the_order_they_came) {
     rcu::call_after_grace_period(
         [](void* context) noexcept {
           const auto* ticket = static_cast<const Ticket*>(context);
-          const bool right = hw::irq::is_enabled() && !percpu::in_hardirq() &&
-                             percpu::in_softirq() && !percpu::can_sleep();
+          bool right = hw::irq::is_enabled() && !percpu::in_hardirq() && percpu::in_softirq() &&
+                       !percpu::can_sleep();
           if (!right) {
             ticket->order->wrong_context.fetch_add(1, std::memory_order_relaxed);
           }
 
-          const std::uint32_t at = ticket->order->count.load(std::memory_order_relaxed);
+          std::uint32_t at = ticket->order->count.load(std::memory_order_relaxed);
           ticket->order->seen[at] = ticket->number;
           ticket->order->count.store(at + 1, std::memory_order_release);
         },
@@ -582,8 +571,8 @@ KTEST(Rcu, a_free_does_not_overtake_a_callback_retired_before_it) {
   rcu::retire_raw(node);
   rcu::flush_local_batch();
   support::spin_for(Duration::milliseconds(5));
-  const bool whole = intact(node);
-  const std::uint32_t runs = mark.runs.load(std::memory_order_acquire);
+  bool whole = intact(node);
+  std::uint32_t runs = mark.runs.load(std::memory_order_acquire);
   percpu::preempt_enable();
 
   KEXPECT(whole);
@@ -713,7 +702,7 @@ KTEST(Rcu, synchronize_waits_for_every_reader_that_was_there) {
                            &reader};
   (void)release.start_after(Duration::milliseconds(30));
 
-  const std::uint64_t before = rcu::stats().synchronizes;
+  std::uint64_t before = rcu::stats().synchronizes;
   rcu::synchronize();
 
   // `left` goes up after the section is over, so it may lag a little; `leave` may not.
@@ -724,7 +713,7 @@ KTEST(Rcu, synchronize_waits_for_every_reader_that_was_there) {
 }
 
 KTEST(Rcu, synchronize_with_nobody_reading_is_quick) {
-  const klib::TimePoint start = drivers::SystemClock::now();
+  klib::TimePoint start = drivers::SystemClock::now();
   for (int i = 0; i < 100; ++i) {
     rcu::synchronize();
   }
@@ -769,7 +758,7 @@ KTEST_ALL_CPUS(Rcu, barrier_leaves_nothing_behind_on_any_cpu, cpu) {
     rcu::barrier();
     KEXPECT_EQ(called.load(), cpu_count() * ((PER_CPU + 2) / 3));
 
-    const rcu::Stats stats = rcu::stats();
+    rcu::Stats stats = rcu::stats();
     KEXPECT_EQ(stats.objects_retired, stats.objects_reclaimed);
     pool.destroy();
   }
@@ -796,7 +785,7 @@ KTEST_ALL_CPUS(Rcu, more_readers_than_fit_in_a_batch, cpu) {
   if (cpu == 0) {
     // Everyone else is in a read section by the second sync.
     sync_cpus();
-    const std::uint64_t waited = rcu::stats().hyaline_batches;
+    std::uint64_t waited = rcu::stats().hyaline_batches;
     rcu::call_after_grace_period(&set_mark, &mark);
     rcu::flush_local_batch();
     KEXPECT_GT(rcu::stats().hyaline_batches, waited);
@@ -853,7 +842,7 @@ KTEST_ALL_CPUS(Rcu, a_reader_and_a_writer_never_miss_each_other, cpu) {
 
   Rng rng{0x5B + cpu};
   if (cpu == 0) {
-    const klib::TimePoint start = drivers::SystemClock::now();
+    klib::TimePoint start = drivers::SystemClock::now();
     for (std::uint64_t round = 1; keep_going(start, rounds.load(std::memory_order_relaxed),
                                              reader_first.load(std::memory_order_relaxed));
          ++round) {
@@ -863,8 +852,7 @@ KTEST_ALL_CPUS(Rcu, a_reader_and_a_writer_never_miss_each_other, cpu) {
       // What find_readers() does, and nothing else.
       flag.store(round, std::memory_order_relaxed);
       std::atomic_thread_fence(std::memory_order_seq_cst);
-      const std::uint64_t word =
-          __atomic_load_n(&percpu::cpu_area(READER)->rcu_reader, __ATOMIC_ACQUIRE);
+      std::uint64_t word = __atomic_load_n(&percpu::cpu_area(READER)->rcu_reader, __ATOMIC_ACQUIRE);
 
       writer_saw_reader.store((word & percpu::RCU_DEPTH_MASK) != 0, std::memory_order_relaxed);
       step.finish(round);
@@ -874,7 +862,7 @@ KTEST_ALL_CPUS(Rcu, a_reader_and_a_writer_never_miss_each_other, cpu) {
   } else if (cpu == READER) {
     for (std::uint64_t round = 1; step.join(round, rng); ++round) {
       rcu::ReadGuard rcu;
-      const bool saw_store = flag.load(std::memory_order_relaxed) == round;
+      bool saw_store = flag.load(std::memory_order_relaxed) == round;
 
       // In the section until the writer has looked, so what it saw was this section or nothing.
       step.wait_until_finished(round);
@@ -932,7 +920,7 @@ KTEST_ALL_CPUS(Rcu, a_node_unlinked_with_a_plain_store_is_not_freed_under_a_read
 
   Rng rng{0xA7 + cpu};
   if (cpu == 0) {
-    const klib::TimePoint start = drivers::SystemClock::now();
+    klib::TimePoint start = drivers::SystemClock::now();
     for (std::uint64_t round = 1; keep_going(start, rounds.load(std::memory_order_relaxed),
                                              found_old.load(std::memory_order_relaxed));
          ++round) {
@@ -1002,9 +990,9 @@ KTEST_ALL_CPUS(Rcu, a_freshly_unlinked_node_is_never_freed_under_a_reader, cpu) 
   static std::atomic<std::uint64_t> writes{0};
   static Pool pool;
 
-  const std::uint32_t pairs = std::min(cpu_count() / 2, MAX_PAIRS);
-  const std::uint32_t pair = cpu / 2;
-  const bool writer = cpu % 2 == 0;
+  std::uint32_t pairs = std::min(cpu_count() / 2, MAX_PAIRS);
+  std::uint32_t pair = cpu / 2;
+  bool writer = cpu % 2 == 0;
 
   if (cpu == 0) {
     stop.store(false);
@@ -1020,7 +1008,7 @@ KTEST_ALL_CPUS(Rcu, a_freshly_unlinked_node_is_never_freed_under_a_reader, cpu) 
   sync_cpus();
 
   if (pair < pairs && writer) {
-    const klib::TimePoint end = drivers::SystemClock::now() + RUN;
+    klib::TimePoint end = drivers::SystemClock::now() + RUN;
     std::uint64_t value = 0;
     while (drivers::SystemClock::now() < end) {
       if (Node* fresh = pool.make(++value)) {
@@ -1082,8 +1070,8 @@ KTEST_ALL_CPUS(Rcu, readers_never_see_freed_memory_whatever_writers_do, cpu) {
   static Pool pool;
 
   // A quarter of the CPUs write, at least one; the rest read.
-  const std::uint32_t writers = std::max(cpu_count() / 4, 1u);
-  const bool writer = cpu < writers;
+  std::uint32_t writers = std::max(cpu_count() / 4, 1u);
+  bool writer = cpu < writers;
 
   if (cpu == 0) {
     stop.store(false);
@@ -1101,7 +1089,7 @@ KTEST_ALL_CPUS(Rcu, readers_never_see_freed_memory_whatever_writers_do, cpu) {
 
   Rng rng{0xC0DE + cpu};
   if (writer) {
-    const klib::TimePoint end = drivers::SystemClock::now() + RUN;
+    klib::TimePoint end = drivers::SystemClock::now() + RUN;
     std::uint64_t value = std::uint64_t{cpu} << 48;
     while (drivers::SystemClock::now() < end) {
       Node* fresh = pool.make(++value);
@@ -1109,10 +1097,10 @@ KTEST_ALL_CPUS(Rcu, readers_never_see_freed_memory_whatever_writers_do, cpu) {
         continue;
       }
 
-      const std::uint64_t dice = rng.next();
+      std::uint64_t dice = rng.next();
       auto& slot = slots[dice % SLOTS];
 
-      const auto replace = [&] {
+      auto replace = [&] {
         Node* old = slot.exchange(fresh);
         if ((dice >> 8) % 8 == 0) {
           // A callback that still finds the node whole, frees it itself, and counts.
@@ -1152,8 +1140,8 @@ KTEST_ALL_CPUS(Rcu, readers_never_see_freed_memory_whatever_writers_do, cpu) {
     std::uint64_t local_broken = 0;
 
     while (!stop.load(std::memory_order_acquire)) {
-      const std::uint64_t dice = rng.next();
-      const auto look = [&] {
+      std::uint64_t dice = rng.next();
+      auto look = [&] {
         rcu::ReadGuard rcu;
         if (const Node* node = slots[dice % SLOTS].load(rcu)) {
           local_broken += intact(node) ? 0 : 1;
@@ -1200,7 +1188,7 @@ KTEST_ALL_CPUS(Rcu, readers_never_see_freed_memory_whatever_writers_do, cpu) {
     KEXPECT_GT(reads.load(), 0u);
     KEXPECT_EQ(callbacks_ran.load(), callbacks_queued.load());
 
-    const rcu::Stats stats = rcu::stats();
+    rcu::Stats stats = rcu::stats();
     KEXPECT_EQ(stats.objects_retired, stats.objects_reclaimed);
     pool.destroy();
   }
@@ -1209,8 +1197,8 @@ KTEST_ALL_CPUS(Rcu, readers_never_see_freed_memory_whatever_writers_do, cpu) {
 }
 
 KTEST(RcuPtr, publishes_swaps_and_compares) {
-  Node first{.value = 1, .check = ~std::uint64_t{1}};
-  Node second{.value = 2, .check = ~std::uint64_t{2}};
+  Node first{.value = 1, .check = ~1ul};
+  Node second{.value = 2, .check = ~2ul};
 
   rcu::Ptr<Node> ptr{};
   {

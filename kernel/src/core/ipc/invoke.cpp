@@ -1,7 +1,24 @@
-#include "core/ipc/invoke.hpp"
+module erebus.kernel;
 
-#include "core/cspace.hpp"
-#include "core/ipc/notification.hpp"
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::core::ipc {
 namespace {
@@ -18,7 +35,7 @@ template <typename T>
 
 std::expected<void, Error> send(ThreadIpcContext& ctx, CapId endpoint,
                                 const Message& message) noexcept {
-  const auto held = find<Endpoint>(ctx, endpoint, CapRights::Write);
+  auto held = find<Endpoint>(ctx, endpoint, CapRights::Write);
   if (!held) [[unlikely]] {
     return std::unexpected(held.error());
   }
@@ -32,8 +49,8 @@ std::expected<void, Error> try_send(ThreadIpcContext& ctx, CapId endpoint,
     return std::unexpected(Error::InvalidState);
   }
 
-  const utils::rcu::ReadGuard rcu;
-  const auto entry = ctx.cspace()->lookup(endpoint, rcu, CapRights::Write);
+  utils::rcu::ReadGuard rcu;
+  auto entry = ctx.cspace()->lookup(endpoint, rcu, CapRights::Write);
   if (!entry) [[unlikely]] {
     return std::unexpected(entry.error());
   }
@@ -47,7 +64,7 @@ std::expected<void, Error> try_send(ThreadIpcContext& ctx, CapId endpoint,
 
 std::expected<void, Error> call(ThreadIpcContext& ctx, CapId endpoint, const Message& request,
                                 Message& reply) noexcept {
-  const auto held = find<Endpoint>(ctx, endpoint, CapRights::Write);
+  auto held = find<Endpoint>(ctx, endpoint, CapRights::Write);
   if (!held) [[unlikely]] {
     return std::unexpected(held.error());
   }
@@ -56,7 +73,7 @@ std::expected<void, Error> call(ThreadIpcContext& ctx, CapId endpoint, const Mes
 }
 
 std::expected<void, Error> recv(ThreadIpcContext& ctx, CapId endpoint, Message& message) noexcept {
-  const auto held = find<Endpoint>(ctx, endpoint, CapRights::Read);
+  auto held = find<Endpoint>(ctx, endpoint, CapRights::Read);
   if (!held) [[unlikely]] {
     return std::unexpected(held.error());
   }
@@ -70,8 +87,8 @@ std::expected<void, Error> try_recv(ThreadIpcContext& ctx, CapId endpoint,
     return std::unexpected(Error::InvalidState);
   }
 
-  const utils::rcu::ReadGuard rcu;
-  const auto entry = ctx.cspace()->lookup(endpoint, rcu, CapRights::Read);
+  utils::rcu::ReadGuard rcu;
+  auto entry = ctx.cspace()->lookup(endpoint, rcu, CapRights::Read);
   if (!entry) [[unlikely]] {
     return std::unexpected(entry.error());
   }
@@ -89,7 +106,7 @@ std::expected<void, Error> reply(ThreadIpcContext& ctx, const Message& message) 
 
 std::expected<void, Error> reply_recv(ThreadIpcContext& ctx, CapId endpoint, const Message& reply,
                                       Message& next) noexcept {
-  const auto held = find<Endpoint>(ctx, endpoint, CapRights::Read);
+  auto held = find<Endpoint>(ctx, endpoint, CapRights::Read);
   if (!held) [[unlikely]] {
     return std::unexpected(held.error());
   }
@@ -111,8 +128,8 @@ std::expected<void, Error> signal(const ThreadIpcContext& ctx, CapId notificatio
     return std::unexpected(Error::InvalidState);
   }
 
-  const utils::rcu::ReadGuard rcu;
-  const auto entry = ctx.cspace()->lookup(notification, rcu, CapRights::Write);
+  utils::rcu::ReadGuard rcu;
+  auto entry = ctx.cspace()->lookup(notification, rcu, CapRights::Write);
   if (!entry) [[unlikely]] {
     return std::unexpected(entry.error());
   }
@@ -126,7 +143,7 @@ std::expected<void, Error> signal(const ThreadIpcContext& ctx, CapId notificatio
 }
 
 std::expected<std::uint64_t, Error> wait(const ThreadIpcContext& ctx, CapId notification) noexcept {
-  const auto held = find<Notification>(ctx, notification, CapRights::Read);
+  auto held = find<Notification>(ctx, notification, CapRights::Read);
   if (!held) [[unlikely]] {
     return std::unexpected(held.error());
   }
@@ -136,7 +153,7 @@ std::expected<std::uint64_t, Error> wait(const ThreadIpcContext& ctx, CapId noti
 
 std::expected<std::uint64_t, Error> wait_for(const ThreadIpcContext& ctx, CapId notification,
                                              klib::Duration timeout) noexcept {
-  const auto held = find<Notification>(ctx, notification, CapRights::Read);
+  auto held = find<Notification>(ctx, notification, CapRights::Read);
   if (!held) [[unlikely]] {
     return std::unexpected(held.error());
   }
@@ -149,8 +166,8 @@ std::expected<std::uint64_t, Error> poll(const ThreadIpcContext& ctx, CapId noti
     return std::unexpected(Error::InvalidState);
   }
 
-  const utils::rcu::ReadGuard rcu;
-  const auto entry = ctx.cspace()->lookup(notification, rcu, CapRights::Read);
+  utils::rcu::ReadGuard rcu;
+  auto entry = ctx.cspace()->lookup(notification, rcu, CapRights::Read);
   if (!entry) [[unlikely]] {
     return std::unexpected(entry.error());
   }

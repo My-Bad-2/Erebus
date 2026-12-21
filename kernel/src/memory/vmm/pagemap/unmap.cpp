@@ -1,9 +1,24 @@
-#include "internal.hpp"
-#include "memory/pmm.hpp"
-#include "memory/vmm/pagemap/pagemap.hpp"
-#include "memory/vmm/pagemap/tlb.hpp"
-#include "patch/static_call.hpp"
-#include "utils/rcu/rcu.hpp"
+module;
+
+#include <macros/static_call.hpp>
+
+module erebus.kernel;
+
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::vmm {
 namespace {
@@ -46,7 +61,7 @@ std::expected<PhysicalAddress, Error> PageMap::unmap_1gb_native(VirtualAddress v
 
   tlb::ShootdownCoordinator::broadcast(this, virt, PAGE_SIZE_1GB, PageSize::Size1G);
 
-  const auto addr_res = PageTableEntry{expected.raw()}.extract_address(PageSize::Size1G);
+  auto addr_res = PageTableEntry{expected.raw()}.extract_address(PageSize::Size1G);
   if (!addr_res) [[unlikely]] {
     return std::unexpected(Error::NotMapped);
   }
@@ -86,21 +101,20 @@ std::expected<PhysicalAddress, Error> PageMap::unmap_1gb_as_2mb(VirtualAddress v
   // paging-structure caches.
   tlb::ShootdownCoordinator::broadcast(this, virt, PAGE_SIZE_1GB, PageSize::Size2M);
 
-  const PhysicalAddress pd_phys = PhysicalAddress::from_pfn(expected.get_pfn_4k());
+  PhysicalAddress pd_phys = PhysicalAddress::from_pfn(expected.get_pfn_4k());
   const auto* pd_table = DirectMap::phys_to_virt(pd_phys).as<PageTableEntry>();
 
   PhysicalAddress base_phys{};
-  const PTEntry slot0 = pd_table[0].load(std::memory_order_relaxed);
+  PTEntry slot0 = pd_table[0].load(std::memory_order_relaxed);
   if (slot0.get_present()) {
     if (slot0.get_huge()) {
-      if (const auto first = pd_table[0].extract_address(PageSize::Size2M)) {
+      if (auto first = pd_table[0].extract_address(PageSize::Size2M)) {
         base_phys = *first;
       }
     } else {
       const auto* pt0 = DirectMap::phys_to_virt(PhysicalAddress::from_pfn(slot0.get_pfn_4k()))
                             .as<PageTableEntry>();
-      if (const auto first = pt0[0].extract_address(PageSize::Size4K);
-          first && pt0[0].is_present()) {
+      if (auto first = pt0[0].extract_address(PageSize::Size4K); first && pt0[0].is_present()) {
         base_phys = *first;
       }
     }
@@ -108,7 +122,7 @@ std::expected<PhysicalAddress, Error> PageMap::unmap_1gb_as_2mb(VirtualAddress v
 
   // Any 2 MiB slot shattered into a 4 KiB table must also be released after the grace period.
   for (std::uint32_t i = 0; i < MAX_PAGE_ENTRIES; ++i) {
-    const PTEntry entry = pd_table[i].load(std::memory_order_relaxed);
+    PTEntry entry = pd_table[i].load(std::memory_order_relaxed);
     if (entry.get_present() && !entry.get_huge()) {
       free_table_later(PhysicalAddress::from_pfn(entry.get_pfn_4k()));
     }
@@ -130,7 +144,7 @@ bool PageMap::unmap_if(VirtualAddress virt, PhysicalAddress phys, PageSize size)
 bool PageMap::clear_if_1gb_emulated(VirtualAddress virt, PhysicalAddress phys) noexcept {
   // A 1 GiB page without hardware support is a directory of 2 MiB ones, the first of which says
   // where it is.
-  const auto pdpte = walk(virt, false, PageSize::Size1G);
+  auto pdpte = walk(virt, false, PageSize::Size1G);
   if (!pdpte) {
     return false;
   }
@@ -141,10 +155,10 @@ bool PageMap::clear_if_1gb_emulated(VirtualAddress virt, PhysicalAddress phys) n
       return false;
     }
 
-    const PhysicalAddress pd_phys = PhysicalAddress::from_pfn(expected.get_pfn_4k());
+    PhysicalAddress pd_phys = PhysicalAddress::from_pfn(expected.get_pfn_4k());
     const auto* pd_table = DirectMap::phys_to_virt(pd_phys).as<PageTableEntry>();
-    const PTEntry slot0 = pd_table[0].load(std::memory_order_relaxed);
-    const auto first = pd_table[0].extract_address(PageSize::Size2M);
+    PTEntry slot0 = pd_table[0].load(std::memory_order_relaxed);
+    auto first = pd_table[0].extract_address(PageSize::Size2M);
     if (!slot0.get_present() || !slot0.get_huge() || !first || *first != phys) {
       return false;
     }
@@ -157,7 +171,7 @@ bool PageMap::clear_if_1gb_emulated(VirtualAddress virt, PhysicalAddress phys) n
 }
 
 bool PageMap::clear_if_leaf(VirtualAddress virt, PhysicalAddress phys, PageSize size) noexcept {
-  const auto pte_res = walk(virt, false, size);
+  auto pte_res = walk(virt, false, size);
   if (!pte_res) {
     return false;
   }
@@ -173,7 +187,7 @@ bool PageMap::clear_if_leaf(VirtualAddress virt, PhysicalAddress phys, PageSize 
       return false;
     }
 
-    if (const auto mapped = PageTableEntry{expected.raw()}.extract_address(size);
+    if (auto mapped = PageTableEntry{expected.raw()}.extract_address(size);
         !mapped || *mapped != phys) {
       return false;
     }
@@ -205,7 +219,7 @@ void PageMap::free_table_later(PhysicalAddress table) noexcept {
 }
 
 std::expected<PhysicalAddress, Error> PageMap::unmap(VirtualAddress virt, PageSize size) noexcept {
-  const std::size_t page_size_bytes = get_page_bytes(size);
+  std::size_t page_size_bytes = get_page_bytes(size);
   if (!is_valid_range(virt, page_size_bytes)) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
@@ -243,7 +257,7 @@ std::expected<PhysicalAddress, Error> PageMap::unmap(VirtualAddress virt, PageSi
 
   tlb::ShootdownCoordinator::broadcast(this, virt, page_size_bytes, size);
 
-  const auto addr_res = PageTableEntry{expected.raw()}.extract_address(size);
+  auto addr_res = PageTableEntry{expected.raw()}.extract_address(size);
   if (!addr_res) [[unlikely]] {
     return std::unexpected(Error::NotMapped);
   }
@@ -262,14 +276,14 @@ std::expected<void, Error> PageMap::unmap_range(VirtualAddress start_virt,
     return std::unexpected(Error::InvalidAlignment);
   }
 
-  const VirtualAddress end_virt = start_virt + static_cast<VirtualAddress::OffsetType>(size_bytes);
+  VirtualAddress end_virt = start_virt + static_cast<VirtualAddress::OffsetType>(size_bytes);
   VirtualAddress curr = start_virt;
   bool cleared_any = false;
 
   while (curr < end_virt) {
-    const auto remaining = static_cast<std::size_t>(end_virt - curr);
-    const auto [entry, lvl, value] = probe(curr);
-    const std::size_t coverage = level_coverage(lvl);
+    auto remaining = static_cast<std::size_t>(end_virt - curr);
+    auto [entry, lvl, value] = probe(curr);
+    std::size_t coverage = level_coverage(lvl);
 
     // Nothing is mapped anywhere under a missing entry: skip all of it.
     if (!value.get_present()) {
@@ -290,7 +304,7 @@ std::expected<void, Error> PageMap::unmap_range(VirtualAddress start_virt,
         continue;
       }
 
-      if (const auto res = walk(curr, false, static_cast<PageSize>(lvl - 1)); !res) [[unlikely]] {
+      if (auto res = walk(curr, false, static_cast<PageSize>(lvl - 1)); !res) [[unlikely]] {
         if (cleared_any) {
           tlb::ShootdownCoordinator::broadcast(this, start_virt,
                                                static_cast<std::size_t>(curr - start_virt));
@@ -303,8 +317,7 @@ std::expected<void, Error> PageMap::unmap_range(VirtualAddress start_virt,
     }
 
     // A page table: clear every slot of it that lies inside the range.
-    const std::size_t batch_bytes =
-        std::min(remaining, PAGE_SIZE_2MB - curr.page_offset(PAGE_SIZE_2MB));
+    std::size_t batch_bytes = std::min(remaining, PAGE_SIZE_2MB - curr.page_offset(PAGE_SIZE_2MB));
 
     for (std::size_t i = 0; i < batch_bytes / PAGE_SIZE; ++i) {
       PTEntry expected = entry[i].load(std::memory_order_acquire);

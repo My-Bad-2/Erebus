@@ -1,9 +1,20 @@
-#include "hal/smp/gdt.hpp"
+module erebus.kernel;
+
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::hw::gdt {
 std::array<GdtEntry, 2> GlobalDescriptorTable::make_tss_descriptors(
     const TaskStateSegment& tss) noexcept {
-  const auto base = std::bit_cast<std::uintptr_t>(&tss);
+  auto base = std::bit_cast<std::uintptr_t>(&tss);
   constexpr std::size_t limit = sizeof(TaskStateSegment) - 1;
 
   constexpr std::uint64_t TypeAvailable64 = 0x9ul << 40;
@@ -17,16 +28,16 @@ std::array<GdtEntry, 2> GlobalDescriptorTable::make_tss_descriptors(
   low |= (limit & 0xf0000) << 32;
   low |= (base & 0xff000000) << 32;
 
-  const std::uint64_t high = base >> 32;
+  std::uint64_t high = base >> 32;
   return {GdtEntry(low), GdtEntry(high)};
 }
 
 void GlobalDescriptorTable::load() noexcept {
-  const auto [tss_low, tss_high] = make_tss_descriptors(m_tss);
+  auto [tss_low, tss_high] = make_tss_descriptors(m_tss);
   m_entries[5] = tss_low;
   m_entries[6] = tss_high;
 
-  const GdtDescriptor gdtr{
+  GdtDescriptor gdtr{
       .size = static_cast<std::uint16_t>(sizeof(m_entries) - 1),
       .offset = std::bit_cast<std::uint64_t>(m_entries.data()),
   };

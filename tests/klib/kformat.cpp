@@ -1,12 +1,13 @@
+#include <macros/compiler.h>
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <format/kformat.hpp>
-#include <limits>
-#include <span>
-#include <string_view>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
+import std;
+import erebus.format;
+import erebus.ktest;
 
 // The tests live at namespace scope so that they can specialize KLIB_NAMESPACE::formatter.
 namespace {
@@ -82,7 +83,7 @@ KTEST(KFormat, pointer_formatting) {
   void* ptr = &x;
   KLIB_NAMESPACE::kprint(buf, sizeof(buf), "Ptr: {:p}", ptr);
 
-  const std::string_view result(buf);
+  std::string_view result(buf);
   KREQUIRE(result.starts_with("Ptr: 0x"));
   KEXPECT_EQ(std::strtoull(buf + 7, nullptr, 16), reinterpret_cast<std::uintptr_t>(ptr));
 }
@@ -286,9 +287,9 @@ struct CountingSink {
   std::size_t count = 0;
 
   void push(char /*unused*/) noexcept { count++; }
-  void append(const std::string_view sv) noexcept { count += sv.length(); }
+  void append(std::string_view sv) noexcept { count += sv.length(); }
 
-  char* advance(const std::size_t /* unused */) { return nullptr; }
+  char* advance(std::size_t /* unused */) { return nullptr; }
 };
 
 KTEST(KFormat, generic_sink_formatting) {

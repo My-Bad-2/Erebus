@@ -1,10 +1,19 @@
-#include "drivers/clock.hpp"
+module;
 
-#include <algorithm>
-#include <array>
+#include <macros/static_call.hpp>
 
-#include "patch/static_call.hpp"
-#include "utils/logger.hpp"
+module erebus.kernel;
+
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :thread;
+import :vm;
 
 namespace kernel::drivers {
 namespace detail {
@@ -41,14 +50,14 @@ struct Reference {
   constexpr std::uint64_t WINDOWS_PER_SEC = 100;
   constexpr std::uint64_t READ_LIMIT = 2'000'000;
 
-  const auto window_ticks = std::max<std::uint64_t>(1, ref.hz_num / (ref.hz_den * WINDOWS_PER_SEC));
+  auto window_ticks = std::max<std::uint64_t>(1, ref.hz_num / (ref.hz_den * WINDOWS_PER_SEC));
   std::array<std::uint64_t, 3> samples{};
 
   for (std::uint64_t& sample : samples) {
     std::uint64_t reads = 0;
 
     // Start on a tick edge, so the window is not short by a fraction of a tick.
-    const std::uint64_t initial = ref.read();
+    std::uint64_t initial = ref.read();
     std::uint64_t start = initial;
     while (start == initial) {
       if (++reads > READ_LIMIT) [[unlikely]] {
@@ -58,7 +67,7 @@ struct Reference {
       start = ref.read();
     }
 
-    const std::uint64_t tsc_start = hw::read_tsc();
+    std::uint64_t tsc_start = hw::read_tsc();
 
     std::uint64_t ticks = 0;
     while (ticks < window_ticks) {
@@ -69,10 +78,10 @@ struct Reference {
       ticks = (ref.read() - start) & ref.mask;
     }
 
-    const std::uint64_t tsc_ticks = hw::read_tsc() - tsc_start;
+    std::uint64_t tsc_ticks = hw::read_tsc() - tsc_start;
 
-    const auto numer = static_cast<__uint128_t>(tsc_ticks) * ref.hz_num;
-    const auto denom = static_cast<__uint128_t>(ticks) * ref.hz_den;
+    auto numer = static_cast<__uint128_t>(tsc_ticks) * ref.hz_num;
+    auto denom = static_cast<__uint128_t>(ticks) * ref.hz_den;
     sample = static_cast<std::uint64_t>((numer + denom / 2) / denom);
   }
 
@@ -126,7 +135,7 @@ std::uint64_t SystemClock::widen(std::uint64_t raw) noexcept {
   while (true) {
     // How far the hardware moved since the last value anyone handed out. A reading that looks
     // like it went backwards came from a CPU that raced a later one; it gets the later value.
-    const std::uint64_t delta = (raw - last) & s_backend_mask;
+    std::uint64_t delta = (raw - last) & s_backend_mask;
     if (delta > (s_backend_mask >> 1)) {
       return last;
     }
@@ -146,12 +155,12 @@ void SystemClock::use_backend(ClockBackend backend, std::uint64_t hz, hw::timer:
 
   if (backend == ClockBackend::Hpet) {
     s_widened.store(read_hpet(), std::memory_order_relaxed);
-    const auto fn = mask == ~0ull ? &detail::ClockOps::from_hpet64 : &detail::ClockOps::from_hpet32;
-    const std::array ops{patch::make_patch_op(&clock_raw_ticks, fn)};
+    auto fn = mask == ~0ull ? &detail::ClockOps::from_hpet64 : &detail::ClockOps::from_hpet32;
+    std::array ops{patch::make_patch_op(&clock_raw_ticks, fn)};
     (void)patch::StaticCallPatcher::patch(ops);
   } else if (backend == ClockBackend::AcpiPmTimer) {
     s_widened.store(read_pm_timer(), std::memory_order_relaxed);
-    const std::array ops{patch::make_patch_op(&clock_raw_ticks, &detail::ClockOps::from_pm_timer)};
+    std::array ops{patch::make_patch_op(&clock_raw_ticks, &detail::ClockOps::from_pm_timer)};
     (void)patch::StaticCallPatcher::patch(ops);
   }
 
@@ -160,7 +169,7 @@ void SystemClock::use_backend(ClockBackend backend, std::uint64_t hz, hw::timer:
 
 void SystemClock::initialize() noexcept {
   const hw::CpuInfo& cpu = *hw::profile_manager.get_current();
-  const bool tsc_usable = hw::timer::is_tsc_invariant(cpu);
+  bool tsc_usable = hw::timer::is_tsc_invariant(cpu);
 
   // Always probe hardware frequencies so APIC bus Hz is cached even if TSC isn't invariant.
   hw::timer::Result res = hw::timer::probe_hardware_frequencies(cpu);
@@ -171,17 +180,17 @@ void SystemClock::initialize() noexcept {
   }
 
   if (s_scaler.freq_hz == 0) {
-    const std::uint64_t hpet_period_fs = initialize_hpet();
-    const bool pm_timer = initialize_pm_timer();
+    std::uint64_t hpet_period_fs = initialize_hpet();
+    bool pm_timer = initialize_pm_timer();
 
-    const Reference hpet_ref{
+    Reference hpet_ref{
         .read = &read_hpet,
         .mask = s_hpet_mask,
         .hz_num = FS_PER_SEC,
         .hz_den = hpet_period_fs,
     };
 
-    const Reference pm_ref{
+    Reference pm_ref{
         .read = &read_pm_timer,
         .mask = s_pm_timer_mask,
         .hz_num = PM_TIMER_HZ,
@@ -230,10 +239,10 @@ void SystemClock::patch_static_calls() noexcept {
 
   const hw::CpuInfo* cpu = hw::profile_manager.get_current();
   if (cpu->has<hw::Feature::RDTSCP>()) {
-    const std::array ops{patch::make_patch_op(&clock_raw_ticks, &hw::detail::read_tsc_rdtscp)};
+    std::array ops{patch::make_patch_op(&clock_raw_ticks, &hw::detail::read_tsc_rdtscp)};
     (void)patch::StaticCallPatcher::patch(ops);
   } else if (cpu->vendor() == hw::Vendor::Intel) {
-    const std::array ops{patch::make_patch_op(&clock_raw_ticks, &hw::detail::read_tsc_lfence)};
+    std::array ops{patch::make_patch_op(&clock_raw_ticks, &hw::detail::read_tsc_lfence)};
     (void)patch::StaticCallPatcher::patch(ops);
   }
 }

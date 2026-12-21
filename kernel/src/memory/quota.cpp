@@ -1,11 +1,28 @@
-#include "memory/quota.hpp"
+module;
 
-#include <memory>
+#include <macros/assert.hpp>
 
-#include "memory/heap.hpp"
-#include "memory/pmm.hpp"
-#include "utils/assert.hpp"
-#include "utils/logger.hpp"
+module erebus.kernel;
+
+import :base;
+import :hal_cpu_io;
+import :hal_patch_irq;
+import :hal_core;
+import :hal_drivers;
+import :vm;
+import :thread;
+import :percpu;
+import :pagemap_detail;
+import :sched_core;
+import :sched_sync;
+import :heap_rcu;
+import :pmm;
+import :vma;
+import :proc;
+import :devices;
+import :ipc_core;
+import :ipc_objects;
+import std;
 
 namespace kernel::memory {
 namespace {
@@ -27,7 +44,7 @@ Quota* Quota::create(std::size_t limit, Quota* parent) noexcept {
 
 void Quota::initialize_root() noexcept {
   KASSERT(g_root == nullptr);
-  const std::size_t total = pmm::total_bytes();
+  std::size_t total = pmm::total_bytes();
   g_root = create(root_limit_for(total));
   if (g_root == nullptr) {
     utils::logger::fatal("Quota: no memory for the root quota\n");
@@ -66,7 +83,7 @@ bool Quota::charge_here(std::size_t bytes) noexcept {
 }
 
 void Quota::uncharge_here(std::size_t bytes) noexcept {
-  const std::size_t used = m_used.fetch_sub(bytes, std::memory_order_relaxed);
+  std::size_t used = m_used.fetch_sub(bytes, std::memory_order_relaxed);
   KASSERT(used >= bytes);
 }
 
@@ -144,7 +161,7 @@ void QuotaCharge::shrink(std::size_t bytes) noexcept {
   }
 
   if (Quota* quota = m_quota.get()) {
-    const std::size_t had = m_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+    std::size_t had = m_bytes.fetch_sub(bytes, std::memory_order_relaxed);
     KASSERT(had >= bytes);
     quota->uncharge(bytes);
   }
@@ -152,7 +169,7 @@ void QuotaCharge::shrink(std::size_t bytes) noexcept {
 
 void QuotaCharge::reset() noexcept {
   if (Quota* quota = m_quota.get()) {
-    if (const std::size_t had = m_bytes.exchange(0, std::memory_order_relaxed); had != 0) {
+    if (std::size_t had = m_bytes.exchange(0, std::memory_order_relaxed); had != 0) {
       quota->uncharge(had);
     }
 

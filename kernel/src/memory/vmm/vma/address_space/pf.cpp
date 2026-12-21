@@ -1,8 +1,24 @@
-#include "hal/smp/percpu.hpp"
-#include "memory/pmm.hpp"
-#include "memory/vmm/vma/vm_object.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/rcu/rcu.hpp"
+module;
+
+#include <macros/assert.hpp>
+
+module erebus.kernel;
+
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::vmm {
 namespace {
@@ -25,16 +41,16 @@ auto AddressSpace::expand_stack_locked(VirtualAddress fault_addr) noexcept
 
   std::uint64_t floor_key;
   VMArea* floor_vma = nullptr;
-  const bool found = m_vma_tree.get_floor(fault_addr.value(), floor_key, floor_vma);
+  bool found = m_vma_tree.get_floor(fault_addr.value(), floor_key, floor_vma);
 
   VMArea* stack = found ? floor_vma->next_vma : m_vma_list_head;
   if (m_pagemap.is_kernel() || !stack || !has_flag(stack->flags.get_access(), AccessFlags::Stack)) {
     return std::unexpected(Error::NotMapped);
   }
 
-  const std::size_t bytes_per_page = stack->page_bytes();
-  const VirtualAddress new_start = fault_addr.align_down(bytes_per_page);
-  const std::size_t growth_pages = (stack->start - new_start) / bytes_per_page;
+  std::size_t bytes_per_page = stack->page_bytes();
+  VirtualAddress new_start = fault_addr.align_down(bytes_per_page);
+  std::size_t growth_pages = (stack->start - new_start) / bytes_per_page;
 
   // The size limit and the object headroom reserved by alloc() bound the growth; the VMA below
   // must not be reached either.
@@ -45,8 +61,8 @@ auto AddressSpace::expand_stack_locked(VirtualAddress fault_addr) noexcept
 
   // A stack counts what it grows by, when it grows, rather than all it may grow to from the start:
   // most never come near it. Past the quota the fault fails, as it would past the limit above.
-  const std::size_t growth_bytes = growth_pages * bytes_per_page;
-  if (const auto charged = stack->vm_object->commit_more(growth_bytes); !charged) [[unlikely]] {
+  std::size_t growth_bytes = growth_pages * bytes_per_page;
+  if (auto charged = stack->vm_object->commit_more(growth_bytes); !charged) [[unlikely]] {
     return std::unexpected(charged.error());
   }
 
@@ -56,7 +72,7 @@ auto AddressSpace::expand_stack_locked(VirtualAddress fault_addr) noexcept
     return std::unexpected(Error::OutOfMemory);
   }
 
-  [[maybe_unused]] const bool erased = m_vma_tree.erase(stack->start.value());
+  [[maybe_unused]] bool erased = m_vma_tree.erase(stack->start.value());
   stack->vm_object->move_mapping(stack, new_start, stack->end, stack->object_offset - growth_pages);
   return stack;
 }
@@ -66,13 +82,13 @@ std::expected<void, Error> AddressSpace::resolve_vma_fault_locked(VMArea* vma,
                                                                   AccessFlags fault_type) noexcept {
   // Finding the page and mapping it are one read section, so a page being moved waits for this
   // and can't be mapped again after its unmap (docs/memory.md).
-  const utils::rcu::ReadGuard rcu;
-  const AccessFlags vma_access = vma->flags.get_access();
-  const PageSize page_size = vma->flags.get_page_size();
-  const CacheMode cache = vma->flags.get_cache();
-  const std::uint8_t pkey = vma->flags.get_pkey();
+  utils::rcu::ReadGuard rcu;
+  AccessFlags vma_access = vma->flags.get_access();
+  PageSize page_size = vma->flags.get_page_size();
+  CacheMode cache = vma->flags.get_cache();
+  std::uint8_t pkey = vma->flags.get_pkey();
 
-  const bool is_write = has_flag(fault_type, AccessFlags::Write);
+  bool is_write = has_flag(fault_type, AccessFlags::Write);
 
   if ((has_flag(fault_type, AccessFlags::User) && !has_flag(vma_access, AccessFlags::User)) ||
       (has_flag(fault_type, AccessFlags::Execute) && !has_flag(vma_access, AccessFlags::Execute)) ||
@@ -87,27 +103,27 @@ std::expected<void, Error> AddressSpace::resolve_vma_fault_locked(VMArea* vma,
     return std::unexpected(Error::NotMapped);
   }
 
-  const std::size_t bytes_per_page = get_page_bytes(page_size);
-  const VirtualAddress page_addr = fault_addr.align_down(bytes_per_page);
-  const std::size_t page_idx = vma->object_offset + (page_addr - vma->start) / bytes_per_page;
-  const bool is_cow = has_flag(vma_access, AccessFlags::CopyOnWrite);
-  const auto present = m_pagemap.translate(page_addr);
+  std::size_t bytes_per_page = get_page_bytes(page_size);
+  VirtualAddress page_addr = fault_addr.align_down(bytes_per_page);
+  std::size_t page_idx = vma->object_offset + (page_addr - vma->start) / bytes_per_page;
+  bool is_cow = has_flag(vma_access, AccessFlags::CopyOnWrite);
+  auto present = m_pagemap.translate(page_addr);
 
   (void)std::atomic_ref{vma->fault_count}.fetch_add(1, std::memory_order_relaxed);
 
   if (is_write && is_cow && (!present || !has_flag(present->flags, AccessFlags::Write))) {
-    const auto private_page = obj->resolve_cow_fault(page_idx);
+    auto private_page = obj->resolve_cow_fault(page_idx);
     if (!private_page) {
       return std::unexpected(private_page.error());
     }
 
     // The page now belongs to this object alone, so it can be mapped writable straight away.
-    const AccessFlags flags = vma_access & ~AccessFlags::CopyOnWrite;
+    AccessFlags flags = vma_access & ~AccessFlags::CopyOnWrite;
     if (present) {
       return m_pagemap.remap(page_addr, *private_page, flags, cache, pkey, page_size);
     }
 
-    const auto mapped = m_pagemap.map(page_addr, *private_page, flags, cache, pkey, page_size);
+    auto mapped = m_pagemap.map(page_addr, *private_page, flags, cache, pkey, page_size);
     if (!mapped && mapped.error() == Error::AlreadyMapped) {
       return m_pagemap.remap(page_addr, *private_page, flags, cache, pkey, page_size);
     }
@@ -126,7 +142,7 @@ std::expected<void, Error> AddressSpace::resolve_vma_fault_locked(VMArea* vma,
     return {};
   }
 
-  const auto page = obj->get_page(page_idx);
+  auto page = obj->get_page(page_idx);
   if (!page) {
     return std::unexpected(page.error());
   }
@@ -140,7 +156,7 @@ std::expected<void, Error> AddressSpace::resolve_vma_fault_waiting(
     VMArea* vma, VirtualAddress fault_addr, AccessFlags fault_type) noexcept {
   KASSERT(!hw::percpu::in_rcu_read());
   while (true) {
-    const auto resolved = resolve_vma_fault_locked(vma, fault_addr, fault_type);
+    auto resolved = resolve_vma_fault_locked(vma, fault_addr, fault_type);
     if (resolved || resolved.error() != Error::WouldBlock) {
       return resolved;
     }
@@ -213,7 +229,7 @@ std::expected<void, Error> AddressSpace::handle_page_fault_once(VirtualAddress f
     // Only a fault right below a stack VMA can still be satisfied, by growing the stack.
     std::uint64_t floor_key;
     VMArea* floor_vma = nullptr;
-    const bool found = m_vma_tree.get_floor(fault_addr.value(), floor_key, floor_vma);
+    bool found = m_vma_tree.get_floor(fault_addr.value(), floor_key, floor_vma);
     const VMArea* next_vma = found ? floor_vma->next_vma : m_vma_list_head;
 
     if (m_pagemap.is_kernel() || !next_vma ||
@@ -230,7 +246,7 @@ std::expected<void, Error> AddressSpace::handle_page_fault_once(VirtualAddress f
 
   WriteGuard guard{*this};
 
-  const auto stack = expand_stack_locked(fault_addr);
+  auto stack = expand_stack_locked(fault_addr);
   if (!stack) {
     return std::unexpected(stack.error());
   }

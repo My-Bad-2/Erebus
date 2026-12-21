@@ -1,8 +1,20 @@
-#include "memory/shrinker.hpp"
+module erebus.kernel;
 
-#include "utils/lock.hpp"
-#include "utils/logger.hpp"
-#include "utils/rcu/srcu.hpp"
+import std;
+import :base;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory {
 namespace {
@@ -55,7 +67,7 @@ void unregister_shrinker(const Shrinker& shrinker) noexcept {
 std::size_t run_shrinkers(std::uint32_t node_id) noexcept {
   std::size_t released = 0;
 
-  const utils::rcu::SleepableReadGuard walk{g_walks};
+  utils::rcu::SleepableReadGuard walk{g_walks};
   for (const Shrinker* shrinker = g_shrinkers.load(walk); shrinker != nullptr;
        shrinker = shrinker->m_next.load(walk)) {
     released += shrinker->m_callback(node_id, shrinker->m_context);

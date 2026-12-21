@@ -1,14 +1,11 @@
-#include "hal/fpu.hpp"
-
 #include <cstring>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "fpu_registers.hpp"
-#include "hal/hal.hpp"
-#include "hal/smp/percpu.hpp"
-#include "ktest.hpp"
-#include "memory/heap.hpp"
-#include "sched/fpu_guard.hpp"
-#include "utils/lock.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -75,10 +72,10 @@ using RestoreFn = void (*)(const void*, std::uint64_t) noexcept;
 // Takes the registers to the area and back, with something else in them in between.
 template <SaveFn save, RestoreFn restore>
 void check_round_trip(std::uint32_t cpu) noexcept {
-  const TestArea area;
+  TestArea area;
   KREQUIRE(area.get() != nullptr);
 
-  const RegisterFile pattern = make_pattern(cpu + 1);
+  RegisterFile pattern = make_pattern(cpu + 1);
   RegisterFile restored{};
   {
     utils::NullLock lock;
@@ -110,13 +107,13 @@ KTEST_ALL_CPUS(Fpu, every_cpu_starts_with_the_default_controls, cpu) {
 }
 
 KTEST_ALL_CPUS(Fpu, every_cpu_is_set_up_the_same, cpu) {
-  const hw::CR0 cr0 = read::cr0();
+  hw::CR0 cr0 = read::cr0();
   KEXPECT(!cr0.get_em());
   KEXPECT(!cr0.get_ts());
   KEXPECT(cr0.get_mp());
   KEXPECT(cr0.get_ne());
 
-  const hw::CR4 cr4 = read::cr4();
+  hw::CR4 cr4 = read::cr4();
   KEXPECT(cr4.get_osfxsr());
   KEXPECT(cr4.get_osxmmexcpt());
   KEXPECT(cr4.get_osxsave() == cpu_info().has<Feature::XSAVE>());
@@ -144,9 +141,9 @@ KTEST(Fpu, xfd_disables_every_tile_component_it_can) {
 
   constexpr std::uint32_t SUPPORTS_XFD = 1u << 2;
 
-  for (const std::uint32_t component : {17u, 18u}) {
-    const bool can_disable = (CpuInfo::query(0xD, component).ecx & SUPPORTS_XFD) != 0;
-    const bool disabled = ((fpu::XFD_NO_AMX.raw() >> component) & 1) != 0;
+  for (std::uint32_t component : {17u, 18u}) {
+    bool can_disable = (CpuInfo::query(0xD, component).ecx & SUPPORTS_XFD) != 0;
+    bool disabled = ((fpu::XFD_NO_AMX.raw() >> component) & 1) != 0;
     KEXPECT(disabled == can_disable);
   }
 }
@@ -175,15 +172,14 @@ KTEST(Fpu, area_size_agrees_with_cpuid) {
     return;
   }
 
-  const std::size_t size = fpu::area_size(true);
+  std::size_t size = fpu::area_size(true);
 
   if (!uses_compacted_format()) {
     KEXPECT_EQ(size, CpuInfo::query(0xD, 0).ebx);
     return;
   }
 
-  const bool has_supervisor_state =
-      cpu_info().has<Feature::XSS>() && read::msr(fpu::MSR_IA32_XSS) != 0;
+  bool has_supervisor_state = cpu_info().has<Feature::XSS>() && read::msr(fpu::MSR_IA32_XSS) != 0;
   if (has_supervisor_state) {
     KEXPECT_LE(size, CpuInfo::query(0xD, 1).ebx);
   } else {
@@ -196,14 +192,14 @@ KTEST(Fpu, init_area_writes_the_header_the_save_instruction_will) {
     KTEST_SKIP("FXSAVE areas have no header");
   }
 
-  const TestArea area;
+  TestArea area;
   KREQUIRE(area.get() != nullptr);
 
   const auto* header = reinterpret_cast<const fpu::XSaveHeader*>(
       static_cast<const std::byte*>(area.get()) + fpu::XSAVE_HEADER_OFFSET);
 
   // Anything in XCOMP_BV that is not enabled in XCR0 makes XRSTORS fault.
-  const std::uint64_t expected =
+  std::uint64_t expected =
       uses_compacted_format() ? (1ul << 63) | fpu::state_mask() : std::uint64_t{0};
   KEXPECT_EQ(header->xstate_bv, 0u);
   KEXPECT_EQ(header->xcomp_bv, expected);
@@ -211,7 +207,7 @@ KTEST(Fpu, init_area_writes_the_header_the_save_instruction_will) {
 
 // Goes by the registers rather than the area: this has to hold for every format there is.
 KTEST(Fpu, fresh_area_restores_the_initial_state) {
-  const TestArea area;
+  TestArea area;
   KREQUIRE(area.get() != nullptr);
 
   RegisterFile restored{};
@@ -238,10 +234,10 @@ KTEST_ALL_CPUS(Fpu, saves_and_restores_round_trip, cpu) {
 // Saving twice in a row is what happens to a thread that does not touch the FPU in between, and
 // is where XSAVEOPT and XSAVES start skipping what has not changed.
 KTEST(Fpu, saving_again_changes_nothing) {
-  const TestArea area;
+  TestArea area;
   KREQUIRE(area.get() != nullptr);
 
-  const RegisterFile pattern = make_pattern(9);
+  RegisterFile pattern = make_pattern(9);
   RegisterFile restored{};
   {
     utils::NullLock lock;

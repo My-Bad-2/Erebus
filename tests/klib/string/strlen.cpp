@@ -1,7 +1,10 @@
 #include <cstring>
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.ktest;
 
 #include "buffers.hpp"
-#include "ktest.hpp"
 
 namespace ktest::strings {
 namespace {
@@ -15,7 +18,7 @@ void fill_chars(char* chars, std::size_t count, char c) noexcept {
 }  // namespace
 
 KTEST(Strlen, measures_every_length_and_alignment) {
-  for (const std::size_t length : SIZES) {
+  for (std::size_t length : SIZES) {
     for (std::size_t align = 0; align < 8; ++align) {
       fill_chars(g_buffer, BUFFER_BYTES, 'z');
       char* str = g_buffer + 64 + align;
@@ -46,14 +49,14 @@ KTEST(Strlen, ignores_the_bytes_before_the_string) {
 }
 
 KTEST(Strnlen, stops_at_the_limit) {
-  for (const std::size_t length : SIZES) {
+  for (std::size_t length : SIZES) {
     for (std::size_t align = 0; align < 8; align += 3) {
       fill_chars(g_buffer, BUFFER_BYTES, 'z');
       char* str = g_buffer + 64 + align;
       fill_chars(str, length, 'a');
       str[length] = '\0';
 
-      for (const std::size_t limit : {std::size_t{0}, length / 2, length, length + 1, length + 9}) {
+      for (std::size_t limit : {std::size_t{0}, length / 2, length, length + 1, length + 9}) {
         KREQUIRE_EQ(::strnlen(str, limit), limit < length ? limit : length);
       }
     }

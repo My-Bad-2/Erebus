@@ -1,15 +1,34 @@
+module;
+
 #include <uacpi/acpi.h>
 
-#include <algorithm>
-#include <array>
-#include <math/maths.hpp>
-#include <memory>
+#include <macros/static_call.hpp>
 
-#include "drivers/acpi.hpp"
-#include "hal/smp/percpu.hpp"
-#include "internal.hpp"
-#include "memory/vmm/vma/vma.hpp"
-#include "utils/logger.hpp"
+#include "hal/iommu/backend_macros.hpp"
+
+module erebus.kernel;
+
+import erebus.base;
+import std;
+import :base;
+import :devices;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :ipc_core;
+import :ipc_objects;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :priv_vtd_iommu;
+import :proc;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::hw::iommu::vtd {
 namespace detail {
@@ -39,14 +58,14 @@ DEFINE_STATIC_CALL(attach_unit, attach_legacy_impl);
 DEFINE_STATIC_CALL(detach_unit, detach_legacy_impl);
 
 bool set_enable(const Unit& unit, std::uint32_t bit, bool on) noexcept {
-  const std::uint32_t enables = unit.regs.read<std::uint32_t>(regs::GSTS) & regs::ENABLES;
+  std::uint32_t enables = unit.regs.read<std::uint32_t>(regs::GSTS) & regs::ENABLES;
   unit.regs.write<std::uint32_t>(regs::GCMD, on ? enables | bit : enables & ~bit);
   return iommu::detail::spin_until(
       [&] { return ((unit.regs.read<std::uint32_t>(regs::GSTS) & bit) != 0) == on; });
 }
 
 bool latch(const Unit& unit, std::uint32_t bit) noexcept {
-  const std::uint32_t enables = unit.regs.read<std::uint32_t>(regs::GSTS) & regs::ENABLES;
+  std::uint32_t enables = unit.regs.read<std::uint32_t>(regs::GSTS) & regs::ENABLES;
   unit.regs.write<std::uint32_t>(regs::GCMD, enables | bit);
   return iommu::detail::spin_until(
       [&] { return (unit.regs.read<std::uint32_t>(regs::GSTS) & bit) != 0; });
@@ -56,10 +75,10 @@ bool latch(const Unit& unit, std::uint32_t bit) noexcept {
 namespace {
 [[nodiscard]] bool take_over(detail::Unit& unit, memory::PhysicalAddress registers,
                              std::uint8_t drhd_size) noexcept {
-  const std::uint8_t clamped_size = std::min<std::uint8_t>(drhd_size, 12);
+  std::uint8_t clamped_size = std::min<std::uint8_t>(drhd_size, 12);
   std::size_t reg_bytes = std::max(regs::MIN_REGISTER_BYTES, memory::PAGE_SIZE << clamped_size);
 
-  const auto mapped = memory::vmm::map_device_registers(registers, reg_bytes);
+  auto mapped = memory::vmm::map_device_registers(registers, reg_bytes);
   if (!mapped) [[unlikely]] {
     utils::logger::error("VT-d: cannot map the unit at {}\n", registers);
     return false;
@@ -77,13 +96,13 @@ namespace {
     return false;
   }
 
-  const std::size_t fro_end =
+  std::size_t fro_end =
       unit.caps.fault_records() + std::size_t{unit.caps.fault_record_count()} * 16;
-  const std::size_t iro_end = unit.caps.iotlb_offset() + 16;
-  const std::size_t needed =
+  std::size_t iro_end = unit.caps.iotlb_offset() + 16;
+  std::size_t needed =
       klib::maths::align_up(std::max({reg_bytes, fro_end, iro_end}), memory::PAGE_SIZE);
   if (needed > reg_bytes) {
-    if (const auto grown = memory::vmm::map_device_registers(registers, needed)) {
+    if (auto grown = memory::vmm::map_device_registers(registers, needed)) {
       unit.regs = MmioResource{*grown};
     } else {
       utils::logger::error("VT-d: cannot map full register block ({} bytes) at {}\n", needed,
@@ -92,7 +111,7 @@ namespace {
     }
   }
 
-  const std::uint32_t enabled = unit.regs.read<std::uint32_t>(regs::GSTS);
+  std::uint32_t enabled = unit.regs.read<std::uint32_t>(regs::GSTS);
   if (((enabled & regs::TE) != 0 && !detail::set_enable(unit, regs::TE, false)) ||
       ((enabled & regs::IRE) != 0 && !detail::set_enable(unit, regs::IRE, false)) ||
       ((enabled & regs::QIE) != 0 && !detail::set_enable(unit, regs::QIE, false))) [[unlikely]] {
@@ -149,7 +168,7 @@ namespace {
     return false;
   }
 
-  const detail::Guard guard{unit.lock};
+  detail::Guard guard{unit.lock};
   detail::invalidate_context_global(unit);
   if (detail::g_scalable) {
     detail::invalidate_pasid_entries(unit);
@@ -161,12 +180,12 @@ namespace {
 }  // namespace
 
 bool initialize(Status& status) noexcept {
-  const auto table = drivers::acpi::Table::find<"DMAR">();
+  auto table = drivers::acpi::Table::find<"DMAR">();
   if (!table) {
     return false;
   }
 
-  const auto dmar = table->as<acpi_dmar>();
+  auto dmar = table->as<acpi_dmar>();
   if (!dmar) [[unlikely]] {
     utils::logger::error("VT-d: malformed DMAR table\n");
     return false;
@@ -174,7 +193,7 @@ bool initialize(Status& status) noexcept {
 
   const auto* bytes = reinterpret_cast<const std::uint8_t*>(*dmar);
   const std::uint8_t* end = bytes + table->length();
-  const bool platform_remaps = ((*dmar)->flags & ACPI_DMAR_INTR_REMAP) != 0;
+  bool platform_remaps = ((*dmar)->flags & ACPI_DMAR_INTR_REMAP) != 0;
 
   for (const std::uint8_t* at = bytes + sizeof(acpi_dmar);
        end - at >= static_cast<std::ptrdiff_t>(sizeof(acpi_dmar_entry_hdr));) {
@@ -266,7 +285,7 @@ bool initialize(Status& status) noexcept {
     any_coherent = any_coherent || unit.coherent_walks;
   }
 
-  const std::array mode_ops{
+  std::array mode_ops{
       all_coherent ? patch::make_nop_op(&detail::flush_unit_mem)
                    : (any_coherent ? patch::make_patch_op(&detail::flush_unit_mem,
                                                           &detail::flush_unit_mem_per_unit)
@@ -353,7 +372,7 @@ bool initialize(Status& status) noexcept {
                          : detail::g_first_stage
                              ? std::uint64_t{1} << 47
                              : std::min(std::uint64_t{1} << (12 + 9 * detail::g_levels),
-                                        mgaw >= 64 ? ~std::uint64_t{0} : std::uint64_t{1} << mgaw);
+                                        mgaw >= 64 ? ~0ul : std::uint64_t{1} << mgaw);
   status.iova_limit = detail::g_iova_limit;
   return true;
 }

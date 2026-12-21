@@ -1,10 +1,12 @@
+#include <macros/compiler.h>
+
 #include <cstdint>
 #include <cstring>
-#include <format/fixed_point.hpp>
-#include <format/kformat.hpp>
-#include <limits>
+#include <macros/ktest.hpp>
 
-#include "ktest.hpp"
+import std;
+import erebus.format;
+import erebus.ktest;
 
 KTEST(FixedPoint, uptime_formatting) {
   char buf[128] = {0};

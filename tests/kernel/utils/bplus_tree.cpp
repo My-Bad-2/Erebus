@@ -1,5 +1,8 @@
-#include "ktest.hpp"
-#include "utils/containers.hpp"
+#include <macros/ktest.hpp>
+
+import std;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 namespace kernel::testing {
 namespace {
@@ -60,12 +63,12 @@ KTEST(BPlusTree, agrees_with_a_model_while_growing_and_shrinking) {
   std::size_t count = 0;
 
   for (std::uint32_t round = 0; round < 60000; ++round) {
-    const std::uint64_t k = rng.below(KEYS);
+    std::uint64_t k = rng.below(KEYS);
     // Lean towards inserting first, then towards erasing, so the tree grows and shrinks again.
-    const bool grow = round < 30000 ? rng.below(4) != 0 : rng.below(4) == 0;
+    bool grow = round < 30000 ? rng.below(4) != 0 : rng.below(4) == 0;
 
     if (grow) {
-      const std::uint64_t value = rng.next();
+      std::uint64_t value = rng.next();
       KREQUIRE(tree.insert(k, value));
       count += g_present[k] ? 0 : 1;
       g_present[k] = true;

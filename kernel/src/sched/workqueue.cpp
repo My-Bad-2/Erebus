@@ -1,15 +1,25 @@
-#include "sched/workqueue.hpp"
+module;
 
-#include <algorithm>
-#include <array>
-#include <format/kformat.hpp>
-#include <memory>
+#include <macros/assert.hpp>
 
-#include "hal/smp/percpu.hpp"
-#include "hal/smp/smp.hpp"
-#include "memory/heap.hpp"
-#include "sched/thread.hpp"
-#include "utils/logger.hpp"
+module erebus.kernel;
+
+import erebus.format;
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::sched {
 // A worker's own state, on its stack for as long as it lives.
@@ -67,7 +77,7 @@ bool WorkerPool::cancel(WorkItem& item) noexcept {
       return false;
     }
 
-    const auto unlink = [&](WorkItem*& head, WorkItem*& tail) {
+    auto unlink = [&](WorkItem*& head, WorkItem*& tail) {
       WorkItem* prev = nullptr;
       for (WorkItem* it = head; it != nullptr; prev = it, it = it->m_next) {
         if (it == &item) {
@@ -181,7 +191,7 @@ bool WorkerPool::wait_for_work() noexcept {
     extra = m_workers > MIN_WORKERS;
   }
 
-  const auto work_waits = [this] { return m_queued.load(std::memory_order_acquire) != 0; };
+  auto work_waits = [this] { return m_queued.load(std::memory_order_acquire) != 0; };
 
   // The first worker never times out, so an idle pool asks nothing of the timers.
   bool found = true;
@@ -212,8 +222,8 @@ void WorkerPool::spawn_worker() noexcept {
   std::array<char, Thread::MAX_NAME_LEN> name{};
   (void)klib::kprint(name.data(), name.size(), "kworker/{}:{}", m_node, number);
 
-  const ThreadCreateOptions options{.preferred_numa_node = m_node};
-  const auto thread = Thread::spawn_kernel(name.data(), &worker_main, this, options);
+  ThreadCreateOptions options{.preferred_numa_node = m_node};
+  auto thread = Thread::spawn_kernel(name.data(), &worker_main, this, options);
   if (thread && Scheduler::enqueue(*thread)) {
     return;
   }
@@ -300,7 +310,7 @@ std::uint32_t g_pool_count = 0;
 }  // namespace
 
 void initialize() noexcept {
-  const std::uint32_t nodes = hw::smp::node_count();
+  std::uint32_t nodes = hw::smp::node_count();
   auto* pools = static_cast<WorkerPool*>(
       memory::heap::kmalloc(sizeof(WorkerPool) * nodes, alignof(WorkerPool)));
   if (pools == nullptr) {

@@ -1,17 +1,8 @@
-#include <utility>
-
-#include "rt/cap.hpp"
-#include "rt/log.hpp"
-#include "rt/registry.hpp"
-#include "rt/rpc.hpp"
-#include "rt/startup.hpp"
-#include "rt/thread.hpp"
-#include "rt/vfs.hpp"
-#include "sys/syscalls.hpp"
-#include "vfs/devtmpfs.hpp"
-#include "vfs/service.hpp"
-#include "vfs/tmpfs.hpp"
-#include "vfs_server/server.hpp"
+import erebus.rt;
+import erebus.svc.vfs;
+import erebus.sys;
+import erebus.vfs_server;
+import std;
 
 namespace user {
 namespace {
@@ -55,7 +46,7 @@ int main() noexcept {
   sys::CapId vfs_ep = si->find_cap("service_ep");
   bool owns_vfs_ep = false;
   if (vfs_ep.is_null()) {
-    const auto created = sys::cap::create_endpoint();
+    auto created = sys::cap::create_endpoint();
     if (!created) {
       rt::log::error("failed to create vfs endpoint");
       return 1;
@@ -67,9 +58,9 @@ int main() noexcept {
 
   rt::UniqueCap vfs_ep_guard{vfs_ep, owns_vfs_ep};
 
-  const auto tmpfs_ep = sys::cap::create_endpoint();
-  const auto tmpfs_bell = sys::cap::create_notification();
-  const auto devtmpfs_ep = sys::cap::create_endpoint();
+  auto tmpfs_ep = sys::cap::create_endpoint();
+  auto tmpfs_bell = sys::cap::create_notification();
+  auto devtmpfs_ep = sys::cap::create_endpoint();
   if (!tmpfs_ep || !tmpfs_bell || !devtmpfs_ep) {
     rt::log::error("failed to create built-in FS capabilities");
     if (tmpfs_ep) {
@@ -162,7 +153,7 @@ int main() noexcept {
     return 1;
   }
 
-  const auto pub = rt::registry::publish_service(
+  auto pub = rt::registry::publish_service(
       rt::vfs::MGR_SERVICE_NAME, rt::vfs::MGR_PROTOCOL_ID, vfs_ep,
       rt::registry::PUBLIC_SERVICE_RIGHTS,
       rt::registry::ServiceFlags::PerClientBadge | rt::registry::ServiceFlags::TrackOwner,
@@ -183,7 +174,7 @@ int main() noexcept {
     mgr_worker = std::move(*wk);
   }
 
-  rt::log::info("online (mounts: /, /dev)");
+  rt::log::info("online (mounts: /. /dev)");
   vfs_worker(&mgr_ctx);
 
   (void)rt::registry::unpublish(rt::vfs::MGR_SERVICE_NAME);

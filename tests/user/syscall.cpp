@@ -1,14 +1,13 @@
 // The system call instruction itself, as docs/syscalls.md describes it: numbers, and which
 // registers come back as they went in.
-#include <array>
-#include <cstdint>
-#include <time/chrono.hpp>
+#include <macros/ktest.hpp>
+#include <macros/support.hpp>
 
-#include "ktest.hpp"
-#include "rt/thread.hpp"
-#include "support.hpp"
-#include "sys/abi.hpp"
-#include "sys/syscalls.hpp"
+import std;
+import erebus.base;
+import erebus.sys;
+import erebus.rt;
+import erebus.utest.support;
 
 namespace user::testing {
 namespace {
@@ -33,7 +32,7 @@ KTEST(Syscall, a_number_nothing_answers_to_is_not_implemented) {
       DEBUG_LOG | (std::uint64_t{1} << 63),
   };
 
-  for (const std::uint64_t number : NUMBERS) {
+  for (std::uint64_t number : NUMBERS) {
     KEXPECT_EQ(raw_syscall(number), NOT_IMPLEMENTED);
   }
 }
@@ -61,7 +60,7 @@ KTEST(Syscall, keeps_every_register_but_rax_rcx_and_r11) {
                :
                : "rcx", "r11", "memory");
 
-  const std::array<std::uint64_t, 11> after{rbx, rdx, rsi, rdi, r8, r9, r10, r12, r13, r14, r15};
+  std::array<std::uint64_t, 11> after{rbx, rdx, rsi, rdi, r8, r9, r10, r12, r13, r14, r15};
   for (std::size_t i = 0; i < after.size(); ++i) {
     KEXPECT_EQ(after[i], PATTERN | (i + 1));
   }
@@ -93,7 +92,7 @@ KTEST(Syscall, keeps_the_direction_flag) {
 // would show.
 KTEST_ALL_CPUS(Syscall, keeps_the_vector_registers_across_a_sleep, cpu) {
   using Vector = long long __attribute__((vector_size(16)));
-  const auto mark = [cpu](long long lane) {
+  auto mark = [cpu](long long lane) {
     return static_cast<long long>(0xF00D'0000'0000 + (std::uint64_t{cpu} << 16)) + lane;
   };
 
@@ -133,7 +132,7 @@ KTEST(Threads, set_priority_updates_self_and_other_threads) {
                 sys::Error::InvalidArgument);
 
   using namespace ulib::literals;
-  const auto gate = sys::cap::create_notification();
+  auto gate = sys::cap::create_notification();
   KREQUIRE_OK(gate);
 
   struct GateContext {
@@ -156,15 +155,14 @@ KTEST(Threads, set_priority_updates_self_and_other_threads) {
 
   KEXPECT_OK(sys::thread::set_priority(sys::PriorityClass::High, thread->cap()));
 
-  const auto handle =
-      sys::cap::copy(sys::NULL_CAP, thread->cap(), sys::NULL_CAP, sys::CapRights::All);
+  auto handle = sys::cap::copy(sys::NULL_CAP, thread->cap(), sys::NULL_CAP, sys::CapRights::All);
   KREQUIRE_OK(handle);
 
   KEXPECT_OK(sys::ipc::signal(*gate));
   KEXPECT_OK(thread->join());
   KEXPECT_OK(sys::cap::remove(sys::NULL_CAP, *gate));
 
-  const std::uint64_t deadline = sys::time::now() + static_cast<std::uint64_t>((500_ms).to_ns());
+  std::uint64_t deadline = sys::time::now() + static_cast<std::uint64_t>((500_ms).to_ns());
   while (sys::thread::stats(*handle) && sys::time::now() < deadline) {
     sys::thread::yield();
   }

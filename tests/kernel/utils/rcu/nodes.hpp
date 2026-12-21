@@ -1,11 +1,6 @@
 #pragma once
 
-#include <atomic>
-#include <cstdint>
-#include <new>
 
-#include "ktest.hpp"
-#include "memory/heap.hpp"
 
 namespace kernel::testing::rcu_nodes {
 inline void jitter(Rng& rng, std::uint64_t most = 512) noexcept {
@@ -19,14 +14,14 @@ struct Node {
   std::uint64_t link{0};
   std::uint64_t magic{MAGIC};
   std::uint64_t value{0};
-  std::uint64_t check{~std::uint64_t{0}};
+  std::uint64_t check{~0ul};
 };
 
 /// @brief Whether @p node is still what was published, and not something freed or reused.
 [[nodiscard]] inline bool intact(const Node* node) noexcept {
-  const std::uint64_t magic = __atomic_load_n(&node->magic, __ATOMIC_RELAXED);
-  const std::uint64_t value = __atomic_load_n(&node->value, __ATOMIC_RELAXED);
-  const std::uint64_t check = __atomic_load_n(&node->check, __ATOMIC_RELAXED);
+  std::uint64_t magic = __atomic_load_n(&node->magic, __ATOMIC_RELAXED);
+  std::uint64_t value = __atomic_load_n(&node->value, __ATOMIC_RELAXED);
+  std::uint64_t check = __atomic_load_n(&node->check, __ATOMIC_RELAXED);
   return magic == MAGIC && check == ~value;
 }
 
@@ -37,7 +32,7 @@ class Pool {
 
  public:
   [[nodiscard]] bool create() noexcept {
-    const auto cache = memory::heap::KmemCache::create(sizeof(Node), alignof(Node),
+    auto cache = memory::heap::KmemCache::create(sizeof(Node), alignof(Node),
                                                        memory::heap::CacheFlags::Poison);
     m_cache = cache ? *cache : nullptr;
     return m_cache != nullptr;
@@ -52,7 +47,7 @@ class Pool {
   }
 
   [[nodiscard]] Node* make(std::uint64_t value) noexcept {
-    const auto memory = m_cache->alloc();
+    auto memory = m_cache->alloc();
     if (!memory) {
       return nullptr;
     }

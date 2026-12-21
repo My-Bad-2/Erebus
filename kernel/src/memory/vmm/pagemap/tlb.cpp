@@ -1,11 +1,25 @@
-#include "memory/vmm/pagemap/tlb.hpp"
+module;
 
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/percpu.hpp"
-#include "memory/vmm/pagemap/active_pcid.hpp"
-#include "patch/static_call.hpp"
-#include "utils/assert.hpp"
-#include "utils/lock.hpp"
+#include <macros/assert.hpp>
+#include <macros/static_call.hpp>
+
+module erebus.kernel;
+
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :heap_rcu;
+import :pagemap_detail;
+import :percpu;
+import :pmm;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
+import :vma;
 
 namespace kernel::memory::vmm::tlb {
 namespace detail {
@@ -19,17 +33,17 @@ DECLARE_STATIC_CALL(void, tlb_remote_shootdown, PageMap*, VirtualAddress, std::s
 
 struct PcidAccess {
   static void load_legacy(PcidManager& mgr, PageMap* pagemap) noexcept {
-    const std::uint32_t my_cpu = hw::percpu::id();
+    std::uint32_t my_cpu = hw::percpu::id();
     mgr.m_active = pagemap;
     pagemap->cpu_tracker().mark(my_cpu, 0);
     hw::write::cr3(hw::CR3::build_legacy(pagemap->root_phys()));
   }
 
   static void load_pcid(PcidManager& mgr, PageMap* pagemap) noexcept {
-    const std::uint32_t my_cpu = hw::percpu::id();
+    std::uint32_t my_cpu = hw::percpu::id();
     mgr.m_active = pagemap;
 
-    const std::uint64_t key = pagemap->generation();
+    std::uint64_t key = pagemap->generation();
     std::size_t idx = PcidManager::hash(key);
 
     while (true) {
@@ -70,7 +84,7 @@ void flush_everything_cr3() noexcept { hw::write::cr3(hw::read::cr3()); }
 
 // Drops every TLB entry of every PCID, global ones included.
 void flush_everything_pge() noexcept {
-  const hw::CR4 cr4 = hw::read::cr4();
+  hw::CR4 cr4 = hw::read::cr4();
   if (cr4.get_pge()) {
     hw::write::cr4(cr4.with_pge(false));
     hw::write::cr4(cr4);
@@ -140,7 +154,7 @@ void remote_shootdown_ipi(PageMap* pmap, VirtualAddress virt, std::size_t size_b
 
 void remote_shootdown_invlpgb(PageMap* pmap, VirtualAddress virt, std::size_t size_bytes,
                               PageSize stride, std::uint32_t my_cpu) noexcept {
-  const bool global = pmap->is_kernel() || virt.is_upper_half();
+  bool global = pmap->is_kernel() || virt.is_upper_half();
   if (global) {
     // Kernel translations are global and INVLPGB reaches the issuing CPU too.
     ShootdownCoordinator::queue_invlpgb(virt, size_bytes, 0, stride, true);
@@ -181,15 +195,15 @@ void remote_shootdown_invlpgb(PageMap* pmap, VirtualAddress virt, std::size_t si
 
           std::fill_n(spilled_pcids, std::size(spilled_pcids), std::uint64_t{0});
           for (std::size_t i = 0; i < inline_count; ++i) {
-            const std::uint16_t seen = inline_pcids[i];
+            std::uint16_t seen = inline_pcids[i];
             spilled_pcids[seen / 64] |= std::uint64_t{1} << (seen % 64);
           }
 
           using_bitset = true;
         }
 
-        const std::size_t word = remote_pcid / 64;
-        const std::uint64_t bit = std::uint64_t{1} << (remote_pcid % 64);
+        std::size_t word = remote_pcid / 64;
+        std::uint64_t bit = std::uint64_t{1} << (remote_pcid % 64);
 
         if ((spilled_pcids[word] & bit) == 0) {
           ShootdownCoordinator::queue_invlpgb(virt, size_bytes, remote_pcid, stride, false);
@@ -246,7 +260,7 @@ void PcidManager::load(PageMap* pagemap) noexcept {
 }
 
 std::uint16_t PcidManager::get_active_pcid(const PageMap* pagemap) const noexcept {
-  const std::uint64_t key = pagemap->generation();
+  std::uint64_t key = pagemap->generation();
   std::size_t idx = hash(key);
 
   while (true) {
@@ -264,7 +278,7 @@ std::uint16_t PcidManager::get_active_pcid(const PageMap* pagemap) const noexcep
 }
 
 void PcidManager::invalidate_active_pcid(const PageMap* pagemap) noexcept {
-  const std::uint64_t key = pagemap->generation();
+  std::uint64_t key = pagemap->generation();
   std::size_t idx = hash(key);
 
   while (true) {
@@ -289,16 +303,16 @@ void ShootdownCoordinator::local_invalidate(const PageMap* pmap, VirtualAddress 
 
   // The kernel half is present in every map and its leaves are global, so INVLPG reaches it
   // whatever this CPU has loaded. For user maps it matters whether the map is the live one.
-  const bool kernel = pmap->is_kernel() || virt.is_upper_half();
-  const bool current = kernel || pcids.active() == pmap;
-  const std::uint16_t pcid = current ? 0 : pcids.get_active_pcid(pmap);
+  bool kernel = pmap->is_kernel() || virt.is_upper_half();
+  bool current = kernel || pcids.active() == pmap;
+  std::uint16_t pcid = current ? 0 : pcids.get_active_pcid(pmap);
 
   if (!current && pcid == 0) {
     return;  // this CPU holds no translations for the map
   }
 
-  const std::size_t step = get_page_bytes(stride);
-  const std::size_t pages = (size == FLUSH_ALL) ? FLUSH_ALL : klib::maths::div_round_up(size, step);
+  std::size_t step = get_page_bytes(stride);
+  std::size_t pages = (size == FLUSH_ALL) ? FLUSH_ALL : klib::maths::div_round_up(size, step);
 
   if (pages > SINGLE_PAGE_FLUSH_CEILING) {
     if (kernel) {
@@ -327,9 +341,9 @@ void ShootdownCoordinator::queue_invlpgb(VirtualAddress virt, std::size_t size_b
                                          bool global) noexcept {
   // INVLPGB only knows 4 KiB and 2 MiB strides. 1 GiB pages get a 2 MiB stride, which simply
   // invalidates each of them several times.
-  const bool large = stride != PageSize::Size4K;
-  const std::size_t step = large ? PAGE_SIZE_2MB : PAGE_SIZE;
-  const std::size_t pages =
+  bool large = stride != PageSize::Size4K;
+  std::size_t step = large ? PAGE_SIZE_2MB : PAGE_SIZE;
+  std::size_t pages =
       (size_bytes == FLUSH_ALL) ? FLUSH_ALL : klib::maths::div_round_up(size_bytes, step);
 
   hw::InvlpgbContext edx{0};
@@ -357,14 +371,14 @@ void ShootdownCoordinator::queue_invlpgb(VirtualAddress virt, std::size_t size_b
   hw::InvlpgbCount ecx{0};
   ecx.set_large_page_stride(large);
 
-  const std::size_t max_chunk =
+  std::size_t max_chunk =
       static_cast<std::size_t>(g_paging_features.invlpgb_max_count) + 1;  // count is "extra"
 
   std::size_t remaining = pages;
   std::uintptr_t curr_virt = virt.value();
 
   while (remaining > 0) {
-    const std::size_t chunk = std::min(remaining, max_chunk);
+    std::size_t chunk = std::min(remaining, max_chunk);
 
     rax.set_virt_addr(curr_virt >> PAGE_SHIFT_4KB);
     ecx.set_extra_count(static_cast<std::uint16_t>(chunk - 1));
@@ -390,7 +404,7 @@ void ShootdownCoordinator::broadcast(PageMap* pmap, VirtualAddress virt, std::si
   // CPUs.
   hw::percpu::preempt_disable();
   std::atomic_thread_fence(std::memory_order_seq_cst);
-  const std::uint32_t my_cpu = hw::percpu::id();
+  std::uint32_t my_cpu = hw::percpu::id();
 
   if (!pmap->is_kernel() && !virt.is_upper_half() && !pmap->cpu_tracker().has_other_cpus(my_cpu)) {
     local_invalidate(pmap, virt, size_bytes, stride);
@@ -409,18 +423,18 @@ void ShootdownCoordinator::retire(PageMap* pmap) noexcept {
   }
 
   // Only a CPU that loaded the map can have it loaded now, and those are all in its tracker.
-  const auto loaded_it = [](std::uint32_t cpu, const void* map) noexcept {
+  auto loaded_it = [](std::uint32_t cpu, const void* map) noexcept {
     return static_cast<const PageMap*>(map)->cpu_tracker().test(cpu);
   };
 
-  const auto leave_it = [](void* map) noexcept {
+  auto leave_it = [](void* map) noexcept {
     auto* pmap = static_cast<PageMap*>(map);
     PcidManager& pcids = hw::percpu::pcid_manager();
     if (pcids.active() == pmap) {
       pcids.load(PageMap::kernel());
     }
 
-    if (const std::uint16_t pcid = pcids.get_active_pcid(pmap); pcid != 0) {
+    if (std::uint16_t pcid = pcids.get_active_pcid(pmap); pcid != 0) {
       (void)detail::tlb_flush_pcid(pcid);
       pcids.invalidate_active_pcid(pmap);
     }

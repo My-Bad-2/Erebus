@@ -1,22 +1,14 @@
 // Sleepable RCU: readers that sleep and wander between CPUs, writers that wait for exactly them,
 // and a stress run that would show a node freed under a reader that was asleep in its section.
-#include "utils/rcu/srcu.hpp"
+#include <macros/ktest.hpp>
 
-#include <array>
-#include <atomic>
-#include <cstdint>
-#include <time/chrono.hpp>
+import std;
+import erebus.base;
+import erebus.kernel;
+import erebus.ktest.kernel;
 
 #include "../../sched/support.hpp"
-#include "drivers/clock.hpp"
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/smp.hpp"
-#include "ktest.hpp"
-#include "memory/heap.hpp"
 #include "nodes.hpp"
-#include "sched/sleep.hpp"
-#include "utils/logger.hpp"
-#include "utils/rcu/rcu_ptr.hpp"
 
 namespace kernel::testing {
 namespace {
@@ -85,7 +77,7 @@ KTEST(SleepableRcu, works_before_initialize_and_across_it) {
   constinit static rcu::SleepableDomain domain{};
 
   domain.synchronize();
-  const std::uint32_t early = domain.read_lock();
+  std::uint32_t early = domain.read_lock();
   KEXPECT(domain.has_readers(early));
 
   KREQUIRE(domain.initialize());
@@ -133,8 +125,8 @@ KTEST_ALL_CPUS(SleepableRcu, the_sums_never_miss_a_reader_however_many_come_and_
 
   Rng rng{0xC0FE + cpu};
   if (cpu == 0) {
-    const std::uint32_t generation = held.load(std::memory_order_acquire);
-    const klib::TimePoint end = drivers::SystemClock::now() + RUN;
+    std::uint32_t generation = held.load(std::memory_order_acquire);
+    klib::TimePoint end = drivers::SystemClock::now() + RUN;
     std::uint64_t local_looks = 0;
     std::uint64_t local_missed = 0;
     while (drivers::SystemClock::now() < end) {
@@ -150,7 +142,7 @@ KTEST_ALL_CPUS(SleepableRcu, the_sums_never_miss_a_reader_however_many_come_and_
     // often has one or two of them start and end in the middle of it.
     std::uint64_t local_sections = 0;
     while (!stop.load(std::memory_order_acquire)) {
-      const std::uint32_t token = domain.read_lock();
+      std::uint32_t token = domain.read_lock();
       jitter(rng, 64);
       domain.read_unlock(token);
       jitter(rng, 1024);
@@ -237,7 +229,7 @@ KTEST_ALL_CPUS(SleepableRcu, a_reader_held_up_inside_read_lock_is_still_waited_f
 
   if (cpu == SENDER) {
     Rng rng{0x1D};
-    const klib::TimePoint end = drivers::SystemClock::now() + RUN;
+    klib::TimePoint end = drivers::SystemClock::now() + RUN;
     std::uint64_t sent = 0;
     while (drivers::SystemClock::now() < end) {
       sent += hw::ipi::call(READER, HOLD_UP, nullptr, hw::ipi::Wait::No) ? 1 : 0;
@@ -257,7 +249,7 @@ KTEST_ALL_CPUS(SleepableRcu, a_reader_held_up_inside_read_lock_is_still_waited_f
     while (!stop.load(std::memory_order_acquire)) {
       in_read_lock.store(true, std::memory_order_relaxed);
       std::atomic_signal_fence(std::memory_order_seq_cst);
-      const std::uint32_t token = domain.read_lock();
+      std::uint32_t token = domain.read_lock();
       std::atomic_signal_fence(std::memory_order_seq_cst);
       in_read_lock.store(false, std::memory_order_relaxed);
 
@@ -266,7 +258,7 @@ KTEST_ALL_CPUS(SleepableRcu, a_reader_held_up_inside_read_lock_is_still_waited_f
         interrupted.store(false, std::memory_order_relaxed);
         ++local_held_up;
 
-        const klib::TimePoint until = drivers::SystemClock::now() + Duration::microseconds(200);
+        klib::TimePoint until = drivers::SystemClock::now() + Duration::microseconds(200);
         while (drivers::SystemClock::now() < until) {
           local_broken += node != nullptr && !intact(node) ? 1 : 0;
           hw::pause();
@@ -362,7 +354,7 @@ KTEST(SleepableRcu, domains_do_not_wait_for_each_other) {
   KREQUIRE(support::start("sleepy", &sleep_in_a_section, &reader) != nullptr);
   KEXPECT(wait_for([&] { return reader.inside.load(std::memory_order_acquire); }));
 
-  const klib::TimePoint start = drivers::SystemClock::now();
+  klib::TimePoint start = drivers::SystemClock::now();
   idle.synchronize();
   KEXPECT(drivers::SystemClock::now() - start < Duration::milliseconds(50));
   KEXPECT(!reader.left.load(std::memory_order_acquire));
@@ -432,7 +424,7 @@ KTEST(SleepableRcu, sleeping_readers_never_see_freed_memory) {
               Shared& s = *role->shared;
               Rng rng{0x5EED + role->number};
               while (!s.stop.load(std::memory_order_acquire)) {
-                const std::uint64_t dice = rng.next();
+                std::uint64_t dice = rng.next();
                 rcu::SleepableReadGuard guard{s.domain};
                 if (const Node* node = s.slots[dice % SLOTS].load(guard)) {
                   s.broken.fetch_add(intact(node) ? 0 : 1, std::memory_order_relaxed);
@@ -457,7 +449,7 @@ KTEST(SleepableRcu, sleeping_readers_never_see_freed_memory) {
                   Rng rng{0xF00D + role->number};
                   std::uint64_t value = std::uint64_t{role->number} << 48;
                   while (!s.stop.load(std::memory_order_acquire)) {
-                    const std::uint32_t at = static_cast<std::uint32_t>(rng.next() % SLOTS);
+                    std::uint32_t at = static_cast<std::uint32_t>(rng.next() % SLOTS);
                     Node* fresh = s.pool.make(++value);
                     if (fresh == nullptr) {
                       continue;

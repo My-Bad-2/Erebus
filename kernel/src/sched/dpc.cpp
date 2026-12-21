@@ -1,13 +1,21 @@
-#include "sched/dpc.hpp"
+module;
 
-#include <time/chrono.hpp>
-#include <utility>
+#include <macros/assert.hpp>
 
-#include "hal/hal.hpp"
-#include "hal/smp/ipi.hpp"
-#include "hal/smp/percpu.hpp"
-#include "sched/scheduler.hpp"
-#include "utils/assert.hpp"
+module erebus.kernel;
+
+import erebus.base;
+import :base;
+import std;
+import :hal_core;
+import :hal_cpu_io;
+import :hal_drivers;
+import :hal_patch_irq;
+import :percpu;
+import :sched_core;
+import :sched_sync;
+import :thread;
+import :vm;
 
 namespace kernel::sched {
 namespace {
@@ -28,11 +36,11 @@ bool Dpc::queue() noexcept {
     return false;
   }
 
-  const hw::RFlags flags = hw::irq::save();
+  hw::RFlags flags = hw::irq::save();
   percpu::self()->dpcs.add(*this);
-  const bool in_a_thread = !percpu::in_interrupt();
-  const bool interrupts_were_off = !flags.get_interrupt_flag();
-  const bool nothing_else_will = in_a_thread && interrupts_were_off && percpu::can_sleep();
+  bool in_a_thread = !percpu::in_interrupt();
+  bool interrupts_were_off = !flags.get_interrupt_flag();
+  bool nothing_else_will = in_a_thread && interrupts_were_off && percpu::can_sleep();
   hw::irq::restore(flags);
 
   // On the way out of an interrupt this gets looked at anyway. In a thread, the next interrupt may
@@ -71,7 +79,7 @@ void DpcQueue::add(Dpc& dpc) noexcept {
 void DpcQueue::run(Dpc& dpc) noexcept {
   if ((dpc.m_state.fetch_or(Dpc::RUNNING, std::memory_order_acquire) & Dpc::RUNNING) != 0) {
     // Running on another CPU right now, and it is this one's turn after that.
-    const hw::RFlags flags = hw::irq::save();
+    hw::RFlags flags = hw::irq::save();
     add(dpc);
     hw::irq::restore(flags);
     return;

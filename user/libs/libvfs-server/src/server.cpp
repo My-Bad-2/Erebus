@@ -1,9 +1,9 @@
-#include "vfs_server/server.hpp"
+module erebus.vfs_server;
 
-#include <new>
-#include <utility>
-
-#include "sys/syscalls.hpp"
+import std;
+import erebus.base;
+import erebus.rt;
+import erebus.sys;
 
 namespace user::vfs_server {
 using rt::rpc::Reply;
@@ -20,8 +20,8 @@ constexpr std::uint64_t SELF_BELL_BADGE = std::uint64_t{1} << 63;
 FsServer::FsServer(FsBackend& backend, sys::CapId doorbell_notif, MountFlags mount_flags) noexcept
     : m_backend(backend), m_doorbell_notif(doorbell_notif), m_mount_flags(mount_flags) {
   if (!m_doorbell_notif.is_null()) {
-    if (const auto self = sys::cap::mint(sys::NULL_CAP, m_doorbell_notif, sys::NULL_CAP,
-                                         sys::CapRights::Write, SELF_BELL_BADGE)) {
+    if (auto self = sys::cap::mint(sys::NULL_CAP, m_doorbell_notif, sys::NULL_CAP,
+                                   sys::CapRights::Write, SELF_BELL_BADGE)) {
       m_self_bell = *self;
     }
   }
@@ -59,7 +59,7 @@ Rights FsServer::root_rights(MountFlags badge_flags) const noexcept {
 }
 
 FsServer::HandleSlot* FsServer::find_handle(std::uint64_t owner, std::uint32_t handle_id) noexcept {
-  const auto key = std::pair{owner, handle_id};
+  auto key = std::pair{owner, handle_id};
   HandleSlot* slot = m_handles.lower_bound(
       key, [](const HandleSlot& s, const std::pair<std::uint64_t, std::uint32_t>& k) noexcept {
         return s.owner_badge != k.first ? s.owner_badge < k.first : s.handle_id < k.second;
@@ -153,10 +153,10 @@ bool FsServer::check_share_compat(std::uint64_t node_id, Rights rights, ShareMod
     return true;
   }
 
-  const bool want_r = rt::vfs::has_right(rights, Rights::Read);
-  const bool want_w = rt::vfs::has_right(rights, Rights::Write);
-  const bool allow_r = rt::vfs::has_share(share, ShareMode::Read);
-  const bool allow_w = rt::vfs::has_share(share, ShareMode::Write);
+  bool want_r = rt::vfs::has_right(rights, Rights::Read);
+  bool want_w = rt::vfs::has_right(rights, Rights::Write);
+  bool allow_r = rt::vfs::has_share(share, ShareMode::Read);
+  bool allow_w = rt::vfs::has_share(share, ShareMode::Write);
 
   if ((want_r && st->deny_read > 0) || (want_w && st->deny_write > 0)) {
     return false;
@@ -247,9 +247,9 @@ void FsServer::release_handle(HandleSlot* slot) noexcept {
     }
   }
 
-  const std::uint64_t node_id = slot->node_id;
-  const Rights rights = slot->rights;
-  const ShareMode share = slot->share;
+  std::uint64_t node_id = slot->node_id;
+  Rights rights = slot->rights;
+  ShareMode share = slot->share;
 
   m_handles.erase(*slot);
   delete slot;
@@ -318,6 +318,7 @@ void FsServer::release_owner(std::uint64_t owner) noexcept {
     if (slot == nullptr || slot->owner_badge != owner) {
       break;
     }
+
     release_handle(slot);
   }
 
@@ -327,10 +328,10 @@ void FsServer::release_owner(std::uint64_t owner) noexcept {
 }
 
 Reply FsServer::handle_rpc(const rt::rpc::Request& req) noexcept {
-  const auto op = static_cast<FsOp>(req.label());
-  const std::uint64_t raw_badge = req.badge();
-  const std::uint64_t owner = rt::vfs::unpack_badge_owner(raw_badge);
-  const MountFlags badge_flags = rt::vfs::unpack_badge_mount_flags(raw_badge);
+  auto op = static_cast<FsOp>(req.label());
+  std::uint64_t raw_badge = req.badge();
+  std::uint64_t owner = rt::vfs::unpack_badge_owner(raw_badge);
+  MountFlags badge_flags = rt::vfs::unpack_badge_mount_flags(raw_badge);
 
   switch (op) {
     case FsOp::Open:
