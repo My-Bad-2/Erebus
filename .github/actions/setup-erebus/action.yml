@@ -1,12 +1,15 @@
 name: Set up the Erebus build
 description: >-
-  Installs LLVM, Ninja, xorriso and QEMU, puts LLVM first on PATH, and lets QEMU use KVM
-  when the runner has it.
+  Installs LLVM, CMake, Ninja, xorriso and QEMU, puts LLVM and CMake first on PATH, and lets QEMU
+  use KVM when the runner has it.
 
 inputs:
   llvm-version:
     description: Major version of LLVM to build with, from apt.llvm.org
     default: "23"
+  cmake-version:
+    description: Version of CMake to install from Kitware's GitHub releases
+    default: "4.5.2"
 
 outputs:
   accel:
@@ -37,6 +40,26 @@ runs:
 
         # The toolchain file looks for clang, ld.lld and the llvm-* tools by their plain names.
         echo "/usr/lib/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
+
+    - name: Install CMake ${{ inputs.cmake-version }}
+      shell: bash
+      env:
+        CMAKE_VERSION: ${{ inputs.cmake-version }}
+      run: |
+        base="https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION"
+        archive="cmake-$CMAKE_VERSION-linux-x86_64.tar.gz"
+        sums="cmake-$CMAKE_VERSION-SHA-256.txt"
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp"' EXIT
+
+        curl -fsSL -o "$tmp/$archive" "$base/$archive"
+        curl -fsSL -o "$tmp/$sums" "$base/$sums"
+        (cd "$tmp" && grep "  $archive\$" "$sums" | sha256sum -c -)
+
+        sudo mkdir -p /opt/cmake
+        sudo tar -xzf "$tmp/$archive" -C /opt/cmake --strip-components=1
+        echo "/opt/cmake/bin" >> "$GITHUB_PATH"
+        /opt/cmake/bin/cmake --version
 
     - name: Enable KVM
       id: kvm

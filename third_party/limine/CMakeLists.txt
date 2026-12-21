@@ -6,13 +6,13 @@ include(FetchContent)
 
 set(
   EREBUS_LIMINE_URL
-  "https://github.com/Limine-Bootloader/Limine/releases/download/v12.11.3/limine-binary.tar.gz"
+  "https://github.com/Limine-Bootloader/Limine/releases/download/v12.12.0/limine-binary.tar.gz"
   CACHE STRING
   "Archive of prebuilt Limine binaries"
 )
 set(
   EREBUS_LIMINE_SHA256
-  "1bd3116e73f58024abd4b288e6045aa5b2b74a3be5326820c7b06a0a9a6d30e6"
+  "c79f417dbda8f431c6907f1306da83205fe4200130d7d5011786d290e860ff40"
   CACHE STRING
   "SHA-256 of that archive"
 )

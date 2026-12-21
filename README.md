@@ -19,7 +19,7 @@ Erebus is a hobby kernel for x86-64 systems. It's experimental for now, don't ex
 Prerequisites:
 
 - Clang and LLD (CI uses LLVM 23).
-- CMake 3.28 or newer.
+- CMake 4.5 or newer.
 - xorriso.
 - QEMU (`qemu-system-x86_64`) and Python 3.
 - Doxygen and Graphviz (Optional).

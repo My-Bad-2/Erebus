@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.28...4.4)
+cmake_minimum_required(VERSION 4.5)
 
 # Point CMake 4.5's native `import std` synthesis at the freestanding P3286 manifest
 # before project() runs compiler feature detection.
