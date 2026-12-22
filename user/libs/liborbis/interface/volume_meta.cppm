@@ -327,6 +327,22 @@ Result<void> Volume<Dev, Cache, Rt>::reclaim_inode_data_and_record(const InodeVa
     return r;
   }
 
+  if (quotas_enabled()) {
+    if (inode.blocks == 0 && inode.size > 0) {
+      if (auto qb = quota_check_and_bill_bytes(inode.uid, -static_cast<std::int64_t>(inode.size), 0,
+                                               gen, AllocClass::Reclaim);
+          !qb) {
+        return qb;
+      }
+    }
+
+    if (auto qi = quota_check_and_bill_inode(inode.uid, -1, gen, AllocClass::Reclaim); !qi) {
+      return qi;
+    }
+  }
+
+  (void)m_inode_parent_hint.erase(inode.object_id);
+  (void)m_inode_stream_hint.erase(inode.object_id);
   return erase_main_record(inode_key(inode.object_id), gen, cls);
 }
 
@@ -540,6 +556,7 @@ Result<std::uint64_t> Volume<Dev, Cache, Rt>::lookup(std::uint64_t dir_ino,
     return std::unexpected(ent.error());
   }
 
+  (void)m_inode_parent_hint.insert(ent->hdr.target_ino, dir_ino);
   return ent->hdr.target_ino;
 }
 
@@ -604,10 +621,19 @@ Result<std::uint64_t> Volume<Dev, Cache, Rt>::create_file(std::uint64_t dir_ino,
     return std::unexpected(r.error());
   }
 
+  if (auto q = quota_check_and_bill_inode(inode.uid, 1, gen, AllocClass::User); !q) {
+    return std::unexpected(q.error());
+  }
+
+  if (auto inh = inherit_parent_policy(dir_ino, new_ino, gen, AllocClass::User); !inh) {
+    return std::unexpected(inh.error());
+  }
+
   if (auto r = tx.commit(); !r) {
     return std::unexpected(r.error());
   }
 
+  (void)m_inode_parent_hint.insert(new_ino, dir_ino);
   return new_ino;
 }
 
@@ -675,6 +701,14 @@ Result<std::uint64_t> Volume<Dev, Cache, Rt>::mkdir(std::uint64_t dir_ino, std::
   dir->nlink += 1;
   if (auto r = insert_dirent(*dir, name, new_ino, FileType::Directory, gen); !r) {
     return std::unexpected(r.error());
+  }
+
+  if (auto q = quota_check_and_bill_inode(inode.uid, 1, gen, AllocClass::User); !q) {
+    return std::unexpected(q.error());
+  }
+
+  if (auto inh = inherit_parent_policy(dir_ino, new_ino, gen, AllocClass::User); !inh) {
+    return std::unexpected(inh.error());
   }
 
   if (auto r = tx.commit(); !r) {
@@ -752,6 +786,16 @@ Result<std::uint64_t> Volume<Dev, Cache, Rt>::symlink(std::uint64_t dir_ino, std
 
   if (auto r = insert_dirent(*dir, name, new_ino, FileType::Symlink, gen); !r) {
     return std::unexpected(r.error());
+  }
+
+  if (auto q = quota_check_and_bill_inode(inode.uid, 1, gen, AllocClass::User); !q) {
+    return std::unexpected(q.error());
+  }
+
+  if (auto qb = quota_check_and_bill_bytes(inode.uid, static_cast<std::int64_t>(target.size()), 0,
+                                           gen, AllocClass::User);
+      !qb) {
+    return std::unexpected(qb.error());
   }
 
   if (auto r = tx.commit(); !r) {
@@ -1183,6 +1227,7 @@ Result<void> Volume<Dev, Cache, Rt>::rename(std::uint64_t old_dir_ino, std::stri
     return r;
   }
 
+  (void)m_inode_parent_hint.insert(src_ent->hdr.target_ino, new_dir_ino);
   return tx.commit();
 }
 
@@ -1270,10 +1315,17 @@ Result<void> Volume<Dev, Cache, Rt>::chown(std::uint64_t ino, std::uint32_t uid,
     return r;
   }
 
+  std::uint64_t gen = m_sb.generation + 1;
+  if (inode->uid != uid) {
+    if (auto q = quota_transfer_inode(*inode, uid, gen); !q) {
+      return q;
+    }
+  }
+
   inode->uid = uid;
   inode->gid = gid;
   inode->ctime_ns = m_rt.now_ns();
-  if (auto r = write_inode(*inode, m_sb.generation + 1, AllocClass::User); !r) {
+  if (auto r = write_inode(*inode, gen, AllocClass::User); !r) {
     return r;
   }
 

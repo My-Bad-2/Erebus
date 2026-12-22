@@ -16,6 +16,7 @@ struct FormatOptions {
   CompressionCodec compression{CompressionCodec::None};
   VolumePolicyFlags policy_flags{VolumePolicyFlags::None};
   std::optional<VolumeKey> kek{};
+  RedundancyProfile meta_redundancy{RedundancyProfile::Single};
 };
 
 struct DirEntryView {
@@ -237,5 +238,80 @@ struct PressureReclaimStats {
   std::size_t flushed_dirty_pages{0};
   std::size_t reclaimed_clean_pages{0};
   bool synced_epoch{false};
+};
+
+struct SegmentAllocStats {
+  std::uint64_t effective_segment_blocks{0};
+  std::array<std::uint64_t, ALLOC_STREAM_COUNT> stream_alloc_blocks{};
+  std::array<std::uint64_t, ALLOC_STREAM_COUNT> stream_active_seg{};
+  std::array<bool, ALLOC_STREAM_COUNT> stream_active{};
+  std::uint64_t slab_opens{0};
+  std::uint64_t slab_hits{0};
+  std::uint64_t slab_evictions{0};
+  std::uint64_t fallback_allocs{0};
+};
+
+// Composite RMAP key ordered by physical_lba first so per-segment range scans run in
+// O(log N + live extents in segment) and naturally group all reflinked owners of a shared extent.
+struct RmapKey {
+  std::uint64_t physical_lba{0};
+  std::uint64_t object_id{0};
+  std::uint64_t logical_offset{0};
+  std::uint16_t disambiguator{0};
+  std::uint16_t reserved0{0};
+  std::uint32_t reserved1{0};
+
+  [[nodiscard]] constexpr std::strong_ordering operator<=>(const RmapKey& rhs) const noexcept =
+      default;
+};
+static_assert(sizeof(RmapKey) == 32);
+
+struct GcOptions {
+  std::uint32_t max_segments{1};
+  std::uint32_t max_relocate_blocks{256};  // I/O QoS token budget per call
+  std::uint8_t min_free_percent{25};       // Only pick segments with >= this % free
+  bool relocate_metadata{true};
+  bool checkpoint{true};
+};
+
+struct GcStats {
+  std::uint64_t segments_scanned{0};
+  std::uint64_t segments_evacuated{0};
+  std::uint64_t extents_relocated{0};
+  std::uint64_t blocks_relocated{0};
+  std::uint64_t metadata_nodes_relocated{0};
+  bool budget_exhausted{false};
+};
+
+struct ShrinkStats {
+  std::uint64_t old_total_blocks{0};
+  std::uint64_t new_total_blocks{0};
+  std::uint64_t extents_relocated{0};
+  std::uint64_t blocks_relocated{0};
+  std::uint64_t metadata_nodes_relocated{0};
+};
+
+struct DedupStats {
+  std::uint64_t extents_scanned{0};
+  std::uint64_t extents_deduped{0};
+  std::uint64_t blocks_saved{0};
+  std::uint64_t hints_recorded{0};
+};
+
+struct ScrubOptions {
+  std::uint64_t max_extents{0};  // 0 = scrub all extents; > 0 caps per-call work (QoS budget)
+  bool verify_data_checksums{true};
+  bool verify_snapshots{true};
+  bool bypass_cache{true};
+};
+
+struct ScrubStats {
+  std::uint64_t metadata_nodes_checked{0};
+  std::uint64_t extents_checked{0};
+  std::uint64_t encrypted_extents_checked{0};
+  std::uint64_t encrypted_extents_skipped_locked{0};
+  std::uint64_t checksum_errors{0};
+  std::uint64_t metadata_self_heals{0};
+  std::uint64_t data_self_heals{0};
 };
 }  // namespace orbis

@@ -153,6 +153,58 @@ class ExtentMap {
     return std::nullopt;
   }
 
+  // Finds the lowest contiguous run of `blocks` withing [range_lo, range_hi) without mutating.
+  [[nodiscard]] std::optional<std::uint64_t> find_in_range(std::uint64_t range_lo,
+                                                           std::uint64_t range_hi,
+                                                           std::uint64_t blocks) const noexcept {
+    if (blocks == 0 || range_lo >= range_hi || (range_hi - range_lo) < blocks ||
+        m_total_blocks < blocks) {
+      return std::nullopt;
+    }
+
+    // Check if an extent starting below range_lo extends far enough into [range_lo, range_hi).
+    std::uint64_t fk = 0;
+    std::uint64_t fv = 0;
+    if (m_tree.get_floor(range_lo, fk, fv)) {
+      std::uint64_t f_end = fk + fv;
+      if (fk < range_lo && f_end > range_lo) {
+        std::uint64_t avail = std::min(f_end, range_hi) - range_lo;
+        if (avail >= blocks) {
+          return range_lo;
+        }
+      }
+    }
+
+    std::optional<std::uint64_t> found{};
+    m_tree.range(range_lo, range_hi - 1,
+                 [&](const std::uint64_t& k, const std::uint64_t& v) noexcept {
+                   std::uint64_t avail_end = std::min(k + v, range_hi);
+                   if (avail_end > k && (avail_end - k) >= blocks) {
+                     found = k;
+                     return false;
+                   }
+
+                   return true;
+                 });
+    return found;
+  }
+
+  // Atomic First-fit allocation strictly inside [range_lo, range_hi]
+  [[nodiscard]] std::optional<std::uint64_t> alloc_in_range(std::uint64_t range_lo,
+                                                            std::uint64_t range_hi,
+                                                            std::uint64_t blocks) noexcept {
+    auto cand = find_in_range(range_lo, range_hi, blocks);
+    if (!cand) {
+      return std::nullopt;
+    }
+
+    if (!carve(*cand, blocks)) {
+      return std::nullopt;
+    }
+
+    return cand;
+  }
+
   // Removes [lba, lba + len) from the map (used for WAL recovery, alloc_root carving, and
   // snapshot live-set subtraction).
   [[nodiscard]] Result<void> carve(std::uint64_t lba, std::uint64_t len) noexcept {
@@ -248,6 +300,31 @@ class ExtentMap {
     }
 
     return prev_k <= lba && prev_k + prev_v >= *end;
+  }
+
+  [[nodiscard]] bool overlaps(std::uint64_t lba, std::uint64_t len) const noexcept {
+    if (len == 0 || m_total_blocks == 0) {
+      return false;
+    }
+
+    auto end = ulib::maths::checked_add(lba, len);
+    if (!end) {
+      return false;
+    }
+
+    std::uint64_t prev_k = 0;
+    std::uint64_t prev_v = 0;
+    if (m_tree.get_floor(lba, prev_k, prev_v) && prev_k + prev_v > lba) {
+      return true;
+    }
+
+    bool hit = false;
+    m_tree.range(lba, *end - 1, [&](const std::uint64_t&, const std::uint64_t&) noexcept {
+      hit = true;
+      return false;
+    });
+
+    return hit;
   }
 
   [[nodiscard]] Result<void> clone_from(const ExtentMap& other) noexcept {

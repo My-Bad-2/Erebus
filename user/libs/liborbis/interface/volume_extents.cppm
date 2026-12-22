@@ -5,6 +5,20 @@ import erebus.libc;
 export import :volume_decl;
 
 namespace orbis {
+namespace detail {
+inline void xor_block_inplace(std::span<std::byte, BLOCK_SIZE> dst,
+                              std::span<const std::byte, BLOCK_SIZE> src) noexcept {
+  for (std::size_t off = 0; off < BLOCK_SIZE; off += sizeof(std::uint64_t)) {
+    std::uint64_t a = 0;
+    std::uint64_t b = 0;
+    std::memcpy(&a, dst.data() + off, sizeof(a));
+    std::memcpy(&b, src.data() + off, sizeof(b));
+    a ^= b;
+    std::memcpy(dst.data() + off, &a, sizeof(a));
+  }
+}
+}  // namespace detail
+
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<std::optional<typename Volume<Dev, Cache, Rt>::CoveringExtent>>
 Volume<Dev, Cache, Rt>::find_covering_extent(std::uint64_t ino,
@@ -113,6 +127,14 @@ Result<void> Volume<Dev, Cache, Rt>::promote_inline_to_extent(std::uint64_t ino,
     return std::unexpected(FsError::CorruptNode);
   }
 
+  if (quotas_enabled() && existing->second > 0) {
+    if (auto q = quota_check_and_bill_bytes(inode.uid, -static_cast<std::int64_t>(existing->second),
+                                            0, gen, AllocClass::Reclaim);
+        !q) {
+      return q;
+    }
+  }
+
   auto written = write_transformed_extent(ino, 0, page.span(), cls);
   if (!written) {
     return std::unexpected(written.error());
@@ -139,6 +161,14 @@ Result<void> Volume<Dev, Cache, Rt>::erase_extents_in_range(std::uint64_t ino,
                                                             std::uint64_t range_end,
                                                             std::uint64_t gen,
                                                             AllocClass cls) noexcept {
+  std::uint32_t owner_uid = 0;
+  bool track_quota = quotas_enabled();
+  if (track_quota) {
+    if (auto iv = read_inode(ino); iv) {
+      owner_uid = iv->uid;
+    }
+  }
+
   while (true) {
     std::optional<Key> to_erase{};
     ExtentPtr found_ext{};
@@ -195,9 +225,7 @@ Result<void> Volume<Dev, Cache, Rt>::erase_extents_in_range(std::uint64_t ino,
     }
 
     if (!erebus::has_flag(found_flags, ValFlags::Unwritten) && found_ext.physical_len > 0) {
-      if (auto r = free_extent_blocks(found_ext.physical_lba, found_ext.physical_len / BLOCK_SIZE,
-                                      found_ext.generation);
-          !r) {
+      if (auto r = quota_free_extent(owner_uid, found_ext, gen); !r) {
         return r;
       }
     }
@@ -207,6 +235,14 @@ Result<void> Volume<Dev, Cache, Rt>::erase_extents_in_range(std::uint64_t ino,
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<void> Volume<Dev, Cache, Rt>::erase_all_extents(std::uint64_t ino, std::uint64_t gen,
                                                        AllocClass cls) noexcept {
+  std::uint32_t owner_uid = 0;
+  bool track_quota = quotas_enabled();
+  if (track_quota) {
+    if (auto iv = read_inode(ino); iv) {
+      owner_uid = iv->uid;
+    }
+  }
+
   while (true) {
     std::optional<Key> to_erase{};
     ExtentPtr found_ext{};
@@ -246,9 +282,7 @@ Result<void> Volume<Dev, Cache, Rt>::erase_all_extents(std::uint64_t ino, std::u
     }
 
     if (!erebus::has_flag(found_flags, ValFlags::Unwritten) && found_ext.physical_len > 0) {
-      if (auto r = free_extent_blocks(found_ext.physical_lba, found_ext.physical_len / BLOCK_SIZE,
-                                      found_ext.generation);
-          !r) {
+      if (auto r = quota_free_extent(owner_uid, found_ext, gen); !r) {
         return r;
       }
     }
@@ -313,7 +347,7 @@ Result<void> Volume<Dev, Cache, Rt>::compact_range(std::uint64_t ino, InodeVal& 
     }
   }
 
-  auto written = write_transformed_extent(ino, range_start, buf.span(), cls);
+  auto written = write_transformed_extent(ino, range_start, buf.span(), cls, AllocStream::Cold);
   if (enc_vol) {
     ulib::crypto::secure_zero(buf.span());
   }
@@ -787,6 +821,15 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::write(std::uint64_t ino, std::uint64
 
     std::memcpy(buf.data() + offset, data.data(), data.size());
 
+    if (quotas_enabled() && new_size > inode->size) {
+      if (auto q = quota_check_and_bill_bytes(inode->uid,
+                                              static_cast<std::int64_t>(new_size - inode->size), 0,
+                                              gen, AllocClass::User);
+          !q) {
+        return std::unexpected(q.error());
+      }
+    }
+
     if (auto r = put_main_record(inline_key(ino),
                                  std::span{buf.data(), static_cast<std::size_t>(new_size)}, gen,
                                  AllocClass::User);
@@ -811,6 +854,14 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::write(std::uint64_t ino, std::uint64
   if (inode->blocks == 0 && inode->size > 0) {
     bool overwriting_all_blk0 = (offset == 0 && data.size() >= BLOCK_SIZE);
     if (overwriting_all_blk0) {
+      if (quotas_enabled()) {
+        if (auto q = quota_check_and_bill_bytes(inode->uid, -static_cast<std::int64_t>(inode->size),
+                                                0, gen, AllocClass::Reclaim);
+            !q) {
+          return std::unexpected(q.error());
+        }
+      }
+
       if (auto r = erase_main_record(inline_key(ino), gen, AllocClass::User);
           !r && r.error() != FsError::NotFound) {
         return std::unexpected(r.error());
@@ -830,9 +881,8 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::write(std::uint64_t ino, std::uint64
         return r;
       }
 
-      if (!erebus::has_flag(cov->flags, ValFlags::Unwritten)) {
-        return free_extent_blocks(cov->ptr.physical_lba, cov->ptr.physical_len / BLOCK_SIZE,
-                                  cov->ptr.generation);
+      if (!erebus::has_flag(cov->flags, ValFlags::Unwritten) && cov->ptr.physical_len > 0) {
+        return quota_free_extent(inode->uid, cov->ptr, gen);
       }
 
       return {};
@@ -1177,6 +1227,14 @@ Result<void> Volume<Dev, Cache, Rt>::truncate(std::uint64_t ino, std::uint64_t n
 
   if (new_size == 0) {
     if (inode->blocks == 0) {
+      if (quotas_enabled() && inode->size > 0) {
+        if (auto q = quota_check_and_bill_bytes(inode->uid, -static_cast<std::int64_t>(inode->size),
+                                                0, gen, AllocClass::Reclaim);
+            !q) {
+          return q;
+        }
+      }
+
       if (auto r = erase_main_record(inline_key(ino), gen, AllocClass::Reclaim);
           !r && r.error() != FsError::NotFound) {
         return r;
@@ -1194,6 +1252,15 @@ Result<void> Volume<Dev, Cache, Rt>::truncate(std::uint64_t ino, std::uint64_t n
       auto res = get_main_record(inline_key(ino), buf);
       if (!res && res.error() != FsError::NotFound) {
         return std::unexpected(res.error());
+      }
+
+      if (quotas_enabled()) {
+        if (auto q = quota_check_and_bill_bytes(inode->uid,
+                                                -static_cast<std::int64_t>(inode->size - new_size),
+                                                0, gen, AllocClass::Reclaim);
+            !q) {
+          return q;
+        }
       }
 
       if (res && res->second > new_size) {
@@ -1331,9 +1398,7 @@ Result<void> Volume<Dev, Cache, Rt>::truncate(std::uint64_t ino, std::uint64_t n
               return r;
             }
 
-            if (auto r = free_extent_blocks(straddle_ext.physical_lba, phys_blks,
-                                            straddle_ext.generation);
-                !r) {
+            if (auto r = quota_free_extent(inode->uid, straddle_ext, gen); !r) {
               return r;
             }
           }
@@ -1387,10 +1452,7 @@ Result<void> Volume<Dev, Cache, Rt>::truncate(std::uint64_t ino, std::uint64_t n
               return r;
             }
 
-            if (auto r = free_extent_blocks((*cov)->ptr.physical_lba,
-                                            (*cov)->ptr.physical_len / BLOCK_SIZE,
-                                            (*cov)->ptr.generation);
-                !r) {
+            if (auto r = quota_free_extent(inode->uid, (*cov)->ptr, gen); !r) {
               return r;
             }
           } else {
@@ -1446,9 +1508,7 @@ Result<void> Volume<Dev, Cache, Rt>::truncate(std::uint64_t ino, std::uint64_t n
         }
 
         if (!erebus::has_flag(flags, ValFlags::Unwritten) && ext.physical_len > 0) {
-          if (auto r = free_extent_blocks(ext.physical_lba, ext.physical_len / BLOCK_SIZE,
-                                          ext.generation);
-              !r) {
+          if (auto r = quota_free_extent(inode->uid, ext, gen); !r) {
             return r;
           }
         }
@@ -1460,6 +1520,14 @@ Result<void> Volume<Dev, Cache, Rt>::truncate(std::uint64_t ino, std::uint64_t n
   } else if (inode->blocks == 0 && new_size > MAX_INLINE_DATA_BYTES && inode->size > 0) {
     if (auto r = promote_inline_to_extent(ino, *inode, gen, AllocClass::User); !r) {
       return r;
+    }
+  } else if (inode->blocks == 0 && new_size > inode->size && new_size <= MAX_INLINE_DATA_BYTES &&
+             quotas_enabled()) {
+    if (auto q = quota_check_and_bill_bytes(inode->uid,
+                                            static_cast<std::int64_t>(new_size - inode->size), 0,
+                                            gen, AllocClass::User);
+        !q) {
+      return q;
     }
   }
 
@@ -1541,7 +1609,7 @@ std::array<std::byte, 58> Volume<Dev, Cache, Rt>::build_extent_aad(std::uint64_t
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<std::pair<ExtentPtr, ValFlags>> Volume<Dev, Cache, Rt>::write_transformed_extent(
     std::uint64_t ino, std::uint64_t logical_offset, std::span<const std::byte> plaintext,
-    AllocClass cls) noexcept {
+    AllocClass cls, std::optional<AllocStream> stream_override) noexcept {
   if (plaintext.empty() || (plaintext.size() % BLOCK_SIZE) != 0 ||
       plaintext.size() > MAX_EXTENT_BYTES) [[unlikely]] {
     return std::unexpected(FsError::InvalidArgument);
@@ -1558,11 +1626,29 @@ Result<std::pair<ExtentPtr, ValFlags>> Volume<Dev, Cache, Rt>::write_transformed
     }
   }
 
+  auto pol = read_storage_policy(ino);
+  if (!pol) {
+    return std::unexpected(pol.error());
+  }
+
   std::uint32_t logical_blocks = static_cast<std::uint32_t>(plaintext.size() / BLOCK_SIZE);
   bool strict_conf =
-      erebus::has_flag(m_sb.crypto.policy_flags, VolumePolicyFlags::StrictConfidential);
-  bool try_compress = (m_sb.crypto.default_compression == CompressionCodec::Lz4) &&
-                      !(encrypt && strict_conf) && (logical_blocks >= 2);
+      erebus::has_flag(m_sb.crypto.policy_flags, VolumePolicyFlags::StrictConfidential) ||
+      (*pol && erebus::has_flag((*pol)->mask, PolicyFieldMask::StrictConfidential) &&
+       (*pol)->strict_confidential != 0);
+
+  CompressionCodec desired_codec = m_sb.crypto.default_compression;
+  if (*pol) {
+    if (erebus::has_flag((*pol)->mask, PolicyFieldMask::Compression)) {
+      desired_codec = (*pol)->compression;
+    } else if (erebus::has_flag((*pol)->mask, PolicyFieldMask::Profile) &&
+               (*pol)->profile == WorkloadProfile::ArchiveImmutable) {
+      desired_codec = CompressionCodec::Lz4;
+    }
+  }
+
+  bool try_compress = (desired_codec == CompressionCodec::Lz4) && !(encrypt && strict_conf) &&
+                      (logical_blocks >= 2);
 
   AlignedPage<Cache> staged{};
   std::span<const std::byte> phys_ro = plaintext;
@@ -1656,8 +1742,47 @@ Result<std::pair<ExtentPtr, ValFlags>> Volume<Dev, Cache, Rt>::write_transformed
     }
   }
 
-  // Step 2: Allocate physical blocks and build ExtentPtr.
-  auto new_lba = alloc_blocks(phys_blocks, cls);
+  // Step 2: Check quota (if enabled), resolve tier/redundancy, classify stream, allocate stored
+  // blocks, and build ExtentPtr.
+  std::uint32_t phys_bytes = phys_blocks * BLOCK_SIZE;
+  if (quotas_enabled()) {
+    auto ino_v = read_inode(ino);
+    if (!ino_v) {
+      if (encrypt && staged.valid()) {
+        ulib::crypto::secure_zero(staged.span());
+      }
+
+      return std::unexpected(ino_v.error());
+    }
+
+    if (auto q = quota_check_and_bill_bytes(ino_v->uid, static_cast<std::int64_t>(phys_bytes), 0,
+                                            m_sb.generation + 1, cls);
+        !q) {
+      if (encrypt && staged.valid()) {
+        ulib::crypto::secure_zero(staged.span());
+      }
+
+      return std::unexpected(q.error());
+    }
+  }
+
+  DeviceTier tier = (*pol && erebus::has_flag((*pol)->mask, PolicyFieldMask::Tier))
+                        ? (*pol)->target_tier
+                        : DeviceTier::NvmeFast;
+  RedundancyProfile red = (*pol && erebus::has_flag((*pol)->mask, PolicyFieldMask::Redundancy))
+                              ? (*pol)->redundancy
+                              : RedundancyProfile::Single;
+  std::uint16_t dev_id = select_device_for_tier(tier);
+  std::uint32_t stored_blocks = redundancy_physical_blocks(phys_blocks, red);
+
+  AllocStream stream = stream_override.value_or(
+      classify_write_stream(ino, logical_offset, logical_blocks, /*is_compaction=*/false, *pol));
+  bool use_small_slab = (dev_id == 0) && (red == RedundancyProfile::Single) &&
+                        (cls == AllocClass::User) && (stream == AllocStream::Hot) &&
+                        (logical_offset == 0) && (stored_blocks <= SMALL_FILE_MAX_BLOCKS);
+
+  auto new_lba = use_small_slab ? alloc_small_file_blocks(ino, stored_blocks, cls)
+                                : alloc_blocks(stored_blocks, cls, stream);
   if (!new_lba) {
     if (encrypt && staged.valid()) {
       ulib::crypto::secure_zero(staged.span());
@@ -1671,7 +1796,9 @@ Result<std::pair<ExtentPtr, ValFlags>> Volume<Dev, Cache, Rt>::write_transformed
   }
 
   ExtentPtr ext{};
-  ext.physical_len = phys_blocks * BLOCK_SIZE;
+  ext.device_id = dev_id;
+  ext.tier_and_profile = pack_tier_and_profile(tier, red);
+  ext.physical_len = phys_bytes;  // Single-copy payload byte length.
   ext.physical_lba = *new_lba;
   ext.logical_len = plaintext.size();
   ext.generation = m_sb.next_extent_gen++;
@@ -1701,8 +1828,36 @@ Result<std::pair<ExtentPtr, ValFlags>> Volume<Dev, Cache, Rt>::write_transformed
     ext.checksum = ulib::crypto::Blake3::hash<16>(phys_ro);
   }
 
-  // Step 4: Write physical blocks to storage.
-  auto wr = write_blocks(*new_lba, phys_blocks, phys_ro);
+  // Step 4: Write primary + redundancy stripes on ext.device_id (passing FDP stream hint).
+  auto wr = write_blocks_on(ext.device_id, *new_lba, phys_blocks, phys_ro, /*fua=*/false, stream);
+
+  if (wr && (red == RedundancyProfile::Mirror2 || red == RedundancyProfile::Mirror3)) {
+    std::uint32_t copies = (red == RedundancyProfile::Mirror3) ? 3u : 2u;
+    for (std::uint32_t c = 1; c < copies && wr; ++c) {
+      wr = write_blocks_on(ext.device_id, *new_lba + static_cast<std::uint64_t>(c) * phys_blocks,
+                           phys_blocks, phys_ro, /*fua=*/false, stream);
+    }
+  } else if (wr && red == RedundancyProfile::EcRs) {
+    AlignedPage<Cache> parity_buf{m_cache, BLOCK_SIZE};
+    if (!parity_buf.valid()) [[unlikely]] {
+      wr = std::unexpected(FsError::OutOfMemory);
+    } else {
+      parity_buf.zero();
+      auto parity_span = parity_buf.span().first(BLOCK_SIZE);
+      for (std::uint32_t b = 0; b < phys_blocks; ++b) {
+        auto blk = phys_ro.subspan(static_cast<std::size_t>(b) * BLOCK_SIZE, BLOCK_SIZE);
+        detail::xor_block_inplace(parity_span.template first<BLOCK_SIZE>(),
+                                  blk.template first<BLOCK_SIZE>());
+      }
+
+      wr = write_blocks_on(ext.device_id, *new_lba + phys_blocks, 1, parity_span, /*fua=*/false,
+                           stream);
+      if (encrypt) {
+        ulib::crypto::secure_zero(parity_buf.span());
+      }
+    }
+  }
+
   if (encrypt && staged.valid()) {
     ulib::crypto::secure_zero(staged.span());
   }
@@ -1733,6 +1888,7 @@ Result<void> Volume<Dev, Cache, Rt>::read_and_verify_extent_range(
 
   CompressionCodec codec = extent_compression(ext);
   EncAlgo enc = extent_encryption(ext);
+  RedundancyProfile red = extent_redundancy(ext);
   bool is_comp = erebus::has_flag(flags, ValFlags::Compressed);
   bool is_enc = erebus::has_flag(flags, ValFlags::Encrypted);
 
@@ -1741,59 +1897,66 @@ Result<void> Volume<Dev, Cache, Rt>::read_and_verify_extent_range(
     return std::unexpected(FsError::CorruptNode);
   }
 
-  // Fast path: unencrypted, uncompressed extent (single pass, zero extra allocation).
-  if (!is_enc && !is_comp) {
+  // Fast path: unencrypted, uncompressed extent on device 0 (single pass, zero extra allocation).
+  // If primary read or checksum fails on a redundant profile, fall through to self-healing below.
+  if (!is_enc && !is_comp && ext.device_id == 0) {
     if (ext.physical_len != ext.logical_len) [[unlikely]] {
       return std::unexpected(FsError::CorruptNode);
     }
 
     if (phys_blocks == 1) {
       auto pinned = m_block_cache.get_or_read(ext.physical_lba, ino);
-      if (!pinned) {
-        return std::unexpected(pinned.error());
+      if (pinned && ulib::crypto::Blake3::hash<16>(pinned->span()) == ext.checksum) {
+        std::memcpy(out.data(), pinned->data() + static_cast<std::size_t>(byte_off_in_ext),
+                    out.size());
+        return {};
       }
 
-      if (ulib::crypto::Blake3::hash<16>(pinned->span()) != ext.checksum) [[unlikely]] {
-        return std::unexpected(FsError::ChecksumMismatch);
+      if (red == RedundancyProfile::Single) {
+        return std::unexpected(pinned ? FsError::ChecksumMismatch : pinned.error());
+      }
+    } else {
+      std::uint64_t range_end = byte_off_in_ext + out.size();
+      ulib::crypto::Blake3 hasher{};
+      FsError fast_err = FsError::Ok;
+      for (std::uint32_t b = 0; b < phys_blocks; ++b) {
+        auto pinned = m_block_cache.get_or_read(ext.physical_lba + b, ino);
+        if (!pinned) {
+          fast_err = pinned.error();
+          break;
+        }
+
+        hasher.update(pinned->span());
+        std::uint64_t blk_start = static_cast<std::uint64_t>(b) * BLOCK_SIZE;
+        std::uint64_t blk_end = blk_start + BLOCK_SIZE;
+        if (blk_end > byte_off_in_ext && blk_start < range_end) {
+          std::uint64_t copy_start = std::max(blk_start, byte_off_in_ext);
+          std::uint64_t copy_end = std::min(blk_end, range_end);
+          std::memcpy(out.data() + static_cast<std::size_t>(copy_start - byte_off_in_ext),
+                      pinned->data() + static_cast<std::size_t>(copy_start - blk_start),
+                      static_cast<std::size_t>(copy_end - copy_start));
+        }
       }
 
-      std::memcpy(out.data(), pinned->data() + static_cast<std::size_t>(byte_off_in_ext),
-                  out.size());
-      return {};
-    }
+      if (fast_err == FsError::Ok) {
+        Checksum128 digest{};
+        hasher.finalize(digest);
+        if (digest == ext.checksum) {
+          return {};
+        }
 
-    std::uint64_t range_end = byte_off_in_ext + out.size();
-    ulib::crypto::Blake3 hasher{};
-    for (std::uint32_t b = 0; b < phys_blocks; ++b) {
-      auto pinned = m_block_cache.get_or_read(ext.physical_lba + b, ino);
-      if (!pinned) {
-        std::memset(out.data(), 0, out.size());
-        return std::unexpected(pinned.error());
+        fast_err = FsError::ChecksumMismatch;
       }
 
-      hasher.update(pinned->span());
-      std::uint64_t blk_start = static_cast<std::uint64_t>(b) * BLOCK_SIZE;
-      std::uint64_t blk_end = blk_start + BLOCK_SIZE;
-      if (blk_end > byte_off_in_ext && blk_start < range_end) {
-        std::uint64_t copy_start = std::max(blk_start, byte_off_in_ext);
-        std::uint64_t copy_end = std::min(blk_end, range_end);
-        std::memcpy(out.data() + static_cast<std::size_t>(copy_start - byte_off_in_ext),
-                    pinned->data() + static_cast<std::size_t>(copy_start - blk_start),
-                    static_cast<std::size_t>(copy_end - copy_start));
-      }
-    }
-
-    Checksum128 digest{};
-    hasher.finalize(digest);
-    if (digest != ext.checksum) [[unlikely]] {
       std::memset(out.data(), 0, out.size());
-      return std::unexpected(FsError::ChecksumMismatch);
+      if (red == RedundancyProfile::Single) {
+        return std::unexpected(fast_err);
+      }
     }
-
-    return {};
   }
 
-  // Transformed path: Verify AEAD/BLAKE3 tag FIRST -> Decrypt -> Decompress.
+  // Buffered path (multi-device, redundant self-heal, encrypted, or compressed):
+  // Read & authenticate/heal FIRST -> Decrypt -> Decompress.
   if (is_enc) {
     if (enc != EncAlgo::XChaCha20Poly1305) [[unlikely]] {
       return std::unexpected(FsError::Unsupported);
@@ -1813,35 +1976,17 @@ Result<void> Volume<Dev, Cache, Rt>::read_and_verify_extent_range(
     return std::unexpected(FsError::OutOfMemory);
   }
 
-  for (std::uint32_t b = 0; b < phys_blocks; ++b) {
-    auto pinned = m_block_cache.get_or_read(ext.physical_lba + b, ino);
-    if (!pinned) {
-      return std::unexpected(pinned.error());
-    }
-
-    std::memcpy(phys_buf.data() + static_cast<std::size_t>(b) * BLOCK_SIZE, pinned->data(),
-                BLOCK_SIZE);
-  }
-
   auto phys_span = phys_buf.span().first(ext.physical_len);
 
-  // Step 1: Authenticate BEFORE decrypting or decompressing.
-  if (is_enc) {
-    VolumeKey inode_key = derive_inode_key(ino);
-    auto nonce = derive_extent_nonce(ino, ext_start_off, ext.generation);
-    auto aad = build_extent_aad(ino, ext_start_off, ext, flags);
-
-    bool ok = ulib::crypto::xchacha20_poly1305::open_in_place(inode_key, nonce, aad, phys_span,
-                                                              ext.checksum);
-    ulib::crypto::secure_zero(inode_key);
-    if (!ok) [[unlikely]] {
+  // Step 1: Read from ext.device_id, authenticate/self-heal, and decrypt in place on success.
+  if (auto r = read_and_heal_extent_raw(ino, ext_start_off, ext, flags, phys_span,
+                                        /*bypass_cache=*/false, /*decrypt_output=*/is_enc);
+      !r) {
+    if (is_enc) {
       ulib::crypto::secure_zero(phys_span);
-      return std::unexpected(FsError::AuthFailed);
     }
-  } else {
-    if (ulib::crypto::Blake3::hash<16>(phys_span) != ext.checksum) [[unlikely]] {
-      return std::unexpected(FsError::ChecksumMismatch);
-    }
+
+    return r;
   }
 
   // Step 2: Copy or decompress requested range (only after authentication succeeded).
@@ -2004,5 +2149,140 @@ Result<void> Volume<Dev, Cache, Rt>::read_and_verify_extent_block(
 
   return read_and_verify_extent_slice(ino, ext_start_off, ext, flags, rel_blk_idx, 0,
                                       out_block.first(BLOCK_SIZE));
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::read_and_heal_extent_raw(
+    std::uint64_t ino, std::uint64_t ext_start_off, const ExtentPtr& ext, ValFlags flags,
+    std::span<std::byte> out_raw, bool bypass_cache, bool decrypt_output) noexcept {
+  std::uint32_t phys_blocks = ext.physical_len / BLOCK_SIZE;
+  bool is_enc = erebus::has_flag(flags, ValFlags::Encrypted);
+
+  if (is_enc && !m_unlocked) [[unlikely]] {
+    return std::unexpected(FsError::Locked);
+  }
+
+  // Derive key, nonce, and AAD once across primary read and any mirror/parity recovery.
+  VolumeKey inode_key{};
+  ulib::crypto::xchacha20_poly1305::Nonce nonce{};
+  std::array<std::byte, 58> aad{};
+  if (is_enc) {
+    inode_key = derive_inode_key(ino);
+    nonce = derive_extent_nonce(ino, ext_start_off, ext.generation);
+    aad = build_extent_aad(ino, ext_start_off, ext, flags);
+  }
+
+  struct KeyWiper {
+    VolumeKey& key;
+    bool active;
+    ~KeyWiper() noexcept {
+      if (active) {
+        ulib::crypto::secure_zero(key);
+      }
+    }
+  } key_wiper{inode_key, is_enc};
+
+  auto verify_raw = [&](std::span<const std::byte> cand) noexcept -> bool {
+    if (!is_enc) {
+      return ulib::crypto::Blake3::hash<16>(cand) == ext.checksum;
+    }
+
+    return ulib::crypto::xchacha20_poly1305::verify_tag(inode_key, nonce, aad, cand, ext.checksum);
+  };
+
+  auto finish_healed = [&]() noexcept -> Result<void> {
+    if (is_enc && decrypt_output) {
+      if (!ulib::crypto::xchacha20_poly1305::open_in_place(inode_key, nonce, aad, out_raw,
+                                                           ext.checksum)) [[unlikely]] {
+        ulib::crypto::secure_zero(out_raw);
+        return std::unexpected(FsError::AuthFailed);
+      }
+    }
+
+    return {};
+  };
+
+  auto read_copy = [&](std::uint64_t base_lba, std::span<std::byte> dst) noexcept -> Result<void> {
+    if (ext.device_id != 0 || bypass_cache) {
+      if (ext.device_id == 0 && phys_blocks == 1) {
+        return read_block_direct(base_lba, dst);
+      }
+
+      return read_blocks_on(ext.device_id, base_lba, phys_blocks, dst);
+    }
+
+    for (std::uint32_t b = 0; b < phys_blocks; ++b) {
+      auto pinned = m_block_cache.get_or_read(base_lba + b, ino);
+      if (!pinned) {
+        return std::unexpected(pinned.error());
+      }
+
+      std::memcpy(dst.data() + static_cast<std::size_t>(b) * BLOCK_SIZE, pinned->data(),
+                  BLOCK_SIZE);
+    }
+
+    return {};
+  };
+
+  // Primary read: when decrypt_output is set, open_in_place authenticates before touching out_raw,
+  // leaving raw ciphertext intact for mirror/parity healing on failure.
+  auto rd = read_copy(ext.physical_lba, out_raw);
+  if (rd) {
+    if (is_enc && decrypt_output) {
+      if (ulib::crypto::xchacha20_poly1305::open_in_place(inode_key, nonce, aad, out_raw,
+                                                          ext.checksum)) {
+        return {};
+      }
+    } else if (verify_raw(out_raw)) {
+      return {};
+    }
+  }
+
+  RedundancyProfile red = extent_redundancy(ext);
+
+  // Mirror2 / Mirror3 recovery (verifies raw ciphertext via verify_tag without decryption).
+  if (red == RedundancyProfile::Mirror2 || red == RedundancyProfile::Mirror3) {
+    std::uint32_t copies = (red == RedundancyProfile::Mirror3) ? 3 : 2;
+    for (std::uint32_t c = 1; c < copies; ++c) {
+      std::uint64_t mirror_lba = ext.physical_lba + static_cast<std::uint64_t>(c) * phys_blocks;
+      if (read_blocks_on(ext.device_id, mirror_lba, phys_blocks, out_raw) && verify_raw(out_raw)) {
+        (void)write_blocks_on(ext.device_id, ext.physical_lba, phys_blocks, out_raw, false);
+        ++m_data_self_heal_count;
+        return finish_healed();
+      }
+    }
+  } else if (red == RedundancyProfile::EcRs && rd) {
+    // Single-block XOR parity reconstruction verified against 128-bit BLAKE3/AEAD tag.
+    AlignedPage<Cache> parity{m_cache, BLOCK_SIZE};
+    AlignedPage<Cache> saved{m_cache, BLOCK_SIZE};
+    if (parity.valid() && saved.valid() &&
+        read_blocks_on(ext.device_id, ext.physical_lba + phys_blocks, 1, parity.span())) {
+      for (std::uint32_t bad_b = 0; bad_b < phys_blocks; ++bad_b) {
+        std::byte* slot = out_raw.data() + static_cast<std::size_t>(bad_b) * BLOCK_SIZE;
+        std::memcpy(saved.data(), slot, BLOCK_SIZE);
+        std::memcpy(slot, parity.data(), BLOCK_SIZE);
+        std::span<std::byte, BLOCK_SIZE> slot_span{slot, BLOCK_SIZE};
+        for (std::uint32_t j = 0; j < phys_blocks; ++j) {
+          if (j == bad_b) {
+            continue;
+          }
+
+          std::span<const std::byte, BLOCK_SIZE> other{
+              out_raw.data() + static_cast<std::size_t>(j) * BLOCK_SIZE, BLOCK_SIZE};
+          detail::xor_block_inplace(slot_span, other);
+        }
+
+        if (verify_raw(out_raw)) {
+          (void)write_blocks_on(ext.device_id, ext.physical_lba + bad_b, 1, slot_span, false);
+          ++m_data_self_heal_count;
+          return finish_healed();
+        }
+
+        std::memcpy(slot, saved.data(), BLOCK_SIZE);
+      }
+    }
+  }
+
+  return std::unexpected(is_enc ? FsError::AuthFailed : FsError::ChecksumMismatch);
 }
 }  // namespace orbis

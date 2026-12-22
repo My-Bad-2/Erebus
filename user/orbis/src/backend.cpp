@@ -42,8 +42,6 @@ constexpr sys::Error Backend::to_sys_error(orbis::FsError err) noexcept {
     case orbis::FsError::InvalidArgument:
     case orbis::FsError::NameTooLong:
       return sys::Error::InvalidArgument;
-    case orbis::FsError::NoSpace:
-      return sys::Error::QuotaExceeded;
     case orbis::FsError::OutOfMemory:
       return sys::Error::OutOfMemory;
     case orbis::FsError::OutOfBounds:
@@ -52,6 +50,9 @@ constexpr sys::Error Backend::to_sys_error(orbis::FsError err) noexcept {
       return sys::Error::IoError;
     case orbis::FsError::Locked:
       return sys::Error::PermissionDenied;
+    case orbis::FsError::NoSpace:
+    case orbis::FsError::QuotaExceeded:
+      return sys::Error::QuotaExceeded;
   }
 
   return sys::Error::HardwareError;
@@ -607,7 +608,7 @@ sys::Result<void> Backend::sync(std::uint64_t node_id) noexcept {
 
 sys::Result<rt::vfs::BackingVmo> Backend::get_backing_vmo(std::uint64_t node_id,
                                                           Rights rights) noexcept {
-  // Writable mmap requires external-pager dirty writeback (R6); serve Read/Execute directly.
+  // Writable mmap requires external-pager dirty writeback; serve Read/Execute directly.
   if (rt::vfs::has_right(rights, Rights::Write)) [[unlikely]] {
     return std::unexpected(sys::Error::NotImplemented);
   }

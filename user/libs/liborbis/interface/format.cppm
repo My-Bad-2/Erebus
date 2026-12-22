@@ -42,6 +42,8 @@ inline constexpr std::uint64_t DEFAULT_SEGMENT_BYTES = 16 * 1024 * 1024;
 inline constexpr std::uint64_t MIN_SEGMENT_BYTES = 4 * 1024 * 1024;
 inline constexpr std::uint64_t MAX_SEGMENT_BYTES = 64 * 1024 * 1024;
 inline constexpr std::uint32_t MAX_EXTENT_BLOCKS = 16;  // 64 KiB max multi-block extent
+inline constexpr std::uint32_t MAX_STORED_EXTENT_BLOCKS =
+    MAX_EXTENT_BLOCKS * 3;  // Mirror3 worst case
 inline constexpr std::uint64_t MAX_EXTENT_BYTES = MAX_EXTENT_BLOCKS * BLOCK_SIZE;
 inline constexpr std::size_t MAX_INLINE_DATA_BYTES = 2048;
 inline constexpr std::size_t MAX_NAME_LEN = 255;
@@ -52,6 +54,9 @@ inline constexpr std::uint64_t ALLOC_FREE_OBJECT_ID = 2;
 inline constexpr std::uint64_t ORPHAN_OBJECT_ID = 3;
 inline constexpr std::uint64_t SNAP_OBJECT_ID = 4;
 inline constexpr std::uint64_t REFCOUNT_OBJECT_ID = 5;
+inline constexpr std::uint64_t DEDUP_OBJECT_ID = 6;
+inline constexpr std::uint64_t DEVICE_TABLE_OBJECT_ID = 7;
+inline constexpr std::uint64_t RMAP_OBJECT_ID = 8;
 inline constexpr std::uint64_t FIRST_USER_INODE_ID = 256;
 
 inline constexpr std::uint32_t WAL_SHARD_COUNT = 4;
@@ -68,6 +73,16 @@ inline constexpr std::size_t VOLUME_KEY_BYTES = 32;
 inline constexpr std::uint32_t FSVERITY_VERSION = 1;
 inline constexpr std::uint32_t FSVERITY_BLOCK_SIZE = BLOCK_SIZE;
 inline constexpr std::uint64_t VERITY_POLICY_OFFSET = 1;
+inline constexpr std::uint64_t STORAGE_POLICY_OFFSET = 0;
+inline constexpr std::uint64_t VOLUME_QUOTA_ID = 0;
+inline constexpr std::uint8_t TREE_PTR_FLAG_DUP_META = 1u << 0;
+
+// 64 KiB directory-grouped read-ahead slab
+inline constexpr std::uint32_t SMALL_FILE_SLAB_BLOCKS = 16;
+inline constexpr std::uint64_t SMALL_FILE_SLAB_BYTES = SMALL_FILE_SLAB_BLOCKS * BLOCK_SIZE;
+// 2..16 KiB files coalesce into 64 KiB slabs
+inline constexpr std::uint32_t SMALL_FILE_MAX_BLOCKS = 4;
+inline constexpr std::size_t ALLOC_STREAM_COUNT = 3;
 
 using Checksum128 = std::array<std::byte, 16>;
 using Checksum256 = std::array<std::byte, 32>;
@@ -124,9 +139,31 @@ enum class CompressionCodec : std::uint8_t {
   Lz4 = 1,
 };
 
+enum class AllocStream : std::uint8_t {
+  Hot = 0,   // CoW B+ Tree metadata, small-file slabs, small random overwrites
+  Warm = 1,  // Regular user data extents
+  Cold = 2,  // Large sequential bulk writes, compacted extents, archival data
+};
+
+enum class DeviceTier : std::uint8_t {
+  NvmeFast = 0,
+  ZnsZone = 1,
+  CapacityHdd = 2,
+  ObjectS3 = 3,
+};
+
+enum class RedundancyProfile : std::uint8_t {
+  Single = 0,
+  DupMeta = 1,
+  Mirror2 = 2,
+  Mirror3 = 3,
+  EcRs = 4,
+};
+
 enum class VolumePolicyFlags : std::uint32_t {
   None = 0,
   StrictConfidential = 1u << 0,  // Disables compression on encrypted extents (CRIME/BREACH defense)
+  DupMeta = 1u << 1,             // Single-disk 2x metadata node replication with read self-healing
 };
 
 enum class KeyFlags : std::uint8_t {
@@ -181,6 +218,8 @@ enum class RecordType : std::uint8_t {
   DirSeq = 11,
   DedupHint = 12,
   FreeExtent = 13,
+  DeviceDesc = 14,
+  Rmap = 15,
 };
 
 enum class FileType : std::uint8_t {
@@ -216,6 +255,39 @@ enum class AclPerm : std::uint32_t {
   WriteAcl = 1u << 8,
   All = 0x1FF,
 };
+
+enum class WorkloadProfile : std::uint8_t {
+  DefaultBalanced = 0,
+  LowLatencyOltp = 1,
+  SequentialBulk = 2,
+  ArchiveImmutable = 3,
+};
+
+enum class PolicyFieldMask : std::uint32_t {
+  None = 0,
+  Profile = 1u << 0,
+  Compression = 1u << 1,
+  Stream = 1u << 2,
+  Tier = 1u << 3,
+  Redundancy = 1u << 4,
+  DedupOptIn = 1u << 5,
+  StrictConfidential = 1u << 6,
+};
+
+enum class DeviceState : std::uint8_t {
+  Online = 0,
+  Degraded = 1,
+  Draining = 2,
+  Offline = 3,
+};
+
+enum class DeviceCapFlags : std::uint32_t {
+  None = 0,
+  Fdp = 1u << 0,
+  Zns = 1u << 1,
+  Trim = 1u << 2,
+  VolatileCache = 1u << 3,
+};
 }  // namespace orbis
 
 export namespace erebus {
@@ -245,11 +317,17 @@ struct enable_bitmask_ops<orbis::AclPerm> : std::true_type {};
 
 template <>
 struct enable_bitmask_ops<orbis::VolumePolicyFlags> : std::true_type {};
+
+template <>
+struct enable_bitmask_ops<orbis::PolicyFieldMask> : std::true_type {};
+
+template <>
+struct enable_bitmask_ops<orbis::DeviceCapFlags> : std::true_type {};
 }  // namespace erebus
 
 export namespace orbis {
 inline constexpr auto SUPPORTED_COMPAT_FLAGS = CompatFlags::DirSeqIndex | CompatFlags::WalV1;
-inline constexpr auto SUPPORTED_RO_COMPAT_FLAGS = RoCompatFlags::None;
+inline constexpr auto SUPPORTED_RO_COMPAT_FLAGS = RoCompatFlags::None | RoCompatFlags::DedupHints;
 inline constexpr auto SUPPORTED_INCOMPAT_FLAGS =
     IncompatFlags::Blake3Checksums | IncompatFlags::InlineData | IncompatFlags::ExtentRefcounts |
     IncompatFlags::ShadowExtents | IncompatFlags::Compression | IncompatFlags::Encryption;
@@ -334,7 +412,8 @@ struct SuperBlock {
 
   std::array<char, 64> label{};
   VolumeCryptoHeader crypto{};
-  std::array<std::uint8_t, 3560> reserved{};
+  TreePtr rmap_root{};
+  std::array<std::uint8_t, 3520> reserved{};
   Checksum256 sb_checksum{};
 };
 static_assert(sizeof(SuperBlock) == 4096);
@@ -510,6 +589,20 @@ static_assert(std::has_unique_object_representations_v<ExtentPtr>);
 
 [[nodiscard]] constexpr EncAlgo extent_encryption(const ExtentPtr& ext) noexcept {
   return static_cast<EncAlgo>(ext.codec_and_crypto & 0x0F);
+}
+
+[[nodiscard]] constexpr std::uint8_t pack_tier_and_profile(DeviceTier tier,
+                                                           RedundancyProfile profile) noexcept {
+  return static_cast<std::uint8_t>((static_cast<std::uint8_t>(tier) << 4) |
+                                   (static_cast<std::uint8_t>(profile) & 0x0F));
+}
+
+[[nodiscard]] constexpr DeviceTier extent_tier(const ExtentPtr& ext) noexcept {
+  return static_cast<DeviceTier>((ext.tier_and_profile >> 4) & 0x0F);
+}
+
+[[nodiscard]] constexpr RedundancyProfile extent_redundancy(const ExtentPtr& ext) noexcept {
+  return static_cast<RedundancyProfile>(ext.tier_and_profile & 0x0F);
 }
 
 struct FreeExtent {
@@ -738,4 +831,110 @@ static_assert(std::has_unique_object_representations_v<FsVerityDescriptor>);
   return ulib::crypto::Blake3::hash_derive_key<32>("orbis v1 fsverity-digest",
                                                    std::as_bytes(std::span{&desc, 1}));
 }
+
+// Stored under RecordType::Policy at (ino, STORAGE_POLICY_OFFSET).
+struct StoragePolicyVal {
+  std::uint32_t version{1};
+  PolicyFieldMask mask{PolicyFieldMask::None};
+  WorkloadProfile profile{WorkloadProfile::DefaultBalanced};
+  CompressionCodec compression{CompressionCodec::None};
+  AllocStream preferred_stream{AllocStream::Warm};
+  DeviceTier target_tier{DeviceTier::NvmeFast};
+  RedundancyProfile redundancy{RedundancyProfile::Single};
+  std::uint8_t dedup_opt_in{0};
+  std::uint8_t strict_confidential{0};
+  std::uint8_t reserved0{0};
+  std::array<std::uint8_t, 16> reserved1{};
+};
+static_assert(sizeof(StoragePolicyVal) == 32);
+static_assert(std::is_trivially_copyable_v<StoragePolicyVal>);
+static_assert(std::has_unique_object_representations_v<StoragePolicyVal>);
+
+// Stored under RecordType::Quota at (quota_id, 0).
+struct QuotaVal {
+  std::uint64_t soft_limit_bytes{0};  // 0 = unlimited
+  std::uint64_t hard_limit_bytes{0};  // 0 = unlimited
+  std::uint64_t exclusive_bytes{0};   // refcount == 1
+  std::uint64_t shared_bytes{0};      // refcount > 1 (reflink / snapshot)
+  std::uint64_t inode_limit{0};       // 0 = unlimited
+  std::uint64_t inode_count{0};
+};
+static_assert(sizeof(QuotaVal) == 48);
+static_assert(std::is_trivially_copyable_v<QuotaVal>);
+static_assert(std::has_unique_object_representations_v<QuotaVal>);
+
+// Stored under RecordType::DedupHint at (DEDUP_OBJECT_ID, hash_prefix, disambiguator).
+struct DedupHintVal {
+  std::uint64_t physical_lba{0};
+  std::uint32_t physical_len{0};
+  std::uint32_t logical_len{0};
+  std::uint64_t generation{0};
+  std::uint16_t device_id{0};
+  std::uint8_t tier_and_profile{0};
+  std::uint8_t codec_and_crypto{0};
+  std::uint32_t reserved{0};
+  Checksum128 content_hash{};
+};
+static_assert(sizeof(DedupHintVal) == 48);
+static_assert(std::is_trivially_copyable_v<DedupHintVal>);
+static_assert(std::has_unique_object_representations_v<DedupHintVal>);
+
+// Stored in SuperBlock::device_table_ptr under RecordType::DeviceDesc at (DEVICE_TABLE_OBJECT_ID,
+// device_id).
+struct DeviceDescriptor {
+  std::uint16_t device_id{0};
+  DeviceTier tier{DeviceTier::NvmeFast};
+  DeviceState state{DeviceState::Online};
+  DeviceCapFlags caps{DeviceCapFlags::None};
+  std::uint64_t total_blocks{0};
+  std::uint64_t allocated_blocks{0};
+  std::uint32_t sector_size{BLOCK_SIZE};
+  std::uint32_t zone_blocks{0};
+  std::uint16_t fdp_ruh_hot{0};
+  std::uint16_t fdp_ruh_warm{1};
+  std::uint16_t fdp_ruh_cold{2};
+  std::uint16_t reserved0{0};
+  Uuid dev_uuid{};
+  std::array<std::uint8_t, 8> reserved1{};
+};
+static_assert(sizeof(DeviceDescriptor) == 64);
+static_assert(std::is_trivially_copyable_v<DeviceDescriptor>);
+static_assert(std::has_unique_object_representations_v<DeviceDescriptor>);
+
+[[nodiscard]] constexpr std::uint32_t redundancy_physical_blocks(
+    std::uint32_t data_blocks, RedundancyProfile profile) noexcept {
+  switch (profile) {
+    case RedundancyProfile::Mirror2:
+      return data_blocks * 2;
+    case RedundancyProfile::Mirror3:
+      return data_blocks * 3;
+    case RedundancyProfile::EcRs:
+      return data_blocks + 1;  // N data blocks + 1 XOR parity block
+    case RedundancyProfile::Single:
+    case RedundancyProfile::DupMeta:
+      return data_blocks;
+  }
+
+  return data_blocks;
+}
+
+[[nodiscard]] constexpr std::uint32_t extent_stored_blocks(const ExtentPtr& ext) noexcept {
+  if (ext.physical_len == 0 || (ext.physical_len % BLOCK_SIZE) != 0) {
+    return 0;
+  }
+
+  return redundancy_physical_blocks(ext.physical_len / BLOCK_SIZE, extent_redundancy(ext));
+}
+
+struct RmapDiskEntry {
+  std::uint64_t physical_lba{0};
+  std::uint64_t object_id{0};
+  std::uint64_t logical_offset{0};
+  std::uint32_t block_count{0};
+  std::uint16_t disambiguator{0};
+  std::uint16_t reserved{0};
+};
+static_assert(sizeof(RmapDiskEntry) == 32);
+static_assert(std::is_trivially_copyable_v<RmapDiskEntry>);
+static_assert(std::has_unique_object_representations_v<RmapDiskEntry>);
 }  // namespace orbis

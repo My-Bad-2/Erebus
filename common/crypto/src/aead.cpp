@@ -199,13 +199,18 @@ void seal_in_place(KeyView key, NonceView nonce, std::span<const std::byte> aad,
   compute_tag(key, nonce, aad, data, tag_out);
 }
 
-bool open_in_place(KeyView key, NonceView nonce, std::span<const std::byte> aad,
-                   std::span<std::byte> data, TagView tag) noexcept {
+bool verify_tag(KeyView key, NonceView nonce, std::span<const std::byte> aad,
+                std::span<const std::byte> ciphertext, TagView tag) noexcept {
   Tag expected{};
-  compute_tag(key, nonce, aad, data, expected);
+  compute_tag(key, nonce, aad, ciphertext, expected);
   bool ok = equal_constant_time(expected, tag);
   secure_zero(expected);
-  if (!ok) [[unlikely]] {
+  return ok;
+}
+
+bool open_in_place(KeyView key, NonceView nonce, std::span<const std::byte> aad,
+                   std::span<std::byte> data, TagView tag) noexcept {
+  if (!verify_tag(key, nonce, aad, data, tag)) [[unlikely]] {
     return false;
   }
 
@@ -232,6 +237,17 @@ void seal_in_place(KeyView key, NonceView nonce, std::span<const std::byte> aad,
   chacha20_poly1305::seal_in_place(subkey, subnonce, aad, data, tag_out);
   secure_zero(subkey);
   secure_zero(subnonce);
+}
+
+bool verify_tag(KeyView key, NonceView nonce, std::span<const std::byte> aad,
+                std::span<const std::byte> ciphertext, TagView tag) noexcept {
+  chacha20::Key subkey{};
+  chacha20::Nonce subnonce{};
+  derive_subkey_and_nonce(key, nonce, subkey, subnonce);
+  bool ok = chacha20_poly1305::verify_tag(subkey, subnonce, aad, ciphertext, tag);
+  secure_zero(subkey);
+  secure_zero(subnonce);
+  return ok;
 }
 
 bool open_in_place(KeyView key, NonceView nonce, std::span<const std::byte> aad,

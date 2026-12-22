@@ -26,6 +26,7 @@ enum class FsError : std::uint8_t {
   Unsupported,
   Locked,
   AuthFailed,
+  QuotaExceeded,
 };
 
 enum class MemoryPressure : std::uint8_t {
@@ -66,4 +67,42 @@ template <typename T>
 concept MemoryPressureRuntime = PlatformRuntime<T> && requires(const T& rt) {
   { rt.memory_pressure() } noexcept -> std::same_as<MemoryPressure>;
 };
+
+// Optional NVMe 2.0+ Flexible Data Placement (FDP) write-stream hints.
+template <typename T>
+concept FdpBlockTransport =
+    BlockTransport<T> &&
+    requires(T& dev, const T& cdev, std::uint64_t lba, std::uint32_t count,
+             std::span<const std::byte> in, bool fua, std::uint16_t placement_handle) {
+      { cdev.fdp_enabled() } noexcept -> std::same_as<bool>;
+      {
+        dev.write_sectors_hinted(lba, count, in, fua, placement_handle)
+      } noexcept -> std::same_as<Result<void>>;
+    };
+
+// Optional NVMe Zoned Namespaces (ZNS) zone geometry & reset hooks.
+template <typename T>
+concept ZnsBlockTransport =
+    BlockTransport<T> && requires(T& dev, const T& cdev, std::uint64_t zone_start_lba) {
+      { cdev.zns_zone_sectors() } noexcept -> std::same_as<std::uint64_t>;
+      { dev.zone_reset(zone_start_lba) } noexcept -> std::same_as<Result<void>>;
+    };
+
+// Optional multi-device physical transport routing by device_id (0 = primary).
+template <typename T>
+concept MultiDeviceTransport =
+    BlockTransport<T> &&
+    requires(T& dev, const T& cdev, std::uint16_t device_id, std::uint64_t lba, std::uint32_t count,
+             std::span<std::byte> out, std::span<const std::byte> in, bool fua) {
+      { cdev.device_sector_size(device_id) } noexcept -> std::same_as<std::uint32_t>;
+      { cdev.device_total_sectors(device_id) } noexcept -> std::same_as<std::uint64_t>;
+      {
+        dev.read_device_sectors(device_id, lba, count, out)
+      } noexcept -> std::same_as<Result<void>>;
+      {
+        dev.write_device_sectors(device_id, lba, count, in, fua)
+      } noexcept -> std::same_as<Result<void>>;
+      { dev.flush_device(device_id) } noexcept -> std::same_as<Result<void>>;
+      { dev.discard_device(device_id, lba, count) } noexcept -> std::same_as<Result<void>>;
+    };
 }  // namespace orbis

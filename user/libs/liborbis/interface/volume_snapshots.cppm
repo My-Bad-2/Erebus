@@ -205,23 +205,24 @@ Result<void> Volume<Dev, Cache, Rt>::collect_tree_blocks(const TreePtr& root,
   return m_tree.walk_tree(
       root,
       [&](const TreePtr& ptr) noexcept -> Result<bool> {
+        std::uint64_t nblks = (ptr.flags & TREE_PTR_FLAG_DUP_META) != 0 ? 2 : 1;
         if (reclaim_out != nullptr) {
-          if (live.contains(ptr.lba, 1)) {
+          if (live.contains(ptr.lba, nblks)) {
             return false;
           }
 
-          if (auto r = reclaim_out->insert(ptr.lba, 1); !r) {
+          if (auto r = reclaim_out->insert(ptr.lba, nblks); !r) {
             return std::unexpected(r.error());
           }
 
           return true;
         }
 
-        if (live.contains(ptr.lba, 1)) {
+        if (live.contains(ptr.lba, nblks)) {
           return false;
         }
 
-        if (auto r = live.insert(ptr.lba, 1); !r) {
+        if (auto r = live.insert(ptr.lba, nblks); !r) {
           return std::unexpected(r.error());
         }
 
@@ -243,7 +244,7 @@ Result<void> Volume<Dev, Cache, Rt>::collect_tree_blocks(const TreePtr& root,
 
         ExtentPtr ext{};
         std::memcpy(&ext, dec->second.data(), sizeof(ext));
-        if (ext.physical_lba == 0 || ext.physical_len == 0) {
+        if (ext.physical_lba == 0 || ext.physical_len == 0 || ext.device_id != 0) {
           return true;
         }
 
@@ -251,7 +252,7 @@ Result<void> Volume<Dev, Cache, Rt>::collect_tree_blocks(const TreePtr& root,
           return std::unexpected(FsError::CorruptNode);
         }
 
-        std::uint64_t blks = ext.physical_len / BLOCK_SIZE;
+        std::uint64_t blks = extent_stored_blocks(ext);
         ExtentMap<Cache>& dst = (reclaim_out != nullptr) ? *reclaim_out : live;
         if (auto r = dst.insert(ext.physical_lba, blks); !r) {
           return std::unexpected(r.error());
@@ -679,6 +680,14 @@ Result<void> Volume<Dev, Cache, Rt>::reflink(std::uint64_t src_ino,
 
   std::uint64_t gen = m_sb.generation + 1;
   if (dst->blocks == 0) {
+    if (dst->size > 0 && quotas_enabled()) {
+      if (auto q = quota_check_and_bill_bytes(dst->uid, -static_cast<std::int64_t>(dst->size), 0,
+                                              gen, AllocClass::Reclaim);
+          !q) {
+        return q;
+      }
+    }
+
     if (auto er = erase_main_record(inline_key(dst_ino), gen, AllocClass::User);
         !er && er.error() != FsError::NotFound) {
       return er;
@@ -693,6 +702,14 @@ Result<void> Volume<Dev, Cache, Rt>::reflink(std::uint64_t src_ino,
       auto rec = get_main_record(inline_key(src_ino), buf);
       if (!rec) {
         return std::unexpected(rec.error());
+      }
+
+      if (quotas_enabled()) {
+        if (auto q = quota_check_and_bill_bytes(dst->uid, static_cast<std::int64_t>(rec->second), 0,
+                                                gen, AllocClass::User);
+            !q) {
+          return q;
+        }
       }
 
       if (auto r = put_main_record(inline_key(dst_ino), std::span{buf}.first(rec->second), gen,
@@ -776,7 +793,30 @@ Result<void> Volume<Dev, Cache, Rt>::reflink(std::uint64_t src_ino,
 
               // Unencrypted (including compressed-only) extents stay O(1) zero-copy clones.
               if (!erebus::has_flag(src_flags, ValFlags::Unwritten) && ext.physical_len > 0) {
-                if (auto rc = inc_extent_refcount(ext.physical_lba, ext.physical_len / BLOCK_SIZE);
+                RefcountVal prev_rc{};
+                bool was_exclusive =
+                    !m_refcounts.get(ext.physical_lba, prev_rc) || prev_rc.refcount <= 1;
+
+                if (quotas_enabled()) {
+                  auto len = static_cast<std::int64_t>(ext.physical_len);
+                  if (was_exclusive) {
+                    // Transition src owner's exclusive bytes -> shared (net 0), then bill dst.
+                    if (auto qs = quota_check_and_bill_bytes(src->uid, -len, len, gen,
+                                                             AllocClass::Reclaim);
+                        !qs) {
+                      clone_err = qs.error();
+                      return false;
+                    }
+                  }
+
+                  if (auto qd = quota_check_and_bill_bytes(dst->uid, 0, len, gen, AllocClass::User);
+                      !qd) {
+                    clone_err = qd.error();
+                    return false;
+                  }
+                }
+
+                if (auto rc = inc_extent_refcount(ext.physical_lba, extent_stored_blocks(ext));
                     !rc) {
                   clone_err = rc.error();
                   return false;

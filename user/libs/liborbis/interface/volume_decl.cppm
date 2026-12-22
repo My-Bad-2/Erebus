@@ -18,11 +18,14 @@ template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 class Volume {
   static constexpr std::size_t FREE_EXTENTS_PER_RECORD = 240;
   static constexpr std::size_t MAX_TYPED_VAL_BYTES = sizeof(ValHeader) + MAX_INLINE_DATA_BYTES;
+  static constexpr std::size_t RMAP_ENTRIES_PER_RECORD = 120;
 
   static_assert(FREE_EXTENTS_PER_RECORD * sizeof(FreeExtent) <=
                 CowBTree<Dev, Cache>::MAX_LEAF_VALUE_BYTES);
   static_assert(sizeof(XattrValHeader) + MAX_XATTR_NAME_LEN + MAX_XATTR_VALUE_BYTES <=
                 MAX_INLINE_DATA_BYTES);
+  static_assert(RMAP_ENTRIES_PER_RECORD * sizeof(RmapDiskEntry) <=
+                CowBTree<Dev, Cache>::MAX_LEAF_VALUE_BYTES);
 
   enum class AllocClass : std::uint8_t {
     User = 0,
@@ -46,20 +49,49 @@ class Volume {
       ulib::BPlusTree<std::uint64_t, std::uint32_t, 256, PageCacheAllocator<Cache>, ulib::NoLock>;
   using SessionTxMap = ulib::BPlusTree<std::uint64_t, SessionTxSlot<Cache>*, 256,
                                        PageCacheAllocator<Cache>, ulib::NoLock>;
+  using DeviceMap = ulib::BPlusTree<std::uint16_t, DeviceDescriptor, 256, PageCacheAllocator<Cache>,
+                                    ulib::NoLock>;
+
+  static constexpr std::size_t SMALL_FILE_SLAB_CACHE_SIZE = 16;
+
+  struct StreamHead {
+    std::uint64_t seg_id{0};
+    std::uint64_t seg_start{0};
+    std::uint64_t seg_end{0};
+    std::uint64_t cursor{0};
+    bool active{false};
+  };
+
+  struct SmallFileSlab {
+    std::uint64_t group_id{0};
+    std::uint64_t base_lba{0};
+    std::uint32_t used_blocks{0};
+    std::uint32_t total_blocks{0};
+    std::uint64_t last_use_seq{0};
+    bool active{false};
+  };
+
+  using ParentHintMap =
+      ulib::BPlusTree<std::uint64_t, std::uint64_t, 256, PageCacheAllocator<Cache>, ulib::NoLock>;
+  using StreamHintMap =
+      ulib::BPlusTree<std::uint64_t, AllocStream, 256, PageCacheAllocator<Cache>, ulib::NoLock>;
+  using RmapIndex =
+      ulib::BPlusTree<RmapKey, std::uint32_t, 256, PageCacheAllocator<Cache>, ulib::NoLock>;
 
   struct TreeAllocator {
     Volume& vol;
     AllocClass cls{AllocClass::User};
     bool track_frees{true};
-    // True for main_root (preserve nodes reachable from active snapshots).
-    // False for alloc_root and snap_root (never snapshot-shared).
     bool snapshot_aware{true};
 
-    [[nodiscard]] Result<std::uint64_t> alloc_block() noexcept { return vol.alloc_blocks(1, cls); }
+    [[nodiscard]] Result<std::uint64_t> alloc_block() noexcept {
+      return vol.alloc_blocks(vol.node_block_count(), cls, AllocStream::Hot);
+    }
 
     [[nodiscard]] Result<void> free_block(std::uint64_t lba, std::uint64_t gen) noexcept {
       if (track_frees) {
-        return vol.free_blocks(lba, 1, gen, /*committed_data=*/false, snapshot_aware);
+        return vol.free_blocks(lba, vol.node_block_count(), gen, /*committed_data=*/false,
+                               snapshot_aware);
       }
 
       return {};
@@ -88,12 +120,20 @@ class Volume {
     DirtyRefcountSet dirty_refcounts_backup;
     std::array<WalShardBackup, WAL_SHARD_COUNT> wal_backups{};
     bool valid{false};
+    std::array<StreamHead, ALLOC_STREAM_COUNT> stream_heads_backup{};
+    std::array<SmallFileSlab, SMALL_FILE_SLAB_CACHE_SIZE> small_slabs_backup{};
+    std::uint64_t slab_use_seq_backup{0};
+    DeviceMap devices_backup;
+    bool devices_dirty_backup{false};
+    bool rmap_dirty_backup{false};
+    SegmentAllocStats alloc_stats_backup{};
 
     explicit TxSnapshot(Cache& cache) noexcept
         : reusable_backup{cache},
           deferred_backup{cache},
           refcounts_backup{PageCacheAllocator<Cache>{cache}},
-          dirty_refcounts_backup{PageCacheAllocator<Cache>{cache}} {}
+          dirty_refcounts_backup{PageCacheAllocator<Cache>{cache}},
+          devices_backup{PageCacheAllocator<Cache>{cache}} {}
   };
 
   // Rolls back superblock, free-extent maps, refcounts, snapshot watermarks, cache dirty slots,
@@ -114,6 +154,28 @@ class Volume {
       m_snap.active_snap_count = m_vol.m_active_snap_count;
       m_snap.max_snap_gen = m_vol.m_max_snap_gen;
       m_snap.max_snap_extent_gen = m_vol.m_max_snap_extent_gen;
+      m_snap.stream_heads_backup = m_vol.m_stream_heads;
+      m_snap.small_slabs_backup = m_vol.m_small_slabs;
+      m_snap.slab_use_seq_backup = m_vol.m_slab_use_seq;
+      m_snap.alloc_stats_backup = m_vol.m_alloc_stats;
+      m_snap.devices_dirty_backup = m_vol.m_devices_dirty;
+      m_snap.rmap_dirty_backup = m_vol.m_rmap_dirty;
+
+      if (!m_vol.m_devices.empty()) {
+        bool ok = true;
+        m_vol.m_devices.range(0, std::numeric_limits<std::uint16_t>::max(),
+                              [&](const std::uint16_t& id, const DeviceDescriptor& desc) noexcept {
+                                if (!m_snap.devices_backup.insert(id, desc)) {
+                                  ok = false;
+                                  return false;
+                                }
+
+                                return true;
+                              });
+        if (!ok) {
+          return std::unexpected(FsError::OutOfMemory);
+        }
+      }
 
       if (auto r = m_snap.reusable_backup.clone_from(m_vol.m_reusable_frees); !r) {
         return r;
@@ -174,6 +236,8 @@ class Volume {
       if (m_vol.m_tx_depth == 0) {
         m_vol.m_tx_allocs.reset();
         m_vol.m_tx_frees.reset();
+        m_vol.m_rmap_undo_len = 0;
+        m_vol.m_rmap_undo_overflow = false;
         m_snap.tx_id = m_vol.m_block_cache.begin_tx();
       } else {
         m_snap.tx_id = 0;
@@ -200,6 +264,8 @@ class Volume {
         }
 
         m_vol.m_tx_allocs.reset();
+        m_vol.m_rmap_undo_len = 0;
+        m_vol.m_rmap_undo_overflow = false;
         m_vol.m_block_cache.commit_tx(m_snap.tx_id);
       }
 
@@ -236,6 +302,7 @@ class Volume {
       if (high_ext_gen > m_vol.m_sb.next_extent_gen) {
         m_vol.m_sb.next_extent_gen = high_ext_gen;
       }
+
       m_vol.m_dirty = m_snap.dirty;
       m_vol.m_refcounts_dirty = m_snap.refcounts_dirty;
       m_vol.m_next_snap_id = m_snap.next_snap_id;
@@ -246,6 +313,15 @@ class Volume {
       m_vol.m_deferred_frees = std::move(m_snap.deferred_backup);
       m_vol.m_refcounts = std::move(m_snap.refcounts_backup);
       m_vol.m_dirty_refcounts = std::move(m_snap.dirty_refcounts_backup);
+      m_vol.m_rmap_dirty = m_snap.rmap_dirty_backup;
+
+      m_vol.m_stream_heads = m_snap.stream_heads_backup;
+      m_vol.m_small_slabs = m_snap.small_slabs_backup;
+      m_vol.m_slab_use_seq = m_snap.slab_use_seq_backup;
+      m_vol.m_alloc_stats = m_snap.alloc_stats_backup;
+      m_vol.m_devices = std::move(m_snap.devices_backup);
+      m_vol.m_devices_dirty = m_snap.devices_dirty_backup;
+      m_vol.refresh_device_caches();
 
       for (std::uint32_t s = 0; s < m_vol.m_active_wal_shards; ++s) {
         WalStaging<Cache>& stage = m_vol.m_wal_shards[s].stage;
@@ -265,6 +341,21 @@ class Volume {
       if (m_vol.m_tx_depth == 0) {
         m_vol.m_tx_allocs.reset();
         m_vol.m_tx_frees.reset();
+        if (!m_vol.m_rmap_undo_overflow) {
+          for (std::size_t i = m_vol.m_rmap_undo_len; i > 0; --i) {
+            const RmapUndoEntry& u = m_vol.m_rmap_undo[i - 1];
+            if (u.had_old) {
+              (void)m_vol.m_rmap.insert(u.key, u.old_blocks);
+            } else {
+              (void)m_vol.m_rmap.erase(u.key);
+            }
+          }
+        } else {
+          (void)m_vol.rebuild_rmap();
+        }
+
+        m_vol.m_rmap_undo_len = 0;
+        m_vol.m_rmap_undo_overflow = false;
       }
     }
   };
@@ -289,6 +380,36 @@ class Volume {
 
     ScopedRootGuard(const ScopedRootGuard&) = delete;
     ScopedRootGuard& operator=(const ScopedRootGuard&) = delete;
+  };
+
+  // Temporarily excludes [lo, hi) (and an optional single LBA such as a relocated superblock slot)
+  // from all block allocations during segment evacuation or online shrink.
+  class AllocExcludeGuard {
+    Volume& m_vol;
+    std::uint64_t m_prev_lo{0};
+    std::uint64_t m_prev_hi{0};
+    std::uint64_t m_prev_single{0};
+
+   public:
+    AllocExcludeGuard(Volume& vol, std::uint64_t lo, std::uint64_t hi,
+                      std::uint64_t single = 0) noexcept
+        : m_vol{vol},
+          m_prev_lo{vol.m_alloc_exclude_lo},
+          m_prev_hi{vol.m_alloc_exclude_hi},
+          m_prev_single{vol.m_alloc_exclude_single} {
+      m_vol.m_alloc_exclude_lo = lo;
+      m_vol.m_alloc_exclude_hi = hi;
+      m_vol.m_alloc_exclude_single = single;
+    }
+
+    ~AllocExcludeGuard() noexcept {
+      m_vol.m_alloc_exclude_lo = m_prev_lo;
+      m_vol.m_alloc_exclude_hi = m_prev_hi;
+      m_vol.m_alloc_exclude_single = m_prev_single;
+    }
+
+    AllocExcludeGuard(const AllocExcludeGuard&) = delete;
+    AllocExcludeGuard& operator=(const AllocExcludeGuard&) = delete;
   };
 
   struct ResolvedDirEnt {
@@ -349,7 +470,7 @@ class Volume {
   bool m_dirty{false};
   bool m_unlocked{false};
 
-  // R6 Dirty-epoch writeback throttler & memory-pressure bell
+  // Dirty-epoch writeback throttler & memory-pressure bell
   DirtyThrottlePolicy m_throttle_policy{};
   std::uint64_t m_dirty_since_ns{0};
   std::uint64_t m_throttled_flushes{0};
@@ -357,6 +478,44 @@ class Volume {
   std::uint64_t m_pressure_reclaims{0};
   bool m_dirty_timer_armed{false};
   bool m_in_throttle{false};
+
+  // Multi-temperature allocation groups & 64 KiB small-file slabs
+  std::array<StreamHead, ALLOC_STREAM_COUNT> m_stream_heads{};
+  std::array<SmallFileSlab, SMALL_FILE_SLAB_CACHE_SIZE> m_small_slabs{};
+  std::uint64_t m_slab_use_seq{0};
+  ParentHintMap m_inode_parent_hint;
+  StreamHintMap m_inode_stream_hint;
+  SegmentAllocStats m_alloc_stats{};
+
+  // Per-segment RMAP index, O(tx_size) undo log, & evacuation exclusion range
+  struct RmapUndoEntry {
+    RmapKey key{};
+    std::uint32_t old_blocks{0};
+    bool had_old{false};
+  };
+  static constexpr std::size_t RMAP_UNDO_CAPACITY = 128;
+
+  RmapIndex m_rmap;
+  std::array<RmapUndoEntry, RMAP_UNDO_CAPACITY> m_rmap_undo{};
+  std::size_t m_rmap_undo_len{0};
+  bool m_rmap_undo_overflow{false};
+  std::uint64_t m_alloc_exclude_lo{0};
+  std::uint64_t m_alloc_exclude_hi{0};
+  std::uint64_t m_alloc_exclude_single{0};
+  std::uint64_t m_effective_segment_blocks{SMALL_FILE_SLAB_BLOCKS};
+  std::uint64_t m_gc_cursor_seg{0};
+
+  DeviceMap m_devices;
+  std::array<std::uint16_t, ALLOC_STREAM_COUNT> m_fdp_ruhs{0, 1, 2};
+  std::array<std::uint16_t, 4> m_tier_device_cache{0, 0, 0, 0};
+  bool m_devices_dirty{false};
+  bool m_dup_meta{false};
+
+  bool m_rmap_dirty{false};
+  bool m_rmap_loaded_from_disk{false};
+  std::uint64_t m_data_self_heal_count{0};
+
+  [[nodiscard]] std::uint64_t node_block_count() const noexcept { return m_dup_meta ? 2 : 1; }
 
   [[nodiscard]] Result<std::uint32_t> sectors_per_block() const noexcept {
     std::uint32_t sec_sz = m_dev.sector_size();
@@ -388,37 +547,11 @@ class Volume {
                               out.first(static_cast<std::size_t>(*byte_len)));
   }
 
+  [[nodiscard]] std::uint16_t fdp_ruh_for_stream(AllocStream stream) const noexcept;
   [[nodiscard]] Result<void> write_blocks(std::uint64_t block_lba, std::uint32_t block_count,
-                                          std::span<const std::byte> in,
-                                          bool fua = false) noexcept {
-    auto spb = sectors_per_block();
-    if (!spb) [[unlikely]] {
-      return std::unexpected(spb.error());
-    }
-
-    auto end_blk = ulib::maths::checked_add(block_lba, std::uint64_t{block_count});
-    auto byte_len = ulib::maths::checked_mul(std::uint64_t{block_count}, std::uint64_t{BLOCK_SIZE});
-    auto sector_lba = ulib::maths::checked_mul(block_lba, std::uint64_t{*spb});
-    auto sector_count = ulib::maths::checked_mul(std::uint64_t{block_count}, std::uint64_t{*spb});
-    if (!end_blk || *end_blk > m_total_blocks || !byte_len || *byte_len > in.size() ||
-        !sector_lba || !sector_count || *sector_count > std::numeric_limits<std::uint32_t>::max())
-        [[unlikely]] {
-      return std::unexpected(FsError::OutOfBounds);
-    }
-
-    if (block_count == 1) {
-      return m_block_cache.write_block(block_lba, in.first(BLOCK_SIZE), fua);
-    }
-
-    auto r = m_dev.write_sectors(*sector_lba, static_cast<std::uint32_t>(*sector_count),
-                                 in.first(static_cast<std::size_t>(*byte_len)), fua);
-    if (!r) {
-      return r;
-    }
-
-    m_block_cache.invalidate(block_lba, block_count);
-    return {};
-  }
+                                          std::span<const std::byte> in, bool fua = false,
+                                          AllocStream stream = AllocStream::Warm) noexcept;
+  void reset_segment_zone_best_effort(std::uint64_t seg_idx) noexcept;
 
   [[nodiscard]] Result<void> read_block_direct(std::uint64_t block_lba,
                                                std::span<std::byte> out) noexcept {
@@ -506,50 +639,34 @@ class Volume {
     return available_alloc_blocks() + m_deferred_frees.total_blocks() + m_tx_frees.total_blocks();
   }
 
-  [[nodiscard]] Result<std::uint64_t> alloc_blocks(std::uint64_t count,
-                                                   AllocClass cls = AllocClass::User) noexcept {
-    if (count == 0) {
-      return std::unexpected(FsError::InvalidArgument);
-    }
-
-    if (cls == AllocClass::User) {
-      std::uint64_t avail = available_alloc_blocks();
-      if (avail < count || (avail - count) < m_reserved_blocks) {
-        return std::unexpected(FsError::NoSpace);
-      }
-    }
-
-    if (auto reused = m_reusable_frees.alloc_first_fit(count)) {
-      if (m_tx_depth > 0) {
-        (void)m_tx_allocs.insert(*reused, count);
-      }
-
-      return *reused;
-    }
-
-    auto slots = superblock_slot_lbas(m_total_blocks);
-    std::uint64_t end_limit = slots[2];
-    std::uint64_t cursor = m_sb.next_alloc_lba;
-
-    while (true) {
-      auto end = ulib::maths::checked_add(cursor, count);
-      if (!end || *end > end_limit) {
-        return std::unexpected(FsError::NoSpace);
-      }
-
-      if (cursor <= slots[1] && slots[1] < *end) {
-        cursor = slots[1] + 1;
-        continue;
-      }
-
-      m_sb.next_alloc_lba = *end;
-      if (m_tx_depth > 0) {
-        (void)m_tx_allocs.insert(cursor, count);
-      }
-
-      return cursor;
-    }
+  void reset_alloc_groups() noexcept;
+  [[nodiscard]] std::uint64_t compute_effective_segment_blocks() const noexcept;
+  [[nodiscard]] std::uint64_t effective_segment_blocks() const noexcept {
+    return m_effective_segment_blocks;
   }
+  [[nodiscard]] bool is_owned_by_other_stream(std::size_t self_idx,
+                                              std::uint64_t lba) const noexcept;
+  [[nodiscard]] Result<std::optional<StreamHead>> claim_clean_segment(
+      std::uint64_t min_blocks) noexcept;
+  [[nodiscard]] Result<bool> open_stream_segment(AllocStream stream,
+                                                 std::uint64_t min_blocks) noexcept;
+  [[nodiscard]] Result<std::optional<std::uint64_t>> reserve_slab_window(
+      AllocStream stream, std::uint64_t window_blocks) noexcept;
+  [[nodiscard]] bool has_alloc_exclusion() const noexcept;
+  [[nodiscard]] std::optional<std::uint64_t> alloc_in_non_excluded_range(
+      std::uint64_t lo, std::uint64_t hi, std::uint64_t count) noexcept;
+  [[nodiscard]] Result<std::uint64_t> alloc_blocks_excluding(std::uint64_t count,
+                                                             AllocStream stream) noexcept;
+  [[nodiscard]] Result<std::uint64_t> alloc_blocks(std::uint64_t count,
+                                                   AllocClass cls = AllocClass::User,
+                                                   AllocStream stream = AllocStream::Warm) noexcept;
+  [[nodiscard]] Result<std::uint64_t> alloc_small_file_blocks(std::uint64_t ino,
+                                                              std::uint32_t count,
+                                                              AllocClass cls) noexcept;
+  [[nodiscard]] AllocStream classify_write_stream(
+      std::uint64_t ino, std::uint64_t logical_offset, std::uint32_t logical_blocks,
+      bool is_compaction = false,
+      const std::optional<StoragePolicyVal>& pol = std::nullopt) const noexcept;
 
   [[nodiscard]] Result<void> free_blocks(std::uint64_t lba, std::uint64_t count, std::uint64_t gen,
                                          bool committed_data = false,
@@ -638,6 +755,10 @@ class Volume {
     return Key{ORPHAN_OBJECT_ID, ino, 0, 0, RecordType::Orphan, KeyFlags::None};
   }
 
+  [[nodiscard]] static constexpr Key rmap_chunk_key(std::uint64_t chunk_no) noexcept {
+    return Key{RMAP_OBJECT_ID, chunk_no, 0, 0, RecordType::Rmap, KeyFlags::None};
+  }
+
   [[nodiscard]] static Result<void> validate_name(std::string_view name) noexcept {
     if (name.size() > MAX_NAME_LEN) {
       return std::unexpected(FsError::NameTooLong);
@@ -649,6 +770,64 @@ class Volume {
     }
 
     return {};
+  }
+
+  void record_rmap_undo(const RmapKey& rk) noexcept {
+    if (m_tx_depth == 0 || m_rmap_undo_overflow) {
+      return;
+    }
+
+    if (m_rmap_undo_len >= RMAP_UNDO_CAPACITY) {
+      m_rmap_undo_overflow = true;
+      return;
+    }
+
+    std::uint32_t prev = 0;
+    bool had_old = m_rmap.get(rk, prev);
+    m_rmap_undo[m_rmap_undo_len++] = RmapUndoEntry{rk, prev, had_old};
+  }
+
+  void rmap_insert_extent(const Key& key, const ExtentPtr& ext, ValFlags flags) noexcept {
+    if (ext.device_id != 0) {
+      return;
+    }
+
+    if (erebus::has_flag(flags, ValFlags::Unwritten) || ext.physical_lba == 0 ||
+        ext.physical_len == 0) {
+      return;
+    }
+
+    m_rmap_dirty = true;
+
+    RmapKey rk{
+        .physical_lba = ext.physical_lba,
+        .object_id = key.object_id,
+        .logical_offset = key.offset_or_hash,
+        .disambiguator = key.disambiguator,
+    };
+    record_rmap_undo(rk);
+    (void)m_rmap.insert(rk, extent_stored_blocks(ext));
+  }
+
+  void rmap_erase_extent(const Key& key, const ExtentPtr& ext, ValFlags flags) noexcept {
+    if (ext.device_id != 0) {
+      return;
+    }
+
+    if (erebus::has_flag(flags, ValFlags::Unwritten) || ext.physical_lba == 0) {
+      return;
+    }
+
+    m_rmap_dirty = true;
+
+    RmapKey rk{
+        .physical_lba = ext.physical_lba,
+        .object_id = key.object_id,
+        .logical_offset = key.offset_or_hash,
+        .disambiguator = key.disambiguator,
+    };
+    record_rmap_undo(rk);
+    (void)m_rmap.erase(rk);
   }
 
   [[nodiscard]] Result<void> put_main_record(const Key& key, std::span<const std::byte> payload,
@@ -669,14 +848,34 @@ class Volume {
       std::memcpy(framed.data() + sizeof(vh), payload.data(), payload.size());
     }
 
+    std::array<std::byte, sizeof(ValHeader) + sizeof(ExtentPtr)> old_raw{};
+    typename CowBTree<Dev, Cache>::OldValueCapture old_cap{old_raw, 0, false};
+    auto* cap_ptr = (key.record_type == RecordType::Extent) ? &old_cap : nullptr;
+
     auto slice = std::span{framed.data(), sizeof(vh) + payload.size()};
     TreeAllocator alloc{*this, cls, true, /*snapshot_aware=*/true};
-    auto root = m_tree.put(m_sb.main_root, key, slice, gen, alloc);
+    auto root = m_tree.put(m_sb.main_root, key, slice, gen, alloc, cap_ptr);
     if (!root) {
       return std::unexpected(root.error());
     }
 
     m_sb.main_root = *root;
+    if (key.record_type == RecordType::Extent) {
+      if (old_cap.found && old_cap.len == sizeof(ValHeader) + sizeof(ExtentPtr)) {
+        if (auto dec = decode_val(old_raw); dec && dec->second.size() == sizeof(ExtentPtr)) {
+          ExtentPtr old_ext{};
+          std::memcpy(&old_ext, dec->second.data(), sizeof(old_ext));
+          rmap_erase_extent(key, old_ext, dec->first.val_flags);
+        }
+      }
+
+      if (payload.size() == sizeof(ExtentPtr)) {
+        ExtentPtr new_ext{};
+        std::memcpy(&new_ext, payload.data(), sizeof(new_ext));
+        rmap_insert_extent(key, new_ext, flags);
+      }
+    }
+
     if (stage_wal) {
       std::uint32_t shard = m_current_wal_shard % m_active_wal_shards;
       m_wal_shards[shard].stage.record_put(key, slice);
@@ -691,13 +890,25 @@ class Volume {
 
   [[nodiscard]] Result<void> erase_main_record(const Key& key, std::uint64_t gen, AllocClass cls,
                                                bool stage_wal = true) noexcept {
+    std::array<std::byte, sizeof(ValHeader) + sizeof(ExtentPtr)> old_raw{};
+    typename CowBTree<Dev, Cache>::OldValueCapture old_cap{old_raw, 0, false};
+    auto* cap_ptr = (key.record_type == RecordType::Extent) ? &old_cap : nullptr;
+
     TreeAllocator alloc{*this, cls, true, /*snapshot_aware=*/true};
-    auto root = m_tree.erase(m_sb.main_root, key, gen, alloc);
+    auto root = m_tree.erase(m_sb.main_root, key, gen, alloc, cap_ptr);
     if (!root) {
       return std::unexpected(root.error());
     }
 
     m_sb.main_root = *root;
+    if (old_cap.found && old_cap.len == sizeof(ValHeader) + sizeof(ExtentPtr)) {
+      if (auto dec = decode_val(old_raw); dec && dec->second.size() == sizeof(ExtentPtr)) {
+        ExtentPtr old_ext{};
+        std::memcpy(&old_ext, dec->second.data(), sizeof(old_ext));
+        rmap_erase_extent(key, old_ext, dec->first.val_flags);
+      }
+    }
+
     if (stage_wal) {
       std::uint32_t shard = m_current_wal_shard % m_active_wal_shards;
       m_wal_shards[shard].stage.record_erase(key);
@@ -894,7 +1105,7 @@ class Volume {
 
   [[nodiscard]] Result<std::pair<ExtentPtr, ValFlags>> write_transformed_extent(
       std::uint64_t ino, std::uint64_t logical_offset, std::span<const std::byte> plaintext,
-      AllocClass cls) noexcept;
+      AllocClass cls, std::optional<AllocStream> stream_override = std::nullopt) noexcept;
 
   [[nodiscard]] Result<void> read_and_verify_extent_range(std::uint64_t ino,
                                                           std::uint64_t ext_start_off,
@@ -919,6 +1130,59 @@ class Volume {
       MemoryPressure level) noexcept;
   [[nodiscard]] Result<void> maybe_throttle_writeback() noexcept;
 
+  [[nodiscard]] Result<void> rebuild_rmap() noexcept;
+  [[nodiscard]] bool range_has_live_metadata(std::uint64_t range_lo,
+                                             std::uint64_t range_hi) noexcept;
+  [[nodiscard]] Result<void> evacuate_range_locked(std::uint64_t range_lo, std::uint64_t range_hi,
+                                                   std::uint64_t next_gen,
+                                                   std::uint64_t max_blocks_budget,
+                                                   bool relocate_metadata, GcStats& stats) noexcept;
+
+  [[nodiscard]] bool quotas_enabled() const noexcept {
+    return erebus::has_flag(static_cast<RoCompatFlags>(m_sb.ro_compat_flags),
+                            RoCompatFlags::Quotas);
+  }
+
+  void apply_stream_hint_from_policy(std::uint64_t ino, const StoragePolicyVal& policy) noexcept;
+  [[nodiscard]] Result<std::optional<StoragePolicyVal>> read_storage_policy(
+      std::uint64_t ino) noexcept;
+  [[nodiscard]] Result<void> inherit_parent_policy(std::uint64_t parent_ino,
+                                                   std::uint64_t child_ino, std::uint64_t gen,
+                                                   AllocClass cls) noexcept;
+  [[nodiscard]] Result<void> quota_check_and_bill_bytes(std::uint32_t uid, std::int64_t excl_delta,
+                                                        std::int64_t shared_delta,
+                                                        std::uint64_t gen, AllocClass cls) noexcept;
+  [[nodiscard]] Result<void> quota_check_and_bill_inode(std::uint32_t uid, std::int64_t delta,
+                                                        std::uint64_t gen, AllocClass cls) noexcept;
+  [[nodiscard]] Result<void> quota_free_extent(std::uint32_t owner_uid, const ExtentPtr& ext,
+                                               std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<void> quota_transfer_inode(const InodeVal& inode, std::uint32_t new_uid,
+                                                  std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<TreePtr> build_device_table_tree(std::uint64_t next_gen) noexcept;
+  [[nodiscard]] Result<void> load_device_table() noexcept;
+  void init_primary_device_descriptor() noexcept;
+  void refresh_device_caches() noexcept;
+
+  [[nodiscard]] Result<std::pair<std::uint64_t, std::uint32_t>> validate_device_io(
+      std::uint16_t device_id, std::uint64_t block_lba, std::uint32_t block_count,
+      std::size_t buf_size) const noexcept;
+  [[nodiscard]] Result<void> read_blocks_on(std::uint16_t device_id, std::uint64_t block_lba,
+                                            std::uint32_t block_count,
+                                            std::span<std::byte> out) noexcept;
+  [[nodiscard]] Result<void> write_blocks_on(std::uint16_t device_id, std::uint64_t block_lba,
+                                             std::uint32_t block_count,
+                                             std::span<const std::byte> in, bool fua = false,
+                                             AllocStream stream = AllocStream::Warm) noexcept;
+  [[nodiscard]] Result<void> flush_all_devices() noexcept;
+  [[nodiscard]] Result<void> read_and_heal_extent_raw(std::uint64_t ino,
+                                                      std::uint64_t ext_start_off,
+                                                      const ExtentPtr& ext, ValFlags flags,
+                                                      std::span<std::byte> out_raw,
+                                                      bool bypass_cache = false,
+                                                      bool decrypt_output = false) noexcept;
+  [[nodiscard]] Result<TreePtr> build_rmap_tree(std::uint64_t next_gen) noexcept;
+  [[nodiscard]] Result<void> load_rmap_tree() noexcept;
+
  public:
   Volume(Dev& dev, Cache& cache, Rt& rt,
          std::size_t cache_pages = DEFAULT_BLOCK_CACHE_PAGES) noexcept
@@ -935,7 +1199,11 @@ class Volume {
         m_inode_causal{PageCacheAllocator<Cache>{cache}},
         m_refcounts{PageCacheAllocator<Cache>{cache}},
         m_dirty_refcounts{PageCacheAllocator<Cache>{cache}},
-        m_session_txs{PageCacheAllocator<Cache>{cache}} {}
+        m_session_txs{PageCacheAllocator<Cache>{cache}},
+        m_inode_parent_hint{PageCacheAllocator<Cache>{cache}},
+        m_inode_stream_hint{PageCacheAllocator<Cache>{cache}},
+        m_rmap{PageCacheAllocator<Cache>{cache}},
+        m_devices{PageCacheAllocator<Cache>{cache}} {}
 
   ~Volume() noexcept {
     lock_volume();
@@ -1020,6 +1288,7 @@ class Volume {
   void set_active_wal_shard(std::uint32_t shard_id) noexcept;
   [[nodiscard]] Result<void> sync() noexcept;
   [[nodiscard]] Result<void> fsck() noexcept;
+  [[nodiscard]] Result<ScrubStats> scrub(const ScrubOptions& opts = {}) noexcept;
 
   [[nodiscard]] Result<std::size_t> extent_count(std::uint64_t ino) noexcept;
   [[nodiscard]] Result<std::size_t> compact_file(std::uint64_t ino) noexcept;
@@ -1150,5 +1419,76 @@ class Volume {
 
   [[nodiscard]] Result<PressureReclaimStats> handle_memory_pressure(MemoryPressure level) noexcept;
   [[nodiscard]] Result<PressureReclaimStats> poll_memory_pressure() noexcept;
+
+  [[nodiscard]] SegmentAllocStats alloc_stats() const noexcept { return m_alloc_stats; }
+
+  [[nodiscard]] std::size_t rmap_entry_count() const noexcept { return m_rmap.size(); }
+  [[nodiscard]] std::uint64_t segment_live_blocks(std::uint64_t seg_id) const noexcept;
+  [[nodiscard]] Result<GcStats> evacuate_segment(std::uint64_t seg_id,
+                                                 bool relocate_metadata = true,
+                                                 bool checkpoint = true) noexcept;
+  [[nodiscard]] Result<GcStats> gc_segments(const GcOptions& opts = {}) noexcept;
+  [[nodiscard]] Result<ShrinkStats> shrink_volume(std::uint64_t new_total_blocks) noexcept;
+
+  [[nodiscard]] Result<void> set_inode_stream_hint(std::uint64_t ino, AllocStream stream) noexcept {
+    if (!m_inode_stream_hint.insert(ino, stream)) [[unlikely]] {
+      return std::unexpected(FsError::OutOfMemory);
+    }
+
+    return {};
+  }
+
+  void clear_inode_stream_hint(std::uint64_t ino) noexcept { (void)m_inode_stream_hint.erase(ino); }
+
+  [[nodiscard]] static constexpr Key storage_policy_key(std::uint64_t ino) noexcept {
+    return Key{ino, STORAGE_POLICY_OFFSET, 0, 0, RecordType::Policy, KeyFlags::None};
+  }
+
+  [[nodiscard]] static constexpr Key quota_key(std::uint64_t quota_id) noexcept {
+    return Key{quota_id, 0, 0, 0, RecordType::Quota, KeyFlags::None};
+  }
+
+  [[nodiscard]] static constexpr Key dedup_hint_key(std::uint64_t hash_prefix,
+                                                    std::uint16_t disambig = 0) noexcept {
+    return Key{DEDUP_OBJECT_ID, hash_prefix, 0, disambig, RecordType::DedupHint, KeyFlags::None};
+  }
+
+  [[nodiscard]] static constexpr Key device_desc_key(std::uint16_t device_id) noexcept {
+    return Key{DEVICE_TABLE_OBJECT_ID, device_id, 0, 0, RecordType::DeviceDesc, KeyFlags::None};
+  }
+
+  [[nodiscard]] Result<void> set_storage_policy(std::uint64_t ino,
+                                                const StoragePolicyVal& policy) noexcept;
+  [[nodiscard]] Result<std::optional<StoragePolicyVal>> get_storage_policy(
+      std::uint64_t ino) noexcept;
+  [[nodiscard]] Result<void> clear_storage_policy(std::uint64_t ino) noexcept;
+
+  [[nodiscard]] Result<void> set_quota(std::uint64_t quota_id, std::uint64_t soft_limit_bytes,
+                                       std::uint64_t hard_limit_bytes,
+                                       std::uint64_t inode_limit = 0) noexcept;
+  [[nodiscard]] Result<std::optional<QuotaVal>> get_quota(std::uint64_t quota_id) noexcept;
+  [[nodiscard]] Result<void> clear_quota(std::uint64_t quota_id) noexcept;
+  [[nodiscard]] Result<QuotaVal> recompute_quota(std::uint64_t quota_id) noexcept;
+
+  [[nodiscard]] Result<DedupStats> dedup_inode(std::uint64_t ino,
+                                               std::uint32_t max_extents = 64) noexcept;
+  [[nodiscard]] Result<DedupStats> dedup_scan_and_merge(std::uint32_t max_extents = 64) noexcept;
+
+  [[nodiscard]] Result<void> register_device(const DeviceDescriptor& desc) noexcept;
+  [[nodiscard]] Result<void> set_device_state(std::uint16_t device_id, DeviceState state) noexcept;
+  [[nodiscard]] Result<DeviceDescriptor> device_descriptor(std::uint16_t device_id) const noexcept;
+  [[nodiscard]] std::size_t device_count() const noexcept { return m_devices.size(); }
+  [[nodiscard]] std::uint16_t select_device_for_tier(DeviceTier tier) const noexcept;
+
+  [[nodiscard]] bool dup_meta_enabled() const noexcept { return m_dup_meta; }
+  [[nodiscard]] std::uint64_t meta_self_heal_count() const noexcept {
+    return m_tree.self_heal_count();
+  }
+
+  [[nodiscard]] std::uint64_t data_self_heal_count() const noexcept {
+    return m_data_self_heal_count;
+  }
+
+  [[nodiscard]] bool rmap_loaded_from_disk() const noexcept { return m_rmap_loaded_from_disk; }
 };
 }  // namespace orbis

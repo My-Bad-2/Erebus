@@ -63,6 +63,10 @@ using TagView = poly1305::TagView;
 void seal_in_place(KeyView key, NonceView nonce, std::span<const std::byte> aad,
                    std::span<std::byte> data, std::span<std::byte, TAG_BYTES> tag_out) noexcept;
 
+// Verifies `tag` in constant time without decrypting or modifying `data`.
+[[nodiscard]] bool verify_tag(KeyView key, NonceView nonce, std::span<const std::byte> aad,
+                              std::span<const std::byte> ciphertext, TagView tag) noexcept;
+
 // Verifies `tag` in constant time BEFORE decrypting `data` in place.
 // Returns false without modifying `data` on authentication failure.
 [[nodiscard]] bool open_in_place(KeyView key, NonceView nonce, std::span<const std::byte> aad,
@@ -83,6 +87,9 @@ using TagView = poly1305::TagView;
 
 void seal_in_place(KeyView key, NonceView nonce, std::span<const std::byte> aad,
                    std::span<std::byte> data, std::span<std::byte, TAG_BYTES> tag_out) noexcept;
+
+[[nodiscard]] bool verify_tag(KeyView key, NonceView nonce, std::span<const std::byte> aad,
+                              std::span<const std::byte> ciphertext, TagView tag) noexcept;
 
 [[nodiscard]] bool open_in_place(KeyView key, NonceView nonce, std::span<const std::byte> aad,
                                  std::span<std::byte> data, TagView tag) noexcept;

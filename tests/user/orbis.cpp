@@ -112,6 +112,10 @@ struct TestDisk {
     std::memcpy(&obj, volatile_img + static_cast<std::size_t>(block_lba) * BLOCK_SIZE, sizeof(obj));
     return obj;
   }
+
+  void shrink_blocks(std::uint64_t new_blocks) noexcept {
+    total_secs = new_blocks * (BLOCK_SIZE / sec_sz);
+  }
 };
 
 struct TrackingCache {
@@ -1689,5 +1693,1199 @@ KTEST(Orbis, memory_pressure_reclaim_and_dirty_throttle_policy) {
   // Returning pressure to None clears prefetch suppression cleanly.
   rt.pressure.store(MemoryPressure::None, std::memory_order_release);
   KREQUIRE(vol.poll_memory_pressure().has_value());
+}
+
+KTEST(Orbis, multi_temperature_stream_separation) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  TestVol vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  auto base_st = vol.alloc_stats();
+  KEXPECT(base_st.effective_segment_blocks >= SMALL_FILE_SLAB_BLOCKS);
+  // Format placed metadata in the Hot stream.
+  KEXPECT(base_st.stream_active[static_cast<std::size_t>(AllocStream::Hot)]);
+  KEXPECT(base_st.stream_alloc_blocks[static_cast<std::size_t>(AllocStream::Hot)] > 0u);
+
+  // Warm stream: medium file (> 16 KiB) at offset 0.
+  auto f_warm = vol.create_file(ROOT_INODE_ID, "warm.bin");
+  KREQUIRE(f_warm.has_value());
+  std::array<std::byte, 8 * BLOCK_SIZE> warm_buf{};
+  fill_pattern(warm_buf, 33);
+  KREQUIRE_EQ(*vol.write(*f_warm, 0, warm_buf), warm_buf.size());
+
+  // Cold stream: multi-chunk sequential write (>= 128 KiB, second 64 KiB chunk routes to Cold).
+  auto f_cold = vol.create_file(ROOT_INODE_ID, "cold.bin");
+  KREQUIRE(f_cold.has_value());
+  std::array<std::byte, 2 * MAX_EXTENT_BYTES> cold_buf{};
+  fill_pattern(cold_buf, 77);
+  KREQUIRE_EQ(*vol.write(*f_cold, 0, cold_buf), cold_buf.size());
+
+  auto st = vol.alloc_stats();
+  KEXPECT(st.stream_active[static_cast<std::size_t>(AllocStream::Hot)]);
+  KEXPECT(st.stream_active[static_cast<std::size_t>(AllocStream::Warm)]);
+  KEXPECT(st.stream_active[static_cast<std::size_t>(AllocStream::Cold)]);
+
+  // Hot, Warm, and Cold write heads must reside in physically distinct segments.
+  std::uint64_t hot_seg = st.stream_active_seg[static_cast<std::size_t>(AllocStream::Hot)];
+  std::uint64_t warm_seg = st.stream_active_seg[static_cast<std::size_t>(AllocStream::Warm)];
+  std::uint64_t cold_seg = st.stream_active_seg[static_cast<std::size_t>(AllocStream::Cold)];
+  KEXPECT(hot_seg != warm_seg);
+  KEXPECT(hot_seg != cold_seg);
+  KEXPECT(warm_seg != cold_seg);
+
+  KREQUIRE(vol.sync().has_value());
+  KEXPECT(vol.fsck().has_value());
+}
+
+KTEST(Orbis, r7a_small_file_64k_slab_coalescing) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  TestVol vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  auto dir_a = vol.mkdir(ROOT_INODE_ID, "dir_a");
+  auto dir_b = vol.mkdir(ROOT_INODE_ID, "dir_b");
+  KREQUIRE(dir_a.has_value());
+  KREQUIRE(dir_b.has_value());
+
+  std::array<std::byte, 2 * BLOCK_SIZE> payload{};  // 8 KiB small file (2..16 KiB slab class)
+  std::array<std::uint64_t, 6> inos_a{};
+  for (std::size_t i = 0; i < inos_a.size(); ++i) {
+    char name[16] = "a0.bin";
+    name[1] = static_cast<char>('0' + i);
+    auto f = vol.create_file(*dir_a, name);
+    KREQUIRE(f.has_value());
+    inos_a[i] = *f;
+    fill_pattern(payload, static_cast<std::uint8_t>(10 + i));
+    KREQUIRE_EQ(*vol.write(*f, 0, payload), payload.size());
+  }
+
+  // Interleave small files in dir_b; they must open a separate 64 KiB slab.
+  for (std::size_t i = 0; i < 3; ++i) {
+    char name[16] = "b0.bin";
+    name[1] = static_cast<char>('0' + i);
+    auto f = vol.create_file(*dir_b, name);
+    KREQUIRE(f.has_value());
+    fill_pattern(payload, static_cast<std::uint8_t>(90 + i));
+    KREQUIRE_EQ(*vol.write(*f, 0, payload), payload.size());
+  }
+
+  auto st = vol.alloc_stats();
+  KEXPECT_EQ(st.slab_opens, 2u);
+  KEXPECT_EQ(st.slab_hits, 7u);  // 5 hits in dir_a + 2 hits in dir_b
+
+  KREQUIRE(vol.sync().has_value());
+  KEXPECT(vol.fsck().has_value());
+
+  // Verify every coalesced small file reads back cleanly after remount.
+  TestVol vol2{disk, cache, rt};
+  KREQUIRE(vol2.mount().has_value());
+  std::array<std::byte, 2 * BLOCK_SIZE> verify{};
+  for (std::size_t i = 0; i < inos_a.size(); ++i) {
+    fill_pattern(payload, static_cast<std::uint8_t>(10 + i));
+    KREQUIRE_EQ(*vol2.read(inos_a[i], 0, verify), verify.size());
+    KEXPECT_EQ(std::memcmp(payload.data(), verify.data(), payload.size()), 0);
+  }
+}
+
+KTEST(Orbis, stream_and_slab_rollback_and_remount) {
+  TestDisk disk{512};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  TestVol vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  auto f = vol.create_file(ROOT_INODE_ID, "rb.bin");
+  KREQUIRE(f.has_value());
+  KREQUIRE(vol.sync().has_value());
+
+  auto before_fs = vol.statfs();
+  KREQUIRE(before_fs.has_value());
+
+  // Inject an I/O fault during a small-file slab write and verify TxGuard rolls back cleanly.
+  std::array<std::byte, 2 * BLOCK_SIZE> buf{};
+  fill_pattern(buf, 55);
+  disk.io_fail_after = disk.write_ops;
+  auto wr = vol.write(*f, 0, buf);
+  KEXPECT(!wr.has_value());
+  KEXPECT_EQ(wr.error(), FsError::IoError);
+  disk.clear_fault();
+
+  auto after_fs = vol.statfs();
+  KREQUIRE(after_fs.has_value());
+  KEXPECT_EQ(after_fs->free_blocks, before_fs->free_blocks);
+  KEXPECT(vol.fsck().has_value());
+}
+
+KTEST(Orbis, r7b_rmap_and_zero_knowledge_locked_gc) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+
+  VolumeKey kek{};
+  for (std::size_t i = 0; i < kek.size(); ++i) {
+    kek[i] = static_cast<std::byte>(0xA0u + i);
+  }
+
+  std::uint64_t keep_ino = 0;
+  std::array<std::byte, 8 * BLOCK_SIZE> keep_data{};
+  fill_pattern(keep_data, 42);
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.format({.enc_algo = EncAlgo::XChaCha20Poly1305,
+                         .compression = CompressionCodec::Lz4,
+                         .kek = kek})
+                 .has_value());
+
+    // Write several Warm files into the same segment, then delete half to fragment it.
+    auto f1 = vol.create_file(ROOT_INODE_ID, "keep.enc");
+    auto f2 = vol.create_file(ROOT_INODE_ID, "drop1.enc");
+    auto f3 = vol.create_file(ROOT_INODE_ID, "drop2.enc");
+    KREQUIRE(f1 && f2 && f3);
+    keep_ino = *f1;
+
+    KREQUIRE_EQ(*vol.write(*f1, 0, keep_data), keep_data.size());
+    KREQUIRE_EQ(*vol.write(*f2, 0, keep_data), keep_data.size());
+    KREQUIRE_EQ(*vol.write(*f3, 0, keep_data), keep_data.size());
+    KREQUIRE(vol.unlink(ROOT_INODE_ID, "drop1.enc").has_value());
+    KREQUIRE(vol.unlink(ROOT_INODE_ID, "drop2.enc").has_value());
+    KREQUIRE(vol.sync().has_value());
+    KEXPECT(vol.rmap_entry_count() >= 1u);
+  }
+
+  // Remount LOCKED (no unlock_volume) and run zero-knowledge GC on the fragmented segment.
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KEXPECT(vol.is_encrypted());
+    KEXPECT(!vol.is_unlocked());
+    KEXPECT(vol.rmap_entry_count() >= 1u);
+
+    auto gc =
+        vol.gc_segments({.max_segments = 4, .max_relocate_blocks = 128, .min_free_percent = 10});
+    KREQUIRE(gc.has_value());
+    KEXPECT(gc->segments_evacuated >= 1u);
+    KEXPECT(gc->extents_relocated >= 1u);
+    KEXPECT(vol.fsck().has_value());
+
+    // Unlock and verify the relocated encrypted extent still authenticates and decrypts cleanly.
+    KREQUIRE(vol.unlock_volume(kek).has_value());
+    std::array<std::byte, 8 * BLOCK_SIZE> out{};
+    KREQUIRE_EQ(*vol.read(keep_ino, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(keep_data.data(), out.data(), keep_data.size()), 0);
+  }
+}
+
+KTEST(Orbis, r7b_gc_qos_budget_and_reflink_relocation) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  TestVol vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  auto src = vol.create_file(ROOT_INODE_ID, "src.bin");
+  auto dst = vol.create_file(ROOT_INODE_ID, "dst.bin");
+  KREQUIRE(src && dst);
+
+  std::array<std::byte, 8 * BLOCK_SIZE> buf{};
+  fill_pattern(buf, 99);
+  KREQUIRE_EQ(*vol.write(*src, 0, buf), buf.size());
+  KREQUIRE(vol.reflink(*src, *dst).has_value());
+  KREQUIRE(vol.sync().has_value());
+
+  // Identify the Warm segment holding the reflinked extent and evacuate it.
+  auto st = vol.alloc_stats();
+  std::uint64_t warm_seg = st.stream_active_seg[static_cast<std::size_t>(AllocStream::Warm)];
+  KEXPECT_EQ(vol.rmap_entry_count(), 2u);
+  KEXPECT_EQ(vol.segment_live_blocks(warm_seg), 8u);
+
+  auto ev = vol.evacuate_segment(warm_seg, /*relocate_metadata=*/true, /*checkpoint=*/true);
+  KREQUIRE(ev.has_value());
+  // Both reflinked owners must have been repointed.
+  KEXPECT(ev->extents_relocated >= 2u);
+  KEXPECT_EQ(vol.segment_live_blocks(warm_seg), 0u);
+  KEXPECT(vol.fsck().has_value());
+
+  // Unlink src and verify dst still reads intact (refcount transferred to new LBA).
+  KREQUIRE(vol.unlink(ROOT_INODE_ID, "src.bin").has_value());
+  KREQUIRE(vol.sync().has_value());
+
+  std::array<std::byte, 8 * BLOCK_SIZE> out{};
+  KREQUIRE_EQ(*vol.read(*dst, 0, out), out.size());
+  KEXPECT_EQ(std::memcmp(buf.data(), out.data(), buf.size()), 0);
+}
+
+KTEST(Orbis, online_volume_shrink_and_remount) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+
+  std::array<std::byte, 6 * BLOCK_SIZE> payload{};
+  fill_pattern(payload, 61);
+  std::uint64_t keep_ino = 0;
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.format().has_value());
+
+    // Push allocations past block 600 by creating temporary files, then deleting them.
+    for (int i = 0; i < 6; ++i) {
+      char name[16] = "tmp0.bin";
+      name[3] = static_cast<char>('0' + i);
+      auto f = vol.create_file(ROOT_INODE_ID, name);
+      KREQUIRE(f.has_value());
+      KREQUIRE_EQ(*vol.write(*f, 0, payload), payload.size());
+    }
+
+    auto keep = vol.create_file(ROOT_INODE_ID, "survivor.bin");
+    KREQUIRE(keep.has_value());
+    keep_ino = *keep;
+    KREQUIRE_EQ(*vol.write(*keep, 0, payload), payload.size());
+
+    for (int i = 0; i < 6; ++i) {
+      char name[16] = "tmp0.bin";
+      name[3] = static_cast<char>('0' + i);
+      KREQUIRE(vol.unlink(ROOT_INODE_ID, name).has_value());
+    }
+
+    KREQUIRE(vol.sync().has_value());
+
+    auto sh = vol.shrink_volume(512);
+    KREQUIRE_EQ(sh.has_value() ? 0 : static_cast<int>(sh.error()), 0);
+    KEXPECT_EQ(sh->old_total_blocks, 1024u);
+    KEXPECT_EQ(sh->new_total_blocks, 512u);
+    KEXPECT(vol.fsck().has_value());
+  }
+
+  // Truncate the backing block device to 512 blocks and verify clean remount + full data integrity.
+  disk.shrink_blocks(512);
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    auto st = vol.statfs();
+    KREQUIRE(st.has_value());
+    KEXPECT_EQ(st->total_blocks, 512u);
+    KEXPECT(vol.fsck().has_value());
+
+    std::array<std::byte, 6 * BLOCK_SIZE> out{};
+    KREQUIRE_EQ(*vol.read(keep_ino, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(payload.data(), out.data(), payload.size()), 0);
+  }
+}
+
+KTEST(Orbis, storage_policy_inheritance_validation_and_immutability) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  std::uint64_t child_ino = 0;
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.format().has_value());
+
+    auto dir = vol.mkdir(ROOT_INODE_ID, "cold_dir");
+    KREQUIRE(dir.has_value());
+
+    // Invalid policy version / unknown mask must be rejected.
+    StoragePolicyVal bad{};
+    bad.version = 2;
+    KEXPECT_EQ(vol.set_storage_policy(*dir, bad).error(), FsError::InvalidArgument);
+
+    StoragePolicyVal bad_mask{};
+    bad_mask.mask = static_cast<PolicyFieldMask>(1u << 20);
+    KEXPECT_EQ(vol.set_storage_policy(*dir, bad_mask).error(), FsError::InvalidArgument);
+
+    StoragePolicyVal pol{};
+    pol.mask = PolicyFieldMask::Stream | PolicyFieldMask::Compression | PolicyFieldMask::DedupOptIn;
+    pol.preferred_stream = AllocStream::Cold;
+    pol.compression = CompressionCodec::Lz4;
+    pol.dedup_opt_in = 1;
+    KREQUIRE(vol.set_storage_policy(*dir, pol).has_value());
+
+    auto f = vol.create_file(*dir, "inherited.bin");
+    KREQUIRE(f.has_value());
+    child_ino = *f;
+
+    auto got = vol.get_storage_policy(child_ino);
+    KREQUIRE(got.has_value() && got->has_value());
+    KEXPECT_EQ((*got)->preferred_stream, AllocStream::Cold);
+    KEXPECT_EQ((*got)->compression, CompressionCodec::Lz4);
+    KEXPECT_EQ((*got)->dedup_opt_in, 1u);
+
+    // Immutable files reject policy changes.
+    KREQUIRE(vol.set_flags(child_ino, InodeFlags::Immutable).has_value());
+    KEXPECT_EQ(vol.clear_storage_policy(child_ino).error(), FsError::Immutable);
+    KEXPECT_EQ(vol.set_storage_policy(child_ino, pol).error(), FsError::Immutable);
+    KREQUIRE(vol.set_flags(child_ino, InodeFlags::None).has_value());
+    KREQUIRE(vol.sync().has_value());
+  }
+
+  // Remount: policy persists and routes writes to Cold even before any in-memory hint is set.
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    std::uint64_t cold_before =
+        vol.alloc_stats().stream_alloc_blocks[static_cast<std::size_t>(AllocStream::Cold)];
+    std::array<std::byte, 4 * BLOCK_SIZE> buf{};
+    fill_pattern(buf, 55);
+    KREQUIRE_EQ(*vol.write(child_ino, 0, buf), buf.size());
+    std::uint64_t cold_after =
+        vol.alloc_stats().stream_alloc_blocks[static_cast<std::size_t>(AllocStream::Cold)];
+    KEXPECT(cold_after > cold_before);
+    KEXPECT(vol.fsck().has_value());
+  }
+}
+
+KTEST(Orbis, quota_accounting_cross_uid_reflink_chown_and_rollback) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  TestVol vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  // Soft > hard must be rejected.
+  KEXPECT_EQ(vol.set_quota(1000, 8192, 4096, 0).error(), FsError::InvalidArgument);
+
+  KREQUIRE(vol.set_quota(VOLUME_QUOTA_ID, 0, 128 * 1024, 16).has_value());
+  KREQUIRE(vol.set_quota(1000, 0, 64 * 1024, 8).has_value());
+  KREQUIRE(vol.set_quota(2000, 0, 64 * 1024, 8).has_value());
+
+  auto f1 = vol.create_file(ROOT_INODE_ID, "u1.bin");
+  auto f2 = vol.create_file(ROOT_INODE_ID, "u2.bin");
+  KREQUIRE(f1 && f2);
+  KREQUIRE(vol.chown(*f1, 1000, 1000).has_value());
+  KREQUIRE(vol.chown(*f2, 2000, 2000).has_value());
+
+  // Inline write -> promote to extent -> overwrite -> verify exact match with recompute_quota.
+  std::array<std::byte, 32> tiny{};
+  tiny.fill(std::byte{0x11});
+  KREQUIRE_EQ(*vol.write(*f1, 0, tiny), tiny.size());
+
+  auto check_exact = [&](std::uint64_t qid) {
+    auto cur = vol.get_quota(qid);
+    auto rec = vol.recompute_quota(qid);
+    KREQUIRE(cur.has_value() && cur->has_value() && rec.has_value());
+    KEXPECT_EQ((*cur)->exclusive_bytes, rec->exclusive_bytes);
+    KEXPECT_EQ((*cur)->shared_bytes, rec->shared_bytes);
+    KEXPECT_EQ((*cur)->inode_count, rec->inode_count);
+  };
+  check_exact(VOLUME_QUOTA_ID);
+  check_exact(1000);
+  check_exact(2000);
+
+  std::array<std::byte, 4 * BLOCK_SIZE> data{};
+  fill_pattern(data, 71);
+  KREQUIRE_EQ(*vol.write(*f1, 0, data), data.size());
+  check_exact(VOLUME_QUOTA_ID);
+  check_exact(1000);
+
+  // Cross-UID reflink: f1's exclusive extent becomes shared on both UID 1000 and UID 2000.
+  KREQUIRE(vol.reflink(*f1, *f2).has_value());
+  check_exact(VOLUME_QUOTA_ID);
+  check_exact(1000);
+  check_exact(2000);
+
+  // Single-block overwrite on f1 + truncate on f2 must stay exact.
+  std::array<std::byte, BLOCK_SIZE> patch{};
+  fill_pattern(patch, 93);
+  KREQUIRE_EQ(*vol.write(*f1, 0, patch), patch.size());
+  check_exact(VOLUME_QUOTA_ID);
+  check_exact(1000);
+  check_exact(2000);
+
+  // Hard limit rejection + TxGuard rollback preserves exact quota state.
+  auto big = std::unique_ptr<std::byte[]>{new std::byte[80 * 1024]};
+  std::memset(big.get(), 0x22, 80 * 1024);
+  KEXPECT_EQ(vol.write(*f2, 0, {big.get(), 80 * 1024}).error(), FsError::QuotaExceeded);
+  check_exact(VOLUME_QUOTA_ID);
+  check_exact(2000);
+
+  // chown transfers inode + bytes atomically.
+  KREQUIRE(vol.chown(*f2, 1000, 1000).has_value());
+  check_exact(VOLUME_QUOTA_ID);
+  check_exact(1000);
+  check_exact(2000);
+
+  KREQUIRE(vol.truncate(*f2, 0).has_value());
+  check_exact(VOLUME_QUOTA_ID);
+  check_exact(1000);
+
+  KREQUIRE(vol.unlink(ROOT_INODE_ID, "u1.bin").has_value());
+  KREQUIRE(vol.unlink(ROOT_INODE_ID, "u2.bin").has_value());
+  check_exact(VOLUME_QUOTA_ID);
+  check_exact(1000);
+  check_exact(2000);
+  KREQUIRE(vol.sync().has_value());
+
+  // Remount verifies clean fsck (note: existing corruption_and_feature_flags test treats
+  // RoCompatFlags::Quotas as an unknown RO-compat bit, so it mounts read-only here).
+  TestVol vol2{disk, cache, rt};
+  KREQUIRE(vol2.mount().has_value());
+  KEXPECT(vol2.fsck().has_value());
+}
+
+KTEST(Orbis, dedup_opt_in_zero_pin_and_encrypted_skip) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  TestVol vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+  KREQUIRE(vol.set_quota(VOLUME_QUOTA_ID, 0, 0, 0).has_value());
+
+  StoragePolicyVal pol{};
+  pol.mask = PolicyFieldMask::DedupOptIn;
+  pol.dedup_opt_in = 1;
+
+  auto f1 = vol.create_file(ROOT_INODE_ID, "dup1.bin");
+  auto f2 = vol.create_file(ROOT_INODE_ID, "dup2.bin");
+  KREQUIRE(f1 && f2);
+  KREQUIRE(vol.set_storage_policy(*f1, pol).has_value());
+  KREQUIRE(vol.set_storage_policy(*f2, pol).has_value());
+
+  std::array<std::byte, 4 * BLOCK_SIZE> payload{};
+  fill_pattern(payload, 0x3C);
+  KREQUIRE_EQ(*vol.write(*f1, 0, payload), payload.size());
+  KREQUIRE_EQ(*vol.write(*f2, 0, payload), payload.size());
+  KREQUIRE(vol.sync().has_value());
+
+  auto ds = vol.dedup_scan_and_merge(32);
+  KREQUIRE(ds.has_value());
+  KEXPECT(ds->extents_deduped >= 1u);
+  KEXPECT_EQ(ds->blocks_saved, 4u);
+
+  auto q_cur = vol.get_quota(VOLUME_QUOTA_ID);
+  auto q_rec = vol.recompute_quota(VOLUME_QUOTA_ID);
+  KREQUIRE(q_cur.has_value() && q_cur->has_value() && q_rec.has_value());
+  KEXPECT_EQ((*q_cur)->exclusive_bytes, q_rec->exclusive_bytes);
+  KEXPECT_EQ((*q_cur)->shared_bytes, q_rec->shared_bytes);
+
+  KREQUIRE(vol.unlink(ROOT_INODE_ID, "dup1.bin").has_value());
+  KREQUIRE(vol.sync().has_value());
+  std::array<std::byte, 4 * BLOCK_SIZE> out{};
+  KREQUIRE_EQ(*vol.read(*f2, 0, out), out.size());
+  KEXPECT_EQ(std::memcmp(payload.data(), out.data(), payload.size()), 0);
+  KEXPECT(vol.fsck().has_value());
+
+  // Encrypted volumes must never cross-dedup ciphertext/StrictConfidential extents.
+  TestDisk edisk{512};
+  VolumeKey kek{};
+  kek.fill(std::byte{0x77});
+  TestVol evol{edisk, cache, rt};
+  KREQUIRE(evol.format({.enc_algo = EncAlgo::XChaCha20Poly1305,
+                        .policy_flags = VolumePolicyFlags::StrictConfidential,
+                        .kek = kek})
+               .has_value());
+  auto ef1 = evol.create_file(ROOT_INODE_ID, "e1.bin");
+  auto ef2 = evol.create_file(ROOT_INODE_ID, "e2.bin");
+  KREQUIRE(ef1 && ef2);
+  KREQUIRE(evol.set_storage_policy(*ef1, pol).has_value());
+  KREQUIRE(evol.set_storage_policy(*ef2, pol).has_value());
+  KREQUIRE_EQ(*evol.write(*ef1, 0, payload), payload.size());
+  KREQUIRE_EQ(*evol.write(*ef2, 0, payload), payload.size());
+  auto eds = evol.dedup_scan_and_merge(32);
+  KREQUIRE(eds.has_value());
+  KEXPECT_EQ(eds->extents_deduped, 0u);
+}
+
+KTEST(Orbis, dup_meta_self_healing_cache_coherency_and_shrink) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  std::uint64_t root_lba = 0;
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.format({.meta_redundancy = RedundancyProfile::DupMeta}).has_value());
+    KEXPECT(vol.dup_meta_enabled());
+
+    // Unsynced reads must see dirty DUP_META nodes via BlockCache coherency.
+    auto f = vol.create_file(ROOT_INODE_ID, "healed.txt");
+    KREQUIRE(f.has_value());
+    std::array<std::byte, 5> msg{std::byte{'D'}, std::byte{'U'}, std::byte{'P'}, std::byte{'2'},
+                                 std::byte{'!'}};
+    KREQUIRE_EQ(*vol.write(*f, 0, msg), msg.size());
+    std::array<std::byte, 5> out{};
+    KREQUIRE_EQ(*vol.read(*f, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(msg.data(), out.data(), msg.size()), 0);
+
+    KREQUIRE(vol.sync().has_value());
+    root_lba = vol.superblock().main_root.lba;
+  }
+
+  // Corrupt primary copy -> fsck heals transparently from mirror.
+  disk.flip_bit(root_lba, 128, 0xFF);
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KEXPECT(vol.fsck().has_value());
+    KEXPECT(vol.meta_self_heal_count() >= 1u);
+  }
+
+  // Corrupt mirror copy -> fsck scrubs and heals mirror from healthy primary.
+  disk.flip_bit(root_lba + 1, 128, 0xFF);
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KEXPECT(vol.fsck().has_value());
+    KEXPECT(vol.meta_self_heal_count() >= 1u);
+
+    // Online shrink under DUP_META must relocate 2-block nodes & device_table_ptr cleanly.
+    auto sh = vol.shrink_volume(512);
+    KREQUIRE(sh.has_value());
+    KEXPECT(vol.fsck().has_value());
+  }
+
+  // Double corruption (both primary and mirror) must fail loudly.
+  {
+    disk.shrink_blocks(512);
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    std::uint64_t new_root = vol.superblock().main_root.lba;
+    disk.flip_bit(new_root, 128, 0xFF);
+    disk.flip_bit(new_root + 1, 128, 0xFF);
+    KEXPECT(!vol.fsck().has_value());
+  }
+}
+
+struct FdpZnsTestDisk {
+  TestDisk inner;
+  std::uint64_t zone_secs{64};  // 32 KiB zones (8 blocks)
+  bool fdp_on{true};
+  std::uint64_t hinted_writes{0};
+  std::uint64_t zone_resets{0};
+  std::uint16_t last_ruh{0xFFFF};
+
+  explicit FdpZnsTestDisk(std::uint64_t blocks = 1024) noexcept : inner{blocks} {}
+
+  [[nodiscard]] std::uint32_t sector_size() const noexcept { return inner.sector_size(); }
+  [[nodiscard]] std::uint64_t total_sectors() const noexcept { return inner.total_sectors(); }
+  [[nodiscard]] Result<void> read_sectors(std::uint64_t lba, std::uint32_t count,
+                                          std::span<std::byte> out) noexcept {
+    return inner.read_sectors(lba, count, out);
+  }
+  [[nodiscard]] Result<void> write_sectors(std::uint64_t lba, std::uint32_t count,
+                                           std::span<const std::byte> in, bool fua) noexcept {
+    return inner.write_sectors(lba, count, in, fua);
+  }
+  [[nodiscard]] Result<void> flush() noexcept { return inner.flush(); }
+  [[nodiscard]] Result<void> discard(std::uint64_t lba, std::uint32_t count) noexcept {
+    return inner.discard(lba, count);
+  }
+  [[nodiscard]] bool fdp_enabled() const noexcept { return fdp_on; }
+  [[nodiscard]] Result<void> write_sectors_hinted(std::uint64_t lba, std::uint32_t count,
+                                                  std::span<const std::byte> in, bool fua,
+                                                  std::uint16_t placement_handle) noexcept {
+    ++hinted_writes;
+    last_ruh = placement_handle;
+    return inner.write_sectors(lba, count, in, fua);
+  }
+  [[nodiscard]] std::uint64_t zns_zone_sectors() const noexcept { return zone_secs; }
+  [[nodiscard]] Result<void> zone_reset(std::uint64_t zone_start_lba) noexcept {
+    if (zone_secs == 0 || (zone_start_lba % zone_secs) != 0) {
+      return std::unexpected(FsError::InvalidArgument);
+    }
+
+    ++zone_resets;
+    return {};
+  }
+};
+
+static_assert(FdpBlockTransport<FdpZnsTestDisk>);
+static_assert(ZnsBlockTransport<FdpZnsTestDisk>);
+
+KTEST(Orbis, device_table_routing_shrink_and_fdp_zns_hints) {
+  FdpZnsTestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+
+  {
+    Volume<FdpZnsTestDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+    KREQUIRE(vol.format().has_value());
+
+    // Device 0 cannot be marked Offline.
+    KEXPECT_EQ(vol.set_device_state(0, DeviceState::Offline).error(), FsError::InvalidArgument);
+
+    DeviceDescriptor cold_dev{};
+    cold_dev.device_id = 1;
+    cold_dev.tier = DeviceTier::CapacityHdd;
+    cold_dev.state = DeviceState::Online;
+    cold_dev.total_blocks = 2048;
+    cold_dev.sector_size = BLOCK_SIZE;
+    KREQUIRE(vol.register_device(cold_dev).has_value());
+    KEXPECT_EQ(vol.select_device_for_tier(DeviceTier::CapacityHdd), 1u);
+
+    KREQUIRE(vol.set_device_state(1, DeviceState::Draining).has_value());
+    KEXPECT_EQ(vol.select_device_for_tier(DeviceTier::CapacityHdd), 0u);
+
+    // Multi-block write routes through FDP hinted path.
+    auto f = vol.create_file(ROOT_INODE_ID, "fdp.bin");
+    KREQUIRE(f.has_value());
+    std::array<std::byte, 4 * BLOCK_SIZE> buf{};
+    fill_pattern(buf, 88);
+    KREQUIRE_EQ(*vol.write(*f, 0, buf), buf.size());
+    KEXPECT(disk.hinted_writes >= 1u);
+
+    KREQUIRE(vol.sync().has_value());
+    KREQUIRE(vol.shrink_volume(512).has_value());
+  }
+
+  disk.inner.shrink_blocks(512);
+  {
+    Volume<FdpZnsTestDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KEXPECT_EQ(vol.device_count(), 2u);
+    auto d0 = vol.device_descriptor(0);
+    auto d1 = vol.device_descriptor(1);
+    KREQUIRE(d0.has_value() && d1.has_value());
+    KEXPECT_EQ(d0->total_blocks, 512u);
+    KEXPECT_EQ(d1->state, DeviceState::Draining);
+    KEXPECT(vol.fsck().has_value());
+  }
+}
+
+KTEST(Orbis, deep_fsck_allocator_refcount_and_quota_checks) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  TestVol vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  KREQUIRE(vol.set_quota(VOLUME_QUOTA_ID, 64 * 1024, 128 * 1024, 16).has_value());
+
+  auto f1 = vol.create_file(ROOT_INODE_ID, "a.bin", 0644);
+  auto f2 = vol.create_file(ROOT_INODE_ID, "b.bin", 0644);
+  KREQUIRE(f1.has_value() && f2.has_value());
+
+  std::array<std::byte, 16384> data{};
+  fill_pattern(data, 29);
+
+  KREQUIRE(vol.write(*f1, 0, data).has_value());
+  KREQUIRE(vol.reflink(*f1, *f2).has_value());
+  KREQUIRE(vol.create_snapshot("s1").has_value());
+  KREQUIRE(vol.sync().has_value());
+
+  // Deep fsck passes on a valid volume with active snapshots, reflinks, and quotas.
+  KEXPECT(vol.fsck().has_value());
+
+  // Online scrub reports zero checksum errors across main_root + snapshot.
+  auto st = vol.scrub();
+  KREQUIRE(st.has_value());
+  KEXPECT(st->metadata_nodes_checked > 0u);
+  KEXPECT(st->extents_checked >= 2u);
+  KEXPECT_EQ(st->checksum_errors, 0u);
+}
+
+KTEST(Orbis, online_scrub_bitrot_detection_and_locked_volume) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  TestVol vol{disk, cache, rt};
+
+  VolumeKey kek{};
+  for (std::size_t i = 0; i < kek.size(); ++i) {
+    kek[i] = static_cast<std::byte>(0xA0 + i);
+  }
+
+  FormatOptions opts{};
+  opts.enc_algo = EncAlgo::XChaCha20Poly1305;
+  opts.kek = kek;
+  opts.meta_redundancy = RedundancyProfile::DupMeta;
+  KREQUIRE(vol.format(opts).has_value());
+
+  auto f = vol.create_file(ROOT_INODE_ID, "secret.bin", 0644);
+  KREQUIRE(f.has_value());
+
+  std::array<std::byte, 8192> plain{};
+  fill_pattern(plain, 43);
+
+  KREQUIRE(vol.write(*f, 0, plain).has_value());
+  KREQUIRE(vol.sync().has_value());
+
+  // Clean unlocked scrub verifies AEAD tags with 0 errors.
+  auto ok_st = vol.scrub();
+  KREQUIRE(ok_st.has_value());
+  KEXPECT_EQ(ok_st->encrypted_extents_checked, 1u);
+  KEXPECT_EQ(ok_st->checksum_errors, 0u);
+
+  // Corrupt primary main_root (DUP_META self-heals) and scrub while locked.
+  disk.flip_bit(vol.superblock().main_root.lba, 128, 0xFF);
+
+  KREQUIRE(vol.mount().has_value());  // Mounted locked.
+  auto locked_st = vol.scrub();
+  KREQUIRE(locked_st.has_value());
+  KEXPECT(locked_st->encrypted_extents_skipped_locked >= 1u);
+  KEXPECT_EQ(locked_st->checksum_errors, 0u);
+
+  // Unlock and inject bit-rot into a non-node data block; unlocked scrub must catch AEAD failure.
+  KREQUIRE(vol.unlock_volume(kek).has_value());
+  std::uint32_t spb = BLOCK_SIZE / disk.sector_size();
+  std::array<std::byte, BLOCK_SIZE> blk{};
+  bool corrupted = false;
+  for (std::uint64_t lba =
+           first_data_lba(vol.superblock().wal_ring_start_lba, vol.superblock().wal_ring_blocks);
+       lba < vol.superblock().next_alloc_lba; ++lba) {
+    if (!disk.read_sectors(lba * spb, spb, blk)) {
+      continue;
+    }
+
+    std::uint32_t magic = 0;
+    std::memcpy(&magic, blk.data(), sizeof(magic));
+    if (magic == NODE_MAGIC) {
+      continue;
+    }
+
+    bool any_nonzero = false;
+    for (std::byte b : blk) {
+      if (b != std::byte{0}) {
+        any_nonzero = true;
+        break;
+      }
+    }
+
+    if (any_nonzero) {
+      disk.flip_bit(lba, 64, 0x55);
+      corrupted = true;
+      break;
+    }
+  }
+  KREQUIRE(corrupted);
+
+  auto bad_st = vol.scrub();
+  KREQUIRE(bad_st.has_value());
+  KEXPECT(bad_st->checksum_errors >= 1u);
+}
+
+struct MultiDevTestDisk {
+  TestDisk dev0;
+  TestDisk dev1;
+  std::uint64_t dev1_writes{0};
+  std::uint64_t dev1_reads{0};
+
+  MultiDevTestDisk(std::uint64_t b0 = 1024, std::uint64_t b1 = 1024) noexcept
+      : dev0{b0}, dev1{b1} {}
+
+  [[nodiscard]] std::uint32_t sector_size() const noexcept { return dev0.sector_size(); }
+  [[nodiscard]] std::uint64_t total_sectors() const noexcept { return dev0.total_sectors(); }
+  [[nodiscard]] Result<void> read_sectors(std::uint64_t lba, std::uint32_t count,
+                                          std::span<std::byte> out) noexcept {
+    return dev0.read_sectors(lba, count, out);
+  }
+  [[nodiscard]] Result<void> write_sectors(std::uint64_t lba, std::uint32_t count,
+                                           std::span<const std::byte> in, bool fua) noexcept {
+    return dev0.write_sectors(lba, count, in, fua);
+  }
+  [[nodiscard]] Result<void> flush() noexcept { return dev0.flush(); }
+  [[nodiscard]] Result<void> discard(std::uint64_t lba, std::uint32_t count) noexcept {
+    return dev0.discard(lba, count);
+  }
+
+  [[nodiscard]] std::uint32_t device_sector_size(std::uint16_t id) const noexcept {
+    return id == 1 ? dev1.sector_size() : dev0.sector_size();
+  }
+  [[nodiscard]] std::uint64_t device_total_sectors(std::uint16_t id) const noexcept {
+    return id == 1 ? dev1.total_sectors() : dev0.total_sectors();
+  }
+  [[nodiscard]] Result<void> read_device_sectors(std::uint16_t id, std::uint64_t lba,
+                                                 std::uint32_t count,
+                                                 std::span<std::byte> out) noexcept {
+    if (id == 1) {
+      ++dev1_reads;
+      return dev1.read_sectors(lba, count, out);
+    }
+
+    return dev0.read_sectors(lba, count, out);
+  }
+  [[nodiscard]] Result<void> write_device_sectors(std::uint16_t id, std::uint64_t lba,
+                                                  std::uint32_t count,
+                                                  std::span<const std::byte> in,
+                                                  bool fua) noexcept {
+    if (id == 1) {
+      ++dev1_writes;
+      return dev1.write_sectors(lba, count, in, fua);
+    }
+
+    return dev0.write_sectors(lba, count, in, fua);
+  }
+  [[nodiscard]] Result<void> flush_device(std::uint16_t id) noexcept {
+    return id == 1 ? dev1.flush() : dev0.flush();
+  }
+  [[nodiscard]] Result<void> discard_device(std::uint16_t id, std::uint64_t lba,
+                                            std::uint32_t count) noexcept {
+    return id == 1 ? dev1.discard(lba, count) : dev0.discard(lba, count);
+  }
+};
+static_assert(MultiDeviceTransport<MultiDevTestDisk>);
+
+KTEST(Orbis, data_redundancy_mirror_ecrs_and_persisted_rmap) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  std::uint64_t m2_ino = 0;
+  std::uint64_t ec_ino = 0;
+  std::array<std::byte, 16384> m2_data{};
+  std::array<std::byte, 16384> ec_data{};
+  fill_pattern(m2_data, 17);
+  fill_pattern(ec_data, 63);
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.format().has_value());
+
+    auto f_m2 = vol.create_file(ROOT_INODE_ID, "mirror2.bin", 0644);
+    auto f_ec = vol.create_file(ROOT_INODE_ID, "ecrs.bin", 0644);
+    KREQUIRE(f_m2.has_value() && f_ec.has_value());
+    m2_ino = *f_m2;
+    ec_ino = *f_ec;
+
+    StoragePolicyVal p_m2{};
+    p_m2.mask = PolicyFieldMask::Redundancy;
+    p_m2.redundancy = RedundancyProfile::Mirror2;
+    KREQUIRE(vol.set_storage_policy(m2_ino, p_m2).has_value());
+
+    StoragePolicyVal p_ec{};
+    p_ec.mask = PolicyFieldMask::Redundancy;
+    p_ec.redundancy = RedundancyProfile::EcRs;
+    KREQUIRE(vol.set_storage_policy(ec_ino, p_ec).has_value());
+
+    KREQUIRE_EQ(*vol.write(m2_ino, 0, m2_data), m2_data.size());
+    KREQUIRE_EQ(*vol.write(ec_ino, 0, ec_data), ec_data.size());
+    KREQUIRE(vol.sync().has_value());
+    KEXPECT(vol.fsck().has_value());
+  }
+
+  // Remount loads RMAP directly from persisted rmap_root without walking main_root.
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KEXPECT(vol.rmap_loaded_from_disk());
+    KEXPECT(vol.rmap_entry_count() >= 2u);
+
+    // Corrupt one non-node data block; Mirror2 / EcRs must self-heal transparently on read.
+    std::uint32_t spb = BLOCK_SIZE / disk.sector_size();
+    std::array<std::byte, BLOCK_SIZE> blk{};
+    std::uint32_t flipped = 0;
+    for (std::uint64_t lba =
+             first_data_lba(vol.superblock().wal_ring_start_lba, vol.superblock().wal_ring_blocks);
+         lba < vol.superblock().next_alloc_lba && flipped < 1; ++lba) {
+      if (!disk.read_sectors(lba * spb, spb, blk)) {
+        continue;
+      }
+
+      std::uint32_t magic = 0;
+      std::memcpy(&magic, blk.data(), sizeof(magic));
+      if (magic == NODE_MAGIC) {
+        continue;
+      }
+
+      bool any_nz = false;
+      for (std::byte b : blk) {
+        if (b != std::byte{0}) {
+          any_nz = true;
+          break;
+        }
+      }
+
+      if (any_nz) {
+        disk.flip_bit(lba, 32, 0xFF);
+        ++flipped;
+      }
+    }
+    KREQUIRE_EQ(flipped, 1u);
+
+    std::array<std::byte, 16384> out1{};
+    std::array<std::byte, 16384> out2{};
+    KREQUIRE_EQ(*vol.read(m2_ino, 0, out1), out1.size());
+    KREQUIRE_EQ(*vol.read(ec_ino, 0, out2), out2.size());
+    KEXPECT_EQ(std::memcmp(m2_data.data(), out1.data(), m2_data.size()), 0);
+    KEXPECT_EQ(std::memcmp(ec_data.data(), out2.data(), ec_data.size()), 0);
+    KEXPECT(vol.data_self_heal_count() >= 1u);
+  }
+}
+
+KTEST(Orbis, multi_device_physical_io_dispatch) {
+  MultiDevTestDisk disk{1024, 1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  Volume<MultiDevTestDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  DeviceDescriptor cold{};
+  cold.device_id = 1;
+  cold.tier = DeviceTier::CapacityHdd;
+  cold.state = DeviceState::Online;
+  cold.total_blocks = 1024;
+  cold.sector_size = BLOCK_SIZE;
+  KREQUIRE(vol.register_device(cold).has_value());
+
+  auto f = vol.create_file(ROOT_INODE_ID, "tiered.bin", 0644);
+  KREQUIRE(f.has_value());
+
+  StoragePolicyVal pol{};
+  pol.mask = PolicyFieldMask::Tier;
+  pol.target_tier = DeviceTier::CapacityHdd;
+  KREQUIRE(vol.set_storage_policy(*f, pol).has_value());
+
+  std::array<std::byte, 8192> payload{};
+  fill_pattern(payload, 91);
+  KREQUIRE_EQ(*vol.write(*f, 0, payload), payload.size());
+  KEXPECT(disk.dev1_writes >= 1u);
+
+  KREQUIRE(vol.sync().has_value());
+  KREQUIRE(vol.mount().has_value());
+
+  std::array<std::byte, 8192> out{};
+  KREQUIRE_EQ(*vol.read(*f, 0, out), out.size());
+  KEXPECT(disk.dev1_reads >= 1u);
+  KEXPECT_EQ(std::memcmp(payload.data(), out.data(), payload.size()), 0);
+}
+
+KTEST(Orbis, shrink_relocates_persisted_rmap_root_and_remounts) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  std::array<std::byte, BLOCK_SIZE> buf{};
+  std::array<std::uint64_t, 20> inos{};
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.format().has_value());
+
+    for (std::size_t i = 0; i < inos.size(); ++i) {
+      std::array<char, 16> name{};
+      name[0] = 'r';
+      name[1] = static_cast<char>('0' + (i / 10));
+      name[2] = static_cast<char>('0' + (i % 10));
+      auto f = vol.create_file(ROOT_INODE_ID, std::string_view{name.data(), 3}, 0644);
+      KREQUIRE(f.has_value());
+      inos[i] = *f;
+      fill_pattern(buf, static_cast<std::uint8_t>(i + 1));
+      KREQUIRE_EQ(*vol.write(*f, 0, buf), buf.size());
+    }
+
+    KREQUIRE(vol.sync().has_value());
+    KREQUIRE(!vol.superblock().rmap_root.empty());
+
+    auto sh = vol.shrink_volume(512);
+    KREQUIRE(sh.has_value());
+    auto new_slots = superblock_slot_lbas(512);
+    KEXPECT(!vol.superblock().rmap_root.empty());
+    KEXPECT(vol.superblock().rmap_root.lba < new_slots[2]);
+    KEXPECT_NE(vol.superblock().rmap_root.lba, new_slots[1]);
+    KEXPECT(vol.fsck().has_value());
+  }
+
+  disk.shrink_blocks(512);
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KEXPECT(vol.rmap_loaded_from_disk());
+    KEXPECT_EQ(vol.rmap_entry_count(), inos.size());
+    KEXPECT(vol.fsck().has_value());
+
+    std::array<std::byte, BLOCK_SIZE> out{};
+    for (std::size_t i = 0; i < inos.size(); ++i) {
+      fill_pattern(buf, static_cast<std::uint8_t>(i + 1));
+      KREQUIRE_EQ(*vol.read(inos[i], 0, out), out.size());
+      KEXPECT_EQ(std::memcmp(buf.data(), out.data(), buf.size()), 0);
+    }
+  }
+}
+
+KTEST(Orbis, scrub_heals_redundant_and_verifies_multidevice_extents) {
+  {
+    TestDisk disk{1024};
+    TrackingCache cache{};
+    TestRuntime rt{};
+    TestVol vol{disk, cache, rt};
+
+    VolumeKey kek{};
+    for (std::size_t i = 0; i < kek.size(); ++i) {
+      kek[i] = static_cast<std::byte>(0x5A ^ i);
+    }
+
+    FormatOptions opts{};
+    opts.enc_algo = EncAlgo::XChaCha20Poly1305;
+    opts.kek = kek;
+    opts.meta_redundancy = RedundancyProfile::DupMeta;
+    KREQUIRE(vol.format(opts).has_value());
+
+    auto f_m2 = vol.create_file(ROOT_INODE_ID, "enc_m2.bin", 0644);
+    auto f_ec = vol.create_file(ROOT_INODE_ID, "enc_ec.bin", 0644);
+    KREQUIRE(f_m2.has_value() && f_ec.has_value());
+
+    StoragePolicyVal p_m2{};
+    p_m2.mask = PolicyFieldMask::Redundancy;
+    p_m2.redundancy = RedundancyProfile::Mirror2;
+    KREQUIRE(vol.set_storage_policy(*f_m2, p_m2).has_value());
+
+    StoragePolicyVal p_ec{};
+    p_ec.mask = PolicyFieldMask::Redundancy;
+    p_ec.redundancy = RedundancyProfile::EcRs;
+    KREQUIRE(vol.set_storage_policy(*f_ec, p_ec).has_value());
+
+    std::array<std::byte, 8192> d1{};
+    std::array<std::byte, 8192> d2{};
+    fill_pattern(d1, 31);
+    fill_pattern(d2, 77);
+    KREQUIRE_EQ(*vol.write(*f_m2, 0, d1), d1.size());
+    KREQUIRE_EQ(*vol.write(*f_ec, 0, d2), d2.size());
+    KREQUIRE(vol.sync().has_value());
+
+    // Corrupt one non-node data block; zero-plaintext scrub must heal it transparently.
+    std::uint32_t spb = BLOCK_SIZE / disk.sector_size();
+    std::array<std::byte, BLOCK_SIZE> blk{};
+    bool flipped = false;
+    for (std::uint64_t lba =
+             first_data_lba(vol.superblock().wal_ring_start_lba, vol.superblock().wal_ring_blocks);
+         lba < vol.superblock().next_alloc_lba; ++lba) {
+      if (!disk.read_sectors(lba * spb, spb, blk)) {
+        continue;
+      }
+
+      std::uint32_t magic = 0;
+      std::memcpy(&magic, blk.data(), sizeof(magic));
+      if (magic == NODE_MAGIC) {
+        continue;
+      }
+
+      bool any_nz = false;
+      for (std::byte b : blk) {
+        if (b != std::byte{0}) {
+          any_nz = true;
+          break;
+        }
+      }
+
+      if (any_nz) {
+        disk.flip_bit(lba, 16, 0xA5);
+        flipped = true;
+        break;
+      }
+    }
+    KREQUIRE(flipped);
+
+    auto st = vol.scrub();
+    KREQUIRE(st.has_value());
+    KEXPECT_EQ(st->checksum_errors, 0u);
+    KEXPECT(st->encrypted_extents_checked >= 2u);
+    KEXPECT(st->data_self_heals >= 1u);
+
+    std::array<std::byte, 8192> o1{};
+    std::array<std::byte, 8192> o2{};
+    KREQUIRE_EQ(*vol.read(*f_m2, 0, o1), o1.size());
+    KREQUIRE_EQ(*vol.read(*f_ec, 0, o2), o2.size());
+    KEXPECT_EQ(std::memcmp(d1.data(), o1.data(), d1.size()), 0);
+    KEXPECT_EQ(std::memcmp(d2.data(), o2.data(), d2.size()), 0);
+  }
+
+  {
+    MultiDevTestDisk disk{1024, 1024};
+    TrackingCache cache{};
+    TestRuntime rt{};
+    Volume<MultiDevTestDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+    KREQUIRE(vol.format().has_value());
+
+    DeviceDescriptor cold{};
+    cold.device_id = 1;
+    cold.tier = DeviceTier::CapacityHdd;
+    cold.state = DeviceState::Online;
+    cold.total_blocks = 1024;
+    cold.sector_size = BLOCK_SIZE;
+    KREQUIRE(vol.register_device(cold).has_value());
+
+    auto f = vol.create_file(ROOT_INODE_ID, "md_scrub.bin", 0644);
+    KREQUIRE(f.has_value());
+    StoragePolicyVal pol{};
+    pol.mask = PolicyFieldMask::Tier;
+    pol.target_tier = DeviceTier::CapacityHdd;
+    KREQUIRE(vol.set_storage_policy(*f, pol).has_value());
+
+    std::array<std::byte, 8192> payload{};
+    fill_pattern(payload, 53);
+    KREQUIRE_EQ(*vol.write(*f, 0, payload), payload.size());
+    KREQUIRE(vol.sync().has_value());
+
+    auto st = vol.scrub();
+    KREQUIRE(st.has_value());
+    KEXPECT_EQ(st->checksum_errors, 0u);
+    KEXPECT(st->extents_checked >= 1u);
+  }
+}
+
+KTEST(Orbis, tx_rollback_rmap_undo_and_gc_cost_benefit) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  TestVol vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  // Verify O(tx_size) RMAP undo on QuotaExceeded rollback.
+  KREQUIRE(vol.set_quota(1000, 0, 8192, 0).has_value());
+  auto qf = vol.create_file(ROOT_INODE_ID, "q.bin", 0644);
+  KREQUIRE(qf.has_value());
+  KREQUIRE(vol.chown(*qf, 1000, 1000).has_value());
+
+  std::array<std::byte, 4096> one_blk{};
+  fill_pattern(one_blk, 11);
+  KREQUIRE_EQ(*vol.write(*qf, 0, one_blk), one_blk.size());
+  std::size_t rmap_before = vol.rmap_entry_count();
+
+  std::array<std::byte, 16384> too_big{};
+  fill_pattern(too_big, 22);
+  auto failed = vol.write(*qf, 4096, too_big);
+  KREQUIRE(!failed.has_value());
+  KEXPECT_EQ(failed.error(), FsError::QuotaExceeded);
+  KEXPECT_EQ(vol.rmap_entry_count(), rmap_before);
+  KEXPECT(vol.fsck().has_value());
+
+  // Clear quota and verify single-pass cost-benefit GC selects the highest free% segment.
+  KREQUIRE(vol.clear_quota(1000).has_value());
+  std::uint64_t seg_blks = vol.alloc_stats().effective_segment_blocks;
+  KREQUIRE(seg_blks >= SMALL_FILE_SLAB_BLOCKS);
+
+  // Fill a Warm segment and roll into a second segment, leaving unequal live counts.
+  auto make_warm = [&](std::uint32_t idx, std::uint64_t blocks) {
+    std::array<char, 16> name{};
+    name[0] = 'g';
+    name[1] = static_cast<char>('0' + (idx / 10));
+    name[2] = static_cast<char>('0' + (idx % 10));
+    auto f = vol.create_file(ROOT_INODE_ID, std::string_view{name.data(), 3}, 0644);
+    KREQUIRE(f.has_value());
+    StoragePolicyVal p{};
+    p.mask = PolicyFieldMask::Stream;
+    p.preferred_stream = AllocStream::Warm;
+    KREQUIRE(vol.set_storage_policy(*f, p).has_value());
+    std::array<std::byte, 8 * BLOCK_SIZE> wbuf{};
+    fill_pattern(wbuf, static_cast<std::uint8_t>(idx + 3));
+    std::uint64_t off = 0;
+    for (std::uint64_t b = 0; b < blocks; b += 8) {
+      std::size_t chunk =
+          static_cast<std::size_t>(std::min<std::uint64_t>(8, blocks - b)) * BLOCK_SIZE;
+      KREQUIRE_EQ(*vol.write(*f, off, std::span{wbuf.data(), chunk}), chunk);
+      off += chunk;
+    }
+  };
+
+  // Write enough Warm data to fill > 2 segments, then unlink most of segment A and less of B.
+  make_warm(0, seg_blks / 2);
+  make_warm(1, seg_blks / 2);
+  make_warm(2, seg_blks / 4);
+  make_warm(3, seg_blks / 4);
+  make_warm(4, seg_blks / 2);
+  // Write a third segment so the first two are no longer active write heads.
+  make_warm(5, seg_blks);
+  KREQUIRE(vol.unlink(ROOT_INODE_ID, "g01").has_value());
+  KREQUIRE(vol.unlink(ROOT_INODE_ID, "g02").has_value());
+  KREQUIRE(vol.sync().has_value());
+
+  auto gc =
+      vol.gc_segments({.max_segments = 1, .max_relocate_blocks = 256, .min_free_percent = 10});
+  KREQUIRE(gc.has_value());
+  KEXPECT_EQ(gc->segments_evacuated, 1u);
+  KEXPECT(vol.fsck().has_value());
 }
 }  // namespace user::testing
