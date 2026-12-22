@@ -539,7 +539,13 @@ void initialize(std::span<limine_memmap_entry*> memmap, std::uint32_t total_cpus
   std::size_t est_nodes = TopologyParser::estimate_max_nodes();
   std::size_t per_node = static_cast<std::size_t>(total_cpus) * sizeof(PcpCache) * 3 +
                          sizeof(NumaNode) + sizeof(NodeQuota) + sizeof(NumaNode*);
-  std::size_t matrix_bytes = est_nodes * est_nodes * sizeof(std::uint32_t) * 2;
+  std::size_t matrix_bytes =
+      klib::maths::checked_mul(est_nodes * est_nodes,
+                               sizeof(Router::FallbackRoute) + sizeof(std::uint32_t) * 2)
+          .value_or(0);
+  if (matrix_bytes == 0) {
+    utils::logger::fatal("PMM: node count {} overflows topology matrix size\n", est_nodes);
+  }
   std::size_t topology_headroom = klib::maths::align_up(
       per_node * est_nodes + matrix_bytes + (4 * PAGE_SIZE_2MB), PAGE_SIZE_2MB);
   setup_early_allocator(memmap, vmemmap_size + std::max(topology_headroom, 8 * PAGE_SIZE_2MB));

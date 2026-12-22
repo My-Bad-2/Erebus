@@ -664,6 +664,10 @@ Result<void> Volume<Dev, Cache, Rt>::reflink(std::uint64_t src_ino,
     return m;
   }
 
+  if (is_encrypted() && !m_unlocked) [[unlikely]] {
+    return std::unexpected(FsError::Locked);
+  }
+
   if (src_ino == dst_ino) {
     return {};
   }
@@ -698,12 +702,14 @@ Result<void> Volume<Dev, Cache, Rt>::reflink(std::uint64_t src_ino,
       }
     }
   } else {
+    TreePtr src_root = m_sb.main_root;
     Key lo = extent_key(src_ino, 0, 0);
     Key hi = extent_key(src_ino, std::numeric_limits<std::uint64_t>::max(),
                         std::numeric_limits<std::uint16_t>::max());
     FsError clone_err = FsError::Ok;
+
     if (auto r = m_tree.scan_range(
-            m_sb.main_root, lo, hi,
+            src_root, lo, hi,
             [&](const Key& k, std::span<const std::byte> raw) noexcept {
               auto dec = decode_val(raw);
               if (!dec || dec->second.size() != sizeof(ExtentPtr)) {
@@ -713,8 +719,63 @@ Result<void> Volume<Dev, Cache, Rt>::reflink(std::uint64_t src_ino,
 
               ExtentPtr ext{};
               std::memcpy(&ext, dec->second.data(), sizeof(ext));
-              if (!erebus::has_flag(dec->first.val_flags, ValFlags::Unwritten) &&
-                  ext.physical_len > 0) {
+              ValFlags src_flags = dec->first.val_flags;
+              Key dst_k = k;
+              dst_k.object_id = dst_ino;
+
+              // Encrypted extents are bound to per-inode keys and anti-swap AAD (object_id),
+              // so re-seal them under dst_ino to preserve cryptographic isolation.
+              if (erebus::has_flag(src_flags, ValFlags::Encrypted)) {
+                if (!m_unlocked) {
+                  clone_err = FsError::Locked;
+                  return false;
+                }
+
+                std::uint32_t log_blks = static_cast<std::uint32_t>(ext.logical_len / BLOCK_SIZE);
+                if (log_blks == 0 || log_blks > MAX_EXTENT_BLOCKS ||
+                    (ext.logical_len % BLOCK_SIZE) != 0) {
+                  clone_err = FsError::CorruptNode;
+                  return false;
+                }
+
+                AlignedPage<Cache> plain{m_cache, static_cast<std::size_t>(ext.logical_len)};
+                if (!plain.valid()) {
+                  clone_err = FsError::OutOfMemory;
+                  return false;
+                }
+
+                if (auto rr = read_and_verify_extent_range(
+                        src_ino, k.offset_or_hash, ext, src_flags, 0,
+                        plain.span().first(static_cast<std::size_t>(ext.logical_len)));
+                    !rr) {
+                  ulib::crypto::secure_zero(plain.span());
+                  clone_err = rr.error();
+                  return false;
+                }
+
+                auto resealed = write_transformed_extent(
+                    dst_ino, k.offset_or_hash,
+                    plain.span().first(static_cast<std::size_t>(ext.logical_len)),
+                    AllocClass::User);
+                ulib::crypto::secure_zero(plain.span());
+                if (!resealed) {
+                  clone_err = resealed.error();
+                  return false;
+                }
+
+                auto [dst_ext, dst_flags] = *resealed;
+                if (auto pr = put_main_record(dst_k, std::as_bytes(std::span{&dst_ext, 1}), gen,
+                                              AllocClass::User, dst_flags);
+                    !pr) {
+                  clone_err = pr.error();
+                  return false;
+                }
+
+                return true;
+              }
+
+              // Unencrypted (including compressed-only) extents stay O(1) zero-copy clones.
+              if (!erebus::has_flag(src_flags, ValFlags::Unwritten) && ext.physical_len > 0) {
                 if (auto rc = inc_extent_refcount(ext.physical_lba, ext.physical_len / BLOCK_SIZE);
                     !rc) {
                   clone_err = rc.error();
@@ -722,10 +783,7 @@ Result<void> Volume<Dev, Cache, Rt>::reflink(std::uint64_t src_ino,
                 }
               }
 
-              Key dst_k = k;
-              dst_k.object_id = dst_ino;
-              if (auto pr = put_main_record(dst_k, dec->second, gen, AllocClass::User,
-                                            dec->first.val_flags);
+              if (auto pr = put_main_record(dst_k, dec->second, gen, AllocClass::User, src_flags);
                   !pr) {
                 clone_err = pr.error();
                 return false;

@@ -7,6 +7,7 @@ import :hal_core;
 import :hal_cpu_io;
 import :hal_drivers;
 import :hal_patch_irq;
+import :heap_rcu;
 import :percpu;
 import :sched_core;
 import :sched_sync;
@@ -15,6 +16,40 @@ import :vm;
 
 namespace kernel::hw {
 namespace {
+template <typename T, std::size_t InlineCap>
+void push_cpu_entry(const T& entry, std::array<T, InlineCap>& inline_buf, T*& heap_ptr,
+                    std::size_t& count, std::size_t& cap, bool& truncated,
+                    bool can_alloc) noexcept {
+  T* base = heap_ptr != nullptr ? heap_ptr : inline_buf.data();
+  if (count == cap) {
+    if (!can_alloc) {
+      truncated = true;
+      return;
+    }
+
+    std::size_t new_cap = cap * 2;
+    auto* grown = static_cast<T*>(memory::heap::kmalloc(new_cap * sizeof(T), alignof(T)));
+    if (grown == nullptr) [[unlikely]] {
+      truncated = true;
+      return;
+    }
+
+    for (std::size_t i = 0; i < count; ++i) {
+      grown[i] = base[i];
+    }
+
+    if (heap_ptr != nullptr) {
+      memory::heap::kfree(heap_ptr);
+    }
+
+    heap_ptr = grown;
+    cap = new_cap;
+    base = grown;
+  }
+
+  base[count++] = entry;
+}
+
 constexpr std::uint32_t decode_amd_l2_assoc(std::uint32_t encoded) noexcept {
   switch (encoded) {
     case 0x0:
@@ -56,7 +91,9 @@ void CpuInfo::parse_brand() noexcept {
   }
 }
 
-void CpuInfo::parse_caches() noexcept {
+void CpuInfo::parse_caches(bool can_alloc) noexcept {
+  m_num_caches = 0;
+  m_caches_truncated = false;
   std::uint32_t cache_leaf = (m_vendor == Vendor::Amd) ? 0x8000001D : 0x04;
 
   // AMD only fills in 0x8000001D when TOPOEXT is set.
@@ -65,7 +102,7 @@ void CpuInfo::parse_caches() noexcept {
                 (m_leaves[3][std::to_underlying(Reg::ECX)] & TOPOEXT) != 0;
 
   if (amd_ok || (m_vendor == Vendor::Intel && m_max_leaf >= cache_leaf)) {
-    for (std::uint32_t i = 0; i < m_caches.size(); ++i) {
+    for (std::uint32_t i = 0;; ++i) {
       auto [eax, ebx, ecx, edx] = query(cache_leaf, i);
       std::uint32_t type = eax & 0x1F;
       if (type == 0) {
@@ -82,15 +119,21 @@ void CpuInfo::parse_caches() noexcept {
       c.threads_sharing = ((eax >> 14) & 0xFFF) + 1;
       c.size_bytes = c.ways * partitions * c.line_size * c.sets;
 
-      m_caches[m_num_caches++] = c;
+      push_cpu_entry(c, m_inline_caches, m_caches_ptr, m_num_caches, m_caches_cap,
+                     m_caches_truncated, can_alloc);
+      if (m_caches_truncated && !can_alloc) {
+        break;
+      }
     }
   }
 }
 
-void CpuInfo::parse_tlb() noexcept {
+void CpuInfo::parse_tlb(bool can_alloc) noexcept {
+  m_num_tlbs = 0;
+  m_tlbs_truncated = false;
   if (m_vendor == Vendor::Intel && m_max_leaf >= 0x18) {
     std::uint32_t max_subleaf = query(0x18, 0).eax;
-    for (std::uint32_t i = 0; i <= max_subleaf && m_num_tlbs < m_tlbs.size(); ++i) {
+    for (std::uint32_t i = 0; i <= max_subleaf; ++i) {
       auto r = query(0x18, i);
       std::uint32_t type = r.edx & 0x1F;
       if (type == 0) {
@@ -116,36 +159,40 @@ void CpuInfo::parse_tlb() noexcept {
         t.page_size = PageSize::Unknown;
       }
 
-      m_tlbs[m_num_tlbs++] = t;
+      push_cpu_entry(t, m_inline_tlbs, m_tlbs_ptr, m_num_tlbs, m_tlbs_cap, m_tlbs_truncated,
+                     can_alloc);
+      if (m_tlbs_truncated && !can_alloc) {
+        break;
+      }
     }
 
     return;
   }
 
   if (m_vendor == Vendor::Amd) {
-    auto push = [this](std::uint32_t reg, PageSize size, bool is_l2) {
-      if (m_num_tlbs < m_tlbs.size()) {
-        std::uint32_t d_entries = is_l2 ? ((reg >> 16) & 0xFFF) : ((reg >> 16) & 0xFF);
-        if (d_entries > 0) {
-          m_tlbs[m_num_tlbs++] = {
-              .type = CacheType::Data,
-              .page_size = size,
-              .entries = d_entries,
-              .ways = is_l2 ? decode_amd_l2_assoc((reg >> 28) & 0xF) : ((reg >> 24) & 0xFF),
-          };
-        }
+    auto push = [this, can_alloc](std::uint32_t reg, PageSize size, bool is_l2) {
+      std::uint32_t d_entries = is_l2 ? ((reg >> 16) & 0xFFF) : ((reg >> 16) & 0xFF);
+      if (d_entries > 0) {
+        TlbInfo t{
+            .type = CacheType::Data,
+            .page_size = size,
+            .entries = d_entries,
+            .ways = is_l2 ? decode_amd_l2_assoc((reg >> 28) & 0xF) : ((reg >> 24) & 0xFF),
+        };
+        push_cpu_entry(t, m_inline_tlbs, m_tlbs_ptr, m_num_tlbs, m_tlbs_cap, m_tlbs_truncated,
+                       can_alloc);
       }
 
-      if (m_num_tlbs < m_tlbs.size()) {
-        std::uint32_t i_entries = is_l2 ? (reg & 0xfff) : (reg & 0xff);
-        if (i_entries > 0) {
-          m_tlbs[m_num_tlbs++] = {
-              .type = CacheType::Instruction,
-              .page_size = size,
-              .entries = i_entries,
-              .ways = is_l2 ? decode_amd_l2_assoc((reg >> 12) & 0xF) : ((reg >> 8) & 0xFF),
-          };
-        }
+      std::uint32_t i_entries = is_l2 ? (reg & 0xfff) : (reg & 0xff);
+      if (i_entries > 0) {
+        TlbInfo t{
+            .type = CacheType::Instruction,
+            .page_size = size,
+            .entries = i_entries,
+            .ways = is_l2 ? decode_amd_l2_assoc((reg >> 12) & 0xF) : ((reg >> 8) & 0xFF),
+        };
+        push_cpu_entry(t, m_inline_tlbs, m_tlbs_ptr, m_num_tlbs, m_tlbs_cap, m_tlbs_truncated,
+                       can_alloc);
       }
     };
 
@@ -173,9 +220,11 @@ void CpuInfo::parse_tlb() noexcept {
   }
 }
 
-void CpuInfo::parse_topology() noexcept {
-  auto try_x2apic_topo = [this](std::uint32_t leaf) noexcept {
-    for (std::uint32_t i = 0; i < m_topology.size() && m_num_topology < m_topology.size(); ++i) {
+void CpuInfo::parse_topology(bool can_alloc) noexcept {
+  m_num_topology = 0;
+  m_topology_truncated = false;
+  auto try_x2apic_topo = [this, can_alloc](std::uint32_t leaf) noexcept {
+    for (std::uint32_t i = 0;; ++i) {
       auto r = query(leaf, i);
       std::uint32_t type = (r.ecx >> 8) & 0xFF;
       if (type == 0) {
@@ -186,7 +235,11 @@ void CpuInfo::parse_topology() noexcept {
       t.level_type = static_cast<TopoLevel>(type);
       t.id_shift = r.eax & 0x1F;
       t.logical_processors = r.ebx & 0xFFFF;
-      m_topology[m_num_topology++] = t;
+      push_cpu_entry(t, m_inline_topology, m_topology_ptr, m_num_topology, m_topology_cap,
+                     m_topology_truncated, can_alloc);
+      if (m_topology_truncated && !can_alloc) {
+        break;
+      }
     }
   };
 
@@ -200,14 +253,13 @@ void CpuInfo::parse_topology() noexcept {
 
   if (m_num_topology == 0 && m_vendor == Vendor::Amd && m_max_ext_leaf >= 0x8000001E &&
       (m_leaves[3][std::to_underlying(Reg::ECX)] & (1u << 22)) != 0) {
-    if (m_num_topology < m_topology.size()) {
-      auto r = query(0x8000001E);
+    auto r = query(0x8000001E);
 
-      TopologyInfo t{};
-      t.level_type = TopoLevel::SMT;
-      t.logical_processors = ((r.ebx >> 8) & 0xFF) + 1;
-      m_topology[m_num_topology++] = t;
-    }
+    TopologyInfo t{};
+    t.level_type = TopoLevel::SMT;
+    t.logical_processors = ((r.ebx >> 8) & 0xFF) + 1;
+    push_cpu_entry(t, m_inline_topology, m_topology_ptr, m_num_topology, m_topology_cap,
+                   m_topology_truncated, can_alloc);
   }
 }
 
@@ -272,7 +324,7 @@ void CpuInfo::parse_frequencies() noexcept {
   }
 }
 
-void CpuInfo::initialize() noexcept {
+void CpuInfo::initialize(bool can_alloc) noexcept {
   auto r0 = query(0);
   m_max_leaf = r0.eax;
 
@@ -346,11 +398,23 @@ void CpuInfo::initialize() noexcept {
 
   parse_brand();
   parse_frequencies();
-  parse_caches();
-  parse_tlb();
-  parse_topology();
+  parse_caches(can_alloc);
+  parse_tlb(can_alloc);
+  parse_topology(can_alloc);
   parse_hypervisor();
   m_uarch = decode_uarch();
+}
+
+void CpuInfo::reparse_if_truncated() noexcept {
+  if (m_caches_truncated) {
+    parse_caches(true);
+  }
+  if (m_tlbs_truncated) {
+    parse_tlb(true);
+  }
+  if (m_topology_truncated) {
+    parse_topology(true);
+  }
 }
 
 UArch CpuInfo::decode_uarch() const noexcept {
@@ -479,11 +543,15 @@ std::uint64_t CpuProfileManager::generate_fingerprint() noexcept {
   return (core_type << 32) | leaf1.eax;
 }
 
-const CpuInfo* CpuProfileManager::find(std::uint64_t fingerprint,
-                                       std::size_t active) const noexcept {
-  for (std::size_t i = 0; i < active; ++i) {
-    if (m_profiles[i].fingerprint.load(std::memory_order_relaxed) == fingerprint) {
-      return &m_profiles[i].info;
+const CpuInfo* CpuProfileManager::find(std::uint64_t fingerprint) const noexcept {
+  if (!m_bsp_initialized.load(std::memory_order_acquire)) {
+    return nullptr;
+  }
+
+  for (const ProfileNode* node = &m_bsp_profile; node != nullptr;
+       node = node->next.load(std::memory_order_acquire)) {
+    if (node->fingerprint.load(std::memory_order_relaxed) == fingerprint) {
+      return &node->info;
     }
   }
 
@@ -493,34 +561,50 @@ const CpuInfo* CpuProfileManager::find(std::uint64_t fingerprint,
 const CpuInfo* CpuProfileManager::register_cpu() noexcept {
   std::uint64_t fingerprint = generate_fingerprint();
 
-  if (const CpuInfo* info = find(fingerprint, m_active_profiles.load(std::memory_order_acquire))) {
+  if (const CpuInfo* info = find(fingerprint)) {
     return info;
   }
 
   utils::IrqSaveGuard guard(cpu_profile_lock);
 
   // Another CPU of the same kind may have created the profile while we waited for the lock.
-  std::size_t active = m_active_profiles.load(std::memory_order_relaxed);
-  if (const CpuInfo* info = find(fingerprint, active)) {
+  if (const CpuInfo* info = find(fingerprint)) {
     return info;
   }
 
-  if (active == MAX_ARCH_PROFILES) [[unlikely]] {
-    return &m_profiles[0].info;
+  if (!m_bsp_initialized.load(std::memory_order_relaxed)) {
+    m_bsp_profile.info.initialize(false);
+    m_bsp_profile.fingerprint.store(fingerprint, std::memory_order_relaxed);
+    m_bsp_initialized.store(true, std::memory_order_release);
+    return &m_bsp_profile.info;
   }
 
-  m_profiles[active].info.initialize();
-  m_profiles[active].fingerprint.store(fingerprint, std::memory_order_relaxed);
-  m_active_profiles.store(active + 1, std::memory_order_release);
-  return &m_profiles[active].info;
+  auto* node =
+      static_cast<ProfileNode*>(memory::heap::kmalloc(sizeof(ProfileNode), alignof(ProfileNode)));
+  if (node == nullptr) [[unlikely]] {
+    return &m_bsp_profile.info;
+  }
+
+  std::construct_at(node);
+  node->info.initialize(true);
+  node->fingerprint.store(fingerprint, std::memory_order_relaxed);
+  m_tail->next.store(node, std::memory_order_release);
+  m_tail = node;
+  return &node->info;
+}
+
+void CpuProfileManager::refresh_bsp_after_heap() noexcept {
+  utils::IrqSaveGuard guard(cpu_profile_lock);
+  if (m_bsp_initialized.load(std::memory_order_relaxed)) {
+    m_bsp_profile.info.reparse_if_truncated();
+  }
 }
 
 const CpuInfo* CpuProfileManager::get_current() const noexcept {
-  std::size_t active = m_active_profiles.load(std::memory_order_acquire);
-  if (const CpuInfo* info = find(generate_fingerprint(), active)) {
+  if (const CpuInfo* info = find(generate_fingerprint())) {
     return info;
   }
 
-  return active > 0 ? &m_profiles[0].info : nullptr;
+  return m_bsp_initialized.load(std::memory_order_acquire) ? &m_bsp_profile.info : nullptr;
 }
 }  // namespace kernel::hw

@@ -109,6 +109,7 @@ static_assert(orbis::PageCacheBackend<PageCache>);
 class Runtime {
  private:
   ulib::crypto::ChaChaRng m_rng{};
+  std::atomic<orbis::MemoryPressure> m_pressure{orbis::MemoryPressure::None};
 
  public:
   Runtime() noexcept;
@@ -117,8 +118,16 @@ class Runtime {
 
   [[nodiscard]] std::uint64_t now_ns() noexcept;
   void fill_random(std::span<std::byte> out) noexcept;
+
+  [[nodiscard]] orbis::MemoryPressure memory_pressure() const noexcept {
+    return m_pressure.load(std::memory_order_acquire);
+  }
+
+  void set_memory_pressure(orbis::MemoryPressure level) noexcept {
+    m_pressure.store(level, std::memory_order_release);
+  }
 };
-static_assert(orbis::PlatformRuntime<Runtime>);
+static_assert(orbis::MemoryPressureRuntime<Runtime>);
 
 [[nodiscard]] bool is_orbis_partition(const rt::blk::DeviceInfo& info) noexcept;
 [[nodiscard]] orbis::Result<bool> is_blank_partition(BlkTransport& transport) noexcept;
@@ -140,7 +149,18 @@ class Backend final : public vfs_server::FsBackend {
 
   ~Backend() noexcept override { clear_backing_vmos(); }
 
-  [[nodiscard]] orbis::Result<void> mount() noexcept { return m_vol.mount(); }
+  [[nodiscard]] orbis::Result<void> mount() noexcept {
+    auto r = m_vol.mount();
+    if (r) {
+      orbis::DirtyThrottlePolicy policy{};
+      policy.enabled = true;
+      policy.auto_checkpoint = true;
+      m_vol.set_dirty_throttle_policy(policy);
+    }
+
+    return r;
+  }
+
   [[nodiscard]] orbis::Result<void> format(const orbis::FormatOptions& opts = {}) noexcept {
     return m_vol.format(opts);
   }
@@ -154,6 +174,7 @@ class Backend final : public vfs_server::FsBackend {
   [[nodiscard]] std::string_view label() const noexcept { return m_vol.label(); }
   [[nodiscard]] const VolumeType& volume() const noexcept { return m_vol; }
   [[nodiscard]] VolumeType& volume() noexcept { return m_vol; }
+  void reclaim_backing_vmos() noexcept { clear_backing_vmos(); }
 
   // vfs_server::FsBackend
   [[nodiscard]] rt::vfs::FsInfoReply info() const noexcept override;
@@ -303,5 +324,179 @@ class Backend final : public vfs_server::FsBackend {
 
   VolumeType m_vol;
   BackingVmoTree m_backing_vmos{};
+};
+
+// Starvation-free two-priority gate: normal/background workers strictly yield
+// while any high-priority Pager/Fault request is waiting.
+class alignas(64) PriorityGate {
+  rt::Mutex m_mutex{};
+  rt::CondVar m_high_cv{};
+  rt::CondVar m_normal_cv{};
+  std::uint32_t m_high_waiting{0};
+  bool m_busy{false};
+
+ public:
+  class Guard {
+    PriorityGate& m_gate;
+
+   public:
+    Guard(PriorityGate& gate, bool high) noexcept : m_gate{gate} {
+      if (high) {
+        m_gate.lock_high();
+      } else {
+        m_gate.lock_normal();
+      }
+    }
+
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+    ~Guard() noexcept { m_gate.unlock(); }
+  };
+
+  constexpr PriorityGate() noexcept = default;
+  PriorityGate(const PriorityGate&) = delete;
+  PriorityGate& operator=(const PriorityGate&) = delete;
+
+  void lock_high() noexcept {
+    rt::LockGuard guard{m_mutex};
+    ++m_high_waiting;
+    m_high_cv.wait(m_mutex, [&]() noexcept { return !m_busy; });
+    --m_high_waiting;
+    m_busy = true;
+  }
+
+  void lock_normal() noexcept {
+    rt::LockGuard guard{m_mutex};
+    m_normal_cv.wait(m_mutex, [&]() noexcept { return !m_busy && m_high_waiting == 0; });
+    m_busy = true;
+  }
+
+  void unlock() noexcept {
+    rt::LockGuard guard{m_mutex};
+    m_busy = false;
+    if (m_high_waiting > 0) {
+      m_high_cv.notify_one();
+    } else {
+      m_normal_cv.notify_one();
+    }
+  }
+};
+
+struct DispatcherStats {
+  std::uint64_t general_ops{0};
+  std::uint64_t pager_ops{0};
+  std::uint64_t doorbell_ops{0};
+  std::uint64_t high_priority_grants{0};
+};
+
+// Multi-worker dispatcher coordinating general VFS workers, IoRing doorbell handling,
+// memory-pressure reclamation, and an isolated high-priority Pager/Fault lane.
+class OrbisDispatcher {
+  vfs_server::FsServer& m_server;
+  Backend& m_backend;
+  PageCache& m_cache;
+  alignas(64) PriorityGate m_gate{};
+  alignas(64) std::atomic<std::uint64_t> m_general_ops{0};
+  std::atomic<std::uint64_t> m_pager_ops{0};
+  std::atomic<std::uint64_t> m_doorbell_ops{0};
+  std::atomic<std::uint64_t> m_high_priority_grants{0};
+
+  [[nodiscard]] static constexpr bool is_high_priority_op(std::uint32_t label) noexcept {
+    return static_cast<rt::vfs::FsOp>(label) == rt::vfs::FsOp::GetBackingVmo;
+  }
+
+  [[nodiscard]] static constexpr bool is_pager_allowed_op(std::uint32_t label) noexcept {
+    switch (static_cast<rt::vfs::FsOp>(label)) {
+      case rt::vfs::FsOp::Open:
+      case rt::vfs::FsOp::Close:
+      case rt::vfs::FsOp::StatHandle:
+      case rt::vfs::FsOp::StatPath:
+      case rt::vfs::FsOp::ReadInline:
+      case rt::vfs::FsOp::ReadVmo:
+      case rt::vfs::FsOp::GetBackingVmo:
+      case rt::vfs::FsOp::FsInfo:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  [[nodiscard]] static bool is_pager_open_allowed(const rt::rpc::Request& req) noexcept {
+    auto body = req.read<rt::vfs::OpenReq>();
+    if (!body || body->disposition != rt::vfs::OpenDisposition::OpenExisting) [[unlikely]] {
+      return false;
+    }
+
+    constexpr rt::vfs::Rights FORBIDDEN =
+        rt::vfs::Rights::Write | rt::vfs::Rights::ModifyDir | rt::vfs::Rights::Admin;
+    return (body->rights & FORBIDDEN) == rt::vfs::Rights::None;
+  }
+
+ public:
+  OrbisDispatcher(vfs_server::FsServer& server, Backend& backend, PageCache& cache) noexcept
+      : m_server(server), m_backend(backend), m_cache(cache) {}
+
+  OrbisDispatcher(const OrbisDispatcher&) = delete;
+  OrbisDispatcher& operator=(const OrbisDispatcher&) = delete;
+
+  [[nodiscard]] rt::rpc::Reply handle_general_rpc(const rt::rpc::Request& req) noexcept {
+    bool high = is_high_priority_op(req.label());
+    PriorityGate::Guard guard{m_gate, high};
+    if (high) {
+      m_high_priority_grants.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    m_general_ops.fetch_add(1, std::memory_order_relaxed);
+    return m_server.handle_rpc(req);
+  }
+
+  // Isolated Pager/Fault lane: rejects mutating ops and always preempts normal workers.
+  [[nodiscard]] rt::rpc::Reply handle_pager_rpc(const rt::rpc::Request& req) noexcept {
+    if (!is_pager_allowed_op(req.label()) ||
+        (static_cast<rt::vfs::FsOp>(req.label()) == rt::vfs::FsOp::Open &&
+         !is_pager_open_allowed(req))) [[unlikely]] {
+      req.release_caps(0);
+      return rt::rpc::Reply::error(sys::Error::PermissionDenied);
+    }
+
+    PriorityGate::Guard guard{m_gate, /*high=*/true};
+    m_high_priority_grants.fetch_add(1, std::memory_order_relaxed);
+    m_pager_ops.fetch_add(1, std::memory_order_relaxed);
+    return m_server.handle_rpc(req);
+  }
+
+  void handle_doorbell(std::uint64_t bits) noexcept {
+    {
+      PriorityGate::Guard guard{m_gate, /*high=*/false};
+      m_server.handle_doorbell(bits);
+    }
+
+    m_doorbell_ops.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] orbis::Result<orbis::PressureReclaimStats> handle_memory_pressure(
+      orbis::MemoryPressure level) noexcept {
+    bool high = (level == orbis::MemoryPressure::Critical);
+    PriorityGate::Guard guard{m_gate, high};
+    auto res = m_backend.volume().handle_memory_pressure(level);
+    if (level != orbis::MemoryPressure::None) {
+      m_cache.purge_pool();
+    }
+
+    if (level == orbis::MemoryPressure::Critical) {
+      m_backend.reclaim_backing_vmos();
+    }
+
+    return res;
+  }
+
+  [[nodiscard]] DispatcherStats stats() const noexcept {
+    return DispatcherStats{
+        .general_ops = m_general_ops.load(std::memory_order_relaxed),
+        .pager_ops = m_pager_ops.load(std::memory_order_relaxed),
+        .doorbell_ops = m_doorbell_ops.load(std::memory_order_relaxed),
+        .high_priority_grants = m_high_priority_grants.load(std::memory_order_relaxed),
+    };
+  }
 };
 }  // namespace user::orbis_srv

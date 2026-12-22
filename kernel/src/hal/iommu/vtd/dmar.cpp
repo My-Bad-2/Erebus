@@ -36,8 +36,8 @@ namespace {
     return false;
   }
 
-  for (std::size_t i = 0; i < unit.scope_count; ++i) {
-    if (source.requester_id >= unit.scopes[i].first && source.requester_id <= unit.scopes[i].last) {
+  for (const Range& scope : unit.scopes) {
+    if (source.requester_id >= scope.first && source.requester_id <= scope.last) {
       return true;
     }
   }
@@ -122,22 +122,32 @@ void add_scopes(Unit& unit, const acpi_dmar_drhd& drhd, const std::uint8_t* end)
         }
 
         std::uint16_t rid = at.device.requester_id();
-        if (scope.type == ACPI_DSS_IOAPIC && unit.ioapic_count < MAX_IOAPICS) {
-          unit.ioapics[unit.ioapic_count++] = {scope.enumeration_id, rid};
-        } else if (scope.type == ACPI_DSS_PCI_ENDPOINT && unit.scope_count < MAX_SCOPES) {
-          unit.scopes[unit.scope_count++] = {rid, rid};
-        } else if (scope.type == ACPI_DSS_PCI_BRIDGE && unit.scope_count < MAX_SCOPES) {
+        if (scope.type == ACPI_DSS_IOAPIC) {
+          if (!unit.ioapics.push_back(IoApicScope{scope.enumeration_id, rid})) [[unlikely]] {
+            utils::logger::warn("VT-d: out of memory recording IOAPIC scope {}\n",
+                                scope.enumeration_id);
+          }
+        } else if (scope.type == ACPI_DSS_PCI_ENDPOINT) {
+          if (!unit.scopes.push_back(Range{rid, rid})) [[unlikely]] {
+            utils::logger::warn("VT-d: out of memory recording PCI endpoint scope {:#x}\n", rid);
+          }
+        } else if (scope.type == ACPI_DSS_PCI_BRIDGE) {
           std::uint8_t secondary =
               drivers::pci::read<std::uint8_t>(at.device, regs::BRIDGE_SECONDARY_BUS).value_or(0);
           std::uint8_t subordinate =
               drivers::pci::read<std::uint8_t>(at.device, regs::BRIDGE_SUBORDINATE_BUS).value_or(0);
 
-          unit.scopes[unit.scope_count++] = {.first = rid, .last = rid};
-          if (secondary != 0 && subordinate >= secondary && unit.scope_count < MAX_SCOPES) {
-            unit.scopes[unit.scope_count++] = {
-                .first = static_cast<std::uint16_t>(secondary << 8),
-                .last = static_cast<std::uint16_t>((subordinate << 8) | 0xFF),
-            };
+          if (!unit.scopes.push_back(Range{.first = rid, .last = rid})) [[unlikely]] {
+            utils::logger::warn("VT-d: out of memory recording PCI bridge scope {:#x}\n", rid);
+          }
+          if (secondary != 0 && subordinate >= secondary) {
+            if (!unit.scopes.push_back(Range{
+                    .first = static_cast<std::uint16_t>(secondary << 8),
+                    .last = static_cast<std::uint16_t>((subordinate << 8) | 0xFF),
+                })) [[unlikely]] {
+              utils::logger::warn("VT-d: out of memory recording PCI bridge bus range {}-{}\n",
+                                  secondary, subordinate);
+            }
           }
         }
       });
@@ -147,12 +157,14 @@ void add_reserved(const acpi_dmar_rmrr& rmrr, const std::uint8_t* end) noexcept 
   for_each_scope(reinterpret_cast<const std::uint8_t*>(&rmrr.entries[0]), end,
                  [&](const acpi_dmar_dss& scope) {
                    Resolved at = resolve(rmrr.segment, scope);
-                   if (at.found && scope.type == ACPI_DSS_PCI_ENDPOINT &&
-                       g_reserved_count < MAX_RESERVED && rmrr.limit > rmrr.base) {
-                     g_reserved[g_reserved_count++] = {
-                         .source = {rmrr.segment, at.device.requester_id()},
-                         .base = rmrr.base,
-                         .limit = rmrr.limit};
+                   if (at.found && scope.type == ACPI_DSS_PCI_ENDPOINT && rmrr.limit > rmrr.base) {
+                     if (!g_reserved.push_back(ReservedRegion{
+                             .source = {rmrr.segment, at.device.requester_id()},
+                             .base = rmrr.base,
+                             .limit = rmrr.limit,
+                         })) [[unlikely]] {
+                       utils::logger::warn("VT-d: out of memory recording RMRR region\n");
+                     }
                    }
                  });
 }

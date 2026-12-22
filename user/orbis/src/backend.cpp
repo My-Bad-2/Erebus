@@ -48,6 +48,10 @@ constexpr sys::Error Backend::to_sys_error(orbis::FsError err) noexcept {
       return sys::Error::OutOfMemory;
     case orbis::FsError::OutOfBounds:
       return sys::Error::OutOfBounds;
+    case orbis::FsError::AuthFailed:
+      return sys::Error::IoError;
+    case orbis::FsError::Locked:
+      return sys::Error::PermissionDenied;
   }
 
   return sys::Error::HardwareError;

@@ -78,6 +78,45 @@ void initialize(const drivers::uart::SerialPort& port) noexcept {
   console->append("[CONSOLE] Switched to the ACPI SPCR console.\n");
 }
 
+namespace detail {
+void begin_stream(bool urgent, StreamState& state) noexcept {
+  state.flags = hw::irq::save();
+  if (!urgent) {
+    console_lock.lock();
+    state.locked = true;
+    return;
+  }
+
+  for (std::uint32_t i = 0; i < 1'000'000; ++i) {
+    if (console_lock.try_lock()) {
+      state.locked = true;
+      return;
+    }
+
+    hw::pause();
+  }
+
+  state.locked = false;
+}
+
+void write_stream(std::string_view msg) noexcept {
+  ensure_console_init();
+
+  if (console) {
+    console->append(msg);
+  }
+}
+
+void end_stream(StreamState& state) noexcept {
+  if (state.locked) {
+    console_lock.unlock();
+    state.locked = false;
+  }
+
+  hw::irq::restore(state.flags);
+}
+}  // namespace detail
+
 void write_console(std::string_view msg, bool urgent) noexcept {
   ConsoleGuard guard{urgent};
   ensure_console_init();

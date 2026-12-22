@@ -6,6 +6,7 @@ set(erebus_crypto_modules
     interface/chacha20.cppm
     interface/siphash.cppm
     interface/crypto.cppm
+    interface/aead.cppm
 )
 
 add_library(kcrypto STATIC)

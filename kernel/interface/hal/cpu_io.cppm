@@ -874,20 +874,29 @@ class alignas(std::hardware_destructive_interference_size) CpuInfo {
   std::array<char, 49> m_brand_string{};
 
   std::size_t m_num_caches{0};
-  std::array<CacheInfo, 16> m_caches{};
+  std::size_t m_caches_cap{16};
+  CacheInfo* m_caches_ptr{nullptr};
+  bool m_caches_truncated{false};
+  std::array<CacheInfo, 16> m_inline_caches{};
 
   std::size_t m_num_tlbs{0};
-  std::array<TlbInfo, 16> m_tlbs{};
+  std::size_t m_tlbs_cap{16};
+  TlbInfo* m_tlbs_ptr{nullptr};
+  bool m_tlbs_truncated{false};
+  std::array<TlbInfo, 16> m_inline_tlbs{};
 
   std::size_t m_num_topology{0};
-  std::array<TopologyInfo, 8> m_topology{};
+  std::size_t m_topology_cap{8};
+  TopologyInfo* m_topology_ptr{nullptr};
+  bool m_topology_truncated{false};
+  std::array<TopologyInfo, 8> m_inline_topology{};
 
   void parse_fms(std::uint32_t eax) noexcept;
   void parse_frequencies() noexcept;
   void parse_brand() noexcept;
-  void parse_caches() noexcept;
-  void parse_tlb() noexcept;
-  void parse_topology() noexcept;
+  void parse_caches(bool can_alloc) noexcept;
+  void parse_tlb(bool can_alloc) noexcept;
+  void parse_topology(bool can_alloc) noexcept;
   void parse_hypervisor() noexcept;
 
   [[nodiscard]] UArch decode_uarch() const noexcept;
@@ -925,15 +934,15 @@ class alignas(std::hardware_destructive_interference_size) CpuInfo {
   [[nodiscard]] std::uint32_t bus_mhz() const noexcept { return m_bus_mhz; }
 
   [[nodiscard]] std::span<const CacheInfo> caches() const noexcept {
-    return {m_caches.data(), m_num_caches};
+    return {m_caches_ptr != nullptr ? m_caches_ptr : m_inline_caches.data(), m_num_caches};
   }
 
   [[nodiscard]] std::span<const TlbInfo> tlbs() const noexcept {
-    return {m_tlbs.data(), m_num_tlbs};
+    return {m_tlbs_ptr != nullptr ? m_tlbs_ptr : m_inline_tlbs.data(), m_num_tlbs};
   }
 
   [[nodiscard]] std::span<const TopologyInfo> topology() const noexcept {
-    return {m_topology.data(), m_num_topology};
+    return {m_topology_ptr != nullptr ? m_topology_ptr : m_inline_topology.data(), m_num_topology};
   }
 
   [[nodiscard]] std::uint32_t max_leaf() const noexcept { return m_max_leaf; }
@@ -1036,26 +1045,29 @@ class alignas(std::hardware_destructive_interference_size) CpuInfo {
     return (edx & (1u << bit)) != 0;
   }
 
-  void initialize() noexcept;
+  void initialize(bool can_alloc = false) noexcept;
+  void reparse_if_truncated() noexcept;
 };
 
 class CpuProfileManager {
-  struct ProfileEntry {
+  struct ProfileNode {
     std::atomic<std::uint64_t> fingerprint{0};
-    CpuInfo info;
+    CpuInfo info{};
+    std::atomic<ProfileNode*> next{nullptr};
   };
 
-  // Hybrid/stepping systems: room for up to 8 distinct CPU profiles.
-  static constexpr std::size_t MAX_ARCH_PROFILES = 8;
-
-  std::array<ProfileEntry, MAX_ARCH_PROFILES> m_profiles;
-  std::atomic<std::size_t> m_active_profiles{0};
+  // Static storage for the early pre-heap BSP profile; additional distinct profiles chain onto
+  // the heap-allocated singly-linked list once memory::initialize() has completed.
+  ProfileNode m_bsp_profile{};
+  std::atomic<bool> m_bsp_initialized{false};
+  ProfileNode* m_tail{&m_bsp_profile};
 
   static std::uint64_t generate_fingerprint() noexcept;
-  [[nodiscard]] const CpuInfo* find(std::uint64_t fingerprint, std::size_t active) const noexcept;
+  [[nodiscard]] const CpuInfo* find(std::uint64_t fingerprint) const noexcept;
 
  public:
   const CpuInfo* register_cpu() noexcept;
+  void refresh_bsp_after_heap() noexcept;
   [[nodiscard]] const CpuInfo* get_current() const noexcept;
 };
 

@@ -905,4 +905,158 @@ KTEST(OrbisServer, r4_fallocate_reflink_snapshots_and_session_tx) {
   (*srv_res)->stop_and_sync();
   KEXPECT((*srv_res)->backend.volume().fsck().has_value());
 }
+
+KTEST(OrbisServer, priority_gate_and_isolated_pager_lane) {
+  // 1. PriorityGate preemption: waiting high-priority thread must acquire before normal thread.
+  {
+    struct GateCtx {
+      orbis_srv::PriorityGate gate{};
+      std::atomic<int> normal_started{0};
+      std::atomic<int> high_started{0};
+      std::atomic<int> first_winner{0};
+      std::atomic<int> done{0};
+    } ctx{};
+
+    ctx.gate.lock_normal();
+
+    auto normal_fn = [](void* raw) noexcept {
+      auto* c = static_cast<GateCtx*>(raw);
+      c->normal_started.store(1, std::memory_order_release);
+      c->gate.lock_normal();
+      int expected = 0;
+      (void)c->first_winner.compare_exchange_strong(expected, 1, std::memory_order_acq_rel);
+      c->gate.unlock();
+      c->done.fetch_add(1, std::memory_order_release);
+    };
+    auto high_fn = [](void* raw) noexcept {
+      auto* c = static_cast<GateCtx*>(raw);
+      c->high_started.store(1, std::memory_order_release);
+      c->gate.lock_high();
+      int expected = 0;
+      (void)c->first_winner.compare_exchange_strong(expected, 2, std::memory_order_acq_rel);
+      c->gate.unlock();
+      c->done.fetch_add(1, std::memory_order_release);
+    };
+
+    auto tn = rt::Thread::spawn("pg-normal", normal_fn, &ctx);
+    KREQUIRE(tn.has_value());
+    while (ctx.normal_started.load(std::memory_order_acquire) == 0) {
+      sys::thread::yield();
+    }
+    for (int i = 0; i < 16; ++i) {
+      sys::thread::yield();
+    }
+
+    auto th = rt::Thread::spawn("pg-high", high_fn, &ctx);
+    KREQUIRE(th.has_value());
+    while (ctx.high_started.load(std::memory_order_acquire) == 0) {
+      sys::thread::yield();
+    }
+    for (int i = 0; i < 16; ++i) {
+      sys::thread::yield();
+    }
+
+    ctx.gate.unlock();
+    (void)tn->join();
+    (void)th->join();
+    KEXPECT_EQ(ctx.done.load(std::memory_order_acquire), 2);
+    KEXPECT_EQ(ctx.first_winner.load(std::memory_order_acquire), 2);
+  }
+
+  // 2. OrbisDispatcher isolated pager lane: allows RO Open/Stat/Read, rejects mutating ops.
+  auto disk_res = ramdisk::RamDiskBackend::create("orbis-pager-test", 512, 4096);  // 2 MiB
+  KREQUIRE_OK(disk_res);
+  auto blk_res = BlkHarness::start(*disk_res, "blk-pager-test");
+  KREQUIRE_OK(blk_res);
+  DeleteGuard<BlkHarness> blk_guard{*blk_res};
+  auto t_res = (*blk_res)->open_transport();
+  KREQUIRE_OK(t_res);
+
+  orbis_srv::PageCache cache{};
+  orbis_srv::Runtime runtime{};
+  orbis_srv::Backend backend{*t_res, cache, runtime};
+  KREQUIRE(backend.format(orbis::FormatOptions{.label = "pager-vol"}).has_value());
+  KREQUIRE(backend.mount().has_value());
+
+  auto ep = sys::cap::create_endpoint();
+  auto pager_ep = sys::cap::create_endpoint();
+  auto bell = sys::cap::create_notification();
+  KREQUIRE_OK(ep);
+  KREQUIRE_OK(pager_ep);
+  KREQUIRE_OK(bell);
+
+  {
+    vfs_server::FsServer fs_server{backend, *bell, rt::vfs::MountFlags::None};
+    orbis_srv::OrbisDispatcher dispatcher{fs_server, backend, cache};
+
+    struct PagerCtx {
+      sys::CapId ep{sys::NULL_CAP};
+      orbis_srv::OrbisDispatcher* disp{nullptr};
+    } pctx{.ep = *pager_ep, .disp = &dispatcher};
+
+    auto pt = rt::Thread::spawn(
+        "pager-lane-test",
+        [](void* raw) noexcept {
+          auto* c = static_cast<PagerCtx*>(raw);
+          rt::rpc::Server srv{c->ep, sys::NULL_CAP};
+          (void)srv.run(
+              [c](const rt::rpc::Request& req) noexcept { return c->disp->handle_pager_rpc(req); },
+              [](std::uint64_t) noexcept {});
+        },
+        &pctx);
+    KREQUIRE(pt.has_value());
+
+    rt::vfs::FsClient pager_cli{*pager_ep};
+    // Disallowed mutating RPCs must fail with PermissionDenied on the pager lane.
+    KEXPECT_EQ(pager_cli.mkdir("/denied").error(), sys::Error::PermissionDenied);
+    KEXPECT_EQ(pager_cli
+                   .open("/create_denied", rt::vfs::Rights::ReadWrite,
+                         rt::vfs::OpenDisposition::OpenOrCreate)
+                   .error(),
+               sys::Error::PermissionDenied);
+    KEXPECT_EQ(pager_cli
+                   .open("/write_denied", rt::vfs::Rights::ReadWrite,
+                         rt::vfs::OpenDisposition::OpenExisting)
+                   .error(),
+               sys::Error::PermissionDenied);
+
+    // Create a file directly via Backend, then open RO + read it through the pager lane.
+    auto created = backend.open(0, "/boot.bin", rt::vfs::Rights::ReadWrite,
+                                rt::vfs::OpenDisposition::CreateNew, 0644);
+    KREQUIRE_OK(created);
+    const std::array<std::byte, 4> payload{
+        std::byte{'P'},
+        std::byte{'A'},
+        std::byte{'G'},
+        std::byte{'E'},
+    };
+    KREQUIRE_OK(backend.write(created->node_id, 0, payload, rt::vfs::IoFlags::None));
+    backend.close(created->node_id);
+
+    auto ro_open = pager_cli.open("/boot.bin", rt::vfs::Rights::ReadOnly,
+                                  rt::vfs::OpenDisposition::OpenExisting);
+    KREQUIRE_OK(ro_open);
+    std::array<std::byte, 4> out{};
+    auto nread = pager_cli.read_inline(ro_open->handle_id, 0, out);
+    KREQUIRE_OK(nread);
+    KEXPECT_EQ(*nread, 4u);
+    KEXPECT_EQ(std::memcmp(out.data(), "PAGE", 4), 0);
+    KREQUIRE_OK(pager_cli.close(ro_open->handle_id));
+
+    // Critical pressure through dispatcher reclaims cleanly.
+    auto crit = dispatcher.handle_memory_pressure(orbis::MemoryPressure::Critical);
+    KREQUIRE(crit.has_value());
+
+    (void)sys::cap::revoke(sys::NULL_CAP, *pager_ep);
+    (void)sys::cap::remove(sys::NULL_CAP, *pager_ep);
+    (void)pt->join();
+    KEXPECT(dispatcher.stats().pager_ops >= 3u);
+    KEXPECT(dispatcher.stats().high_priority_grants >= 3u);
+  }
+
+  (void)backend.shutdown_sync();
+  (void)sys::cap::remove(sys::NULL_CAP, *ep);
+  (void)sys::cap::remove(sys::NULL_CAP, *bell);
+  t_res->close();
+}
 }  // namespace user::testing

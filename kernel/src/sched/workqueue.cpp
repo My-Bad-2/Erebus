@@ -329,8 +329,8 @@ void initialize() noexcept {
     hw::smp::for_each_online(
         [&](std::uint32_t cpu) { node_cpus += hw::smp::entry(cpu).numa_node == node ? 1 : 0; });
 
-    // Enough for every CPU of the node to have one blocked and one running, within reason.
-    pools[node].start(node, std::clamp(2 * node_cpus, 4u, 64u));
+    // Enough for every CPU of the node to have one blocked and one running.
+    pools[node].start(node, std::max(2 * node_cpus, 4u));
   }
 }
 

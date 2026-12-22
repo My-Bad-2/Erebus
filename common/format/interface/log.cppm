@@ -76,8 +76,8 @@ struct LocStr {
       : fmt(s), file(basename(l.file_name())), line(l.line()) {}
 };
 
-template <Level Lvl>
-constexpr void begin_line(StringBuffer& buf) noexcept {
+template <Level Lvl, typename Sink>
+constexpr void begin_line(Sink& buf) noexcept {
   constexpr LogStyle style = get_level_style(Lvl);
   constexpr std::string_view name = level_name(Lvl);
   format_to(buf, "[{}] ", styled(name, style.f, style.b, style.s));

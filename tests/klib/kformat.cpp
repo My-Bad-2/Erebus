@@ -343,3 +343,10 @@ KTEST(KFormat, positional_with_specifiers) {
   KLIB_NAMESPACE::kprint(buf, sizeof(buf), "{1:#06x} | {0:<10}", "Erebus", 255);
   KEXPECT_STREQ(buf, "0x00ff | Erebus    ");
 }
+
+KTEST(KFormat, spec_width_and_precision_not_clamped_at_one_million) {
+  KLIB_NAMESPACE::FormatSpec spec{};
+  (void)KLIB_NAMESPACE::detail::parse_spec(":2000000.3000000}", 0, spec);
+  KEXPECT_EQ(spec.width, 2000000);
+  KEXPECT_EQ(spec.precision, 3000000);
+}

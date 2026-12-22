@@ -31,8 +31,11 @@ namespace {
 constexpr std::uint8_t SECURE_DEVICE_CAP = 0x0F;
 
 void add_range(Unit& unit, std::uint16_t first, std::uint16_t last) noexcept {
-  if (unit.range_count < MAX_RANGES && first <= last) {
-    unit.ranges[unit.range_count++] = {.first = first, .last = last};
+  if (first <= last) {
+    if (!unit.ranges.push_back(Range{.first = first, .last = last})) [[unlikely]] {
+      utils::logger::warn("AMD-Vi: out of memory recording device range {:#x}-{:#x}\n", first,
+                          last);
+    }
   }
 }
 }  // namespace
@@ -42,8 +45,8 @@ bool covers(const Unit& unit, Source source) noexcept {
     return false;
   }
 
-  for (std::size_t i = 0; i < unit.range_count; ++i) {
-    if (source.requester_id >= unit.ranges[i].first && source.requester_id <= unit.ranges[i].last) {
+  for (const Range& range : unit.ranges) {
+    if (source.requester_id >= range.first && source.requester_id <= range.last) {
       return true;
     }
   }
@@ -134,8 +137,10 @@ void read_devices(Unit& unit, const std::uint8_t* at, const std::uint8_t* end) n
       case 0x48: {
         auto special = static_cast<std::uint16_t>(at[5] | (at[6] << 8));
         constexpr std::uint8_t IOAPIC = 1;
-        if (at[7] == IOAPIC && g_ioapic_count < MAX_IOAPICS) {
-          g_ioapics[g_ioapic_count++] = {at[4], unit.segment, special};
+        if (at[7] == IOAPIC) {
+          if (!g_ioapics.push_back(IoApic{at[4], unit.segment, special})) [[unlikely]] {
+            utils::logger::warn("AMD-Vi: out of memory recording IOAPIC {}\n", at[4]);
+          }
         }
 
         add_range(unit, special, special);
@@ -176,31 +181,36 @@ void read_memory_definition(const std::uint8_t* block) noexcept {
   if (type == 0x20) {
     // IVMD 0x20 covers all peripherals without a segment field; record one covered device per
     // segment so attach_reserved maps the unity window across all units.
-    std::array<std::uint16_t, MAX_SEGMENTS> seen_segments{};
-    std::size_t seen_count = 0;
-    for (std::size_t u = 0; u < g_unit_count && g_reserved_count < MAX_RESERVED; ++u) {
+    klib::Vector<std::uint16_t> seen_segments{};
+    for (std::size_t u = 0; u < g_unit_count; ++u) {
       std::uint16_t seg = g_units[u].segment;
       bool dup = false;
-      for (std::size_t s = 0; s < seen_count; ++s) {
-        if (seen_segments[s] == seg) {
+      for (std::uint16_t seen : seen_segments) {
+        if (seen == seg) {
           dup = true;
           break;
         }
       }
 
-      if (dup || seen_count >= MAX_SEGMENTS) {
+      if (dup) {
         continue;
       }
 
-      seen_segments[seen_count++] = seg;
+      if (!seen_segments.push_back(seg)) [[unlikely]] {
+        utils::logger::warn("AMD-Vi: out of memory tracking IVMD segments\n");
+        break;
+      }
+
       for (std::uint32_t id = 0; id <= 0xFFFFu; ++id) {
         Source src{seg, static_cast<std::uint16_t>(id)};
         if (unit_for(src) != nullptr) {
-          g_reserved[g_reserved_count++] = {
-              .source = src,
-              .base = start,
-              .limit = limit,
-          };
+          if (!g_reserved.push_back(ReservedRegion{
+                  .source = src,
+                  .base = start,
+                  .limit = limit,
+              })) [[unlikely]] {
+            utils::logger::warn("AMD-Vi: out of memory recording IVMD region\n");
+          }
 
           break;
         }
@@ -212,14 +222,18 @@ void read_memory_definition(const std::uint8_t* block) noexcept {
 
   std::uint16_t first = device;
   std::uint16_t last = type == 0x22 ? aux : device;
-  for (std::uint32_t id = first; id <= last && g_reserved_count < MAX_RESERVED; ++id) {
+  for (std::uint32_t id = first; id <= last; ++id) {
     Source src{
         .segment = 0,
         .requester_id = static_cast<std::uint16_t>(id),
     };
 
     if (unit_for(src) != nullptr) {
-      g_reserved[g_reserved_count++] = {.source = src, .base = start, .limit = limit};
+      if (!g_reserved.push_back(ReservedRegion{.source = src, .base = start, .limit = limit}))
+          [[unlikely]] {
+        utils::logger::warn("AMD-Vi: out of memory recording IVMD region\n");
+        break;
+      }
     }
   }
 }

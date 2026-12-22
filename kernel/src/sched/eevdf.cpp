@@ -19,7 +19,7 @@ import :vm;
 namespace kernel::sched {
 namespace {
 // `divq` handles 128-by-64 division in one instruction whenever quotient < 2^64.
-[[nodiscard, gnu::always_inline]] std::uint64_t div128_by_64(__uint128_t num,
+[[nodiscard, gnu::always_inline]] std::uint64_t div128_by_64(std::uint128_t num,
                                                              std::uint64_t den) noexcept {
   auto hi = static_cast<std::uint64_t>(num >> 64);
   if (hi < den) [[likely]] {
@@ -44,7 +44,7 @@ std::uint64_t EevdfQueue::virtual_time() const noexcept {
 // vruntime <= V with V written out and multiplied through, which needs no division and has no
 // rounding to get wrong: the lowest virtual runtime on a queue is always eligible, exactly.
 bool EevdfQueue::is_eligible_at(std::uint64_t vruntime) const noexcept {
-  return static_cast<__uint128_t>(m_total_weight) * vruntime <= m_weighted_vruntime;
+  return static_cast<std::uint128_t>(m_total_weight) * vruntime <= m_weighted_vruntime;
 }
 
 bool EevdfQueue::is_eligible(const Entity& entity) const noexcept {
@@ -52,7 +52,7 @@ bool EevdfQueue::is_eligible(const Entity& entity) const noexcept {
 }
 
 void EevdfQueue::account_join(const Entity& entity) noexcept {
-  m_weighted_vruntime += static_cast<__uint128_t>(entity.m_weight) * entity.m_vruntime;
+  m_weighted_vruntime += static_cast<std::uint128_t>(entity.m_weight) * entity.m_vruntime;
   m_total_weight += entity.m_weight;
 }
 
@@ -62,7 +62,7 @@ void EevdfQueue::account_leave(Entity& entity) noexcept {
   auto lag = static_cast<__int128>(now) - static_cast<__int128>(entity.m_vruntime);
 
   entity.m_vlag = static_cast<std::int64_t>(std::clamp(lag, -limit, limit));
-  m_weighted_vruntime -= static_cast<__uint128_t>(entity.m_weight) * entity.m_vruntime;
+  m_weighted_vruntime -= static_cast<std::uint128_t>(entity.m_weight) * entity.m_vruntime;
   m_total_weight -= entity.m_weight;
   m_last_virtual_time = now;
 }
@@ -77,7 +77,7 @@ void EevdfQueue::place(Entity& entity) noexcept {
     // the lag up by (W + w) / W leaves it with exactly what it had once it is in the average.
     std::uint64_t magnitude = entity.m_vlag < 0 ? -static_cast<std::uint64_t>(entity.m_vlag)
                                                 : static_cast<std::uint64_t>(entity.m_vlag);
-    auto numer = static_cast<__uint128_t>(magnitude) * (m_total_weight + entity.m_weight);
+    auto numer = static_cast<std::uint128_t>(magnitude) * (m_total_weight + entity.m_weight);
     std::uint64_t lag = static_cast<std::uint64_t>(numer >> 64) >= m_total_weight
                             ? ~0ul
                             : div128_by_64(numer, m_total_weight);
@@ -155,7 +155,7 @@ bool EevdfQueue::charge(std::uint64_t delta_ns) noexcept {
   Entity& entity = *m_current;
   std::uint64_t delta = entity.to_virtual(delta_ns);
   entity.m_vruntime += delta;
-  m_weighted_vruntime += static_cast<__uint128_t>(entity.m_weight) * delta;
+  m_weighted_vruntime += static_cast<std::uint128_t>(entity.m_weight) * delta;
 
   if (entity.m_vruntime < entity.m_vdeadline) {
     return false;
@@ -184,7 +184,7 @@ void EevdfQueue::reweight(Entity& entity, std::uint32_t weight) noexcept {
   std::uint64_t now = virtual_time();
   std::uint32_t old_weight = entity.m_weight;
 
-  m_weighted_vruntime -= static_cast<__uint128_t>(old_weight) * entity.m_vruntime;
+  m_weighted_vruntime -= static_cast<std::uint128_t>(old_weight) * entity.m_vruntime;
   m_total_weight -= old_weight;
 
   auto old_lag = static_cast<__int128>(now) - entity.m_vruntime;
@@ -278,7 +278,7 @@ bool EevdfQueue::is_consistent() const noexcept {
   }
 
   std::uint32_t count = 0;
-  __uint128_t weighted = 0;
+  std::uint128_t weighted = 0;
   std::uint64_t weight = 0;
 
   for (const Entity* entity = m_tree.first(); entity != nullptr; entity = Tree::next(*entity)) {
@@ -294,12 +294,12 @@ bool EevdfQueue::is_consistent() const noexcept {
     }
 
     ++count;
-    weighted += static_cast<__uint128_t>(entity->m_weight) * entity->m_vruntime;
+    weighted += static_cast<std::uint128_t>(entity->m_weight) * entity->m_vruntime;
     weight += entity->m_weight;
   }
 
   if (m_current != nullptr) {
-    weighted += static_cast<__uint128_t>(m_current->m_weight) * m_current->m_vruntime;
+    weighted += static_cast<std::uint128_t>(m_current->m_weight) * m_current->m_vruntime;
     weight += m_current->m_weight;
   }
 

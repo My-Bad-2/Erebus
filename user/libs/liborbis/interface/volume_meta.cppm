@@ -323,6 +323,10 @@ Result<void> Volume<Dev, Cache, Rt>::reclaim_inode_data_and_record(const InodeVa
     return r;
   }
 
+  if (auto r = erase_inode_records_of_type(inode.object_id, RecordType::Policy, gen, cls); !r) {
+    return r;
+  }
+
   return erase_main_record(inode_key(inode.object_id), gen, cls);
 }
 
@@ -1193,6 +1197,15 @@ Result<void> Volume<Dev, Cache, Rt>::set_flags(std::uint64_t ino, InodeFlags fla
     return std::unexpected(inode.error());
   }
 
+  if (erebus::has_flag(inode->flags, InodeFlags::FsVerity)) {
+    if (!erebus::has_flag(flags, InodeFlags::FsVerity) ||
+        !erebus::has_flag(flags, InodeFlags::Immutable)) [[unlikely]] {
+      return std::unexpected(FsError::Immutable);
+    }
+  } else if (erebus::has_flag(flags, InodeFlags::FsVerity)) [[unlikely]] {
+    return std::unexpected(FsError::InvalidArgument);
+  }
+
   TxGuard tx{*this};
   if (auto r = tx.begin(); !r) {
     return r;
@@ -1824,5 +1837,235 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::get_acl(std::uint64_t ino,
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<void> Volume<Dev, Cache, Rt>::remove_acl(std::uint64_t ino) noexcept {
   return set_acl(ino, {});
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<Checksum256> Volume<Dev, Cache, Rt>::compute_verity_root(std::uint64_t ino,
+                                                                std::uint64_t file_size) noexcept {
+  auto finalize_root = [file_size](const Checksum256& tree_root) noexcept -> Checksum256 {
+    // Separate root domain from leaf/internal nodes and bind file_size directly into root_hash.
+    std::array<std::byte, sizeof(std::uint64_t) + sizeof(std::uint32_t)> meta{};
+    auto view = std::span{meta};
+    ulib::endian::store_le64(view.first<8>(), file_size);
+    ulib::endian::store_le32(view.subspan(8).first<4>(), FSVERITY_BLOCK_SIZE);
+
+    auto rh = ulib::crypto::Blake3::derive_key("orbis v1 fsverity-root");
+    rh.update(meta);
+    rh.update(tree_root);
+    Checksum256 out{};
+    rh.finalize(out);
+    return out;
+  };
+
+  if (file_size == 0) {
+    std::array<std::byte, 8> zero_len{};
+    return finalize_root(
+        ulib::crypto::Blake3::hash_derive_key<32>("orbis v1 fsverity-empty", zero_len));
+  }
+
+  AlignedPage<Cache> page{m_cache};
+  if (!page.valid()) [[unlikely]] {
+    return std::unexpected(FsError::OutOfMemory);
+  }
+
+  auto hash_parent = [](const Checksum256& left, const Checksum256& right) noexcept -> Checksum256 {
+    auto h = ulib::crypto::Blake3::derive_key("orbis v1 fsverity-node");
+    h.update(left);
+    h.update(right);
+    Checksum256 out{};
+    h.finalize(out);
+    return out;
+  };
+
+  // O(log N) streaming binary Merkle stack (56 levels covers up to 2^56 * 4 KiB).
+  std::array<Checksum256, 56> stack{};
+  std::size_t depth = 0;
+  std::uint64_t num_blocks = (file_size / BLOCK_SIZE) + ((file_size % BLOCK_SIZE) != 0 ? 1 : 0);
+
+  for (std::uint64_t blk = 0; blk < num_blocks; ++blk) {
+    std::uint64_t off = blk * BLOCK_SIZE;
+    std::size_t want =
+        static_cast<std::size_t>(std::min<std::uint64_t>(BLOCK_SIZE, file_size - off));
+    page.zero();
+
+    auto rd = read(ino, off, page.span().first(want));
+    if (!rd) {
+      if (is_encrypted()) {
+        ulib::crypto::secure_zero(page.span());
+      }
+
+      return std::unexpected(rd.error());
+    }
+
+    if (*rd != want) [[unlikely]] {
+      if (is_encrypted()) {
+        ulib::crypto::secure_zero(page.span());
+      }
+
+      return std::unexpected(FsError::CorruptNode);
+    }
+
+    std::array<std::byte, 8> idx_le{};
+    ulib::endian::store_le64(idx_le, blk);
+    auto lh = ulib::crypto::Blake3::derive_key("orbis v1 fsverity-leaf");
+    lh.update(idx_le);
+    lh.update(page.span());
+
+    Checksum256 cur{};
+    lh.finalize(cur);
+
+    std::uint64_t count = blk + 1;
+    while ((count & 1ull) == 0 && depth > 0) {
+      cur = hash_parent(stack[--depth], cur);
+      count >>= 1;
+    }
+
+    stack[depth++] = cur;
+  }
+
+  if (is_encrypted()) {
+    ulib::crypto::secure_zero(page.span());
+  }
+
+  while (depth > 1) {
+    Checksum256 right = stack[--depth];
+    Checksum256 left = stack[--depth];
+    stack[depth++] = hash_parent(left, right);
+  }
+
+  return finalize_root(stack[0]);
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<Checksum256> Volume<Dev, Cache, Rt>::enable_verity(std::uint64_t ino) noexcept {
+  if (auto w = check_writable(); !w) {
+    return std::unexpected(w.error());
+  }
+
+  if (is_encrypted() && !m_unlocked) [[unlikely]] {
+    return std::unexpected(FsError::Locked);
+  }
+
+  auto inode = read_inode(ino);
+  if (!inode) {
+    return std::unexpected(inode.error());
+  }
+
+  if (!inode->is_reg()) {
+    return std::unexpected(FsError::InvalidArgument);
+  }
+
+  if (erebus::has_flag(inode->flags, InodeFlags::FsVerity)) {
+    return std::unexpected(FsError::AlreadyExists);
+  }
+
+  auto root = compute_verity_root(ino, inode->size);
+  if (!root) {
+    return std::unexpected(root.error());
+  }
+
+  FsVerityDescriptor desc{};
+  desc.version = FSVERITY_VERSION;
+  desc.block_size = FSVERITY_BLOCK_SIZE;
+  desc.file_size = inode->size;
+  desc.hash_algo = CsumAlgo::Blake3;
+  desc.root_hash = *root;
+
+  TxGuard tx{*this};
+  if (auto r = tx.begin(); !r) {
+    return std::unexpected(r.error());
+  }
+
+  std::uint64_t gen = m_sb.generation + 1;
+  if (auto r = put_main_record(verity_key(ino), std::as_bytes(std::span{&desc, 1}), gen,
+                               AllocClass::User);
+      !r) {
+    return std::unexpected(r.error());
+  }
+
+  inode->flags = inode->flags | InodeFlags::FsVerity | InodeFlags::Immutable;
+  inode->ctime_ns = m_rt.now_ns();
+  if (auto r = write_inode(*inode, gen, AllocClass::User); !r) {
+    return std::unexpected(r.error());
+  }
+
+  if (auto r = tx.commit(); !r) {
+    return std::unexpected(r.error());
+  }
+
+  return compute_fsverity_digest(desc);
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<FsVerityDescriptor> Volume<Dev, Cache, Rt>::read_verity_descriptor(
+    std::uint64_t ino) noexcept {
+  if (!m_mounted) [[unlikely]] {
+    return std::unexpected(FsError::InvalidArgument);
+  }
+
+  auto inode = read_inode(ino);
+  if (!inode) {
+    return std::unexpected(inode.error());
+  }
+
+  if (!erebus::has_flag(inode->flags, InodeFlags::FsVerity)) {
+    return std::unexpected(FsError::NotFound);
+  }
+
+  FsVerityDescriptor desc{};
+  auto rec = get_main_record(verity_key(ino), std::as_writable_bytes(std::span{&desc, 1}));
+  if (!rec) {
+    return std::unexpected(rec.error());
+  }
+
+  if (rec->second != sizeof(desc) || desc.version != FSVERITY_VERSION ||
+      desc.block_size != FSVERITY_BLOCK_SIZE || desc.hash_algo != CsumAlgo::Blake3 ||
+      desc.reserved0 != 0 || desc.reserved1 != 0) [[unlikely]] {
+    return std::unexpected(FsError::CorruptNode);
+  }
+
+  return desc;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<Checksum256> Volume<Dev, Cache, Rt>::measure_verity(std::uint64_t ino) noexcept {
+  auto desc = read_verity_descriptor(ino);
+  if (!desc) {
+    return std::unexpected(desc.error());
+  }
+
+  return compute_fsverity_digest(*desc);
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::verify_verity(std::uint64_t ino) noexcept {
+  if (is_encrypted() && !m_unlocked) [[unlikely]] {
+    return std::unexpected(FsError::Locked);
+  }
+
+  auto inode = read_inode(ino);
+  if (!inode) {
+    return std::unexpected(inode.error());
+  }
+
+  auto desc = read_verity_descriptor(ino);
+  if (!desc) {
+    return std::unexpected(desc.error());
+  }
+
+  if (inode->size != desc->file_size) [[unlikely]] {
+    return std::unexpected(FsError::ChecksumMismatch);
+  }
+
+  auto computed = compute_verity_root(ino, inode->size);
+  if (!computed) {
+    return std::unexpected(computed.error());
+  }
+
+  if (!ulib::crypto::equal_constant_time(*computed, desc->root_hash)) [[unlikely]] {
+    return std::unexpected(FsError::ChecksumMismatch);
+  }
+
+  return {};
 }
 }  // namespace orbis

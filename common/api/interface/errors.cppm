@@ -16,6 +16,8 @@ enum class Error : std::uint32_t {
   InvalidArgument = 0x1004,
   Timeout = 0x1005,
   NotFound = 0x1006,
+  IoError = 0x1007,
+  PermissionDenied = 0x1008,
 
   // VMM and Heap Allocator
   OutOfMemory = 0x2001,
@@ -148,6 +150,10 @@ enum class Error : std::uint32_t {
       return "ControllerLimitReached";
     case Error::OverrideLimitReached:
       return "OverrideLimitReached";
+    case Error::IoError:
+      return "IoError";
+    case Error::PermissionDenied:
+      return "PermissionDenied";
   }
 
   return "?";

@@ -6,6 +6,7 @@ module;
 module erebus.kernel;
 
 import erebus.base;
+import erebus.containers;
 import :base;
 import std;
 import :hal_core;
@@ -32,30 +33,30 @@ memory::heap::KmemCache* g_amx_fpu_cache{nullptr};
 
 class StackCache {
  public:
-  static constexpr std::uint32_t CAPACITY = Thread::STACK_CACHE_SIZE;
   static constexpr std::size_t STACK_PAGES = DEFAULT_KSTACK_SIZE / memory::PAGE_SIZE;
 
   [[nodiscard]] bool put(memory::VirtualAddress base) noexcept {
     std::uint32_t node = node_of(base);
+    std::uint32_t limit = Thread::stack_cache_limit();
 
     utils::IrqSaveGuard guard{m_lock};
-    if (m_count == CAPACITY) {
+    if (m_entries.size() >= limit) {
       return false;
     }
 
-    m_entries[m_count++] = {.base = base, .node = node};
-    return true;
+    return m_entries.push_back(Entry{.base = base, .node = node}).has_value();
   }
 
   [[nodiscard]] memory::VirtualAddress take() noexcept {
     utils::IrqSaveGuard guard{m_lock};
-    if (m_count == 0) {
+    if (m_entries.empty()) {
       return {};
     }
 
-    std::uint32_t pick = m_count - 1;
+    std::size_t count = m_entries.size();
+    std::size_t pick = count - 1;
     std::uint32_t home = hw::percpu::numa_node_id();
-    for (std::uint32_t i = m_count; i-- > 0;) {
+    for (std::size_t i = count; i-- > 0;) {
       if (m_entries[i].node == home) {
         pick = i;
         break;
@@ -63,40 +64,55 @@ class StackCache {
     }
 
     memory::VirtualAddress base = m_entries[pick].base;
-    m_entries[pick] = m_entries[--m_count];
+    m_entries[pick] = m_entries[count - 1];
+    m_entries.pop_back();
     m_reused.fetch_add(1, std::memory_order_relaxed);
     return base;
   }
 
   std::size_t release(std::uint32_t node) noexcept {
-    std::array<memory::VirtualAddress, CAPACITY> going{};
-    std::uint32_t count = 0;
-    {
-      utils::IrqSaveGuard guard{m_lock};
-      for (std::uint32_t i = 0; i < m_count;) {
-        if (m_entries[i].node == node) {
-          going[count++] = m_entries[i].base;
-          m_entries[i] = m_entries[--m_count];
-        } else {
-          ++i;
+    // Drain in fixed stack chunks so shrinking never heap-allocates under OOM.
+    constexpr std::size_t CHUNK = 32;
+    std::array<memory::VirtualAddress, CHUNK> going{};
+    std::size_t total = 0;
+
+    while (true) {
+      std::size_t count = 0;
+      {
+        utils::IrqSaveGuard guard{m_lock};
+        for (std::size_t i = 0; i < m_entries.size() && count < CHUNK;) {
+          if (m_entries[i].node == node) {
+            going[count++] = m_entries[i].base;
+            m_entries[i] = m_entries[m_entries.size() - 1];
+            m_entries.pop_back();
+          } else {
+            ++i;
+          }
         }
       }
-    }
 
-    // Unmapping waits for the other CPUs, which is not for under a spinlock.
-    for (std::uint32_t i = 0; i < count; ++i) {
-      if (auto freed = memory::vmm::kernel_space()->free(going[i]); !freed) [[unlikely]] {
-        utils::logger::warn("sched: leaking a cached stack: {:#x}\n",
-                            std::to_underlying(freed.error()));
+      if (count == 0) {
+        break;
       }
+
+      // Unmapping waits for the other CPUs, which is not for under a spinlock.
+      for (std::size_t i = 0; i < count; ++i) {
+        if (auto freed = memory::vmm::kernel_space()->free(going[i]); !freed) [[unlikely]] {
+          utils::logger::warn("sched: leaking a cached stack: {:#x}\n",
+                              std::to_underlying(freed.error()));
+        }
+      }
+
+      total += count;
     }
 
-    return count * STACK_PAGES;
+    return total * STACK_PAGES;
   }
 
   [[nodiscard]] StackCacheStats stats() noexcept {
     utils::IrqSaveGuard guard{m_lock};
-    return {.cached = m_count, .reused = m_reused.load(std::memory_order_relaxed)};
+    return {.cached = static_cast<std::uint32_t>(m_entries.size()),
+            .reused = m_reused.load(std::memory_order_relaxed)};
   }
 
  private:
@@ -112,8 +128,7 @@ class StackCache {
   }
 
   utils::QSpinlock m_lock{};
-  std::array<Entry, CAPACITY> m_entries{};
-  std::uint32_t m_count{0};
+  klib::Vector<Entry> m_entries{};
   std::atomic<std::uint64_t> m_reused{0};
 };
 

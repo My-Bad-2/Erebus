@@ -137,7 +137,7 @@ std::uint64_t Lapic::calibrate_bus_frequency() const noexcept {
         continue;
       }
 
-      auto numer = static_cast<__uint128_t>(apic_start - apic_end) * sys_hz;
+      auto numer = static_cast<std::uint128_t>(apic_start - apic_end) * sys_hz;
       sample = static_cast<std::uint64_t>((numer + elapsed / 2) / elapsed);
     }
 

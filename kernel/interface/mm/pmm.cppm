@@ -154,6 +154,7 @@ class alignas(std::hardware_destructive_interference_size) MobilityZone {
   std::uint64_t drain_pcp_local() noexcept;
   [[nodiscard]] Page* extract_largest_block_for_steal(std::uint8_t min_order) noexcept;
   [[nodiscard]] bool has_free_block(std::uint8_t order) const noexcept;
+  [[nodiscard]] std::size_t compaction_candidate_bound(std::uint8_t order) const noexcept;
   [[nodiscard]] std::size_t compaction_candidates(std::uint8_t order,
                                                   std::span<std::uint64_t> out) const noexcept;
   [[nodiscard]] bool isolate(Page* head, std::uint8_t order) noexcept;
@@ -310,8 +311,6 @@ inline TopologyParser g_topology;
 export namespace kernel::memory::pmm {
 class Router {
  public:
-  static constexpr std::uint32_t MAX_ACCEPTABLE_LATENCY_NS = 800;
-
   struct FallbackRoute {
     std::uint32_t target_node;
     MemoryTier tier;

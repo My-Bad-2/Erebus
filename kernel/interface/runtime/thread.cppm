@@ -727,7 +727,9 @@ class alignas(std::hardware_destructive_interference_size) Thread
   using DestroyHookFn = void (*)(Thread* thread, void* cookie) noexcept;
   static constexpr std::size_t MAX_NAME_LEN{24};
 
-  static constexpr std::uint32_t STACK_CACHE_SIZE{32};
+  [[nodiscard]] static std::uint32_t stack_cache_limit() noexcept {
+    return std::max<std::uint32_t>(32u, hw::smp::possible_cpus() * 2u);
+  }
 
  private:
   using ErasedEntryFn = void (*)() noexcept;

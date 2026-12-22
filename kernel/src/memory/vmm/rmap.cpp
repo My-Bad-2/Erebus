@@ -65,12 +65,13 @@ class ObjectRef {
 [[nodiscard]] std::optional<PhysicalAddress> allocate_outside(pmm::PageMobility mobility,
                                                               std::uint8_t order,
                                                               Avoid avoid) noexcept {
-  constexpr std::size_t MAX_REJECTED = 16;
-  std::array<PhysicalAddress, MAX_REJECTED> rejected{};
-  std::size_t rejected_count = 0;
+  constexpr std::size_t INLINE_REJECTED = 16;
+  std::array<PhysicalAddress, INLINE_REJECTED> inline_rejected{};
+  std::size_t inline_count = 0;
+  klib::Vector<PhysicalAddress> extra_rejected{};
 
   std::optional<PhysicalAddress> found;
-  while (rejected_count < MAX_REJECTED) {
+  while (true) {
     auto frame = pmm::alloc_pages(mobility, order);
     if (!frame) {
       break;
@@ -81,11 +82,20 @@ class ObjectRef {
       break;
     }
 
-    rejected[rejected_count++] = *frame;
+    if (inline_count < INLINE_REJECTED) {
+      inline_rejected[inline_count++] = *frame;
+    } else if (!extra_rejected.push_back(*frame)) [[unlikely]] {
+      pmm::free_pages(*frame, order);
+      break;
+    }
   }
 
-  for (std::size_t i = 0; i < rejected_count; ++i) {
-    pmm::free_pages(rejected[i], order);
+  for (std::size_t i = 0; i < inline_count; ++i) {
+    pmm::free_pages(inline_rejected[i], order);
+  }
+
+  for (PhysicalAddress rejected : extra_rejected) {
+    pmm::free_pages(rejected, order);
   }
 
   return found;
@@ -437,25 +447,28 @@ namespace {
 // once its page has moved; results says how each went.
 void migrate_held(std::span<const PhysicalAddress> frames, std::span<Error> results,
                   Avoid avoid) noexcept {
-  KASSERT(frames.size() <= pmm::MIGRATION_BATCH && results.size() >= frames.size());
-  std::array<Walker::Move, pmm::MIGRATION_BATCH> moves{};
-  for (std::size_t i = 0; i < frames.size(); ++i) {
-    auto owner = owner_of(pmm::phys_to_page(frames[i]));
-    moves[i] = Walker::Move{
-        .frame = frames[i],
-        .owner = owner ? owner->first : nullptr,
-        .index = owner ? owner->second : 0,
-        .destination = PhysicalAddress{},
-        .result = Error::Success,
-        .marked = false,
-    };
-  }
+  KASSERT(results.size() >= frames.size());
+  for (std::size_t offset = 0; offset < frames.size(); offset += pmm::MIGRATION_BATCH) {
+    std::size_t count = std::min(pmm::MIGRATION_BATCH, frames.size() - offset);
+    std::array<Walker::Move, pmm::MIGRATION_BATCH> moves{};
+    for (std::size_t i = 0; i < count; ++i) {
+      auto owner = owner_of(pmm::phys_to_page(frames[offset + i]));
+      moves[i] = Walker::Move{
+          .frame = frames[offset + i],
+          .owner = owner ? owner->first : nullptr,
+          .index = owner ? owner->second : 0,
+          .destination = PhysicalAddress{},
+          .result = Error::Success,
+          .marked = false,
+      };
+    }
 
-  Walker::migrate_batch(std::span{moves}.first(frames.size()), avoid);
-  for (std::size_t i = 0; i < frames.size(); ++i) {
-    results[i] = moves[i].result;
-    if (moves[i].owner != nullptr) {
-      moves[i].owner->drop_ref();
+    Walker::migrate_batch(std::span{moves}.first(count), avoid);
+    for (std::size_t i = 0; i < count; ++i) {
+      results[offset + i] = moves[i].result;
+      if (moves[i].owner != nullptr) {
+        moves[i].owner->drop_ref();
+      }
     }
   }
 }

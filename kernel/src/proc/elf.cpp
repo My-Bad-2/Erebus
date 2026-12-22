@@ -5,6 +5,7 @@ module;
 module erebus.kernel;
 
 import erebus.base;
+import erebus.containers;
 import :base;
 import std;
 import :hal_core;
@@ -31,8 +32,6 @@ constexpr Elf64_Sxword TAG_RELRSZ = 35;
 constexpr Elf64_Sxword TAG_RELR = 36;
 constexpr Elf64_Sxword TAG_RELRENT = 37;
 
-constexpr std::size_t MAX_LOAD_SEGMENTS = 16;
-
 // Anywhere 2 MiB aligned in [4 MiB, 4 MiB + 64 GiB), keeping page zero unmapped and staying below
 // default user heap/mmap allocations.
 constexpr std::uintptr_t PIE_LOW = std::uintptr_t{4} << 20;
@@ -51,8 +50,7 @@ struct Segment {
 };
 
 struct Plan {
-  std::array<Segment, MAX_LOAD_SEGMENTS> segments{};
-  std::size_t count{0};
+  klib::Vector<Segment> segments{};
   std::uint64_t low{~0ul};
   std::uint64_t high{0};
   std::uint64_t max_align{PAGE_SIZE};
@@ -127,8 +125,7 @@ template <typename T>
 
 [[nodiscard]] bool is_in_image(const Plan& plan, std::uint64_t vaddr, std::uint64_t size,
                                bool require_writable_only, bool page_rounded = false) noexcept {
-  for (std::size_t i = 0; i < plan.count; ++i) {
-    const Segment& s = plan.segments[i];
+  for (const Segment& s : plan.segments) {
     if (!range_in_segment(s, vaddr, size, page_rounded)) {
       continue;
     }
@@ -174,23 +171,21 @@ template <typename T>
     return {};
   }
 
-  if (plan.count == MAX_LOAD_SEGMENTS) [[unlikely]] {
-    return std::unexpected(Error::NotImplemented);
-  }
-
   std::uint64_t first_page = klib::maths::align_down(ph.p_vaddr, PAGE_SIZE);
   auto end_page = klib::maths::align_up_checked(*vend, PAGE_SIZE);
-  if (!end_page || (plan.count != 0 && first_page < plan.high)) [[unlikely]] {
+  if (!end_page || (!plan.segments.empty() && first_page < plan.high)) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
-  plan.segments[plan.count++] = Segment{
-      .vaddr = ph.p_vaddr,
-      .memsz = ph.p_memsz,
-      .offset = ph.p_offset,
-      .filesz = ph.p_filesz,
-      .access = *access,
-  };
+  if (!plan.segments.push_back(Segment{
+          .vaddr = ph.p_vaddr,
+          .memsz = ph.p_memsz,
+          .offset = ph.p_offset,
+          .filesz = ph.p_filesz,
+          .access = *access,
+      })) [[unlikely]] {
+    return std::unexpected(Error::OutOfMemory);
+  }
 
   plan.low = std::min(plan.low, first_page);
   plan.high = *end_page;
@@ -252,7 +247,7 @@ template <typename T>
     }
   }
 
-  if (plan.count == 0) [[unlikely]] {
+  if (plan.segments.empty()) [[unlikely]] {
     return std::unexpected(Error::InvalidArgument);
   }
 
@@ -293,8 +288,7 @@ template <typename T>
 [[nodiscard]] auto file_offset_of(const Plan& plan, std::uint64_t vaddr,
                                   std::uint64_t size) noexcept
     -> std::expected<std::uint64_t, Error> {
-  for (std::size_t i = 0; i < plan.count; ++i) {
-    const Segment& s = plan.segments[i];
+  for (const Segment& s : plan.segments) {
     if (vaddr >= s.vaddr && vaddr - s.vaddr <= s.filesz && size <= s.filesz - (vaddr - s.vaddr)) {
       return s.offset + (vaddr - s.vaddr);
     }
@@ -558,8 +552,7 @@ class Patcher {
 }
 
 [[nodiscard]] bool is_executable(const Plan& plan, std::uint64_t vaddr) noexcept {
-  for (std::size_t i = 0; i < plan.count; ++i) {
-    const Segment& s = plan.segments[i];
+  for (const Segment& s : plan.segments) {
     if (memory::vmm::has_flag(s.access, AccessFlags::Execute) && vaddr >= s.vaddr &&
         vaddr - s.vaddr < s.memsz) {
       return true;
@@ -698,18 +691,21 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
     relro_end = klib::maths::align_down(*biased_end, PAGE_SIZE);
   }
 
-  std::array<Mapped, MAX_LOAD_SEGMENTS> mapped{};
-  std::size_t mapped_count = 0;
+  klib::Vector<Mapped> mapped{};
+  if (!mapped.reserve(plan->segments.size())) [[unlikely]] {
+    return std::unexpected(Error::OutOfMemory);
+  }
+
   auto fail = [&](Error error) -> std::expected<LoadedImage, Error> {
-    while (mapped_count != 0) {
-      (void)space.free(mapped[--mapped_count].base);
+    while (!mapped.empty()) {
+      (void)space.free(mapped[mapped.size() - 1].base);
+      mapped.pop_back();
     }
 
     return std::unexpected(error);
   };
 
-  for (std::size_t i = 0; i < plan->count; ++i) {
-    const Segment& s = plan->segments[i];
+  for (const Segment& s : plan->segments) {
     std::uint64_t first_page = klib::maths::align_down(s.vaddr, PAGE_SIZE);
     std::size_t size = klib::maths::align_up(s.vaddr + s.memsz, PAGE_SIZE) - first_page;
 
@@ -720,7 +716,7 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
       return fail(base.error());
     }
 
-    mapped[mapped_count++] = Mapped{.base = *base, .size = size, .access = s.access};
+    (void)mapped.push_back(Mapped{.base = *base, .size = size, .access = s.access});
 
     if (s.filesz != 0) {
       auto copied =
@@ -737,10 +733,9 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
     }
   }
 
-  for (std::size_t i = 0; i < mapped_count; ++i) {
-    if (mapped[i].access != LOADING) {
-      if (auto done = space.protect(mapped[i].base, mapped[i].size, mapped[i].access); !done)
-          [[unlikely]] {
+  for (const Mapped& seg : mapped) {
+    if (seg.access != LOADING) {
+      if (auto done = space.protect(seg.base, seg.size, seg.access); !done) [[unlikely]] {
         return fail(done.error());
       }
     }
@@ -766,8 +761,7 @@ auto load(memory::vmm::AddressSpace& space, std::span<const std::byte> image,
   };
 
   if (plan->phdr == nullptr) {
-    for (std::size_t i = 0; i < plan->count; ++i) {
-      const Segment& s = plan->segments[i];
+    for (const Segment& s : plan->segments) {
       std::uint64_t table = static_cast<std::uint64_t>(ehdr.e_phnum) * ehdr.e_phentsize;
       if (ehdr.e_phoff >= s.offset && ehdr.e_phoff - s.offset <= s.filesz &&
           table <= s.filesz - (ehdr.e_phoff - s.offset)) {

@@ -52,8 +52,8 @@ template <typename T>
     return nullptr;
   }
 
-  std::uint64_t end = 0;
-  if (__builtin_add_overflow(mem->address, mem->length, &end)) [[unlikely]] {
+  auto end = klib::maths::checked_add(mem->address, mem->length);
+  if (!end) [[unlikely]] {
     return nullptr;
   }
 
@@ -145,8 +145,8 @@ void TopologyParser::parse_slit(EarlyAllocFn alloc) noexcept {
   // SLIT is indexed by raw ACPI proximity domain, so its size is unrelated to m_active_nodes.
   std::uint64_t count = slit_ptr->num_localities;
 
-  std::size_t expected_matrix_size = 0;
-  if (__builtin_mul_overflow(count, count, &expected_matrix_size)) {
+  auto expected_matrix_size = klib::maths::checked_mul(count, count);
+  if (!expected_matrix_size) {
     utils::logger::warn("SLIT dimensions overflow. Ignoring SLIT.\n");
     return;
   }
@@ -209,18 +209,48 @@ void TopologyParser::process_hmat_locality(const void* slb) const noexcept {
 
   // Layout after the fixed header: u32 initiators[num_init], u32 targets[num_tgt],
   // u16 matrix[num_init][num_tgt]. Refuse structures whose arrays do not fit in their length.
-  constexpr std::uint64_t initiators_off = sizeof(acpi_hmat_locality);
-  std::uint64_t targets_off = initiators_off + num_init * sizeof(std::uint32_t);
-  std::uint64_t matrix_off = targets_off + num_tgt * sizeof(std::uint32_t);
-  std::uint64_t cells = 0;
-  std::uint64_t matrix_bytes = 0;
-  std::uint64_t needed = 0;
-  if (num_init > 0xFFFF || num_tgt > 0xFFFF || __builtin_mul_overflow(num_init, num_tgt, &cells) ||
-      __builtin_mul_overflow(cells, sizeof(std::uint16_t), &matrix_bytes) ||
-      __builtin_add_overflow(matrix_off, matrix_bytes, &needed) || needed > loc->hdr.length) {
+  struct HmatOffsets {
+    std::uint64_t initiators;
+    std::uint64_t targets;
+    std::uint64_t matrix;
+  };
+
+  auto offsets = [&]() -> std::optional<HmatOffsets> {
+    using klib::maths::checked_add;
+    using klib::maths::checked_mul;
+
+    constexpr std::uint64_t initiators_off = sizeof(acpi_hmat_locality);
+
+    auto initiators_bytes = checked_mul(std::uint64_t{num_init}, sizeof(std::uint32_t));
+    if (!initiators_bytes) return std::nullopt;
+
+    auto targets_off = checked_add(initiators_off, *initiators_bytes);
+    if (!targets_off) return std::nullopt;
+
+    auto targets_bytes = checked_mul(std::uint64_t{num_tgt}, sizeof(std::uint32_t));
+    if (!targets_bytes) return std::nullopt;
+
+    auto matrix_off = checked_add(*targets_off, *targets_bytes);
+    if (!matrix_off) return std::nullopt;
+
+    auto cells = checked_mul(std::uint64_t{num_init}, std::uint64_t{num_tgt});
+    if (!cells) return std::nullopt;
+
+    auto matrix_bytes = checked_mul(*cells, sizeof(std::uint16_t));
+    if (!matrix_bytes) return std::nullopt;
+
+    auto needed = checked_add(*matrix_off, *matrix_bytes);
+    if (!needed || *needed > loc->hdr.length) return std::nullopt;
+
+    return HmatOffsets{initiators_off, *targets_off, *matrix_off};
+  }();
+
+  if (!offsets) {
     utils::logger::warn("HMAT locality structure is truncated. Ignoring it.\n");
     return;
   }
+
+  const auto [initiators_off, targets_off, matrix_off] = *offsets;
 
   bool latency = is_latency(loc->data_type);
   bool bandwidth = is_bandwidth(loc->data_type);
@@ -231,8 +261,7 @@ void TopologyParser::process_hmat_locality(const void* slb) const noexcept {
   auto initiator = [&](std::uint64_t i) {
     return load_unaligned<std::uint32_t>(base + initiators_off + i * sizeof(std::uint32_t));
   };
-
-  auto target = [&](std::uint64_t t) {
+  const auto target = [&](std::uint64_t t) {
     return load_unaligned<std::uint32_t>(base + targets_off + t * sizeof(std::uint32_t));
   };
 
@@ -259,11 +288,8 @@ void TopologyParser::process_hmat_locality(const void* slb) const noexcept {
         continue;
       }
 
-      std::uint64_t scaled_val = 0;
-      if (__builtin_mul_overflow(raw_val, loc->entry_base_unit, &scaled_val)) {
-        scaled_val = std::numeric_limits<std::uint64_t>::max();
-      }
-
+      std::uint64_t scaled_val = klib::maths::checked_mul(raw_val, loc->entry_base_unit)
+                                     .value_or(std::numeric_limits<std::uint64_t>::max());
       NodeMetrics& metrics = m_node_metrics[target_internal];
 
       if (latency) {
@@ -271,7 +297,7 @@ void TopologyParser::process_hmat_locality(const void* slb) const noexcept {
         std::uint64_t ns64 = scaled_val / 1000u;
         std::uint32_t lat_ns = ns64 > std::numeric_limits<std::uint32_t>::max()
                                    ? std::numeric_limits<std::uint32_t>::max()
-                                   : std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(ns64));
+                                   : std::max(1u, static_cast<std::uint32_t>(ns64));
         metrics.base_latency_ns = lat_ns;
 
         if (lat_ns < 60) {

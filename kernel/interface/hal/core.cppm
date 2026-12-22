@@ -899,26 +899,107 @@ void initialize(const drivers::uart::SerialPort& port) noexcept;
 void write_console(std::string_view msg, bool urgent = false) noexcept;
 
 namespace detail {
-// Every line ends in a newline, one that was cut short included: its last character gives way,
-// or the next line would carry on from it on the console. Then it goes out in one piece.
-template <Level Lvl = Level::Info>
-inline void end_line(klib::StringBuffer& buf) noexcept {
-  klib::log::ensure_newline(buf);
-  write_console(buf.view(), Lvl == Level::Fatal);
-}
+struct StreamState {
+  hw::RFlags flags{};
+  bool locked{false};
+};
+
+void begin_stream(bool urgent, StreamState& state) noexcept;
+void write_stream(std::string_view msg) noexcept;
+void end_stream(StreamState& state) noexcept;
+
+// Stack-buffered line sink that formats without holding the console lock for lines fitting in
+// LINE_BUFFER_SIZE, and seamlessly transitions to locked streaming for arbitrarily long lines.
+class ConsoleLineSink {
+  char m_buf[klib::log::LINE_BUFFER_SIZE];
+  std::size_t m_len{0};
+  char m_last{'\0'};
+  bool m_urgent;
+  bool m_streaming{false};
+  StreamState m_stream{};
+
+  void flush_buffer() noexcept {
+    if (m_len == 0) {
+      return;
+    }
+
+    write_stream(std::string_view{m_buf, m_len});
+    m_len = 0;
+  }
+
+  void ensure_streaming() noexcept {
+    if (!m_streaming) [[unlikely]] {
+      m_streaming = true;
+      begin_stream(m_urgent, m_stream);
+    }
+
+    flush_buffer();
+  }
+
+ public:
+  explicit ConsoleLineSink(bool urgent) noexcept : m_urgent(urgent) {}
+
+  ConsoleLineSink(const ConsoleLineSink&) = delete;
+  ConsoleLineSink& operator=(const ConsoleLineSink&) = delete;
+
+  void push(char ch) noexcept {
+    if (m_len == sizeof(m_buf)) [[unlikely]] {
+      ensure_streaming();
+    }
+
+    m_buf[m_len++] = ch;
+    m_last = ch;
+  }
+
+  void append(std::string_view sv) noexcept {
+    if (sv.empty()) {
+      return;
+    }
+
+    if (sv.size() <= sizeof(m_buf) - m_len) [[likely]] {
+      std::copy_n(sv.data(), sv.size(), m_buf + m_len);
+      m_len += sv.size();
+      m_last = sv.back();
+      return;
+    }
+
+    ensure_streaming();
+    if (sv.size() >= sizeof(m_buf)) {
+      write_stream(sv);
+      m_last = sv.back();
+      return;
+    }
+
+    std::copy_n(sv.data(), sv.size(), m_buf);
+    m_len = sv.size();
+    m_last = sv.back();
+  }
+
+  void finish() noexcept {
+    if (m_last != '\n') {
+      push('\n');
+    }
+
+    if (m_streaming) [[unlikely]] {
+      flush_buffer();
+      end_stream(m_stream);
+    } else if (m_len > 0) {
+      write_console(std::string_view{m_buf, m_len}, m_urgent);
+    }
+  }
+};
 }  // namespace detail
 
 template <Level Lvl, typename... Args>
 void log(const klib::log::LocStr<std::type_identity_t<Args>...>& fmt, Args&&... args) noexcept {
   if constexpr (Lvl >= ACTIVE_LOG_LEVEL) {
-    char local_buffer[klib::log::LINE_BUFFER_SIZE];
-    klib::StringBuffer buf(local_buffer);
+    detail::ConsoleLineSink buf(Lvl == Level::Fatal);
 
     klib::log::begin_line<Lvl>(buf);
     klib::format_to(buf, "{}:{} | ", klib::dyn(fmt.file, klib::log::FILE_WIDTH),
                     klib::dyn(fmt.line, klib::log::LINE_WIDTH));
     klib::format_to(buf, fmt.fmt, std::forward<Args>(args)...);
-    detail::end_line<Lvl>(buf);
+    buf.finish();
   }
 }
 
@@ -926,13 +1007,12 @@ template <Level Lvl, typename... Args>
 void log_from(std::string_view origin, klib::format_string<std::type_identity_t<Args>...> fmt,
               Args&&... args) noexcept {
   if constexpr (Lvl >= ACTIVE_LOG_LEVEL) {
-    char local_buffer[klib::log::LINE_BUFFER_SIZE];
-    klib::StringBuffer buf(local_buffer);
+    detail::ConsoleLineSink buf(Lvl == Level::Fatal);
 
     klib::log::begin_line<Lvl>(buf);
     klib::format_to(buf, "{} | ", klib::dyn(origin, klib::log::ORIGIN_WIDTH));
     klib::format_to(buf, fmt, std::forward<Args>(args)...);
-    detail::end_line<Lvl>(buf);
+    buf.finish();
   }
 }
 

@@ -62,9 +62,19 @@ inline constexpr std::size_t MAX_SNAPSHOT_NAME_LEN = 64;
 inline constexpr std::uint64_t UTIME_OMIT = std::numeric_limits<std::uint64_t>::max();
 inline constexpr std::uint64_t UTIME_NOW = UTIME_OMIT - 1;
 
+inline constexpr std::uint32_t CRYPTO_HEADER_VERSION = 1;
+inline constexpr std::size_t VOLUME_KEY_BYTES = 32;
+
+inline constexpr std::uint32_t FSVERITY_VERSION = 1;
+inline constexpr std::uint32_t FSVERITY_BLOCK_SIZE = BLOCK_SIZE;
+inline constexpr std::uint64_t VERITY_POLICY_OFFSET = 1;
+
 using Checksum128 = std::array<std::byte, 16>;
 using Checksum256 = std::array<std::byte, 32>;
 using Uuid = std::array<std::byte, 16>;
+
+using VolumeKey = std::array<std::byte, VOLUME_KEY_BYTES>;
+using VolumeKeyView = std::span<const std::byte, VOLUME_KEY_BYTES>;
 
 // Orbis GPT Partition Type GUID (mixed-endian on disk): 8B88EDE5-601E-5085-B29E-428CB6B5917F
 inline constexpr std::array<std::uint8_t, 16> ORBIS_GPT_TYPE_GUID = {
@@ -77,22 +87,24 @@ inline constexpr std::array<std::uint8_t, 16> ORBIS_GPT_TYPE_GUID = {
 
 enum class CompatFlags : std::uint64_t {
   None = 0,
-  DirSeqIndex = 1ull << 0,
-  WalV1 = 1ull << 1,
+  DirSeqIndex = 1ul << 0,
+  WalV1 = 1ul << 1,
 };
 
 enum class RoCompatFlags : std::uint64_t {
   None = 0,
-  Quotas = 1ull << 0,
-  DedupHints = 1ull << 1,
+  Quotas = 1ul << 0,
+  DedupHints = 1ul << 1,
 };
 
 enum class IncompatFlags : std::uint64_t {
   None = 0,
-  Blake3Checksums = 1ull << 0,
-  InlineData = 1ull << 1,
-  ExtentRefcounts = 1ull << 2,
-  ShadowExtents = 1ull << 3,
+  Blake3Checksums = 1ul << 0,
+  InlineData = 1ul << 1,
+  ExtentRefcounts = 1ul << 2,
+  ShadowExtents = 1ul << 3,
+  Compression = 1ul << 4,
+  Encryption = 1ul << 5,
 };
 
 enum class CsumAlgo : std::uint16_t {
@@ -105,6 +117,16 @@ enum class EncAlgo : std::uint16_t {
   None = 0,
   Aes256GcmSiv = 1,
   XChaCha20Poly1305 = 2,
+};
+
+enum class CompressionCodec : std::uint8_t {
+  None = 0,
+  Lz4 = 1,
+};
+
+enum class VolumePolicyFlags : std::uint32_t {
+  None = 0,
+  StrictConfidential = 1u << 0,  // Disables compression on encrypted extents (CRIME/BREACH defense)
 };
 
 enum class KeyFlags : std::uint8_t {
@@ -220,6 +242,9 @@ struct enable_bitmask_ops<orbis::WalFlags> : std::true_type {};
 
 template <>
 struct enable_bitmask_ops<orbis::AclPerm> : std::true_type {};
+
+template <>
+struct enable_bitmask_ops<orbis::VolumePolicyFlags> : std::true_type {};
 }  // namespace erebus
 
 export namespace orbis {
@@ -227,7 +252,7 @@ inline constexpr auto SUPPORTED_COMPAT_FLAGS = CompatFlags::DirSeqIndex | Compat
 inline constexpr auto SUPPORTED_RO_COMPAT_FLAGS = RoCompatFlags::None;
 inline constexpr auto SUPPORTED_INCOMPAT_FLAGS =
     IncompatFlags::Blake3Checksums | IncompatFlags::InlineData | IncompatFlags::ExtentRefcounts |
-    IncompatFlags::ShadowExtents;
+    IncompatFlags::ShadowExtents | IncompatFlags::Compression | IncompatFlags::Encryption;
 
 inline constexpr std::uint32_t MODE_TYPE_MASK = 0170000;
 inline constexpr std::uint32_t MODE_IFREG = 0100000;
@@ -252,6 +277,23 @@ struct TreePtr {
 static_assert(sizeof(TreePtr) == 40);
 static_assert(std::is_trivially_copyable_v<TreePtr>);
 static_assert(std::has_unique_object_representations_v<TreePtr>);
+
+// 96-byte KEK-wrapped Subvolume Master Key (SMK) and volume transform policy.
+struct VolumeCryptoHeader {
+  std::uint32_t version{0};  // 0 = unencrypted, 1 = XChaCha20-Poly1305 wrapped SMK
+  std::uint32_t key_epoch{0};
+  CompressionCodec default_compression{CompressionCodec::None};
+  std::uint8_t reserved0{};
+  std::uint16_t reserved1{};
+  VolumePolicyFlags policy_flags{VolumePolicyFlags::None};
+  std::array<std::byte, 24> smk_wrap_nonce{};
+  VolumeKey wrapped_smk{};
+  Checksum128 smk_wrap_tag{};
+  std::array<std::byte, 8> reserved2{};
+};
+static_assert(sizeof(VolumeCryptoHeader) == 96);
+static_assert(std::is_trivially_copyable_v<VolumeCryptoHeader>);
+static_assert(std::has_unique_object_representations_v<VolumeCryptoHeader>);
 
 struct SuperBlock {
   std::uint64_t magic{SUPERBLOCK_MAGIC};
@@ -291,7 +333,8 @@ struct SuperBlock {
   EncAlgo default_enc_algo{EncAlgo::None};
 
   std::array<char, 64> label{};
-  std::array<std::uint8_t, 3656> reserved{};
+  VolumeCryptoHeader crypto{};
+  std::array<std::uint8_t, 3560> reserved{};
   Checksum256 sb_checksum{};
 };
 static_assert(sizeof(SuperBlock) == 4096);
@@ -454,6 +497,20 @@ struct ExtentPtr {
 static_assert(sizeof(ExtentPtr) == 48);
 static_assert(std::is_trivially_copyable_v<ExtentPtr>);
 static_assert(std::has_unique_object_representations_v<ExtentPtr>);
+
+[[nodiscard]] constexpr std::uint8_t pack_codec_and_crypto(CompressionCodec codec,
+                                                           EncAlgo enc) noexcept {
+  return static_cast<std::uint8_t>((static_cast<std::uint8_t>(codec) << 4) |
+                                   (static_cast<std::uint8_t>(enc) & 0x0F));
+}
+
+[[nodiscard]] constexpr CompressionCodec extent_compression(const ExtentPtr& ext) noexcept {
+  return static_cast<CompressionCodec>((ext.codec_and_crypto >> 4) & 0x0F);
+}
+
+[[nodiscard]] constexpr EncAlgo extent_encryption(const ExtentPtr& ext) noexcept {
+  return static_cast<EncAlgo>(ext.codec_and_crypto & 0x0F);
+}
 
 struct FreeExtent {
   std::uint64_t lba{0};
@@ -661,5 +718,24 @@ static_assert(std::has_unique_object_representations_v<SnapshotVal>);
   ulib::endian::store_le64(buf_view.subspan(uuid.size()).first<8>(), generation);
   ulib::endian::store_le32(buf_view.subspan(uuid.size() + 8).first<4>(), shard_id);
   return ulib::crypto::Blake3::hash<16>(buf);
+}
+
+// Stored under RecordType::Policy at (ino, VERITY_POLICY_OFFSET).
+struct FsVerityDescriptor {
+  std::uint32_t version{FSVERITY_VERSION};
+  std::uint32_t block_size{FSVERITY_BLOCK_SIZE};
+  std::uint64_t file_size{0};
+  CsumAlgo hash_algo{CsumAlgo::Blake3};
+  std::uint16_t reserved0{0};
+  std::uint32_t reserved1{0};
+  Checksum256 root_hash{};  // 256-bit BLAKE3 Merkle root over 4 KiB plaintext leaves
+};
+static_assert(sizeof(FsVerityDescriptor) == 56);
+static_assert(std::is_trivially_copyable_v<FsVerityDescriptor>);
+static_assert(std::has_unique_object_representations_v<FsVerityDescriptor>);
+
+[[nodiscard]] inline Checksum256 compute_fsverity_digest(const FsVerityDescriptor& desc) noexcept {
+  return ulib::crypto::Blake3::hash_derive_key<32>("orbis v1 fsverity-digest",
+                                                   std::as_bytes(std::span{&desc, 1}));
 }
 }  // namespace orbis

@@ -11,11 +11,13 @@ namespace chacha20 {
 inline constexpr std::size_t KEY_BYTES = 32;
 inline constexpr std::size_t NONCE_BYTES = 12;
 inline constexpr std::size_t BLOCK_BYTES = 64;
+inline constexpr std::size_t HNONCE_BYTES = 16;
 
 using Key = std::array<std::byte, KEY_BYTES>;
 using Nonce = std::array<std::byte, NONCE_BYTES>;
 using KeyView = std::span<const std::byte, KEY_BYTES>;
 using NonceView = std::span<const std::byte, NONCE_BYTES>;
+using HNonceView = std::span<const std::byte, HNONCE_BYTES>;
 
 void block(KeyView key, std::uint32_t counter, NonceView nonce,
            std::span<std::byte, BLOCK_BYTES> out) noexcept;
@@ -25,6 +27,8 @@ void keystream(KeyView key, std::uint32_t counter, NonceView nonce,
 
 void xor_stream(KeyView key, std::uint32_t counter, NonceView nonce,
                 std::span<std::byte> data) noexcept;
+
+void hchacha20(KeyView key, HNonceView nonce, std::span<std::byte, KEY_BYTES> out) noexcept;
 }  // namespace chacha20
 
 class ChaChaRng {

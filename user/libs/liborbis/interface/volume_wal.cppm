@@ -390,6 +390,21 @@ Result<void> Volume<Dev, Cache, Rt>::format(const FormatOptions& opts) noexcept 
     return std::unexpected(FsError::NoSpace);
   }
 
+  lock_volume();
+
+  if (opts.enc_algo != EncAlgo::None && opts.enc_algo != EncAlgo::XChaCha20Poly1305) [[unlikely]] {
+    return std::unexpected(FsError::Unsupported);
+  }
+
+  if (opts.enc_algo != EncAlgo::None && !opts.kek.has_value()) [[unlikely]] {
+    return std::unexpected(FsError::InvalidArgument);
+  }
+
+  if (opts.compression != CompressionCodec::None && opts.compression != CompressionCodec::Lz4)
+      [[unlikely]] {
+    return std::unexpected(FsError::Unsupported);
+  }
+
   m_block_cache.reset();
   m_reusable_frees.reset();
   m_deferred_frees.reset();
@@ -427,20 +442,57 @@ Result<void> Volume<Dev, Cache, Rt>::format(const FormatOptions& opts) noexcept 
   m_sb.last_global_lsn = 0;
   m_sb.total_sectors = m_total_blocks;
   m_sb.segment_sectors = seg_blocks;
-  m_sb.total_segments = std::max<std::uint64_t>(1, m_total_blocks / seg_blocks);
-  m_sb.reserved_meta_segs = std::max<std::uint64_t>(
-      1, (m_sb.total_segments * std::clamp(opts.reserved_meta_percent, 3u, 5u)) / 100);
+  m_sb.total_segments = std::max(1ul, m_total_blocks / seg_blocks);
+  m_sb.reserved_meta_segs =
+      std::max(1ul, (m_sb.total_segments * std::clamp(opts.reserved_meta_percent, 3u, 5u)) / 100);
   m_sb.next_object_id = FIRST_USER_INODE_ID;
   m_sb.wal_ring_start_lba = SB_SLOT0_LBA + 1;
   m_sb.wal_ring_blocks = wal_blocks;
   m_sb.next_alloc_lba = first_data_lba(m_sb.wal_ring_start_lba, wal_blocks);
   m_sb.next_extent_gen = 1;
-  m_sb.compat_flags = static_cast<std::uint64_t>(CompatFlags::DirSeqIndex | CompatFlags::WalV1);
-  m_sb.ro_compat_flags = static_cast<std::uint64_t>(RoCompatFlags::None);
-  m_sb.incompat_flags = static_cast<std::uint64_t>(
+  m_sb.compat_flags = std::to_underlying(CompatFlags::DirSeqIndex | CompatFlags::WalV1);
+  m_sb.ro_compat_flags = std::to_underlying(RoCompatFlags::None);
+  m_sb.incompat_flags = std::to_underlying(
       IncompatFlags::Blake3Checksums | IncompatFlags::InlineData | IncompatFlags::ShadowExtents);
   m_sb.default_csum_algo = CsumAlgo::Blake3;
-  m_sb.default_enc_algo = EncAlgo::None;
+  m_sb.default_enc_algo = opts.enc_algo;
+  m_sb.crypto = VolumeCryptoHeader{};
+  m_sb.crypto.default_compression = opts.compression;
+  m_sb.crypto.policy_flags = opts.policy_flags;
+
+  if (opts.compression != CompressionCodec::None) {
+    m_sb.incompat_flags |= std::to_underlying(IncompatFlags::Compression);
+  }
+
+  struct FormatKeyGuard {
+    Volume& vol;
+    bool committed{false};
+    ~FormatKeyGuard() noexcept {
+      if (!committed) {
+        vol.lock_volume();
+      }
+    }
+  } format_key_guard{*this};
+
+  if (opts.enc_algo == EncAlgo::XChaCha20Poly1305) {
+    m_sb.incompat_flags |= std::to_underlying(IncompatFlags::Encryption);
+    m_sb.crypto.version = CRYPTO_HEADER_VERSION;
+    m_sb.crypto.key_epoch = 1;
+
+    VolumeKey smk{};
+    m_rt.fill_random(smk);
+    m_rt.fill_random(m_sb.crypto.smk_wrap_nonce);
+
+    m_sb.crypto.wrapped_smk = smk;
+    auto wrap_aad = build_smk_wrap_aad(m_sb.crypto.version, m_sb.crypto.key_epoch);
+    ulib::crypto::xchacha20_poly1305::seal_in_place(*opts.kek, m_sb.crypto.smk_wrap_nonce, wrap_aad,
+                                                    m_sb.crypto.wrapped_smk,
+                                                    m_sb.crypto.smk_wrap_tag);
+
+    m_smk = smk;
+    m_unlocked = true;
+    ulib::crypto::secure_zero(smk);
+  }
 
   std::size_t lbl_len = std::min(opts.label.size(), m_sb.label.size() - 1);
   std::memcpy(m_sb.label.data(), opts.label.data(), lbl_len);
@@ -521,6 +573,9 @@ Result<void> Volume<Dev, Cache, Rt>::format(const FormatOptions& opts) noexcept 
   m_mounted = true;
   m_read_only = false;
   m_dirty = false;
+  m_dirty_since_ns = 0;
+  m_dirty_timer_armed = false;
+  format_key_guard.committed = true;
   return m_dev.flush();
 }
 
@@ -535,6 +590,8 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
   if (m_total_blocks < MIN_VOLUME_BLOCKS) {
     return std::unexpected(FsError::CorruptSuperblock);
   }
+
+  lock_volume();
 
   m_block_cache.reset();
   m_reusable_frees.reset();
@@ -636,6 +693,8 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
 
   m_mounted = true;
   m_dirty = false;
+  m_dirty_since_ns = 0;
+  m_dirty_timer_armed = false;
 
   auto replayed = replay_wal_ring();
   if (!replayed) {
@@ -899,6 +958,9 @@ Result<void> Volume<Dev, Cache, Rt>::checkpoint_epoch_locked(std::uint64_t next_
 
   configure_wal_shards();
   m_dirty = false;
+  m_dirty_since_ns = 0;
+  m_dirty_timer_armed = false;
+
   return {};
 }
 
@@ -1028,6 +1090,268 @@ Result<void> Volume<Dev, Cache, Rt>::fsck() noexcept {
 
   if (orphan_err != FsError::Ok) {
     return std::unexpected(orphan_err);
+  }
+
+  return {};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::unlock_volume(VolumeKeyView kek) noexcept {
+  if (!m_mounted) [[unlikely]] {
+    return std::unexpected(FsError::InvalidArgument);
+  }
+
+  if (!is_encrypted()) {
+    return {};
+  }
+
+  if (m_sb.default_enc_algo != EncAlgo::XChaCha20Poly1305 ||
+      m_sb.crypto.version != CRYPTO_HEADER_VERSION) [[unlikely]] {
+    return std::unexpected(FsError::Unsupported);
+  }
+
+  VolumeKey candidate = m_sb.crypto.wrapped_smk;
+  auto wrap_aad = build_smk_wrap_aad(m_sb.crypto.version, m_sb.crypto.key_epoch);
+  bool ok = ulib::crypto::xchacha20_poly1305::open_in_place(
+      kek, m_sb.crypto.smk_wrap_nonce, wrap_aad, candidate, m_sb.crypto.smk_wrap_tag);
+  if (!ok) [[unlikely]] {
+    ulib::crypto::secure_zero(candidate);
+    return std::unexpected(FsError::AuthFailed);
+  }
+
+  m_smk = candidate;
+  m_unlocked = true;
+  ulib::crypto::secure_zero(candidate);
+  return {};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+void Volume<Dev, Cache, Rt>::lock_volume() noexcept {
+  ulib::crypto::secure_zero(m_smk);
+  m_unlocked = false;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::set_volume_compression(CompressionCodec codec) noexcept {
+  if (auto w = check_writable(); !w) {
+    return w;
+  }
+
+  if (is_encrypted() && !m_unlocked) [[unlikely]] {
+    return std::unexpected(FsError::Locked);
+  }
+
+  if (codec != CompressionCodec::None && codec != CompressionCodec::Lz4) [[unlikely]] {
+    return std::unexpected(FsError::Unsupported);
+  }
+
+  m_sb.crypto.default_compression = codec;
+  if (codec != CompressionCodec::None) {
+    m_sb.incompat_flags |= static_cast<std::uint64_t>(IncompatFlags::Compression);
+  }
+
+  m_dirty = true;
+  return sync();
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::set_strict_confidential(bool enabled) noexcept {
+  if (auto w = check_writable(); !w) {
+    return w;
+  }
+
+  if (is_encrypted() && !m_unlocked) [[unlikely]] {
+    return std::unexpected(FsError::Locked);
+  }
+
+  if (enabled) {
+    m_sb.crypto.policy_flags = m_sb.crypto.policy_flags | VolumePolicyFlags::StrictConfidential;
+  } else {
+    m_sb.crypto.policy_flags = m_sb.crypto.policy_flags & ~VolumePolicyFlags::StrictConfidential;
+  }
+
+  m_dirty = true;
+  return sync();
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<PressureReclaimStats> Volume<Dev, Cache, Rt>::handle_memory_pressure_locked(
+    MemoryPressure level) noexcept {
+  PressureReclaimStats out{};
+  m_block_cache.set_prefetch_enabled(level == MemoryPressure::None || level == MemoryPressure::Low);
+  if (!m_mounted || level == MemoryPressure::None) {
+    return out;
+  }
+
+  auto before = m_block_cache.stats();
+  std::size_t cap = before.capacity;
+
+  switch (level) {
+    case MemoryPressure::None:
+      return out;
+
+    case MemoryPressure::Low: {
+      // Gently trim 25% of clean pages (Small FIFO first) without touching dirty pages.
+      std::size_t target = std::max<std::size_t>(1, cap / 4);
+      out.reclaimed_clean_pages = m_block_cache.reclaim_clean_pages(target);
+      if (out.reclaimed_clean_pages > 0) {
+        ++m_pressure_reclaims;
+      }
+
+      return out;
+    }
+
+    case MemoryPressure::Medium: {
+      // Flush dirty writeback pages (outside nested tx), then reclaim 50% of clean pages.
+      if (!m_read_only && m_tx_depth == 0 && before.dirty_pages > 0) {
+        if (auto r = m_block_cache.flush_dirty(); !r) {
+          return std::unexpected(r.error());
+        }
+
+        out.flushed_dirty_pages = m_block_cache.stats().dirty_flushes - before.dirty_flushes;
+      }
+
+      std::size_t target = std::max<std::size_t>(1, cap / 2);
+      out.reclaimed_clean_pages = m_block_cache.reclaim_clean_pages(target);
+      if (out.flushed_dirty_pages > 0 || out.reclaimed_clean_pages > 0) {
+        ++m_pressure_reclaims;
+      }
+
+      return out;
+    }
+
+    case MemoryPressure::Critical: {
+      // Full dirty checkpoint (outside nested tx), then drop all clean unpinned pages.
+      if (!m_read_only && m_tx_depth == 0) {
+        if (m_dirty) {
+          if (auto r = sync(); !r) {
+            return std::unexpected(r.error());
+          }
+
+          out.flushed_dirty_pages = m_block_cache.stats().dirty_flushes - before.dirty_flushes;
+          out.synced_epoch = true;
+        } else if (before.dirty_pages > 0) {
+          if (auto r = m_block_cache.flush_dirty(); !r) {
+            return std::unexpected(r.error());
+          }
+
+          out.flushed_dirty_pages = m_block_cache.stats().dirty_flushes - before.dirty_flushes;
+        }
+      }
+
+      auto pre_drop = m_block_cache.stats();
+      m_block_cache.drop_caches();
+      auto post_drop = m_block_cache.stats();
+      if (pre_drop.cached_pages > post_drop.cached_pages) {
+        out.reclaimed_clean_pages = pre_drop.cached_pages - post_drop.cached_pages;
+      }
+
+      if (out.flushed_dirty_pages > 0 || out.reclaimed_clean_pages > 0 || out.synced_epoch) {
+        ++m_pressure_reclaims;
+      }
+
+      return out;
+    }
+  }
+
+  return out;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<PressureReclaimStats> Volume<Dev, Cache, Rt>::handle_memory_pressure(
+    MemoryPressure level) noexcept {
+  m_block_cache.set_prefetch_enabled(level == MemoryPressure::None || level == MemoryPressure::Low);
+  if (!m_mounted || level == MemoryPressure::None || m_in_throttle) {
+    return PressureReclaimStats{};
+  }
+
+  struct ThrottleGuard {
+    bool& flag;
+    explicit ThrottleGuard(bool& f) noexcept : flag{f} { flag = true; }
+    ~ThrottleGuard() noexcept { flag = false; }
+  } guard{m_in_throttle};
+
+  return handle_memory_pressure_locked(level);
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<PressureReclaimStats> Volume<Dev, Cache, Rt>::poll_memory_pressure() noexcept {
+  if constexpr (MemoryPressureRuntime<Rt>) {
+    MemoryPressure level = m_rt.memory_pressure();
+    m_block_cache.set_prefetch_enabled(level == MemoryPressure::None ||
+                                       level == MemoryPressure::Low);
+    if (level != MemoryPressure::None) {
+      return handle_memory_pressure(level);
+    }
+  }
+
+  return PressureReclaimStats{};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::maybe_throttle_writeback() noexcept {
+  if (!m_mounted || m_read_only || m_tx_depth != 0 || m_in_throttle) {
+    return {};
+  }
+
+  struct ThrottleGuard {
+    bool& flag;
+    explicit ThrottleGuard(bool& f) noexcept : flag{f} { flag = true; }
+    ~ThrottleGuard() noexcept { flag = false; }
+  } guard{m_in_throttle};
+
+  // Honor kernel/runtime memory-pressure bell first if supported.
+  if constexpr (MemoryPressureRuntime<Rt>) {
+    MemoryPressure level = m_rt.memory_pressure();
+    m_block_cache.set_prefetch_enabled(level == MemoryPressure::None ||
+                                       level == MemoryPressure::Low);
+    if (level != MemoryPressure::None) {
+      auto r = handle_memory_pressure_locked(level);
+      if (!r) {
+        return std::unexpected(r.error());
+      }
+
+      if (level == MemoryPressure::Critical) {
+        return {};
+      }
+    }
+  }
+
+  if (!m_throttle_policy.enabled) {
+    return {};
+  }
+
+  auto st = m_block_cache.stats();
+  if (st.capacity == 0) {
+    return {};
+  }
+
+  std::uint64_t dirty_pct = (st.dirty_pages * 100ull) / st.capacity;
+  std::uint64_t now = m_rt.now_ns();
+  std::uint64_t epoch_age =
+      (m_dirty && m_dirty_timer_armed && now > m_dirty_since_ns) ? (now - m_dirty_since_ns) : 0;
+
+  // Hard watermark or dirty-epoch age exceeded -> full checkpoint (when auto_checkpoint is on).
+  if (m_throttle_policy.auto_checkpoint && m_dirty &&
+      (dirty_pct >= m_throttle_policy.hard_dirty_percent ||
+       (m_throttle_policy.max_epoch_age_ns > 0 &&
+        epoch_age >= m_throttle_policy.max_epoch_age_ns))) {
+    auto r = sync();
+    if (r) {
+      ++m_throttled_syncs;
+    }
+
+    return r;
+  }
+
+  // Soft watermark -> flush dirty CoW pages to media without advancing the superblock.
+  if (st.dirty_pages > 0 && dirty_pct >= m_throttle_policy.soft_dirty_percent) {
+    auto r = m_block_cache.flush_dirty();
+    if (r) {
+      ++m_throttled_flushes;
+    }
+
+    return r;
   }
 
   return {};

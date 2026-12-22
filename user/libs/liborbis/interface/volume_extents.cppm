@@ -91,64 +91,6 @@ Result<std::uint16_t> Volume<Dev, Cache, Rt>::next_extent_disambiguator(
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
-Result<void> Volume<Dev, Cache, Rt>::read_and_verify_extent_slice(
-    const ExtentPtr& ext, std::uint64_t rel_blk_idx, std::size_t in_blk,
-    std::span<std::byte> out) noexcept {
-  std::uint32_t blocks = ext.physical_len / BLOCK_SIZE;
-  if (blocks == 0 || blocks > MAX_EXTENT_BLOCKS || (ext.physical_len % BLOCK_SIZE) != 0 ||
-      rel_blk_idx >= blocks || in_blk > BLOCK_SIZE || out.size() > BLOCK_SIZE - in_blk)
-      [[unlikely]] {
-    return std::unexpected(FsError::CorruptNode);
-  }
-
-  if (blocks == 1) {
-    auto pinned = m_block_cache.get_or_read(ext.physical_lba);
-    if (!pinned) {
-      return std::unexpected(pinned.error());
-    }
-
-    if (ulib::crypto::Blake3::hash<16>(pinned->span()) != ext.checksum) [[unlikely]] {
-      return std::unexpected(FsError::ChecksumMismatch);
-    }
-
-    std::memcpy(out.data(), pinned->data() + in_blk, out.size());
-    return {};
-  }
-
-  ulib::crypto::Blake3 hasher{};
-  for (std::uint32_t b = 0; b < blocks; ++b) {
-    auto pinned = m_block_cache.get_or_read(ext.physical_lba + b);
-    if (!pinned) {
-      return std::unexpected(pinned.error());
-    }
-
-    hasher.update(pinned->span());
-    if (b == rel_blk_idx) {
-      std::memcpy(out.data(), pinned->data() + in_blk, out.size());
-    }
-  }
-
-  Checksum128 digest{};
-  hasher.finalize(digest);
-  if (digest != ext.checksum) [[unlikely]] {
-    std::memset(out.data(), 0, out.size());
-    return std::unexpected(FsError::ChecksumMismatch);
-  }
-
-  return {};
-}
-
-template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
-Result<void> Volume<Dev, Cache, Rt>::read_and_verify_extent_block(
-    const ExtentPtr& ext, std::uint64_t rel_blk_idx, std::span<std::byte> out_block) noexcept {
-  if (out_block.size() < BLOCK_SIZE) [[unlikely]] {
-    return std::unexpected(FsError::InvalidArgument);
-  }
-
-  return read_and_verify_extent_slice(ext, rel_blk_idx, 0, out_block.first(BLOCK_SIZE));
-}
-
-template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<void> Volume<Dev, Cache, Rt>::promote_inline_to_extent(std::uint64_t ino, InodeVal& inode,
                                                               std::uint64_t gen,
                                                               AllocClass cls) noexcept {
@@ -171,23 +113,14 @@ Result<void> Volume<Dev, Cache, Rt>::promote_inline_to_extent(std::uint64_t ino,
     return std::unexpected(FsError::CorruptNode);
   }
 
-  auto blk_lba = alloc_blocks(1, cls);
-  if (!blk_lba) {
-    return std::unexpected(blk_lba.error());
+  auto written = write_transformed_extent(ino, 0, page.span(), cls);
+  if (!written) {
+    return std::unexpected(written.error());
   }
 
-  if (auto r = write_block(*blk_lba, page.span()); !r) {
-    return r;
-  }
-
-  ExtentPtr ext{};
-  ext.physical_len = BLOCK_SIZE;
-  ext.physical_lba = *blk_lba;
-  ext.logical_len = BLOCK_SIZE;
-  ext.generation = m_sb.next_extent_gen++;
-  ext.checksum = ulib::crypto::Blake3::hash<16>(page.span());
-
-  if (auto r = put_main_record(extent_key(ino, 0, 0), std::as_bytes(std::span{&ext, 1}), gen, cls);
+  auto [ext, ext_flags] = *written;
+  if (auto r = put_main_record(extent_key(ino, 0, 0), std::as_bytes(std::span{&ext, 1}), gen, cls,
+                               ext_flags);
       !r) {
     return r;
   }
@@ -343,12 +276,17 @@ Result<void> Volume<Dev, Cache, Rt>::compact_range(std::uint64_t ino, InodeVal& 
     return std::unexpected(FsError::OutOfMemory);
   }
 
+  bool enc_vol = is_encrypted();
   std::uint64_t newly_mapped = 0;
   for (std::uint32_t b = 0; b < num_blks; ++b) {
     std::uint64_t blk_off = range_start + static_cast<std::uint64_t>(b) * BLOCK_SIZE;
     auto dst = buf.span().subspan(static_cast<std::size_t>(b) * BLOCK_SIZE, BLOCK_SIZE);
     auto cov = find_covering_extent(ino, blk_off);
     if (!cov) {
+      if (enc_vol) {
+        ulib::crypto::secure_zero(buf.span());
+      }
+
       return std::unexpected(cov.error());
     }
 
@@ -364,20 +302,27 @@ Result<void> Volume<Dev, Cache, Rt>::compact_range(std::uint64_t ino, InodeVal& 
     }
 
     std::uint64_t rel_blk = (blk_off - (*cov)->start_off) / BLOCK_SIZE;
-    if (auto r = read_and_verify_extent_block((*cov)->ptr, rel_blk, dst); !r) {
+    if (auto r = read_and_verify_extent_block(ino, (*cov)->start_off, (*cov)->ptr, (*cov)->flags,
+                                              rel_blk, dst);
+        !r) {
+      if (enc_vol) {
+        ulib::crypto::secure_zero(buf.span());
+      }
+
       return r;
     }
   }
 
-  auto new_lba = alloc_blocks(num_blks, cls);
-  if (!new_lba) {
-    return std::unexpected(new_lba.error());
+  auto written = write_transformed_extent(ino, range_start, buf.span(), cls);
+  if (enc_vol) {
+    ulib::crypto::secure_zero(buf.span());
   }
 
-  if (auto r = write_blocks(*new_lba, num_blks, buf.span()); !r) {
-    return r;
+  if (!written) {
+    return std::unexpected(written.error());
   }
 
+  auto [ext, ext_flags] = *written;
   if (auto r = erase_extents_in_range(ino, range_start, range_end, gen, cls); !r) {
     return r;
   }
@@ -387,15 +332,8 @@ Result<void> Volume<Dev, Cache, Rt>::compact_range(std::uint64_t ino, InodeVal& 
     return std::unexpected(disambig.error());
   }
 
-  ExtentPtr ext{};
-  ext.physical_len = static_cast<std::uint32_t>(range_bytes);
-  ext.physical_lba = *new_lba;
-  ext.logical_len = range_bytes;
-  ext.generation = m_sb.next_extent_gen++;
-  ext.checksum = ulib::crypto::Blake3::hash<16>(buf.span());
-
   if (auto r = put_main_record(extent_key(ino, range_start, *disambig),
-                               std::as_bytes(std::span{&ext, 1}), gen, cls);
+                               std::as_bytes(std::span{&ext, 1}), gen, cls, ext_flags);
       !r) {
     return r;
   }
@@ -467,6 +405,10 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::compact_file(std::uint64_t ino) noex
 
   if (auto m = check_mutable(*inode); !m) {
     return std::unexpected(m.error());
+  }
+
+  if (is_encrypted() && !m_unlocked) [[unlikely]] {
+    return std::unexpected(FsError::Locked);
   }
 
   if (inode->is_dir()) {
@@ -676,6 +618,10 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::read(std::uint64_t ino, std::uint64_
     return std::unexpected(FsError::InvalidArgument);
   }
 
+  if (is_encrypted() && !m_unlocked) [[unlikely]] {
+    return std::unexpected(FsError::Locked);
+  }
+
   if (offset >= inode->size || out.empty()) {
     return 0;
   }
@@ -715,8 +661,6 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::read(std::uint64_t ino, std::uint64_
   while (done < to_read) {
     std::uint64_t cur_off = offset + done;
     std::uint64_t blk_off = ulib::maths::align_down(cur_off, BLOCK_SIZE);
-    std::size_t in_blk = static_cast<std::size_t>(cur_off - blk_off);
-    std::size_t chunk = std::min<std::size_t>(to_read - done, BLOCK_SIZE - in_blk);
 
     auto cov = find_covering_extent(ino, blk_off);
     if (!cov) {
@@ -724,14 +668,55 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::read(std::uint64_t ino, std::uint64_
     }
 
     if (!*cov || erebus::has_flag((*cov)->flags, ValFlags::Unwritten)) {
+      std::size_t in_blk = static_cast<std::size_t>(cur_off - blk_off);
+      std::size_t chunk = std::min<std::size_t>(to_read - done, BLOCK_SIZE - in_blk);
       std::memset(out.data() + done, 0, chunk);
       done += chunk;
       continue;
     }
 
-    std::uint64_t rel_blk = (blk_off - (*cov)->start_off) / BLOCK_SIZE;
+    std::uint64_t run_end = std::min<std::uint64_t>(offset + to_read, (*cov)->end_off);
+    if (run_end > blk_off + BLOCK_SIZE) {
+      // Stop before the earliest newer shadow extent overlapping [cur_off, run_end).
+      bool corrupt = false;
+      auto scan =
+          m_tree.scan_range(m_sb.main_root, extent_key(ino, blk_off + 1, 0),
+                            extent_key(ino, run_end - 1, std::numeric_limits<std::uint16_t>::max()),
+                            [&](const Key& k, std::span<const std::byte> raw) noexcept {
+                              auto dec = decode_val(raw);
+                              if (!dec || dec->second.size() != sizeof(ExtentPtr)) {
+                                corrupt = true;
+                                return false;
+                              }
+
+                              ExtentPtr ext{};
+                              std::memcpy(&ext, dec->second.data(), sizeof(ext));
+                              if (ext.logical_len == 0 || (ext.logical_len % BLOCK_SIZE) != 0 ||
+                                  ext.logical_len > MAX_EXTENT_BYTES) {
+                                corrupt = true;
+                                return false;
+                              }
+
+                              if (ext.generation >= (*cov)->ptr.generation) {
+                                run_end = k.offset_or_hash;
+                                return false;
+                              }
+
+                              return true;
+                            });
+      if (!scan) {
+        return std::unexpected(scan.error());
+      }
+
+      if (corrupt) [[unlikely]] {
+        return std::unexpected(FsError::CorruptNode);
+      }
+    }
+
+    std::size_t chunk = static_cast<std::size_t>(run_end - cur_off);
     if (auto r =
-            read_and_verify_extent_slice((*cov)->ptr, rel_blk, in_blk, out.subspan(done, chunk));
+            read_and_verify_extent_range(ino, (*cov)->start_off, (*cov)->ptr, (*cov)->flags,
+                                         cur_off - (*cov)->start_off, out.subspan(done, chunk));
         !r) {
       return std::unexpected(r.error());
     }
@@ -756,6 +741,10 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::write(std::uint64_t ino, std::uint64
 
   if (auto m = check_mutable(*inode); !m) {
     return std::unexpected(m.error());
+  }
+
+  if (is_encrypted() && !m_unlocked) [[unlikely]] {
+    return std::unexpected(FsError::Locked);
   }
 
   if (inode->is_dir()) {
@@ -783,7 +772,9 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::write(std::uint64_t ino, std::uint64
   std::uint64_t gen = m_sb.generation + 1;
   std::uint64_t new_size = std::max(inode->size, *end_off);
 
-  if (inode->blocks == 0 && new_size <= MAX_INLINE_DATA_BYTES) {
+  // Small-file inline fast path (skipped on encrypted volumes so plaintext never hits B+tree
+  // leaves).
+  if (!is_encrypted() && inode->blocks == 0 && new_size <= MAX_INLINE_DATA_BYTES) {
     std::array<std::byte, MAX_INLINE_DATA_BYTES> buf{};
     auto existing = get_main_record(inline_key(ino), buf);
     if (!existing && existing.error() != FsError::NotFound) {
@@ -817,13 +808,8 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::write(std::uint64_t ino, std::uint64
     return data.size();
   }
 
-  AlignedPage<Cache> page{m_cache};
-  if (!page.valid()) {
-    return std::unexpected(FsError::OutOfMemory);
-  }
-
-  bool overwriting_all_blk0 = (offset == 0 && data.size() >= BLOCK_SIZE);
   if (inode->blocks == 0 && inode->size > 0) {
+    bool overwriting_all_blk0 = (offset == 0 && data.size() >= BLOCK_SIZE);
     if (overwriting_all_blk0) {
       if (auto r = erase_main_record(inline_key(ino), gen, AllocClass::User);
           !r && r.error() != FsError::NotFound) {
@@ -834,29 +820,71 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::write(std::uint64_t ino, std::uint64
     }
   }
 
+  auto commit_single_block = [&](std::uint64_t blk_off, const std::optional<CoveringExtent>& cov,
+                                 const ExtentPtr& ext,
+                                 ValFlags ext_flags) noexcept -> Result<void> {
+    if (cov && cov->start_off == blk_off && cov->ptr.logical_len == BLOCK_SIZE) {
+      if (auto r = put_main_record(cov->key, std::as_bytes(std::span{&ext, 1}), gen,
+                                   AllocClass::User, ext_flags);
+          !r) {
+        return r;
+      }
+
+      if (!erebus::has_flag(cov->flags, ValFlags::Unwritten)) {
+        return free_extent_blocks(cov->ptr.physical_lba, cov->ptr.physical_len / BLOCK_SIZE,
+                                  cov->ptr.generation);
+      }
+
+      return {};
+    }
+
+    auto disambig = next_extent_disambiguator(ino, blk_off);
+    if (!disambig) {
+      return std::unexpected(disambig.error());
+    }
+
+    if (auto r =
+            put_main_record(extent_key(ino, blk_off, *disambig), std::as_bytes(std::span{&ext, 1}),
+                            gen, AllocClass::User, ext_flags);
+        !r) {
+      return r;
+    }
+
+    if (!cov) {
+      inode->blocks += 1;
+    } else if (cov->ptr.logical_len > BLOCK_SIZE) {
+      return maybe_compact_base_extent(ino, *inode, cov->start_off, cov->end_off, cov->key, gen,
+                                       AllocClass::User);
+    }
+
+    return {};
+  };
+
+  AlignedPage<Cache> page{};
   std::size_t done = 0;
+
   while (done < data.size()) {
     std::uint64_t cur_off = offset + done;
     std::uint64_t blk_off = ulib::maths::align_down(cur_off, BLOCK_SIZE);
     std::size_t in_blk = static_cast<std::size_t>(cur_off - blk_off);
     std::size_t remaining = data.size() - done;
 
+    // Aligned full-block(s) path.
     if (in_blk == 0 && remaining >= BLOCK_SIZE) {
       std::uint32_t run_blocks = std::min<std::size_t>(remaining / BLOCK_SIZE, MAX_EXTENT_BLOCKS);
-      std::uint64_t run_bytes_total = static_cast<std::uint64_t>(run_blocks) * BLOCK_SIZE;
-      std::uint64_t run_end = blk_off + run_bytes_total;
+      std::uint64_t run_end = blk_off + static_cast<std::uint64_t>(run_blocks) * BLOCK_SIZE;
 
       bool can_batch = (run_blocks > 1);
       bool any_overlap = false;
-      bool all_contained = true;
       if (can_batch) {
+        bool all_contained = true;
+        bool corrupt = false;
         std::uint64_t scan_lo =
             blk_off >= MAX_EXTENT_BYTES ? (blk_off - MAX_EXTENT_BYTES + BLOCK_SIZE) : 0;
-        Key lo = extent_key(ino, scan_lo, 0);
-        Key hi = extent_key(ino, run_end - 1, std::numeric_limits<std::uint16_t>::max());
-        bool corrupt = false;
         auto scan = m_tree.scan_range(
-            m_sb.main_root, lo, hi, [&](const Key& k, std::span<const std::byte> raw) noexcept {
+            m_sb.main_root, extent_key(ino, scan_lo, 0),
+            extent_key(ino, run_end - 1, std::numeric_limits<std::uint16_t>::max()),
+            [&](const Key& k, std::span<const std::byte> raw) noexcept {
               auto dec = decode_val(raw);
               if (!dec || dec->second.size() != sizeof(ExtentPtr)) {
                 corrupt = true;
@@ -900,24 +928,13 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::write(std::uint64_t ino, std::uint64
 
       std::uint32_t write_blks = can_batch ? run_blocks : 1;
       std::size_t write_bytes = static_cast<std::size_t>(write_blks) * BLOCK_SIZE;
-      auto chunk_span = data.subspan(done, write_bytes);
-
-      auto new_lba = alloc_blocks(write_blks, AllocClass::User);
-      if (!new_lba) {
-        return std::unexpected(new_lba.error());
+      auto written =
+          write_transformed_extent(ino, blk_off, data.subspan(done, write_bytes), AllocClass::User);
+      if (!written) {
+        return std::unexpected(written.error());
       }
 
-      if (auto r = write_blocks(*new_lba, write_blks, chunk_span); !r) {
-        return std::unexpected(r.error());
-      }
-
-      ExtentPtr ext{};
-      ext.physical_len = static_cast<std::uint32_t>(write_bytes);
-      ext.physical_lba = *new_lba;
-      ext.logical_len = write_bytes;
-      ext.generation = m_sb.next_extent_gen++;
-      ext.checksum = ulib::crypto::Blake3::hash<16>(chunk_span);
-
+      auto [ext, ext_flags] = *written;
       if (write_blks > 1) {
         std::uint64_t newly_mapped = write_blks;
         if (any_overlap) {
@@ -940,7 +957,7 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::write(std::uint64_t ino, std::uint64
         }
 
         if (auto r = put_main_record(extent_key(ino, blk_off, 0), std::as_bytes(std::span{&ext, 1}),
-                                     gen, AllocClass::User);
+                                     gen, AllocClass::User, ext_flags);
             !r) {
           return std::unexpected(r.error());
         }
@@ -952,45 +969,21 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::write(std::uint64_t ino, std::uint64
           return std::unexpected(cov.error());
         }
 
-        if (*cov && (*cov)->start_off == blk_off && (*cov)->ptr.logical_len == BLOCK_SIZE) {
-          if (auto r = put_main_record((*cov)->key, std::as_bytes(std::span{&ext, 1}), gen,
-                                       AllocClass::User);
-              !r) {
-            return std::unexpected(r.error());
-          }
-
-          if (!erebus::has_flag((*cov)->flags, ValFlags::Unwritten)) {
-            if (auto r = free_extent_blocks((*cov)->ptr.physical_lba, 1, (*cov)->ptr.generation);
-                !r) {
-              return std::unexpected(r.error());
-            }
-          }
-        } else {
-          auto disambig = next_extent_disambiguator(ino, blk_off);
-          if (!disambig) {
-            return std::unexpected(disambig.error());
-          }
-
-          if (auto r = put_main_record(extent_key(ino, blk_off, *disambig),
-                                       std::as_bytes(std::span{&ext, 1}), gen, AllocClass::User);
-              !r) {
-            return std::unexpected(r.error());
-          }
-
-          if (!*cov) {
-            inode->blocks += 1;
-          } else if ((*cov)->ptr.logical_len > BLOCK_SIZE) {
-            if (auto r = maybe_compact_base_extent(ino, *inode, (*cov)->start_off, (*cov)->end_off,
-                                                   (*cov)->key, gen, AllocClass::User);
-                !r) {
-              return std::unexpected(r.error());
-            }
-          }
+        if (auto r = commit_single_block(blk_off, *cov, ext, ext_flags); !r) {
+          return std::unexpected(r.error());
         }
       }
 
       done += write_bytes;
       continue;
+    }
+
+    // Partial-block read-modify-write path.
+    if (!page.valid()) {
+      page = AlignedPage<Cache>{m_cache};
+      if (!page.valid()) [[unlikely]] {
+        return std::unexpected(FsError::OutOfMemory);
+      }
     }
 
     std::size_t chunk = std::min<std::size_t>(remaining, BLOCK_SIZE - in_blk);
@@ -1002,61 +995,30 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::write(std::uint64_t ino, std::uint64
     page.zero();
     if (*cov && !erebus::has_flag((*cov)->flags, ValFlags::Unwritten)) {
       std::uint64_t rel_blk = (blk_off - (*cov)->start_off) / BLOCK_SIZE;
-      if (auto r = read_and_verify_extent_block((*cov)->ptr, rel_blk, page.span()); !r) {
+      if (auto r = read_and_verify_extent_block(ino, (*cov)->start_off, (*cov)->ptr, (*cov)->flags,
+                                                rel_blk, page.span());
+          !r) {
+        if (is_encrypted()) {
+          ulib::crypto::secure_zero(page.span());
+        }
+
         return std::unexpected(r.error());
       }
     }
 
     std::memcpy(page.data() + in_blk, data.data() + done, chunk);
-    auto new_lba = alloc_blocks(1, AllocClass::User);
-    if (!new_lba) {
-      return std::unexpected(new_lba.error());
+    auto written = write_transformed_extent(ino, blk_off, page.span(), AllocClass::User);
+    if (is_encrypted()) {
+      ulib::crypto::secure_zero(page.span());
     }
 
-    if (auto r = write_block(*new_lba, page.span()); !r) {
+    if (!written) {
+      return std::unexpected(written.error());
+    }
+
+    auto [ext, ext_flags] = *written;
+    if (auto r = commit_single_block(blk_off, *cov, ext, ext_flags); !r) {
       return std::unexpected(r.error());
-    }
-
-    ExtentPtr ext{};
-    ext.physical_len = BLOCK_SIZE;
-    ext.physical_lba = *new_lba;
-    ext.logical_len = BLOCK_SIZE;
-    ext.generation = m_sb.next_extent_gen++;
-    ext.checksum = ulib::crypto::Blake3::hash<16>(page.span());
-
-    if (*cov && (*cov)->start_off == blk_off && (*cov)->ptr.logical_len == BLOCK_SIZE) {
-      if (auto r = put_main_record((*cov)->key, std::as_bytes(std::span{&ext, 1}), gen,
-                                   AllocClass::User);
-          !r) {
-        return std::unexpected(r.error());
-      }
-
-      if (!erebus::has_flag((*cov)->flags, ValFlags::Unwritten)) {
-        if (auto r = free_extent_blocks((*cov)->ptr.physical_lba, 1, (*cov)->ptr.generation); !r) {
-          return std::unexpected(r.error());
-        }
-      }
-    } else {
-      auto disambig = next_extent_disambiguator(ino, blk_off);
-      if (!disambig) {
-        return std::unexpected(disambig.error());
-      }
-
-      if (auto r = put_main_record(extent_key(ino, blk_off, *disambig),
-                                   std::as_bytes(std::span{&ext, 1}), gen, AllocClass::User);
-          !r) {
-        return std::unexpected(r.error());
-      }
-
-      if (!*cov) {
-        inode->blocks += 1;
-      } else if ((*cov)->ptr.logical_len > BLOCK_SIZE) {
-        if (auto r = maybe_compact_base_extent(ino, *inode, (*cov)->start_off, (*cov)->end_off,
-                                               (*cov)->key, gen, AllocClass::User);
-            !r) {
-          return std::unexpected(r.error());
-        }
-      }
     }
 
     done += chunk;
@@ -1090,6 +1052,10 @@ Result<void> Volume<Dev, Cache, Rt>::fallocate(std::uint64_t ino, std::uint64_t 
 
   if (auto m = check_mutable(*inode); !m) {
     return m;
+  }
+
+  if (is_encrypted() && !m_unlocked) [[unlikely]] {
+    return std::unexpected(FsError::Locked);
   }
 
   if (inode->is_dir()) {
@@ -1184,6 +1150,10 @@ Result<void> Volume<Dev, Cache, Rt>::truncate(std::uint64_t ino, std::uint64_t n
 
   if (auto m = check_mutable(*inode); !m) {
     return m;
+  }
+
+  if (is_encrypted() && !m_unlocked) [[unlikely]] {
+    return std::unexpected(FsError::Locked);
   }
 
   if (inode->is_dir()) {
@@ -1312,52 +1282,51 @@ Result<void> Volume<Dev, Cache, Rt>::truncate(std::uint64_t ino, std::uint64_t n
           } else {
             std::uint32_t phys_blks = straddle_ext.physical_len / BLOCK_SIZE;
             if (phys_blks == 0 || phys_blks > MAX_EXTENT_BLOCKS ||
-                (straddle_ext.physical_len % BLOCK_SIZE) != 0 || kept_blks > phys_blks) {
+                (straddle_ext.physical_len % BLOCK_SIZE) != 0 || kept_blks == 0 ||
+                kept_blks > old_blks) [[unlikely]] {
               return std::unexpected(FsError::CorruptNode);
             }
 
-            AlignedPage<Cache> ext_buf{m_cache, straddle_ext.physical_len};
-            if (!ext_buf.valid()) {
+            AlignedPage<Cache> kept_buf{m_cache, static_cast<std::size_t>(kept_bytes)};
+            if (!kept_buf.valid()) [[unlikely]] {
               return std::unexpected(FsError::OutOfMemory);
             }
 
-            if (auto r = read_blocks(straddle_ext.physical_lba, phys_blks, ext_buf.span()); !r) {
+            if (auto r = read_and_verify_extent_range(
+                    ino, straddle_key->offset_or_hash, straddle_ext, straddle_flags, 0,
+                    kept_buf.span().first(static_cast<std::size_t>(kept_bytes)));
+                !r) {
+              if (is_encrypted()) {
+                ulib::crypto::secure_zero(kept_buf.span());
+              }
+
               return r;
             }
 
-            if (ulib::crypto::Blake3::hash<16>(ext_buf.span()) != straddle_ext.checksum)
-                [[unlikely]] {
-              return std::unexpected(FsError::ChecksumMismatch);
-            }
-
             if (tail_off != 0) {
-              std::size_t zero_from = new_size - straddle_key->offset_or_hash;
+              std::size_t zero_from =
+                  static_cast<std::size_t>(new_size - straddle_key->offset_or_hash);
               if (zero_from < kept_bytes) {
-                std::memset(ext_buf.data() + zero_from, 0,
+                std::memset(kept_buf.data() + zero_from, 0,
                             static_cast<std::size_t>(kept_bytes) - zero_from);
                 tail_zeroed_via_straddle = true;
               }
             }
 
-            auto new_lba = alloc_blocks(kept_blks, AllocClass::Reclaim);
-            if (!new_lba) {
-              return std::unexpected(new_lba.error());
+            auto written = write_transformed_extent(
+                ino, straddle_key->offset_or_hash,
+                kept_buf.span().first(static_cast<std::size_t>(kept_bytes)), AllocClass::Reclaim);
+            if (is_encrypted()) {
+              ulib::crypto::secure_zero(kept_buf.span());
             }
 
-            auto kept_span = ext_buf.span().first(static_cast<std::size_t>(kept_bytes));
-            if (auto r = write_blocks(*new_lba, kept_blks, kept_span); !r) {
-              return r;
+            if (!written) {
+              return std::unexpected(written.error());
             }
 
-            ExtentPtr trimmed{};
-            trimmed.physical_len = static_cast<std::uint32_t>(kept_bytes);
-            trimmed.physical_lba = *new_lba;
-            trimmed.logical_len = kept_bytes;
-            trimmed.generation = m_sb.next_extent_gen++;
-            trimmed.checksum = ulib::crypto::Blake3::hash<16>(kept_span);
-
+            auto [trimmed, trimmed_flags] = *written;
             if (auto r = put_main_record(*straddle_key, std::as_bytes(std::span{&trimmed, 1}), gen,
-                                         AllocClass::Reclaim);
+                                         AllocClass::Reclaim, trimmed_flags);
                 !r) {
               return r;
             }
@@ -1385,40 +1354,42 @@ Result<void> Volume<Dev, Cache, Rt>::truncate(std::uint64_t ino, std::uint64_t n
                          (!tail_zeroed_via_straddle || (*cov)->ptr.logical_len == BLOCK_SIZE);
         if (need_zero) {
           AlignedPage<Cache> page{m_cache};
-          if (!page.valid()) {
+          if (!page.valid()) [[unlikely]] {
             return std::unexpected(FsError::OutOfMemory);
           }
 
           std::uint64_t rel_blk = (tail_blk - (*cov)->start_off) / BLOCK_SIZE;
-          if (auto r = read_and_verify_extent_block((*cov)->ptr, rel_blk, page.span()); !r) {
+          if (auto r = read_and_verify_extent_block(ino, (*cov)->start_off, (*cov)->ptr,
+                                                    (*cov)->flags, rel_blk, page.span());
+              !r) {
+            if (is_encrypted()) {
+              ulib::crypto::secure_zero(page.span());
+            }
+
             return r;
           }
 
           std::memset(page.data() + tail_off, 0, BLOCK_SIZE - tail_off);
-          auto new_lba = alloc_blocks(1, AllocClass::Reclaim);
-          if (!new_lba) {
-            return std::unexpected(new_lba.error());
+          auto written = write_transformed_extent(ino, tail_blk, page.span(), AllocClass::Reclaim);
+          if (is_encrypted()) {
+            ulib::crypto::secure_zero(page.span());
           }
 
-          if (auto r = write_block(*new_lba, page.span()); !r) {
-            return r;
+          if (!written) {
+            return std::unexpected(written.error());
           }
 
-          ExtentPtr ext{};
-          ext.physical_len = BLOCK_SIZE;
-          ext.physical_lba = *new_lba;
-          ext.logical_len = BLOCK_SIZE;
-          ext.generation = m_sb.next_extent_gen++;
-          ext.checksum = ulib::crypto::Blake3::hash<16>(page.span());
-
+          auto [ext, ext_flags] = *written;
           if ((*cov)->start_off == tail_blk && (*cov)->ptr.logical_len == BLOCK_SIZE) {
             if (auto r = put_main_record((*cov)->key, std::as_bytes(std::span{&ext, 1}), gen,
-                                         AllocClass::Reclaim);
+                                         AllocClass::Reclaim, ext_flags);
                 !r) {
               return r;
             }
 
-            if (auto r = free_extent_blocks((*cov)->ptr.physical_lba, 1, (*cov)->ptr.generation);
+            if (auto r = free_extent_blocks((*cov)->ptr.physical_lba,
+                                            (*cov)->ptr.physical_len / BLOCK_SIZE,
+                                            (*cov)->ptr.generation);
                 !r) {
               return r;
             }
@@ -1428,9 +1399,9 @@ Result<void> Volume<Dev, Cache, Rt>::truncate(std::uint64_t ino, std::uint64_t n
               return std::unexpected(disambig.error());
             }
 
-            if (auto r =
-                    put_main_record(extent_key(ino, tail_blk, *disambig),
-                                    std::as_bytes(std::span{&ext, 1}), gen, AllocClass::Reclaim);
+            if (auto r = put_main_record(extent_key(ino, tail_blk, *disambig),
+                                         std::as_bytes(std::span{&ext, 1}), gen,
+                                         AllocClass::Reclaim, ext_flags);
                 !r) {
               return r;
             }
@@ -1475,16 +1446,15 @@ Result<void> Volume<Dev, Cache, Rt>::truncate(std::uint64_t ino, std::uint64_t n
         }
 
         if (!erebus::has_flag(flags, ValFlags::Unwritten) && ext.physical_len > 0) {
-          std::uint64_t blks = ext.physical_len / BLOCK_SIZE;
-          if (auto r = free_extent_blocks(ext.physical_lba, blks, ext.generation); !r) {
+          if (auto r = free_extent_blocks(ext.physical_lba, ext.physical_len / BLOCK_SIZE,
+                                          ext.generation);
+              !r) {
             return r;
           }
-
-          inode->blocks = inode->blocks > blks ? (inode->blocks - blks) : 0;
-        } else {
-          std::uint64_t blks = ext.logical_len / BLOCK_SIZE;
-          inode->blocks = inode->blocks > blks ? (inode->blocks - blks) : 0;
         }
+
+        std::uint64_t log_blks = ext.logical_len / BLOCK_SIZE;
+        inode->blocks = inode->blocks > log_blks ? (inode->blocks - log_blks) : 0;
       }
     }
   } else if (inode->blocks == 0 && new_size > MAX_INLINE_DATA_BYTES && inode->size > 0) {
@@ -1502,5 +1472,537 @@ Result<void> Volume<Dev, Cache, Rt>::truncate(std::uint64_t ino, std::uint64_t n
   }
 
   return tx.commit();
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+std::array<std::byte, 24> Volume<Dev, Cache, Rt>::build_smk_wrap_aad(
+    std::uint32_t version, std::uint32_t key_epoch) const noexcept {
+  std::array<std::byte, 24> aad{};
+  std::memcpy(aad.data(), m_sb.uuid.data(), m_sb.uuid.size());
+  auto view = std::span{aad};
+  ulib::endian::store_le32(view.subspan(16).first<4>(), version);
+  ulib::endian::store_le32(view.subspan(20).first<4>(), key_epoch);
+  return aad;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+VolumeKey Volume<Dev, Cache, Rt>::derive_inode_key(std::uint64_t ino) const noexcept {
+  // Bind SMK, volume UUID, inode ID, and key epoch for strict cross-volume/epoch domain separation.
+  std::array<std::byte,
+             VOLUME_KEY_BYTES + sizeof(Uuid) + sizeof(std::uint64_t) + sizeof(std::uint32_t)>
+      mat{};
+  std::memcpy(mat.data(), m_smk.data(), m_smk.size());
+  std::memcpy(mat.data() + VOLUME_KEY_BYTES, m_sb.uuid.data(), m_sb.uuid.size());
+  auto view = std::span{mat};
+  ulib::endian::store_le64(view.subspan(VOLUME_KEY_BYTES + sizeof(Uuid)).first<8>(), ino);
+  ulib::endian::store_le32(view.subspan(VOLUME_KEY_BYTES + sizeof(Uuid) + 8).first<4>(),
+                           m_sb.crypto.key_epoch);
+
+  VolumeKey key =
+      ulib::crypto::Blake3::hash_derive_key<VOLUME_KEY_BYTES>("orbis v1 inode-key", mat);
+  ulib::crypto::secure_zero(mat);
+  return key;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+ulib::crypto::xchacha20_poly1305::Nonce Volume<Dev, Cache, Rt>::derive_extent_nonce(
+    std::uint64_t ino, std::uint64_t logical_offset, std::uint64_t ext_gen) const noexcept {
+  // physical_lba is intentionally excluded so zero-knowledge GC/evacuation can relocate extents.
+  std::array<std::byte, sizeof(Uuid) + 3 * sizeof(std::uint64_t)> mat{};
+  std::memcpy(mat.data(), m_sb.uuid.data(), m_sb.uuid.size());
+  auto view = std::span{mat};
+  ulib::endian::store_le64(view.subspan(16).first<8>(), ino);
+  ulib::endian::store_le64(view.subspan(24).first<8>(), logical_offset);
+  ulib::endian::store_le64(view.subspan(32).first<8>(), ext_gen);
+
+  return ulib::crypto::Blake3::hash_derive_key<ulib::crypto::xchacha20_poly1305::NONCE_BYTES>(
+      "orbis v1 extent-nonce", mat);
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+std::array<std::byte, 58> Volume<Dev, Cache, Rt>::build_extent_aad(std::uint64_t ino,
+                                                                   std::uint64_t logical_offset,
+                                                                   const ExtentPtr& ext,
+                                                                   ValFlags flags) const noexcept {
+  std::array<std::byte, 58> aad{};
+  std::memcpy(aad.data(), m_sb.uuid.data(), m_sb.uuid.size());
+  auto view = std::span{aad};
+  ulib::endian::store_le64(view.subspan(16).first<8>(), ino);
+  ulib::endian::store_le64(view.subspan(24).first<8>(), logical_offset);
+  ulib::endian::store_le64(view.subspan(32).first<8>(), ext.generation);
+  ulib::endian::store_le64(view.subspan(40).first<8>(), ext.logical_len);
+  ulib::endian::store_le32(view.subspan(48).first<4>(), ext.physical_len);
+  ulib::endian::store_le32(view.subspan(52).first<4>(), m_sb.crypto.key_epoch);
+  aad[56] = static_cast<std::byte>(ext.codec_and_crypto);
+  aad[57] = static_cast<std::byte>(flags);
+  return aad;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<std::pair<ExtentPtr, ValFlags>> Volume<Dev, Cache, Rt>::write_transformed_extent(
+    std::uint64_t ino, std::uint64_t logical_offset, std::span<const std::byte> plaintext,
+    AllocClass cls) noexcept {
+  if (plaintext.empty() || (plaintext.size() % BLOCK_SIZE) != 0 ||
+      plaintext.size() > MAX_EXTENT_BYTES) [[unlikely]] {
+    return std::unexpected(FsError::InvalidArgument);
+  }
+
+  bool encrypt = (m_sb.default_enc_algo != EncAlgo::None);
+  if (encrypt) {
+    if (m_sb.default_enc_algo != EncAlgo::XChaCha20Poly1305) [[unlikely]] {
+      return std::unexpected(FsError::Unsupported);
+    }
+
+    if (!m_unlocked) [[unlikely]] {
+      return std::unexpected(FsError::Locked);
+    }
+  }
+
+  std::uint32_t logical_blocks = static_cast<std::uint32_t>(plaintext.size() / BLOCK_SIZE);
+  bool strict_conf =
+      erebus::has_flag(m_sb.crypto.policy_flags, VolumePolicyFlags::StrictConfidential);
+  bool try_compress = (m_sb.crypto.default_compression == CompressionCodec::Lz4) &&
+                      !(encrypt && strict_conf) && (logical_blocks >= 2);
+
+  AlignedPage<Cache> staged{};
+  std::span<const std::byte> phys_ro = plaintext;
+  std::span<std::byte> phys_rw{};
+  std::uint32_t phys_blocks = logical_blocks;
+  CompressionCodec used_codec = CompressionCodec::None;
+  ValFlags val_flags = ValFlags::None;
+
+  // Step 1: Optional 64 KiB chunked LZ4 compression with 4 KiB (< 12.5%) incompressibility gate.
+  if (try_compress && lz4::passes_incompressibility_gate(plaintext)) {
+    AlignedPage<Cache> comp_buf{m_cache, plaintext.size()};
+    if (!comp_buf.valid()) [[unlikely]] {
+      return std::unexpected(FsError::OutOfMemory);
+    }
+
+    comp_buf.zero();
+
+    std::uint32_t chunk_count =
+        static_cast<std::uint32_t>((plaintext.size() + lz4::CHUNK_BYTES - 1) / lz4::CHUNK_BYTES);
+    std::size_t table_bytes = sizeof(lz4::CompressedExtentHeader) +
+                              static_cast<std::size_t>(chunk_count + 1) * sizeof(std::uint32_t);
+    std::size_t cursor = table_bytes;
+    bool comp_ok = (table_bytes < plaintext.size());
+
+    for (std::uint32_t c = 0; comp_ok && c < chunk_count; ++c) {
+      std::size_t src_off = static_cast<std::size_t>(c) * lz4::CHUNK_BYTES;
+      std::size_t src_len = std::min(lz4::CHUNK_BYTES, plaintext.size() - src_off);
+      auto src_chunk = plaintext.subspan(src_off, src_len);
+
+      if (cursor >= plaintext.size()) {
+        comp_ok = false;
+        break;
+      }
+
+      std::size_t avail = plaintext.size() - cursor;
+      auto written = lz4::compress_block(src_chunk, comp_buf.span().subspan(cursor, avail));
+      std::uint32_t start_entry = static_cast<std::uint32_t>(cursor);
+
+      if (written && *written > 0 && *written < src_len) {
+        cursor += *written;
+      } else if (src_len <= avail) {
+        std::memcpy(comp_buf.data() + cursor, src_chunk.data(), src_len);
+        start_entry |= lz4::CHUNK_RAW_FLAG;
+        cursor += src_len;
+      } else {
+        comp_ok = false;
+        break;
+      }
+
+      ulib::endian::store_le32(comp_buf.span()
+                                   .subspan(sizeof(lz4::CompressedExtentHeader) +
+                                            static_cast<std::size_t>(c) * sizeof(std::uint32_t))
+                                   .template first<4>(),
+                               start_entry);
+    }
+
+    if (comp_ok) {
+      ulib::endian::store_le32(
+          comp_buf.span()
+              .subspan(sizeof(lz4::CompressedExtentHeader) +
+                       static_cast<std::size_t>(chunk_count) * sizeof(std::uint32_t))
+              .template first<4>(),
+          static_cast<std::uint32_t>(cursor));
+
+      std::size_t padded_bytes =
+          ulib::maths::align_up(cursor, static_cast<std::size_t>(BLOCK_SIZE));
+      std::uint32_t comp_blocks = static_cast<std::uint32_t>(padded_bytes / BLOCK_SIZE);
+      if (comp_blocks > 0 && comp_blocks < logical_blocks) {
+        lz4::CompressedExtentHeader hdr{};
+        hdr.magic = lz4::COMP_MAGIC;
+        hdr.chunk_size = lz4::CHUNK_BYTES;
+        hdr.chunk_count = chunk_count;
+        hdr.flags = 0;
+        std::memcpy(comp_buf.data(), &hdr, sizeof(hdr));
+
+        if (encrypt && padded_bytes < comp_buf.size()) {
+          ulib::crypto::secure_zero(comp_buf.span().subspan(padded_bytes));
+        }
+
+        staged = std::move(comp_buf);
+        phys_blocks = comp_blocks;
+        phys_rw = staged.span().first(padded_bytes);
+        phys_ro = phys_rw;
+        used_codec = CompressionCodec::Lz4;
+        val_flags = val_flags | ValFlags::Compressed;
+      }
+    }
+
+    if (!staged.valid() && encrypt) {
+      ulib::crypto::secure_zero(comp_buf.span());
+    }
+  }
+
+  // Step 2: Allocate physical blocks and build ExtentPtr.
+  auto new_lba = alloc_blocks(phys_blocks, cls);
+  if (!new_lba) {
+    if (encrypt && staged.valid()) {
+      ulib::crypto::secure_zero(staged.span());
+    }
+
+    return std::unexpected(new_lba.error());
+  }
+
+  if (encrypt) {
+    val_flags = val_flags | ValFlags::Encrypted;
+  }
+
+  ExtentPtr ext{};
+  ext.physical_len = phys_blocks * BLOCK_SIZE;
+  ext.physical_lba = *new_lba;
+  ext.logical_len = plaintext.size();
+  ext.generation = m_sb.next_extent_gen++;
+  ext.codec_and_crypto =
+      pack_codec_and_crypto(used_codec, encrypt ? EncAlgo::XChaCha20Poly1305 : EncAlgo::None);
+
+  // Step 3: AEAD seal (if encrypted) or BLAKE3-128 checksum (if unencrypted).
+  if (encrypt) {
+    if (!staged.valid()) {
+      staged = AlignedPage<Cache>{m_cache, ext.physical_len};
+      if (!staged.valid()) [[unlikely]] {
+        return std::unexpected(FsError::OutOfMemory);
+      }
+
+      std::memcpy(staged.data(), plaintext.data(), plaintext.size());
+      phys_rw = staged.span().first(ext.physical_len);
+    }
+
+    VolumeKey inode_key = derive_inode_key(ino);
+    auto nonce = derive_extent_nonce(ino, logical_offset, ext.generation);
+    auto aad = build_extent_aad(ino, logical_offset, ext, val_flags);
+
+    ulib::crypto::xchacha20_poly1305::seal_in_place(inode_key, nonce, aad, phys_rw, ext.checksum);
+    ulib::crypto::secure_zero(inode_key);
+    phys_ro = phys_rw;
+  } else {
+    ext.checksum = ulib::crypto::Blake3::hash<16>(phys_ro);
+  }
+
+  // Step 4: Write physical blocks to storage.
+  auto wr = write_blocks(*new_lba, phys_blocks, phys_ro);
+  if (encrypt && staged.valid()) {
+    ulib::crypto::secure_zero(staged.span());
+  }
+
+  if (!wr) {
+    return std::unexpected(wr.error());
+  }
+
+  return std::pair{ext, val_flags};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::read_and_verify_extent_range(
+    std::uint64_t ino, std::uint64_t ext_start_off, const ExtentPtr& ext, ValFlags flags,
+    std::uint64_t byte_off_in_ext, std::span<std::byte> out) noexcept {
+  std::uint32_t phys_blocks = ext.physical_len / BLOCK_SIZE;
+  std::uint64_t log_blocks = ext.logical_len / BLOCK_SIZE;
+  if (phys_blocks == 0 || phys_blocks > MAX_EXTENT_BLOCKS || (ext.physical_len % BLOCK_SIZE) != 0 ||
+      log_blocks == 0 || log_blocks > MAX_EXTENT_BLOCKS || (ext.logical_len % BLOCK_SIZE) != 0 ||
+      byte_off_in_ext > ext.logical_len || out.size() > ext.logical_len - byte_off_in_ext)
+      [[unlikely]] {
+    return std::unexpected(FsError::CorruptNode);
+  }
+
+  if (out.empty()) {
+    return {};
+  }
+
+  CompressionCodec codec = extent_compression(ext);
+  EncAlgo enc = extent_encryption(ext);
+  bool is_comp = erebus::has_flag(flags, ValFlags::Compressed);
+  bool is_enc = erebus::has_flag(flags, ValFlags::Encrypted);
+
+  if (is_comp != (codec != CompressionCodec::None) || is_enc != (enc != EncAlgo::None))
+      [[unlikely]] {
+    return std::unexpected(FsError::CorruptNode);
+  }
+
+  // Fast path: unencrypted, uncompressed extent (single pass, zero extra allocation).
+  if (!is_enc && !is_comp) {
+    if (ext.physical_len != ext.logical_len) [[unlikely]] {
+      return std::unexpected(FsError::CorruptNode);
+    }
+
+    if (phys_blocks == 1) {
+      auto pinned = m_block_cache.get_or_read(ext.physical_lba, ino);
+      if (!pinned) {
+        return std::unexpected(pinned.error());
+      }
+
+      if (ulib::crypto::Blake3::hash<16>(pinned->span()) != ext.checksum) [[unlikely]] {
+        return std::unexpected(FsError::ChecksumMismatch);
+      }
+
+      std::memcpy(out.data(), pinned->data() + static_cast<std::size_t>(byte_off_in_ext),
+                  out.size());
+      return {};
+    }
+
+    std::uint64_t range_end = byte_off_in_ext + out.size();
+    ulib::crypto::Blake3 hasher{};
+    for (std::uint32_t b = 0; b < phys_blocks; ++b) {
+      auto pinned = m_block_cache.get_or_read(ext.physical_lba + b, ino);
+      if (!pinned) {
+        std::memset(out.data(), 0, out.size());
+        return std::unexpected(pinned.error());
+      }
+
+      hasher.update(pinned->span());
+      std::uint64_t blk_start = static_cast<std::uint64_t>(b) * BLOCK_SIZE;
+      std::uint64_t blk_end = blk_start + BLOCK_SIZE;
+      if (blk_end > byte_off_in_ext && blk_start < range_end) {
+        std::uint64_t copy_start = std::max(blk_start, byte_off_in_ext);
+        std::uint64_t copy_end = std::min(blk_end, range_end);
+        std::memcpy(out.data() + static_cast<std::size_t>(copy_start - byte_off_in_ext),
+                    pinned->data() + static_cast<std::size_t>(copy_start - blk_start),
+                    static_cast<std::size_t>(copy_end - copy_start));
+      }
+    }
+
+    Checksum128 digest{};
+    hasher.finalize(digest);
+    if (digest != ext.checksum) [[unlikely]] {
+      std::memset(out.data(), 0, out.size());
+      return std::unexpected(FsError::ChecksumMismatch);
+    }
+
+    return {};
+  }
+
+  // Transformed path: Verify AEAD/BLAKE3 tag FIRST -> Decrypt -> Decompress.
+  if (is_enc) {
+    if (enc != EncAlgo::XChaCha20Poly1305) [[unlikely]] {
+      return std::unexpected(FsError::Unsupported);
+    }
+
+    if (!m_unlocked) [[unlikely]] {
+      return std::unexpected(FsError::Locked);
+    }
+  }
+
+  if (is_comp && codec != CompressionCodec::Lz4) [[unlikely]] {
+    return std::unexpected(FsError::Unsupported);
+  }
+
+  AlignedPage<Cache> phys_buf{m_cache, ext.physical_len};
+  if (!phys_buf.valid()) [[unlikely]] {
+    return std::unexpected(FsError::OutOfMemory);
+  }
+
+  for (std::uint32_t b = 0; b < phys_blocks; ++b) {
+    auto pinned = m_block_cache.get_or_read(ext.physical_lba + b, ino);
+    if (!pinned) {
+      return std::unexpected(pinned.error());
+    }
+
+    std::memcpy(phys_buf.data() + static_cast<std::size_t>(b) * BLOCK_SIZE, pinned->data(),
+                BLOCK_SIZE);
+  }
+
+  auto phys_span = phys_buf.span().first(ext.physical_len);
+
+  // Step 1: Authenticate BEFORE decrypting or decompressing.
+  if (is_enc) {
+    VolumeKey inode_key = derive_inode_key(ino);
+    auto nonce = derive_extent_nonce(ino, ext_start_off, ext.generation);
+    auto aad = build_extent_aad(ino, ext_start_off, ext, flags);
+
+    bool ok = ulib::crypto::xchacha20_poly1305::open_in_place(inode_key, nonce, aad, phys_span,
+                                                              ext.checksum);
+    ulib::crypto::secure_zero(inode_key);
+    if (!ok) [[unlikely]] {
+      ulib::crypto::secure_zero(phys_span);
+      return std::unexpected(FsError::AuthFailed);
+    }
+  } else {
+    if (ulib::crypto::Blake3::hash<16>(phys_span) != ext.checksum) [[unlikely]] {
+      return std::unexpected(FsError::ChecksumMismatch);
+    }
+  }
+
+  // Step 2: Copy or decompress requested range (only after authentication succeeded).
+  if (!is_comp) {
+    if (ext.physical_len != ext.logical_len) [[unlikely]] {
+      ulib::crypto::secure_zero(phys_span);
+      return std::unexpected(FsError::CorruptNode);
+    }
+
+    std::memcpy(out.data(), phys_span.data() + static_cast<std::size_t>(byte_off_in_ext),
+                out.size());
+    if (is_enc) {
+      ulib::crypto::secure_zero(phys_span);
+    }
+
+    return {};
+  }
+
+  if (phys_span.size() < sizeof(lz4::CompressedExtentHeader)) [[unlikely]] {
+    if (is_enc) {
+      ulib::crypto::secure_zero(phys_span);
+    }
+
+    return std::unexpected(FsError::CorruptNode);
+  }
+
+  lz4::CompressedExtentHeader hdr{};
+  std::memcpy(&hdr, phys_span.data(), sizeof(hdr));
+  if (hdr.magic != lz4::COMP_MAGIC || hdr.chunk_size == 0 || hdr.chunk_size > lz4::CHUNK_BYTES ||
+      hdr.chunk_count == 0) [[unlikely]] {
+    if (is_enc) {
+      ulib::crypto::secure_zero(phys_span);
+    }
+
+    return std::unexpected(FsError::CorruptNode);
+  }
+
+  std::uint64_t expected_chunks = (ext.logical_len + hdr.chunk_size - 1) / hdr.chunk_size;
+  if (hdr.chunk_count != expected_chunks) [[unlikely]] {
+    if (is_enc) {
+      ulib::crypto::secure_zero(phys_span);
+    }
+
+    return std::unexpected(FsError::CorruptNode);
+  }
+
+  std::size_t table_bytes = sizeof(lz4::CompressedExtentHeader) +
+                            static_cast<std::size_t>(hdr.chunk_count + 1) * sizeof(std::uint32_t);
+  if (table_bytes > phys_span.size()) [[unlikely]] {
+    if (is_enc) {
+      ulib::crypto::secure_zero(phys_span);
+    }
+
+    return std::unexpected(FsError::CorruptNode);
+  }
+
+  std::size_t req_start = static_cast<std::size_t>(byte_off_in_ext);
+  std::size_t req_end = req_start + out.size();
+  std::uint32_t first_chunk = static_cast<std::uint32_t>(req_start / hdr.chunk_size);
+  std::uint32_t last_chunk = static_cast<std::uint32_t>((req_end - 1) / hdr.chunk_size);
+  if (last_chunk >= hdr.chunk_count) [[unlikely]] {
+    if (is_enc) {
+      ulib::crypto::secure_zero(phys_span);
+    }
+
+    return std::unexpected(FsError::CorruptNode);
+  }
+
+  AlignedPage<Cache> dec_buf{};
+  auto wipe_all = [&]() noexcept {
+    if (is_enc) {
+      if (dec_buf.valid()) {
+        ulib::crypto::secure_zero(dec_buf.span());
+      }
+
+      ulib::crypto::secure_zero(phys_span);
+    }
+  };
+
+  for (std::uint32_t c = first_chunk; c <= last_chunk; ++c) {
+    std::size_t off_pos =
+        sizeof(lz4::CompressedExtentHeader) + static_cast<std::size_t>(c) * sizeof(std::uint32_t);
+    std::uint32_t entry_start =
+        ulib::endian::load_le32(phys_span.subspan(off_pos).template first<4>());
+    std::uint32_t entry_end = ulib::endian::load_le32(
+        phys_span.subspan(off_pos + sizeof(std::uint32_t)).template first<4>());
+
+    bool is_raw = (entry_start & lz4::CHUNK_RAW_FLAG) != 0;
+    std::size_t chunk_start = entry_start & ~lz4::CHUNK_RAW_FLAG;
+    std::size_t chunk_end = entry_end & ~lz4::CHUNK_RAW_FLAG;
+    if (chunk_start < table_bytes || chunk_end <= chunk_start || chunk_end > phys_span.size())
+        [[unlikely]] {
+      wipe_all();
+      return std::unexpected(FsError::CorruptNode);
+    }
+
+    std::size_t chunk_log_off = static_cast<std::size_t>(c) * hdr.chunk_size;
+    std::size_t expected_chunk_len = std::min<std::size_t>(
+        hdr.chunk_size, static_cast<std::size_t>(ext.logical_len) - chunk_log_off);
+    std::size_t stored_len = chunk_end - chunk_start;
+    auto chunk_src = phys_span.subspan(chunk_start, stored_len);
+
+    std::size_t copy_start = std::max(req_start, chunk_log_off);
+    std::size_t copy_end = std::min(req_end, chunk_log_off + expected_chunk_len);
+    std::size_t in_chunk = copy_start - chunk_log_off;
+    std::size_t copy_len = copy_end - copy_start;
+    std::byte* dst = out.data() + (copy_start - req_start);
+
+    if (is_raw) {
+      if (stored_len != expected_chunk_len) [[unlikely]] {
+        wipe_all();
+        return std::unexpected(FsError::CorruptNode);
+      }
+
+      std::memcpy(dst, chunk_src.data() + in_chunk, copy_len);
+    } else {
+      if (!dec_buf.valid()) {
+        dec_buf = AlignedPage<Cache>{m_cache, hdr.chunk_size};
+        if (!dec_buf.valid()) [[unlikely]] {
+          wipe_all();
+          return std::unexpected(FsError::OutOfMemory);
+        }
+      }
+
+      auto decoded = lz4::decompress_block(chunk_src, dec_buf.span().first(expected_chunk_len));
+      if (!decoded || *decoded != expected_chunk_len) [[unlikely]] {
+        wipe_all();
+        return std::unexpected(FsError::CorruptNode);
+      }
+
+      std::memcpy(dst, dec_buf.data() + in_chunk, copy_len);
+    }
+  }
+
+  wipe_all();
+  return {};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::read_and_verify_extent_slice(
+    std::uint64_t ino, std::uint64_t ext_start_off, const ExtentPtr& ext, ValFlags flags,
+    std::uint64_t rel_blk_idx, std::size_t in_blk, std::span<std::byte> out) noexcept {
+  std::uint64_t log_blocks = ext.logical_len / BLOCK_SIZE;
+  if (log_blocks == 0 || (ext.logical_len % BLOCK_SIZE) != 0 || rel_blk_idx >= log_blocks ||
+      in_blk > BLOCK_SIZE || out.size() > BLOCK_SIZE - in_blk) [[unlikely]] {
+    return std::unexpected(FsError::CorruptNode);
+  }
+
+  return read_and_verify_extent_range(ino, ext_start_off, ext, flags,
+                                      rel_blk_idx * BLOCK_SIZE + in_blk, out);
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::read_and_verify_extent_block(
+    std::uint64_t ino, std::uint64_t ext_start_off, const ExtentPtr& ext, ValFlags flags,
+    std::uint64_t rel_blk_idx, std::span<std::byte> out_block) noexcept {
+  if (out_block.size() < BLOCK_SIZE) [[unlikely]] {
+    return std::unexpected(FsError::InvalidArgument);
+  }
+
+  return read_and_verify_extent_slice(ino, ext_start_off, ext, flags, rel_blk_idx, 0,
+                                      out_block.first(BLOCK_SIZE));
 }
 }  // namespace orbis

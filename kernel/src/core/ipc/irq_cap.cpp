@@ -30,7 +30,7 @@ namespace kernel::core::ipc {
 // every handler that takes it. A level-triggered one is masked when it fires, and comes back once
 // every handler listening has acknowledged.
 struct GsiLine {
-  bool in_use{false};
+  GsiLine* next{nullptr};
   bool kernels{false};      // The kernel's own: nobody joins it.
   bool owns_vector{false};  // From the line pool, and goes back to it with the line.
   std::uint8_t vector{0};
@@ -60,11 +60,13 @@ struct GsiLine {
 };
 
 namespace {
-constexpr std::size_t MAX_LINES = 64;
-std::array<GsiLine, MAX_LINES> g_lines{};
+constexpr std::size_t LINE_VECTOR_COUNT =
+    IrqHandler::LAST_LINE_VECTOR - IrqHandler::FIRST_LINE_VECTOR + 1;
+static_assert(LINE_VECTOR_COUNT == 32);
+
+GsiLine* g_lines{nullptr};
 sched::Mutex g_lines_lock{};
-std::uint32_t g_line_vectors{0};  // Bit n: FIRST_LINE_VECTOR + n is allocated.
-static_assert(IrqHandler::LAST_LINE_VECTOR - IrqHandler::FIRST_LINE_VECTOR + 1 == 32);
+std::array<std::uint32_t, LINE_VECTOR_COUNT> g_line_vector_users{};
 
 [[nodiscard]] constexpr bool is_line_vector(std::uint8_t vector) noexcept {
   return vector >= IrqHandler::FIRST_LINE_VECTOR && vector <= IrqHandler::LAST_LINE_VECTOR;
@@ -77,81 +79,94 @@ static_assert(IrqHandler::LAST_LINE_VECTOR - IrqHandler::FIRST_LINE_VECTOR + 1 =
                                                        bool kernels) noexcept {
   utils::NakedGuard guard{g_lines_lock};
 
-  GsiLine* free_slot = nullptr;
-  for (GsiLine& line : g_lines) {
-    if (!line.in_use) {
-      free_slot = free_slot != nullptr ? free_slot : &line;
+  for (GsiLine* line = g_lines; line != nullptr; line = line->next) {
+    if (line->gsi != gsi) {
       continue;
     }
 
-    if (line.gsi != gsi) {
-      continue;
-    }
-
-    if (line.kernels || kernels) [[unlikely]] {
+    if (line->kernels || kernels) [[unlikely]] {
       return std::unexpected(Error::SecurityViolation);
     }
 
-    if (line.trigger != trigger || line.polarity != polarity) [[unlikely]] {
+    if (line->trigger != trigger || line->polarity != polarity) [[unlikely]] {
       return std::unexpected(Error::InvalidArgument);
     }
 
-    ++line.handlers;
-    return &line;
-  }
-
-  if (free_slot == nullptr) [[unlikely]] {
-    return std::unexpected(Error::OutOfMemory);
+    ++line->handlers;
+    return line;
   }
 
   std::uint8_t chosen = vector;
   if (chosen == 0) {
-    std::uint32_t free_bits = ~g_line_vectors;
-    if (free_bits == 0) [[unlikely]] {
-      return std::unexpected(Error::OutOfMemory);
+    // Prefer an unused vector; once all 32 are taken, share the least-loaded vector.
+    std::size_t best = 0;
+    for (std::size_t i = 1; i < LINE_VECTOR_COUNT; ++i) {
+      if (g_line_vector_users[i] < g_line_vector_users[best]) {
+        best = i;
+        if (g_line_vector_users[best] == 0) {
+          break;
+        }
+      }
     }
 
-    chosen = static_cast<std::uint8_t>(IrqHandler::FIRST_LINE_VECTOR + std::countr_zero(free_bits));
+    chosen = static_cast<std::uint8_t>(IrqHandler::FIRST_LINE_VECTOR + best);
+  }
+
+  auto* line = new (std::nothrow_t{}) GsiLine{};
+  if (line == nullptr) [[unlikely]] {
+    return std::unexpected(Error::OutOfMemory);
   }
 
   auto routed =
       hw::apic::io_apic_manager.route_direct_gsi(gsi, chosen, apic_id, polarity, trigger, true);
   if (!routed) [[unlikely]] {
+    delete line;
     return std::unexpected(routed.error());
   }
 
   if (vector == 0) {
-    g_line_vectors |= 1u << (chosen - IrqHandler::FIRST_LINE_VECTOR);
+    ++g_line_vector_users[chosen - IrqHandler::FIRST_LINE_VECTOR];
   }
 
-  GsiLine& line = *free_slot;
-  line.in_use = true;
-  line.kernels = kernels;
-  line.owns_vector = vector == 0;
-  line.vector = chosen;
-  line.gsi = gsi;
-  line.trigger = trigger;
-  line.polarity = polarity;
-  line.handlers = 1;
-  line.listening = 0;
-  line.unacknowledged = 0;
-  line.masked = true;
-  return &line;
+  line->next = g_lines;
+  line->kernels = kernels;
+  line->owns_vector = vector == 0;
+  line->vector = chosen;
+  line->gsi = gsi;
+  line->trigger = trigger;
+  line->polarity = polarity;
+  line->handlers = 1;
+  line->listening = 0;
+  line->unacknowledged = 0;
+  line->masked = true;
+  g_lines = line;
+  return line;
 }
 
 // Requires: the handler is off the line's vector and listens no more.
 void give_back_line(GsiLine& line) noexcept {
-  utils::NakedGuard guard{g_lines_lock};
-  if (--line.handlers != 0) {
-    return;
+  GsiLine* doomed = nullptr;
+  {
+    utils::NakedGuard guard{g_lines_lock};
+    if (--line.handlers != 0) {
+      return;
+    }
+
+    (void)hw::apic::io_apic_manager.mask_gsi(line.gsi);
+    if (line.owns_vector) {
+      --g_line_vector_users[line.vector - IrqHandler::FIRST_LINE_VECTOR];
+    }
+
+    for (GsiLine** link = &g_lines; *link != nullptr; link = &(*link)->next) {
+      if (*link == &line) {
+        *link = line.next;
+        doomed = &line;
+        break;
+      }
+    }
   }
 
-  (void)hw::apic::io_apic_manager.mask_gsi(line.gsi);
-  if (line.owns_vector) {
-    g_line_vectors &= ~(1u << (line.vector - IrqHandler::FIRST_LINE_VECTOR));
-  }
-
-  line.in_use = false;
+  delete doomed;
 }
 
 // Whether any of count vectors from first waits at the calling CPU's local APIC.

@@ -32,11 +32,10 @@ import :vma;
 
 namespace kernel::hw::iommu::vtd {
 namespace detail {
-std::array<Unit, MAX_UNITS> g_units{};
+Unit* g_units = nullptr;
 std::uint64_t* g_wait_page = nullptr;
 std::size_t g_unit_count = 0;
-std::array<ReservedRegion, MAX_RESERVED> g_reserved{};
-std::size_t g_reserved_count = 0;
+klib::Vector<ReservedRegion> g_reserved{};
 
 std::uint8_t g_levels = 0;
 bool g_coherent = true;
@@ -50,6 +49,9 @@ bool g_nested = false;
 bool g_passthrough = false;
 bool g_needs_after_map = false;
 std::uint32_t g_pasid_limit = 0;
+std::uint8_t g_pasid_dir_pdts = 0;
+std::size_t g_pasid_dir_entries = 128;
+std::uint8_t g_pasid_dir_order = 0;
 std::uint64_t g_iova_limit = 0;
 
 DEFINE_STATIC_CALL_NOP(flush_unit_mem);
@@ -132,10 +134,6 @@ namespace {
 }
 
 [[nodiscard]] bool start(detail::Unit& unit) noexcept {
-  if (detail::g_wait_page == nullptr) {
-    detail::g_wait_page = detail::new_table();
-  }
-
   unit.root = detail::new_table();
   unit.queue = detail::new_table();
   if (unit.root == nullptr || unit.queue == nullptr || detail::g_wait_page == nullptr)
@@ -195,6 +193,36 @@ bool initialize(Status& status) noexcept {
   const std::uint8_t* end = bytes + table->length();
   bool platform_remaps = ((*dmar)->flags & ACPI_DMAR_INTR_REMAP) != 0;
 
+  std::size_t drhd_count = 0;
+  for (const std::uint8_t* at = bytes + sizeof(acpi_dmar);
+       end - at >= static_cast<std::ptrdiff_t>(sizeof(acpi_dmar_entry_hdr));) {
+    const auto* header = reinterpret_cast<const acpi_dmar_entry_hdr*>(at);
+    if (header->length < sizeof(acpi_dmar_entry_hdr) || header->length > end - at) [[unlikely]] {
+      break;
+    }
+
+    if (header->type == ACPI_DMAR_ENTRY_TYPE_DRHD && header->length >= sizeof(acpi_dmar_drhd)) {
+      ++drhd_count;
+    }
+
+    at += header->length;
+  }
+
+  if (drhd_count == 0) {
+    utils::logger::warn("VT-d: a DMAR table, but no unit that could be used\n");
+    return false;
+  }
+
+  auto* units = static_cast<detail::Unit*>(
+      memory::heap::kmalloc(drhd_count * sizeof(detail::Unit), alignof(detail::Unit)));
+  if (units == nullptr) [[unlikely]] {
+    utils::logger::error("VT-d: no memory for {} unit(s)\n", drhd_count);
+    return false;
+  }
+
+  detail::g_units = units;
+  detail::g_unit_count = 0;
+
   for (const std::uint8_t* at = bytes + sizeof(acpi_dmar);
        end - at >= static_cast<std::ptrdiff_t>(sizeof(acpi_dmar_entry_hdr));) {
     const auto* header = reinterpret_cast<const acpi_dmar_entry_hdr*>(at);
@@ -203,10 +231,10 @@ bool initialize(Status& status) noexcept {
     }
 
     const std::uint8_t* entry_end = at + header->length;
-    if (header->type == ACPI_DMAR_ENTRY_TYPE_DRHD && header->length >= sizeof(acpi_dmar_drhd) &&
-        detail::g_unit_count < detail::MAX_UNITS) {
+    if (header->type == ACPI_DMAR_ENTRY_TYPE_DRHD && header->length >= sizeof(acpi_dmar_drhd)) {
       const auto* drhd = reinterpret_cast<const acpi_dmar_drhd*>(at);
       detail::Unit& unit = detail::g_units[detail::g_unit_count];
+      std::construct_at(&unit);
       unit.segment = drhd->segment;
       unit.include_all = (drhd->flags & ACPI_INCLUDE_PCI_ALL) != 0;
       detail::add_scopes(unit, *drhd, entry_end);
@@ -214,7 +242,6 @@ bool initialize(Status& status) noexcept {
         ++detail::g_unit_count;
       } else {
         std::destroy_at(&unit);
-        std::construct_at(&unit);
       }
     } else if (header->type == ACPI_DMAR_ENTRY_TYPE_RMRR &&
                header->length >= sizeof(acpi_dmar_rmrr)) {
@@ -225,6 +252,8 @@ bool initialize(Status& status) noexcept {
   }
 
   if (detail::g_unit_count == 0) {
+    memory::heap::kfree(detail::g_units);
+    detail::g_units = nullptr;
     utils::logger::warn("VT-d: a DMAR table, but no unit that could be used\n");
     return false;
   }
@@ -273,6 +302,11 @@ bool initialize(Status& status) noexcept {
   detail::g_nested = detail::g_scalable && second_stage && first_stage && nests;
   detail::g_passthrough = passthrough;
   detail::g_pasid_limit = detail::g_scalable && pasid_bits != 0 ? 1u << pasid_bits : 0;
+  std::uint8_t pdts =
+      pasid_bits > 13 ? static_cast<std::uint8_t>(std::min(pasid_bits - 13, 7u)) : 0;
+  detail::g_pasid_dir_pdts = pdts;
+  detail::g_pasid_dir_entries = std::size_t{128} << pdts;
+  detail::g_pasid_dir_order = pdts > 2 ? static_cast<std::uint8_t>(pdts - 2) : 0;
   detail::g_coherent = detail::g_scalable ? scalable_coherent : coherent;
   detail::g_needs_after_map = any_rwbf || any_cm;
 
@@ -316,6 +350,15 @@ bool initialize(Status& status) noexcept {
                                                : 0;
   detail::g_extended_ids = extended;
 
+  std::size_t wait_pages = klib::maths::div_round_up(detail::g_unit_count * 64, memory::PAGE_SIZE);
+  auto wait_order =
+      wait_pages <= 1 ? std::uint8_t{0} : static_cast<std::uint8_t>(std::bit_width(wait_pages - 1));
+  detail::g_wait_page = detail::new_table(wait_order);
+  if (detail::g_wait_page == nullptr) [[unlikely]] {
+    utils::logger::error("VT-d: no memory for the wait words\n");
+    return false;
+  }
+
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     if (!start(detail::g_units[i])) [[unlikely]] {
       utils::logger::error("VT-d: unit {} does not start; leaving VT-d off\n", i);
@@ -340,6 +383,16 @@ bool initialize(Status& status) noexcept {
 
     if (!remaps) [[unlikely]] {
       utils::logger::error("VT-d: interrupt remapping did not come up; interrupts stay direct\n");
+      std::size_t wait_pages =
+          klib::maths::div_round_up(detail::g_unit_count * 64, memory::PAGE_SIZE);
+      auto wait_order = wait_pages <= 1 ? std::uint8_t{0}
+                                        : static_cast<std::uint8_t>(std::bit_width(wait_pages - 1));
+      detail::g_wait_page = detail::new_table(wait_order);
+      if (detail::g_wait_page == nullptr) [[unlikely]] {
+        utils::logger::error("VT-d: no memory for the wait words\n");
+        return false;
+      }
+
       for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
         (void)detail::set_enable(detail::g_units[i], regs::IRE, false);
       }
@@ -378,10 +431,19 @@ bool initialize(Status& status) noexcept {
 }
 
 std::span<const ReservedRegion> reserved() noexcept {
-  return std::span{detail::g_reserved}.first(detail::g_reserved_count);
+  return std::span{detail::g_reserved.data(), detail::g_reserved.size()};
 }
 
 bool enable_dma() noexcept {
+  std::size_t wait_pages = klib::maths::div_round_up(detail::g_unit_count * 64, memory::PAGE_SIZE);
+  auto wait_order =
+      wait_pages <= 1 ? std::uint8_t{0} : static_cast<std::uint8_t>(std::bit_width(wait_pages - 1));
+  detail::g_wait_page = detail::new_table(wait_order);
+  if (detail::g_wait_page == nullptr) [[unlikely]] {
+    utils::logger::error("VT-d: no memory for the wait words\n");
+    return false;
+  }
+
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     detail::flush_write_buffer(detail::g_units[i]);
     if (!detail::set_enable(detail::g_units[i], regs::TE, true)) [[unlikely]] {

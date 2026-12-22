@@ -94,14 +94,10 @@ void point_device_at(const RemapTable& table) noexcept {
 }
 
 [[nodiscard]] RemapTable* table_for(std::uint16_t segment, std::uint16_t device) noexcept {
-  for (std::size_t i = 0; i < g_table_count; ++i) {
-    if (g_tables[i].segment == segment && g_tables[i].device == device) {
-      return &g_tables[i];
+  for (RemapTable& table : g_tables) {
+    if (table.segment == segment && table.device == device) {
+      return &table;
     }
-  }
-
-  if (g_table_count == MAX_TABLES) [[unlikely]] {
-    return nullptr;
   }
 
   std::uint64_t* table = new_table(table_order(g_first_irt_length));
@@ -109,8 +105,7 @@ void point_device_at(const RemapTable& table) noexcept {
     return nullptr;
   }
 
-  RemapTable& made = g_tables[g_table_count++];
-  made = RemapTable{
+  RemapTable made{
       .segment = segment,
       .device = device,
       .length = g_first_irt_length,
@@ -118,8 +113,14 @@ void point_device_at(const RemapTable& table) noexcept {
       .used = {},
   };
 
-  point_device_at(made);
-  return &made;
+  if (!g_tables.push_back(std::move(made))) [[unlikely]] {
+    memory::pmm::free_pages(phys_of(table), table_order(g_first_irt_length));
+    return nullptr;
+  }
+
+  RemapTable& stored = g_tables[g_tables.size() - 1];
+  point_device_at(stored);
+  return &stored;
 }
 
 [[nodiscard]] std::optional<Outgrown> grow(RemapTable& table) noexcept {
@@ -247,15 +248,14 @@ void give_back(const Outgrown& old) noexcept {
 
 std::expected<IoApicRoute, Error> remap_ioapic(std::uint8_t ioapic_id,
                                                const Interrupt& irq) noexcept {
-  for (std::size_t i = 0; i < detail::g_ioapic_count; ++i) {
-    if (detail::g_ioapics[i].id != ioapic_id) {
+  for (const detail::IoApic& ioapic : detail::g_ioapics) {
+    if (ioapic.id != ioapic_id) {
       continue;
     }
 
     constexpr std::uint32_t IOAPIC_INDICES = 256;
     std::size_t table = 0;
-    auto index = detail::remap(detail::g_ioapics[i].segment, detail::g_ioapics[i].device, irq,
-                               IOAPIC_INDICES, 1, table);
+    auto index = detail::remap(ioapic.segment, ioapic.device, irq, IOAPIC_INDICES, 1, table);
     if (!index) {
       return std::unexpected(index.error());
     }
@@ -301,7 +301,7 @@ std::expected<void, Error> retarget(Remapped handle, const Interrupt& irq) noexc
   std::uint16_t device;
   {
     detail::Guard guard{detail::g_table_lock};
-    if (handle.unit >= detail::g_table_count || handle.count == 0) [[unlikely]] {
+    if (handle.unit >= detail::g_tables.size() || handle.count == 0) [[unlikely]] {
       return std::unexpected(Error::NotFound);
     }
 
@@ -337,7 +337,7 @@ void release(Remapped handle) noexcept {
   std::uint16_t device;
   {
     detail::Guard guard{detail::g_table_lock};
-    if (handle.unit >= detail::g_table_count || handle.count == 0 || handle.count > 32 ||
+    if (handle.unit >= detail::g_tables.size() || handle.count == 0 || handle.count > 32 ||
         handle.index % handle.count != 0 ||
         handle.index >= detail::entries_of(detail::g_tables[handle.unit])) [[unlikely]] {
       return;

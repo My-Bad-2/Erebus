@@ -367,12 +367,12 @@ std::uint64_t below(std::uint64_t bound) noexcept {
     return 0;
   }
 
-  __uint128_t product = static_cast<__uint128_t>(get<std::uint64_t>()) * bound;
+  std::uint128_t product = static_cast<std::uint128_t>(get<std::uint64_t>()) * bound;
   auto low = static_cast<std::uint64_t>(product);
   if (low < bound) [[unlikely]] {
     std::uint64_t threshold = (std::uint64_t{0} - bound) % bound;
     while (low < threshold) {
-      product = static_cast<__uint128_t>(get<std::uint64_t>()) * bound;
+      product = static_cast<std::uint128_t>(get<std::uint64_t>()) * bound;
       low = static_cast<std::uint64_t>(product);
     }
   }

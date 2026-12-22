@@ -24,6 +24,15 @@ enum class FsError : std::uint8_t {
   NameTooLong,
   OutOfBounds,
   Unsupported,
+  Locked,
+  AuthFailed,
+};
+
+enum class MemoryPressure : std::uint8_t {
+  None = 0,
+  Low = 1,
+  Medium = 2,
+  Critical = 3,
 };
 
 template <typename T>
@@ -51,5 +60,10 @@ template <typename T>
 concept PlatformRuntime = requires(T& rt, std::span<std::byte> out) {
   { rt.now_ns() } noexcept -> std::same_as<std::uint64_t>;
   { rt.fill_random(out) } noexcept -> std::same_as<void>;
+};
+
+template <typename T>
+concept MemoryPressureRuntime = PlatformRuntime<T> && requires(const T& rt) {
+  { rt.memory_pressure() } noexcept -> std::same_as<MemoryPressure>;
 };
 }  // namespace orbis

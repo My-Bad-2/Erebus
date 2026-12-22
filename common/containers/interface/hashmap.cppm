@@ -24,7 +24,8 @@ inline constexpr std::uint64_t LSB = 0x0101010101010101ul;
 inline constexpr std::uint64_t MSB = 0x8080808080808080ul;
 
 [[nodiscard, gnu::always_inline]] constexpr std::uint64_t hash(std::uint64_t key) noexcept {
-  __uint128_t product = static_cast<__uint128_t>(key ^ 0x9E3779B97F4A7C15ul) * 0xBF58476D1CE4E5B9ul;
+  std::uint128_t product =
+      static_cast<std::uint128_t>(key ^ 0x9E3779B97F4A7C15ul) * 0xBF58476D1CE4E5B9ul;
   return static_cast<std::uint64_t>(product) ^ static_cast<std::uint64_t>(product >> 64);
 }
 
@@ -54,8 +55,8 @@ class FastHashMap {
   static constexpr std::uint32_t SHARD_BITS = std::countr_zero(NumShards);
   static_assert(SHARD_BITS <= 16, "too many shards");
 
-  static constexpr std::uint32_t GROUP = detail::swiss::GROUP_SIZE;
-  static constexpr std::uint32_t MIN_CAPACITY = 16;
+  static constexpr std::size_t GROUP = detail::swiss::GROUP_SIZE;
+  static constexpr std::size_t MIN_CAPACITY = 16;
 
   struct Entry {
     K key;
@@ -64,8 +65,8 @@ class FastHashMap {
 
   // Single allocation: header, then entries array, then one control byte per entry.
   struct Table {
-    std::uint32_t capacity;
-    std::uint32_t mask;
+    std::size_t capacity;
+    std::size_t mask;
     Entry* entries;
     std::uint8_t* ctrl;
   };
@@ -75,8 +76,8 @@ class FastHashMap {
 
   struct alignas(std::hardware_destructive_interference_size) Shard {
     [[no_unique_address]] mutable Lock lock{};
-    std::uint32_t size{0};
-    std::uint32_t tombstones{0};
+    std::size_t size{0};
+    std::size_t tombstones{0};
     Table* table{nullptr};
   };
 
@@ -110,20 +111,32 @@ class FastHashMap {
     return {r.hash, r.sig, r.shard};
   }
 
-  [[nodiscard]] static constexpr std::size_t table_bytes(std::uint32_t capacity) noexcept {
-    return sizeof(Table) + (sizeof(Entry) + 1) * static_cast<std::size_t>(capacity);
+  [[nodiscard]] static constexpr std::optional<std::size_t> table_bytes(
+      std::size_t capacity) noexcept {
+    constexpr std::size_t per_slot = sizeof(Entry) + 1;
+    if (capacity > (std::numeric_limits<std::size_t>::max() - sizeof(Table)) / per_slot)
+        [[unlikely]] {
+      return std::nullopt;
+    }
+
+    return sizeof(Table) + per_slot * capacity;
   }
 
-  [[nodiscard]] static std::uint32_t first_group(const Table* tbl, std::uint64_t hash) noexcept {
-    return static_cast<std::uint32_t>(hash) & tbl->mask & ~(GROUP - 1);
+  [[nodiscard]] static std::size_t first_group(const Table* tbl, std::uint64_t hash) noexcept {
+    return static_cast<std::size_t>(hash) & tbl->mask & ~(GROUP - 1);
   }
 
-  [[nodiscard]] static std::uint32_t next_group(const Table* tbl, std::uint32_t idx) noexcept {
+  [[nodiscard]] static std::size_t next_group(const Table* tbl, std::size_t idx) noexcept {
     return (idx + GROUP) & tbl->mask;
   }
 
-  [[nodiscard]] Table* allocate_table(std::uint32_t capacity) noexcept {
-    auto* tbl = static_cast<Table*>(m_alloc.allocate(table_bytes(capacity), alignof(Table)));
+  [[nodiscard]] Table* allocate_table(std::size_t capacity) noexcept {
+    auto bytes = table_bytes(capacity);
+    if (!bytes) [[unlikely]] {
+      return nullptr;
+    }
+
+    auto* tbl = static_cast<Table*>(m_alloc.allocate(*bytes, alignof(Table)));
     if (!tbl) {
       return nullptr;
     }
@@ -138,18 +151,19 @@ class FastHashMap {
 
   void deallocate_table(Table* tbl) noexcept {
     if (tbl != nullptr) {
-      m_alloc.deallocate(tbl, table_bytes(tbl->capacity), alignof(Table));
+      auto bytes = table_bytes(tbl->capacity);
+      m_alloc.deallocate(tbl, *bytes, alignof(Table));
     }
   }
 
-  [[nodiscard]] static std::uint32_t find_slot(const Table* tbl, K key, const Hashed& h) noexcept {
+  [[nodiscard]] static std::size_t find_slot(const Table* tbl, K key, const Hashed& h) noexcept {
     using namespace detail::swiss;
 
-    for (std::uint32_t idx = first_group(tbl, h.hash);; idx = next_group(tbl, idx)) {
+    for (std::size_t idx = first_group(tbl, h.hash);; idx = next_group(tbl, idx)) {
       std::uint64_t group = load_group(&tbl->ctrl[idx]);
 
       for (std::uint64_t hits = match(group, h.sig); hits != 0; hits &= hits - 1) {
-        std::uint32_t slot = idx + (std::countr_zero(hits) >> 3);
+        std::size_t slot = idx + (std::countr_zero(hits) >> 3);
         if (tbl->entries[slot].key == key) [[likely]] {
           return slot;
         }
@@ -167,10 +181,10 @@ class FastHashMap {
                             std::uint64_t hash) noexcept {
     using namespace detail::swiss;
 
-    for (std::uint32_t idx = first_group(tbl, hash);; idx = next_group(tbl, idx)) {
+    for (std::size_t idx = first_group(tbl, hash);; idx = next_group(tbl, idx)) {
       std::uint64_t free = match_free(load_group(&tbl->ctrl[idx]));
       if (free != 0) {
-        std::uint32_t slot = idx + (std::countr_zero(free) >> 3);
+        std::size_t slot = idx + (std::countr_zero(free) >> 3);
         tbl->entries[slot] = {key, value};
         tbl->ctrl[slot] = sig;
         return;
@@ -182,8 +196,8 @@ class FastHashMap {
     Table* old_tbl = shard.table;
 
     // Grow if genuinely filling up; if mostly tombstones, rebuild in place at the same size.
-    bool grow = shard.size * 2 >= old_tbl->capacity;
-    if (grow && old_tbl->capacity > std::numeric_limits<std::uint32_t>::max() / 2) [[unlikely]] {
+    bool grow = shard.size >= old_tbl->capacity / 2;
+    if (grow && old_tbl->capacity > std::numeric_limits<std::size_t>::max() / 2) [[unlikely]] {
       return false;
     }
 
@@ -192,7 +206,7 @@ class FastHashMap {
       return false;
     }
 
-    for (std::uint32_t i = 0; i < old_tbl->capacity; ++i) {
+    for (std::size_t i = 0; i < old_tbl->capacity; ++i) {
       if ((old_tbl->ctrl[i] & detail::swiss::CTRL_EMPTY) == 0) {
         const Entry& e = old_tbl->entries[i];
         insert_unique(new_tbl, e.key, e.value, old_tbl->ctrl[i], detail::swiss::hash(e.key));
@@ -233,7 +247,7 @@ class FastHashMap {
     }
 
     Hashed hashed{h.hash, h.sig, nullptr};
-    std::uint32_t slot = find_slot(tbl, key, hashed);
+    std::size_t slot = find_slot(tbl, key, hashed);
     return slot != tbl->capacity ? tbl->entries[slot].value : nullptr;
   }
 
@@ -252,18 +266,18 @@ class FastHashMap {
     }
 
     // Tombstones count toward the load so lookups always encounter an empty slot.
-    if ((static_cast<std::uint64_t>(shard.size) + shard.tombstones) * 8 >=
-        static_cast<std::uint64_t>(shard.table->capacity) * 7) {
-      if (!rehash(shard) &&
-          static_cast<std::uint64_t>(shard.size) + shard.tombstones + 1 >= shard.table->capacity) {
+    std::size_t used = shard.size + shard.tombstones;
+    std::size_t cap = shard.table->capacity;
+    if (used >= cap - (cap >> 3)) {
+      if (!rehash(shard) && shard.size + shard.tombstones + 1 >= shard.table->capacity) {
         return false;
       }
     }
 
     Table* tbl = shard.table;
-    std::uint32_t target = tbl->capacity;
+    std::size_t target = tbl->capacity;
 
-    for (std::uint32_t idx = first_group(tbl, h.hash);; idx = next_group(tbl, idx)) {
+    for (std::size_t idx = first_group(tbl, h.hash);; idx = next_group(tbl, idx)) {
       std::uint64_t group = load_group(&tbl->ctrl[idx]);
 
       for (std::uint64_t hits = match(group, h.sig); hits != 0; hits &= hits - 1) {
@@ -302,7 +316,7 @@ class FastHashMap {
       return false;
     }
 
-    std::uint32_t slot = find_slot(tbl, key, h);
+    std::size_t slot = find_slot(tbl, key, h);
     if (slot == tbl->capacity || tbl->entries[slot].value != expected) {
       return false;
     }
@@ -323,13 +337,13 @@ class FastHashMap {
       return nullptr;
     }
 
-    std::uint32_t slot = find_slot(tbl, key, h);
+    std::size_t slot = find_slot(tbl, key, h);
     if (slot == tbl->capacity) {
       return nullptr;
     }
 
     // A group with an empty slot never forced probes past it, so the slot can be marked empty.
-    std::uint32_t group_start = slot & ~(GROUP - 1);
+    std::size_t group_start = slot & ~(GROUP - 1);
     if (match(load_group(&tbl->ctrl[group_start]), CTRL_EMPTY) != 0) {
       tbl->ctrl[slot] = CTRL_EMPTY;
     } else {
@@ -361,7 +375,7 @@ class FastHashMap {
         continue;
       }
 
-      for (std::uint32_t i = 0; i < tbl->capacity; ++i) {
+      for (std::size_t i = 0; i < tbl->capacity; ++i) {
         if ((tbl->ctrl[i] & detail::swiss::CTRL_EMPTY) == 0) {
           callback(tbl->entries[i].key, tbl->entries[i].value);
         }

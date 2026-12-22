@@ -152,6 +152,20 @@ bool MobilityZone::has_free_block(std::uint8_t order) const noexcept {
          (m_active_orders_bitmap.load(std::memory_order_relaxed) >> order) != 0;
 }
 
+std::size_t MobilityZone::compaction_candidate_bound(std::uint8_t order) const noexcept {
+  if (order == 0 || order > MAX_ORDER) {
+    return 0;
+  }
+
+  std::size_t total = 0;
+  utils::IrqSaveGuard guard{m_lock};
+  for (std::uint8_t k = order; k-- > 0;) {
+    total += m_areas[k].count();
+  }
+
+  return total;
+}
+
 std::size_t MobilityZone::compaction_candidates(std::uint8_t order,
                                                 std::span<std::uint64_t> out) const noexcept {
   if (order == 0 || order > MAX_ORDER || out.empty()) {
@@ -161,16 +175,11 @@ std::size_t MobilityZone::compaction_candidates(std::uint8_t order,
   std::uint64_t mask = ~((std::uint64_t{1} << order) - 1);
   std::size_t found = 0;
 
-  // Interrupts off, as everywhere this lock is taken. The walk stops once `out` is full.
+  // Interrupts off, as everywhere this lock is taken. The caller deduplicates outside the lock.
   utils::IrqSaveGuard guard{m_lock};
   for (std::uint8_t k = order; k-- > 0 && found < out.size();) {
     m_areas[k].for_each([&](const Page* block) {
-      std::uint64_t parent = page_to_pfn(block) & mask;
-      if (std::find(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(found), parent) ==
-          out.begin() + static_cast<std::ptrdiff_t>(found)) {
-        out[found++] = parent;
-      }
-
+      out[found++] = page_to_pfn(block) & mask;
       return found < out.size();
     });
   }

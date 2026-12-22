@@ -71,13 +71,13 @@ namespace {
 }
 
 void free_directory(const std::uint64_t* directory) noexcept {
-  for (std::size_t i = 0; i < memory::PAGE_SIZE / sizeof(std::uint64_t); ++i) {
+  for (std::size_t i = 0; i < g_pasid_dir_entries; ++i) {
     if ((directory[i] & regs::PRESENT) != 0) {
       memory::pmm::free_pages(memory::PhysicalAddress{directory[i] & regs::TABLE_ADDRESS}, 0);
     }
   }
 
-  memory::pmm::free_pages(phys_of(directory), 0);
+  memory::pmm::free_pages(phys_of(directory), g_pasid_dir_order);
 }
 
 [[nodiscard]] Function* function_of(const Unit& unit, std::uint16_t source) noexcept {
@@ -131,13 +131,12 @@ void invalidate_domain_iotlb(Unit& unit, const Domain& domain) noexcept {
 }
 
 void refresh_unit_mask(Domain& domain) noexcept {
-  std::uint32_t mask = 0;
+  domain.unit_mask.clear();
   for (const Attachment& attachment : domain.attached) {
     if (const Unit* unit = unit_for(attachment.source)) {
-      mask |= std::uint32_t{1} << index_of(*unit);
+      domain.unit_mask.set(index_of(*unit));
     }
   }
-  domain.unit_mask = mask;
 }
 }  // namespace
 
@@ -170,7 +169,7 @@ std::expected<void, Error> attach_legacy_impl(Unit& unit, Domain& domain, Source
   flush(unit, entry, 16);
   flush_write_buffer(unit);
 
-  domain.unit_mask |= std::uint32_t{1} << index_of(unit);
+  domain.unit_mask.set(index_of(unit));
 
   invalidate_context_device(unit, domain.id, source.requester_id);
   invalidate_iotlb_domain(unit, domain.id);
@@ -221,13 +220,13 @@ std::expected<void, Error> attach_scalable_impl(Unit& unit, Domain& domain, Sour
   }
 
   bool fresh = function == nullptr;
-  std::uint64_t* directory = fresh ? new_table() : table_at(context[0]);
+  std::uint64_t* directory = fresh ? new_table(g_pasid_dir_order) : table_at(context[0]);
   if (directory == nullptr) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }
 
   if (fresh) {
-    flush(unit, directory, memory::PAGE_SIZE);
+    flush(unit, directory, memory::PAGE_SIZE << g_pasid_dir_order);
   }
 
   std::uint32_t pasid = pasid_of(options);
@@ -270,7 +269,7 @@ std::expected<void, Error> attach_scalable_impl(Unit& unit, Domain& domain, Sour
   if (fresh) {
     context[1] = 0;  // RID_PASID
     __atomic_store_n(&context[0],
-                     phys_of(directory).value() | regs::CONTEXT_DIRECTORY_SIZE |
+                     phys_of(directory).value() | (std::uint64_t{g_pasid_dir_pdts} << 9) |
                          (g_pasid_limit != 0 ? regs::CONTEXT_PASIDS : 0) |
                          (options.device_iotlb ? regs::CONTEXT_DEVICE_TLB : 0) | regs::PRESENT,
                      __ATOMIC_RELEASE);
@@ -283,7 +282,7 @@ std::expected<void, Error> attach_scalable_impl(Unit& unit, Domain& domain, Sour
     ++function->tagged;
   }
 
-  domain.unit_mask |= std::uint32_t{1} << index_of(unit);
+  domain.unit_mask.set(index_of(unit));
 
   flush_write_buffer(unit);
   if (fresh) {
@@ -403,8 +402,9 @@ std::expected<void, Error> detach(Domain& domain, Source source, std::uint32_t p
 
 void flush_domain(Domain& domain) noexcept {
   detail::Guard domain_guard{domain.lock};
+  bool check_mask = domain.unit_mask.any();
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
-    if (domain.unit_mask != 0 && (domain.unit_mask & (std::uint32_t{1} << i)) == 0) {
+    if (check_mask && !domain.unit_mask.test(static_cast<std::uint32_t>(i))) {
       continue;
     }
 
@@ -437,8 +437,9 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
   }
 
   detail::Guard domain_guard{domain.lock};
+  bool check_mask = domain.unit_mask.any();
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
-    if (domain.unit_mask != 0 && (domain.unit_mask & (std::uint32_t{1} << i)) == 0) {
+    if (check_mask && !domain.unit_mask.test(static_cast<std::uint32_t>(i))) {
       continue;
     }
 
@@ -498,8 +499,9 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
 
 void after_map(Domain& domain) noexcept {
   detail::Guard domain_guard{domain.lock};
+  bool check_mask = domain.unit_mask.any();
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
-    if (domain.unit_mask != 0 && (domain.unit_mask & (std::uint32_t{1} << i)) == 0) {
+    if (check_mask && !domain.unit_mask.test(static_cast<std::uint32_t>(i))) {
       continue;
     }
 

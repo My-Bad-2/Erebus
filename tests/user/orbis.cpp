@@ -1431,4 +1431,263 @@ KTEST(Orbis, scalability_session_tx_deep_rename_and_wal_shards) {
   KEXPECT_EQ(cache.live_allocs, 0u);
   KEXPECT_EQ(cache.live_bytes, 0u);
 }
+
+KTEST(Orbis, lz4_roundtrip_gate_and_adversarial_rejection) {
+  constexpr std::size_t N = 16 * 1024;
+  std::unique_ptr<std::byte[]> src{new std::byte[N]};
+  std::unique_ptr<std::byte[]> comp{new std::byte[N]};
+  std::unique_ptr<std::byte[]> dec{new std::byte[N]};
+
+  // Highly compressible repeating pattern.
+  for (std::size_t i = 0; i < N; ++i) {
+    src[i] = static_cast<std::byte>((i / 64) & 0x0Fu);
+  }
+
+  KEXPECT(lz4::passes_incompressibility_gate({src.get(), N}));
+  auto csz = lz4::compress_block({src.get(), N}, {comp.get(), N});
+  KREQUIRE(csz.has_value());
+  KEXPECT(*csz < N / 4);
+
+  auto dsz = lz4::decompress_block({comp.get(), *csz}, {dec.get(), N});
+  KREQUIRE(dsz.has_value());
+  KEXPECT_EQ(*dsz, N);
+  KEXPECT_EQ(std::memcmp(src.get(), dec.get(), N), 0);
+
+  // Incompressible pseudo-random data fails the 4 KiB (< 12.5%) gate.
+  TestRuntime rt{};
+  rt.fill_random({src.get(), N});
+  KEXPECT(!lz4::passes_incompressibility_gate({src.get(), N}));
+
+  // Truncated final sequence with non-zero match nibble must be rejected.
+  const std::array<std::byte, 4> trunc_seq{
+      std::byte{0x21},
+      std::byte{'A'},
+      std::byte{'B'},
+      std::byte{0x00},
+  };
+  KEXPECT(!lz4::decompress_block(std::span{trunc_seq}.first(3), {dec.get(), 64}).has_value());
+
+  // Zero match offset must be rejected.
+  const std::array<std::byte, 4> zero_off{
+      std::byte{0x10},
+      std::byte{'X'},
+      std::byte{0x00},
+      std::byte{0x00},
+  };
+  KEXPECT(!lz4::decompress_block(zero_off, {dec.get(), 64}).has_value());
+
+  // Out-of-bounds match offset must be rejected.
+  const std::array<std::byte, 4> oob_off{
+      std::byte{0x10},
+      std::byte{'X'},
+      std::byte{0x05},
+      std::byte{0x00},
+  };
+  KEXPECT(!lz4::decompress_block(oob_off, {dec.get(), 64}).has_value());
+
+  // Malicious 0xFF literal-length bomb must fail fast without overflow.
+  std::array<std::byte, 32> bomb{};
+  bomb.fill(std::byte{0xFF});
+  bomb[0] = std::byte{0xF0};
+  KEXPECT(!lz4::decompress_block(bomb, {dec.get(), 64}).has_value());
+
+  // Output buffer too small must be rejected.
+  KEXPECT(!lz4::decompress_block({comp.get(), *csz}, {dec.get(), 16}).has_value());
+}
+
+KTEST(Orbis, encryption_aad_locked_ops_and_zero_knowledge_fsck) {
+  TestDisk disk{512};
+  TrackingCache cache{};
+  TestRuntime rt{};
+
+  VolumeKey kek{};
+  VolumeKey wrong_kek{};
+  for (std::size_t i = 0; i < kek.size(); ++i) {
+    kek[i] = static_cast<std::byte>(0xA0u + i);
+    wrong_kek[i] = static_cast<std::byte>(0x50u + i);
+  }
+
+  std::unique_ptr<std::byte[]> data{new std::byte[16 * 1024]};
+  std::memset(data.get(), 0x42, 16 * 1024);
+
+  std::uint64_t secret_ino = 0;
+  std::uint32_t snap_id = 0;
+
+  {
+    TestVol vol{disk, cache, rt};
+    FormatOptions opts{
+        .label = "enc-vol",
+        .enc_algo = EncAlgo::XChaCha20Poly1305,
+        .compression = CompressionCodec::Lz4,
+        .policy_flags = VolumePolicyFlags::StrictConfidential,
+        .kek = kek,
+    };
+    KREQUIRE(vol.format(opts).has_value());
+    KEXPECT(vol.is_encrypted());
+    KEXPECT(vol.is_unlocked());
+
+    auto f = vol.create_file(ROOT_INODE_ID, "secret.bin");
+    KREQUIRE(f.has_value());
+    secret_ino = *f;
+    KREQUIRE_EQ(*vol.write(*f, 0, {data.get(), 16 * 1024}), 16 * 1024u);
+
+    auto sid = vol.create_snapshot("s1");
+    KREQUIRE(sid.has_value());
+    snap_id = *sid;
+
+    // Rollback must preserve monotonic next_extent_gen (no AEAD nonce reuse).
+    KREQUIRE(vol.sync().has_value());
+    std::uint64_t gen_before = vol.superblock().next_extent_gen;
+    disk.io_fail_after = disk.write_ops;
+    (void)vol.write(*f, 0, {data.get(), 4096});
+    disk.clear_fault();
+    KEXPECT(vol.superblock().next_extent_gen >= gen_before);
+  }
+
+  // Remount locked: verify locked rejection + zero-knowledge fsck + delete_snapshot.
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KEXPECT(vol.is_encrypted());
+    KEXPECT(!vol.is_unlocked());
+
+    KEXPECT_EQ(vol.unlock_volume(wrong_kek).error(), FsError::AuthFailed);
+    KEXPECT(!vol.is_unlocked());
+
+    std::array<std::byte, 64> tmp{};
+    KEXPECT_EQ(vol.read(secret_ino, 0, tmp).error(), FsError::Locked);
+    KEXPECT_EQ(vol.write(secret_ino, 0, tmp).error(), FsError::Locked);
+    KEXPECT_EQ(vol.truncate(secret_ino, 0).error(), FsError::Locked);
+    KEXPECT_EQ(vol.fallocate(secret_ino, 0, 4096).error(), FsError::Locked);
+    KEXPECT_EQ(vol.compact_file(secret_ino).error(), FsError::Locked);
+    KEXPECT_EQ(vol.verify_verity(secret_ino).error(), FsError::Locked);
+
+    // Zero-knowledge locked fsck and snapshot deletion succeed without SMK.
+    KEXPECT(vol.fsck().has_value());
+    KEXPECT(vol.delete_snapshot(snap_id).has_value());
+    KEXPECT(vol.fsck().has_value());
+
+    KREQUIRE(vol.unlock_volume(kek).has_value());
+    KEXPECT(vol.is_unlocked());
+
+    std::unique_ptr<std::byte[]> out{new std::byte[16 * 1024]};
+    KREQUIRE_EQ(*vol.read(secret_ino, 0, {out.get(), 16 * 1024}), 16 * 1024u);
+    KEXPECT_EQ(std::memcmp(data.get(), out.get(), 16 * 1024), 0);
+
+    // Reflink on encrypted volume re-seals under dst_ino.
+    auto f2 = vol.create_file(ROOT_INODE_ID, "copy.bin");
+    KREQUIRE(f2.has_value());
+    KREQUIRE(vol.reflink(secret_ino, *f2).has_value());
+    std::memset(out.get(), 0, 16 * 1024);
+    KREQUIRE_EQ(*vol.read(*f2, 0, {out.get(), 16 * 1024}), 16 * 1024u);
+    KEXPECT_EQ(std::memcmp(data.get(), out.get(), 16 * 1024), 0);
+  }
+
+  KEXPECT_EQ(cache.live_allocs, 0u);
+  KEXPECT_EQ(cache.live_bytes, 0u);
+}
+
+KTEST(Orbis, fsverity_sealing_length_binding_and_immutability) {
+  TestDisk disk{};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  TestVol vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  auto empty_f = vol.create_file(ROOT_INODE_ID, "empty.bin");
+  KREQUIRE(empty_f.has_value());
+  auto d_empty = vol.enable_verity(*empty_f);
+  KREQUIRE(d_empty.has_value());
+  KEXPECT(vol.verify_verity(*empty_f).has_value());
+  KEXPECT_EQ(vol.measure_verity(*empty_f).value_or(Checksum256{}), *d_empty);
+
+  auto f1 = vol.create_file(ROOT_INODE_ID, "a.bin");
+  auto f2 = vol.create_file(ROOT_INODE_ID, "b.bin");
+  KREQUIRE(f1.has_value());
+  KREQUIRE(f2.has_value());
+
+  const std::array<std::byte, 5> hello{
+      std::byte{'h'}, std::byte{'e'}, std::byte{'l'}, std::byte{'l'}, std::byte{'o'},
+  };
+  const std::array<std::byte, 6> hello_nul{
+      std::byte{'h'}, std::byte{'e'}, std::byte{'l'}, std::byte{'l'}, std::byte{'o'}, std::byte{0},
+  };
+  KREQUIRE_EQ(*vol.write(*f1, 0, hello), hello.size());
+  KREQUIRE_EQ(*vol.write(*f2, 0, hello_nul), hello_nul.size());
+
+  auto d1 = vol.enable_verity(*f1);
+  auto d2 = vol.enable_verity(*f2);
+  KREQUIRE(d1.has_value());
+  KREQUIRE(d2.has_value());
+  KEXPECT(*d1 != *d2);
+
+  // Sealing enforces immutability and cannot be cleared.
+  KEXPECT_EQ(vol.write(*f1, 0, hello).error(), FsError::Immutable);
+  KEXPECT_EQ(vol.truncate(*f1, 0).error(), FsError::Immutable);
+  KEXPECT_EQ(vol.set_flags(*f1, InodeFlags::None).error(), FsError::Immutable);
+  KEXPECT(vol.verify_verity(*f1).has_value());
+  KEXPECT(vol.verify_verity(*f2).has_value());
+}
+
+struct PressureTestRuntime {
+  std::uint64_t clock_ns{1'000'000};
+  std::uint64_t rng_state{0x123456789ABCDEF0ull};
+  std::atomic<MemoryPressure> pressure{MemoryPressure::None};
+
+  [[nodiscard]] std::uint64_t now_ns() noexcept { return clock_ns += 1000; }
+  void fill_random(std::span<std::byte> out) noexcept {
+    for (std::byte& b : out) {
+      rng_state = rng_state * 6364136223846793005ull + 1442695040888963407ull;
+      b = static_cast<std::byte>(rng_state >> 56);
+    }
+  }
+
+  [[nodiscard]] MemoryPressure memory_pressure() const noexcept {
+    return pressure.load(std::memory_order_acquire);
+  }
+};
+
+KTEST(Orbis, memory_pressure_reclaim_and_dirty_throttle_policy) {
+  using PVol = Volume<TestDisk, TrackingCache, PressureTestRuntime>;
+  TestDisk disk{};
+  TrackingCache cache{};
+  PressureTestRuntime rt{};
+  PVol vol{disk, cache, rt, 16};
+  KREQUIRE(vol.format().has_value());
+
+  DirtyThrottlePolicy policy{};
+  policy.enabled = true;
+  policy.auto_checkpoint = true;
+  policy.soft_dirty_percent = 25;
+  policy.hard_dirty_percent = 50;
+  policy.max_epoch_age_ns = 10'000;
+  vol.set_dirty_throttle_policy(policy);
+
+  auto f = vol.create_file(ROOT_INODE_ID, "work.bin");
+  KREQUIRE(f.has_value());
+  std::unique_ptr<std::byte[]> buf{new std::byte[BLOCK_SIZE]};
+  std::memset(buf.get(), 0x5A, BLOCK_SIZE);
+
+  // Under Low pressure, dirty throttling must still run and epoch-age sync triggers.
+  rt.pressure.store(MemoryPressure::Low, std::memory_order_release);
+  KREQUIRE_EQ(*vol.write(*f, 0, {buf.get(), BLOCK_SIZE}), BLOCK_SIZE);
+  rt.clock_ns += 20'000;
+  KREQUIRE_EQ(*vol.write(*f, BLOCK_SIZE, {buf.get(), BLOCK_SIZE}), BLOCK_SIZE);
+  KEXPECT(vol.writeback_stats().throttled_syncs >= 1u);
+
+  // Medium pressure disables speculative prefetching.
+  auto med = vol.handle_memory_pressure(MemoryPressure::Medium);
+  KREQUIRE(med.has_value());
+
+  // Critical pressure reports accurate non-reentrant reclaimed_clean_pages.
+  std::array<std::byte, BLOCK_SIZE> rbuf{};
+  KREQUIRE_EQ(*vol.read(*f, 0, rbuf), BLOCK_SIZE);
+  auto crit = vol.handle_memory_pressure(MemoryPressure::Critical);
+  KREQUIRE(crit.has_value());
+  KEXPECT(crit->reclaimed_clean_pages >= 1u);
+
+  // Returning pressure to None clears prefetch suppression cleanly.
+  rt.pressure.store(MemoryPressure::None, std::memory_order_release);
+  KREQUIRE(vol.poll_memory_pressure().has_value());
+}
 }  // namespace user::testing

@@ -64,7 +64,7 @@ constexpr std::size_t parse_spec(std::string_view view, std::size_t pos,
     ++pos;
   }
 
-  constexpr int MAX_SPEC = 1'000'000;
+  constexpr int MAX_SPEC = std::numeric_limits<int>::max();
 
   // Parse Width
   while (pos < spec_end && view[pos] >= '0' && view[pos] <= '9') {

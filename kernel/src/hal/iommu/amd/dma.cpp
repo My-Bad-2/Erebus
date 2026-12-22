@@ -110,13 +110,12 @@ void free_gcr3(const std::uint64_t* table, std::uint8_t level) noexcept {
 }
 
 void refresh_unit_mask(Domain& domain) noexcept {
-  std::uint32_t mask = 0;
+  domain.unit_mask.clear();
   for (const Attachment& attachment : domain.attached) {
     if (const Unit* unit = unit_for(attachment.source)) {
-      mask |= std::uint32_t{1} << index_of(*unit);
+      domain.unit_mask.set(index_of(*unit));
     }
   }
-  domain.unit_mask = mask;
 }
 
 [[nodiscard]] std::expected<void, Error> attach_guest(Domain& domain, Unit& target_unit,
@@ -186,7 +185,7 @@ void refresh_unit_mask(Domain& domain) noexcept {
       ++guest->tagged;
     }
 
-    domain.unit_mask |= std::uint32_t{1} << index_of(target_unit);
+    domain.unit_mask.set(index_of(target_unit));
 
     if (fresh) {
       std::uint64_t root = phys_of(found.gcr3).value();
@@ -338,7 +337,7 @@ std::expected<void, Error> attach(Domain& domain, Source source,
     }
 
     detail::store_both(dte, dte0, dte1);
-    domain.unit_mask |= std::uint32_t{1} << detail::index_of(*unit);
+    domain.unit_mask.set(detail::index_of(*unit));
   }
 
   detail::invalidate_everywhere(source.segment, source.requester_id, false);
@@ -407,8 +406,9 @@ std::expected<void, Error> detach(Domain& domain, Source source, std::uint32_t p
 
 void flush_domain(Domain& domain) noexcept {
   detail::Guard domain_guard{domain.lock};
+  bool check_mask = domain.unit_mask.any();
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
-    if (domain.unit_mask != 0 && (domain.unit_mask & (std::uint32_t{1} << i)) == 0) {
+    if (check_mask && !domain.unit_mask.test(static_cast<std::uint32_t>(i))) {
       continue;
     }
 
@@ -469,8 +469,9 @@ void flush_range(Domain& domain, std::uint64_t iova, std::size_t bytes) noexcept
   }
 
   detail::Guard domain_guard{domain.lock};
+  bool check_mask = domain.unit_mask.any();
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
-    if (domain.unit_mask != 0 && (domain.unit_mask & (std::uint32_t{1} << i)) == 0) {
+    if (check_mask && !domain.unit_mask.test(static_cast<std::uint32_t>(i))) {
       continue;
     }
 

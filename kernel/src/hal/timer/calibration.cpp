@@ -75,7 +75,7 @@ namespace {
 
     if (crystal_hz != 0 && denom != 0 && numer != 0) {
       res.tsc_hz =
-          static_cast<std::uint64_t>((static_cast<__uint128_t>(crystal_hz) * numer) / denom);
+          static_cast<std::uint64_t>((static_cast<std::uint128_t>(crystal_hz) * numer) / denom);
       res.apic_bus_hz = crystal_hz;
       res.source = Source::IntelCpuid15;
       return res;

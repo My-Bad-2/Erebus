@@ -98,6 +98,34 @@ struct SimdBackend {
     input.r3 = S::add_u32(input.r3, S::make_u32(1, 0, 0, 0));
     secure_zero(x);
   }
+
+  static void hchacha_subkey(KeyView key, HNonceView nonce,
+                             std::span<std::byte, KEY_BYTES> out) noexcept {
+    State x{
+        .r0 = S::make_u32(SIGMA[0], SIGMA[1], SIGMA[2], SIGMA[3]),
+        .r1 = S::load(key.data()),
+        .r2 = S::load(key.data() + 16),
+        .r3 = S::load(nonce.data()),
+    };
+
+    for (int round = 0; round < 10; ++round) {
+      quarter_round(x.r0, x.r1, x.r2, x.r3);
+
+      x.r1 = S::template rotate_lanes_u32<1>(x.r1);
+      x.r2 = S::template rotate_lanes_u32<2>(x.r2);
+      x.r3 = S::template rotate_lanes_u32<3>(x.r3);
+
+      quarter_round(x.r0, x.r1, x.r2, x.r3);
+
+      x.r1 = S::template rotate_lanes_u32<-1>(x.r1);
+      x.r2 = S::template rotate_lanes_u32<-2>(x.r2);
+      x.r3 = S::template rotate_lanes_u32<-3>(x.r3);
+    }
+
+    S::store(out.data(), x.r0);
+    S::store(out.data() + 16, x.r3);
+    secure_zero(x);
+  }
 };
 
 template <typename = void>
@@ -161,6 +189,41 @@ struct ScalarBackend {
     }
 
     ++input[12];
+    secure_zero(x);
+  }
+
+  static void hchacha_subkey(KeyView key, HNonceView nonce,
+                             std::span<std::byte, KEY_BYTES> out) noexcept {
+    State x{};
+    x[0] = SIGMA[0];
+    x[1] = SIGMA[1];
+    x[2] = SIGMA[2];
+    x[3] = SIGMA[3];
+
+    for (std::size_t i = 0; i < 8; ++i) {
+      x[4 + i] = load_le32(key.subspan(4 * i).template first<4>());
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+      x[12 + i] = load_le32(nonce.subspan(4 * i).template first<4>());
+    }
+
+    for (int round = 0; round < 10; ++round) {
+      quarter_round(x[0], x[4], x[8], x[12]);
+      quarter_round(x[1], x[5], x[9], x[13]);
+      quarter_round(x[2], x[6], x[10], x[14]);
+      quarter_round(x[3], x[7], x[11], x[15]);
+
+      quarter_round(x[0], x[5], x[10], x[15]);
+      quarter_round(x[1], x[6], x[11], x[12]);
+      quarter_round(x[2], x[7], x[8], x[13]);
+      quarter_round(x[3], x[4], x[9], x[14]);
+    }
+
+    for (std::size_t i = 0; i < 4; ++i) {
+      store_le32(out.subspan(4 * i).template first<4>(), x[i]);
+      store_le32(out.subspan(16 + (4 * i)).template first<4>(), x[12 + i]);
+    }
+
     secure_zero(x);
   }
 };
@@ -227,6 +290,10 @@ void keystream(KeyView key, std::uint32_t counter, NonceView nonce,
 void xor_stream(KeyView key, std::uint32_t counter, NonceView nonce,
                 std::span<std::byte> data) noexcept {
   stream<true>(key, counter, nonce, data);
+}
+
+void hchacha20(KeyView key, HNonceView nonce, std::span<std::byte, KEY_BYTES> out) noexcept {
+  with_backend([&]<typename Backend>() noexcept { Backend::hchacha_subkey(key, nonce, out); });
 }
 }  // namespace chacha20
 

@@ -131,13 +131,13 @@ std::expected<IoApicRoute, Error> remap_ioapic(std::uint8_t ioapic_id,
                                                const Interrupt& irq) noexcept {
   for (std::size_t i = 0; i < detail::g_unit_count; ++i) {
     detail::Unit& unit = detail::g_units[i];
-    for (std::size_t k = 0; k < unit.ioapic_count; ++k) {
-      if (unit.ioapics[k].id != ioapic_id) {
+    for (const detail::IoApicScope& ioapic : unit.ioapics) {
+      if (ioapic.id != ioapic_id) {
         continue;
       }
 
       detail::Guard guard{unit.lock};
-      auto index = detail::write_entries(unit, unit.ioapics[k].source, irq, 1);
+      auto index = detail::write_entries(unit, ioapic.source, irq, 1);
       if (!index) {
         return std::unexpected(index.error());
       }

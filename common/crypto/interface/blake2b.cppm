@@ -24,7 +24,7 @@ class Blake2b {
   void wipe() noexcept;
 
   std::array<std::uint64_t, 8> m_h{};
-  __uint128_t m_total{0};
+  std::uint128_t m_total{0};
   std::array<std::byte, BLOCK_BYTES> m_buf{};
   std::uint32_t m_buf_len{0};
   std::uint32_t m_digest_bytes{MAX_DIGEST_BYTES};

@@ -29,18 +29,14 @@ import :vma;
 
 namespace kernel::hw::iommu::amd {
 namespace detail {
-std::array<Unit, MAX_UNITS> g_units{};
+Unit* g_units = nullptr;
 std::size_t g_unit_count = 0;
-std::array<IoApic, MAX_IOAPICS> g_ioapics{};
-std::size_t g_ioapic_count = 0;
+klib::Vector<IoApic> g_ioapics{};
 
-std::array<ReservedRegion, MAX_RESERVED> g_reserved{};
-std::size_t g_reserved_count = 0;
-std::array<RemapTable, MAX_TABLES> g_tables{};
-std::size_t g_table_count = 0;
+klib::Vector<ReservedRegion> g_reserved{};
+klib::Vector<RemapTable> g_tables{};
 
-std::array<DeviceTable, MAX_SEGMENTS> g_device_tables{};
-std::size_t g_device_table_count = 0;
+klib::Vector<DeviceTable> g_device_tables{};
 std::uint64_t* g_wait_page = nullptr;
 memory::vmm::IoPageTable* g_empty = nullptr;
 
@@ -74,10 +70,6 @@ namespace {
     return known;
   }
 
-  if (g_device_table_count == MAX_SEGMENTS) [[unlikely]] {
-    return nullptr;
-  }
-
   std::uint64_t* entries = new_table(regs::DEVICE_TABLE_ORDER);
   if (entries == nullptr) [[unlikely]] {
     return nullptr;
@@ -88,7 +80,11 @@ namespace {
     entries[device * regs::DTE_WORDS + 2] = regs::DTE_INTERRUPTS_VALID;
   }
 
-  g_device_tables[g_device_table_count++] = {segment, entries};
+  if (!g_device_tables.push_back(DeviceTable{segment, entries})) [[unlikely]] {
+    memory::pmm::free_pages(phys_of(entries), regs::DEVICE_TABLE_ORDER);
+    return nullptr;
+  }
+
   return entries;
 }
 
@@ -154,18 +150,54 @@ bool initialize(Status& status) noexcept {
     return false;
   }
 
-  detail::g_wait_page = detail::new_table();
+  const auto* bytes = reinterpret_cast<const std::uint8_t*>(table->header());
+  const std::uint8_t* end = bytes + table->length();
+
+  std::size_t max_units = 0;
+  for (const std::uint8_t* at = bytes + IVRS_HEADER; end - at >= 4;) {
+    auto length = static_cast<std::size_t>(at[2] | (at[3] << 8));
+    if (length < 4 || static_cast<std::ptrdiff_t>(length) > end - at) [[unlikely]] {
+      break;
+    }
+
+    std::uint8_t type = at[0];
+    std::size_t header = type == 0x10 ? 24 : (type == 0x11 || type == 0x40) ? 40 : 0;
+    if (header != 0 && length >= header) {
+      ++max_units;
+    }
+
+    at += length;
+  }
+
+  if (max_units == 0) {
+    utils::logger::warn("AMD-Vi: an IVRS table, but no unit that could be used\n");
+    return false;
+  }
+
+  std::size_t wait_pages = klib::maths::div_round_up(max_units * 64, memory::PAGE_SIZE);
+  auto wait_order =
+      wait_pages <= 1 ? std::uint8_t{0} : static_cast<std::uint8_t>(std::bit_width(wait_pages - 1));
+  detail::g_wait_page = detail::new_table(wait_order);
   auto empty =
       memory::vmm::IoPageTable::create(memory::vmm::IoPteFormat::AmdV1, regs::LEVELS, true);
-  if (detail::g_wait_page == nullptr || !empty) [[unlikely]] {
+  auto* units = static_cast<detail::Unit*>(
+      memory::heap::kmalloc(max_units * sizeof(detail::Unit), alignof(detail::Unit)));
+  if (detail::g_wait_page == nullptr || !empty || units == nullptr) [[unlikely]] {
+    if (detail::g_wait_page != nullptr) {
+      memory::pmm::free_pages(detail::phys_of(detail::g_wait_page), wait_order);
+      detail::g_wait_page = nullptr;
+    }
+    if (empty) {
+      delete *empty;
+    }
+    memory::heap::kfree(units);
     utils::logger::error("AMD-Vi: no memory to start with\n");
     return false;
   }
 
   detail::g_empty = *empty;
-
-  const auto* bytes = reinterpret_cast<const std::uint8_t*>(table->header());
-  const std::uint8_t* end = bytes + table->length();
+  detail::g_units = units;
+  detail::g_unit_count = 0;
 
   for (const std::uint8_t* at = bytes + IVRS_HEADER; end - at >= 4;) {
     auto length = static_cast<std::size_t>(at[2] | (at[3] << 8));
@@ -199,18 +231,21 @@ bool initialize(Status& status) noexcept {
           known->features_2 = known->regs.read<std::uint64_t>(regs::EXTENDED_FEATURES_2);
         }
 
-        known->range_count = 0;
+        known->ranges.clear();
         std::size_t keep = 0;
-        for (std::size_t i = 0; i < detail::g_ioapic_count; ++i) {
+        for (std::size_t i = 0; i < detail::g_ioapics.size(); ++i) {
           if (detail::g_ioapics[i].segment != known->segment) {
             detail::g_ioapics[keep++] = detail::g_ioapics[i];
           }
         }
 
-        detail::g_ioapic_count = keep;
+        while (detail::g_ioapics.size() > keep) {
+          detail::g_ioapics.pop_back();
+        }
         detail::read_devices(*known, at + header, at + length);
-      } else if (detail::g_unit_count < detail::MAX_UNITS) {
+      } else {
         detail::Unit& unit = detail::g_units[detail::g_unit_count];
+        std::construct_at(&unit);
         unit.segment = segment;
         unit.device_id = device_id;
         unit.iotlb = iotlb;
@@ -224,7 +259,6 @@ bool initialize(Status& status) noexcept {
           ++detail::g_unit_count;
         } else {
           std::destroy_at(&unit);
-          std::construct_at(&unit);
         }
       }
     }
@@ -233,6 +267,8 @@ bool initialize(Status& status) noexcept {
   }
 
   if (detail::g_unit_count == 0) {
+    memory::heap::kfree(detail::g_units);
+    detail::g_units = nullptr;
     utils::logger::warn("AMD-Vi: an IVRS table, but no unit that could be used\n");
     return false;
   }
@@ -358,7 +394,7 @@ bool initialize(Status& status) noexcept {
 }
 
 std::span<const ReservedRegion> reserved() noexcept {
-  return std::span{detail::g_reserved}.first(detail::g_reserved_count);
+  return std::span{detail::g_reserved.data(), detail::g_reserved.size()};
 }
 
 bool enable_dma() noexcept {

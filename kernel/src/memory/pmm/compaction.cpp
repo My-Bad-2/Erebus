@@ -1,5 +1,6 @@
 module erebus.kernel;
 
+import erebus.containers;
 import std;
 import :base;
 import :hal_core;
@@ -25,9 +26,6 @@ constinit sched::Mutex g_evacuation_lock{};
 
 // Rounds of moving and draining before a block that keeps filling up again is given up on.
 constexpr int EVACUATION_ROUNDS = 4;
-
-// Partly used blocks compact() looks at, at most.
-constexpr std::size_t MAX_CANDIDATES = 8;
 
 // What a block holds, as far as a look without locks can tell.
 struct Census {
@@ -343,13 +341,38 @@ bool compact(std::uint32_t node_id, std::uint8_t order) noexcept {
     return true;
   }
 
-  std::array<std::uint64_t, MAX_CANDIDATES> candidates{};
+  constexpr std::size_t INLINE_CANDIDATES = 32;
+  std::array<std::uint64_t, INLINE_CANDIDATES> inline_candidates{};
+  klib::Vector<std::uint64_t> dyn_candidates{};
+  std::span<std::uint64_t> candidates = inline_candidates;
+
+  std::size_t bound = zone.compaction_candidate_bound(order);
+  if (bound > INLINE_CANDIDATES && dyn_candidates.resize(bound)) {
+    candidates = std::span{dyn_candidates.data(), dyn_candidates.size()};
+  }
+
   std::size_t found = zone.compaction_candidates(order, candidates);
+  if (found == 0) {
+    return zone.has_free_block(order);
+  }
+
+  auto cand_end = candidates.begin() + static_cast<std::ptrdiff_t>(found);
+  std::sort(candidates.begin(), cand_end);
+  auto unique_end = std::unique(candidates.begin(), cand_end);
+  std::size_t unique_count =
+      static_cast<std::size_t>(std::distance(candidates.begin(), unique_end));
 
   // The fewest pages to move first. Blocks with something stuck in them are no use at all.
-  std::array<std::pair<std::uint64_t, std::uint64_t>, MAX_CANDIDATES> ranked{};
+  using Ranked = std::pair<std::uint64_t, std::uint64_t>;
+  std::array<Ranked, INLINE_CANDIDATES> inline_ranked{};
+  klib::Vector<Ranked> dyn_ranked{};
+  std::span<Ranked> ranked = inline_ranked;
+  if (unique_count > INLINE_CANDIDATES && dyn_ranked.resize(unique_count)) {
+    ranked = std::span{dyn_ranked.data(), dyn_ranked.size()};
+  }
+
   std::size_t usable = 0;
-  for (std::size_t i = 0; i < found; ++i) {
+  for (std::size_t i = 0; i < unique_count && usable < ranked.size(); ++i) {
     if (Census census = take_census(candidates[i], order); !census.stuck) {
       ranked[usable++] = {census.movable, candidates[i]};
     }

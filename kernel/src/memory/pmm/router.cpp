@@ -49,7 +49,7 @@ void Router::initialize(std::uint32_t active_nodes, NumaNode** nodes_array,
       }
 
       std::uint32_t latency = slit_latencies[source_id * active_nodes + target_id];
-      if (latency > MAX_ACCEPTABLE_LATENCY_NS) {
+      if (latency == std::numeric_limits<std::uint32_t>::max()) {
         continue;
       }
 

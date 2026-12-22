@@ -19,14 +19,8 @@ export import :sched_sync;
 import std;
 
 export namespace kernel::hw::iommu::amd::detail {
-using iommu::detail::MAX_IOAPICS;
-using iommu::detail::MAX_RESERVED;
-using iommu::detail::MAX_UNITS;
 using Range = iommu::detail::SourceRange;
-inline constexpr std::size_t MAX_RANGES = 32;
-inline constexpr std::size_t MAX_TABLES = 256;
-inline constexpr std::size_t MAX_SEGMENTS = 4;
-inline constexpr std::uint32_t MAX_PASID_BITS = 16;
+inline constexpr std::uint32_t MAX_PASID_BITS = 20;
 
 struct IoApic {
   std::uint8_t id;
@@ -43,8 +37,7 @@ struct alignas(std::hardware_destructive_interference_size) Unit {
   bool iotlb{false};
   bool efr_sup{false};
   bool enabled{false};
-  std::array<Range, MAX_RANGES> ranges{};
-  std::size_t range_count{0};
+  klib::Vector<Range> ranges{};
 
   alignas(std::hardware_destructive_interference_size) utils::QSpinlock lock{};
   std::uint64_t* commands{nullptr};
@@ -87,16 +80,12 @@ struct GuestDevice {
 
 using Guard = utils::PreemptGuard<utils::QSpinlock>;
 
-extern std::array<Unit, MAX_UNITS> g_units;
+extern Unit* g_units;
 extern std::size_t g_unit_count;
-extern std::array<IoApic, MAX_IOAPICS> g_ioapics;
-extern std::size_t g_ioapic_count;
-extern std::array<ReservedRegion, MAX_RESERVED> g_reserved;
-extern std::size_t g_reserved_count;
-extern std::array<RemapTable, MAX_TABLES> g_tables;
-extern std::size_t g_table_count;
-extern std::array<DeviceTable, MAX_SEGMENTS> g_device_tables;
-extern std::size_t g_device_table_count;
+extern klib::Vector<IoApic> g_ioapics;
+extern klib::Vector<ReservedRegion> g_reserved;
+extern klib::Vector<RemapTable> g_tables;
+extern klib::Vector<DeviceTable> g_device_tables;
 extern std::uint64_t* g_wait_page;
 extern memory::vmm::IoPageTable* g_empty;
 extern bool g_wide_entries;
@@ -116,7 +105,7 @@ extern std::uint32_t g_guest_capacity;
 extern utils::QSpinlock g_table_lock;
 
 [[nodiscard]] inline std::uint32_t index_of(const Unit& unit) noexcept {
-  return static_cast<std::uint32_t>(&unit - g_units.data());
+  return static_cast<std::uint32_t>(&unit - g_units);
 }
 
 [[nodiscard]] inline std::uint64_t* new_table(std::uint8_t order = 0) noexcept {
@@ -130,9 +119,9 @@ extern utils::QSpinlock g_table_lock;
 }
 
 [[nodiscard]] inline std::uint64_t* device_table(std::uint16_t segment) noexcept {
-  for (std::size_t i = 0; i < g_device_table_count; ++i) {
-    if (g_device_tables[i].segment == segment) {
-      return g_device_tables[i].entries;
+  for (const DeviceTable& dt : g_device_tables) {
+    if (dt.segment == segment) {
+      return dt.entries;
     }
   }
 
@@ -151,11 +140,11 @@ extern utils::QSpinlock g_table_lock;
 
 // One locked cmpxchg16b so the hardware never reads a torn 128-bit pair. Requires 16B alignment.
 inline void store_both(std::uint64_t* at, std::uint64_t low, std::uint64_t high) noexcept {
-  auto* both = reinterpret_cast<__uint128_t*>(at);
-  auto wanted = (static_cast<__uint128_t>(high) << 64) | low;
-  auto seen = (static_cast<__uint128_t>(at[1]) << 64) | at[0];
+  auto* both = reinterpret_cast<std::uint128_t*>(at);
+  auto wanted = (static_cast<std::uint128_t>(high) << 64) | low;
+  auto seen = (static_cast<std::uint128_t>(at[1]) << 64) | at[0];
 
-  for (__uint128_t was = __sync_val_compare_and_swap(both, seen, wanted); was != seen;
+  for (std::uint128_t was = __sync_val_compare_and_swap(both, seen, wanted); was != seen;
        was = __sync_val_compare_and_swap(both, seen, wanted)) {
     seen = was;
   }

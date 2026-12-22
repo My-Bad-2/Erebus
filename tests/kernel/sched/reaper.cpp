@@ -99,6 +99,6 @@ KTEST(Reaper, keeps_up_with_threads_ending_everywhere) {
   KEXPECT_EQ(started, ROUNDS * cpus);
   KEXPECT(wait_for([&] { return sched::reaper::reaped_count() >= reaped + started; }));
   KEXPECT_GT(Thread::stack_cache_stats().reused, reused);
-  KEXPECT_LE(Thread::stack_cache_stats().cached, Thread::STACK_CACHE_SIZE);
+  KEXPECT_LE(Thread::stack_cache_stats().cached, Thread::stack_cache_limit());
 }
 }  // namespace kernel::testing

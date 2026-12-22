@@ -11,6 +11,7 @@ export import :concepts;
 export import :extent_map;
 export import :format;
 export import :volume_types;
+export import :lz4;
 
 export namespace orbis {
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
@@ -207,6 +208,16 @@ class Volume {
       }
 
       m_committed = true;
+      if (m_vol.m_tx_depth == 0) {
+        if (m_vol.m_dirty && !m_vol.m_dirty_timer_armed) {
+          m_vol.m_dirty_since_ns = m_vol.m_rt.now_ns();
+          m_vol.m_dirty_timer_armed = true;
+        }
+
+        // Best-effort post-commit writeback throttle and memory-pressure response.
+        (void)m_vol.maybe_throttle_writeback();
+      }
+
       return {};
     }
 
@@ -219,7 +230,12 @@ class Volume {
         m_vol.m_block_cache.abort_tx(m_snap.tx_id);
       }
 
+      // Preserve monotonic next_extent_gen across rollbacks so AEAD nonces are never reused.
+      std::uint64_t high_ext_gen = m_vol.m_sb.next_extent_gen;
       m_vol.m_sb = m_snap.sb;
+      if (high_ext_gen > m_vol.m_sb.next_extent_gen) {
+        m_vol.m_sb.next_extent_gen = high_ext_gen;
+      }
       m_vol.m_dirty = m_snap.dirty;
       m_vol.m_refcounts_dirty = m_snap.refcounts_dirty;
       m_vol.m_next_snap_id = m_snap.next_snap_id;
@@ -326,10 +342,21 @@ class Volume {
   SessionTxMap m_session_txs;
 
   // Volume state flags
+  VolumeKey m_smk{};
   std::uint32_t m_tx_depth{0};
   bool m_mounted{false};
   bool m_read_only{false};
   bool m_dirty{false};
+  bool m_unlocked{false};
+
+  // R6 Dirty-epoch writeback throttler & memory-pressure bell
+  DirtyThrottlePolicy m_throttle_policy{};
+  std::uint64_t m_dirty_since_ns{0};
+  std::uint64_t m_throttled_flushes{0};
+  std::uint64_t m_throttled_syncs{0};
+  std::uint64_t m_pressure_reclaims{0};
+  bool m_dirty_timer_armed{false};
+  bool m_in_throttle{false};
 
   [[nodiscard]] Result<std::uint32_t> sectors_per_block() const noexcept {
     std::uint32_t sec_sz = m_dev.sector_size();
@@ -799,13 +826,6 @@ class Volume {
       std::uint64_t ino, std::uint64_t logical_off) noexcept;
   [[nodiscard]] Result<std::uint16_t> next_extent_disambiguator(std::uint64_t ino,
                                                                 std::uint64_t blk_off) noexcept;
-  [[nodiscard]] Result<void> read_and_verify_extent_slice(const ExtentPtr& ext,
-                                                          std::uint64_t rel_blk_idx,
-                                                          std::size_t in_blk,
-                                                          std::span<std::byte> out) noexcept;
-  [[nodiscard]] Result<void> read_and_verify_extent_block(const ExtentPtr& ext,
-                                                          std::uint64_t rel_blk_idx,
-                                                          std::span<std::byte> out_block) noexcept;
   [[nodiscard]] Result<void> promote_inline_to_extent(std::uint64_t ino, InodeVal& inode,
                                                       std::uint64_t gen, AllocClass cls) noexcept;
   [[nodiscard]] Result<void> erase_extents_in_range(std::uint64_t ino, std::uint64_t range_start,
@@ -862,6 +882,43 @@ class Volume {
                                                std::string_view name2 = {},
                                                std::span<const std::byte> payload = {}) noexcept;
 
+  [[nodiscard]] std::array<std::byte, 24> build_smk_wrap_aad(
+      std::uint32_t version, std::uint32_t key_epoch) const noexcept;
+  [[nodiscard]] VolumeKey derive_inode_key(std::uint64_t ino) const noexcept;
+  [[nodiscard]] ulib::crypto::xchacha20_poly1305::Nonce derive_extent_nonce(
+      std::uint64_t ino, std::uint64_t logical_offset, std::uint64_t ext_gen) const noexcept;
+  [[nodiscard]] std::array<std::byte, 58> build_extent_aad(std::uint64_t ino,
+                                                           std::uint64_t logical_offset,
+                                                           const ExtentPtr& ext,
+                                                           ValFlags flags) const noexcept;
+
+  [[nodiscard]] Result<std::pair<ExtentPtr, ValFlags>> write_transformed_extent(
+      std::uint64_t ino, std::uint64_t logical_offset, std::span<const std::byte> plaintext,
+      AllocClass cls) noexcept;
+
+  [[nodiscard]] Result<void> read_and_verify_extent_range(std::uint64_t ino,
+                                                          std::uint64_t ext_start_off,
+                                                          const ExtentPtr& ext, ValFlags flags,
+                                                          std::uint64_t byte_off_in_ext,
+                                                          std::span<std::byte> out) noexcept;
+
+  [[nodiscard]] Result<void> read_and_verify_extent_slice(
+      std::uint64_t ino, std::uint64_t ext_start_off, const ExtentPtr& ext, ValFlags flags,
+      std::uint64_t rel_blk_idx, std::size_t in_blk, std::span<std::byte> out) noexcept;
+
+  [[nodiscard]] Result<void> read_and_verify_extent_block(std::uint64_t ino,
+                                                          std::uint64_t ext_start_off,
+                                                          const ExtentPtr& ext, ValFlags flags,
+                                                          std::uint64_t rel_blk_idx,
+                                                          std::span<std::byte> out_block) noexcept;
+
+  [[nodiscard]] Result<Checksum256> compute_verity_root(std::uint64_t ino,
+                                                        std::uint64_t file_size) noexcept;
+
+  [[nodiscard]] Result<PressureReclaimStats> handle_memory_pressure_locked(
+      MemoryPressure level) noexcept;
+  [[nodiscard]] Result<void> maybe_throttle_writeback() noexcept;
+
  public:
   Volume(Dev& dev, Cache& cache, Rt& rt,
          std::size_t cache_pages = DEFAULT_BLOCK_CACHE_PAGES) noexcept
@@ -880,7 +937,10 @@ class Volume {
         m_dirty_refcounts{PageCacheAllocator<Cache>{cache}},
         m_session_txs{PageCacheAllocator<Cache>{cache}} {}
 
-  ~Volume() noexcept { clear_session_txs(); }
+  ~Volume() noexcept {
+    lock_volume();
+    clear_session_txs();
+  }
 
   Volume(const Volume&) = delete;
   Volume& operator=(const Volume&) = delete;
@@ -905,6 +965,17 @@ class Volume {
 
   [[nodiscard]] static constexpr Key snapshot_key(std::uint32_t snap_id) noexcept {
     return Key{SNAP_OBJECT_ID, snap_id, snap_id, 0, RecordType::Policy, KeyFlags::None};
+  }
+
+  [[nodiscard]] bool is_encrypted() const noexcept {
+    return m_sb.default_enc_algo != EncAlgo::None;
+  }
+
+  [[nodiscard]] bool is_unlocked() const noexcept { return !is_encrypted() || m_unlocked; }
+  [[nodiscard]] VolumePolicyFlags policy_flags() const noexcept { return m_sb.crypto.policy_flags; }
+
+  [[nodiscard]] CompressionCodec default_compression() const noexcept {
+    return m_sb.crypto.default_compression;
   }
 
   [[nodiscard]] static constexpr Result<void> check_mutable(const InodeVal& inode) noexcept {
@@ -1038,5 +1109,46 @@ class Volume {
   [[nodiscard]] Result<void> tx_abort(std::uint64_t owner_id, std::uint64_t tx_id) noexcept;
   std::size_t tx_rollback_owner(std::uint64_t owner_id) noexcept;
   [[nodiscard]] Result<void> tx_commit(std::uint64_t owner_id, std::uint64_t tx_id) noexcept;
+
+  [[nodiscard]] Result<void> unlock_volume(VolumeKeyView kek) noexcept;
+  void lock_volume() noexcept;
+  [[nodiscard]] Result<void> set_volume_compression(CompressionCodec codec) noexcept;
+  [[nodiscard]] Result<void> set_strict_confidential(bool enabled) noexcept;
+
+  [[nodiscard]] static constexpr Key verity_key(std::uint64_t ino) noexcept {
+    return Key{ino, VERITY_POLICY_OFFSET, 0, 0, RecordType::Policy, KeyFlags::None};
+  }
+
+  [[nodiscard]] Result<Checksum256> enable_verity(std::uint64_t ino) noexcept;
+  [[nodiscard]] Result<FsVerityDescriptor> read_verity_descriptor(std::uint64_t ino) noexcept;
+  [[nodiscard]] Result<Checksum256> measure_verity(std::uint64_t ino) noexcept;
+  [[nodiscard]] Result<void> verify_verity(std::uint64_t ino) noexcept;
+
+  void set_dirty_throttle_policy(const DirtyThrottlePolicy& policy) noexcept {
+    DirtyThrottlePolicy clean = policy;
+    if (clean.enabled) {
+      clean.soft_dirty_percent = std::clamp<std::uint8_t>(clean.soft_dirty_percent, 1, 100);
+      clean.hard_dirty_percent =
+          std::clamp<std::uint8_t>(clean.hard_dirty_percent, clean.soft_dirty_percent, 100);
+    }
+
+    m_throttle_policy = clean;
+  }
+
+  [[nodiscard]] const DirtyThrottlePolicy& dirty_throttle_policy() const noexcept {
+    return m_throttle_policy;
+  }
+
+  [[nodiscard]] WritebackStats writeback_stats() const noexcept {
+    return WritebackStats{
+        .dirty_since_ns = m_dirty_since_ns,
+        .throttled_flushes = m_throttled_flushes,
+        .throttled_syncs = m_throttled_syncs,
+        .pressure_reclaims = m_pressure_reclaims,
+    };
+  }
+
+  [[nodiscard]] Result<PressureReclaimStats> handle_memory_pressure(MemoryPressure level) noexcept;
+  [[nodiscard]] Result<PressureReclaimStats> poll_memory_pressure() noexcept;
 };
 }  // namespace orbis

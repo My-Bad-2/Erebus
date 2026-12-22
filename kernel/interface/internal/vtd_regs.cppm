@@ -48,9 +48,8 @@ inline constexpr std::uint64_t TABLE_ADDRESS = ~0xFFFul;
 
 inline constexpr std::uint64_t CONTEXT_DEVICE_TLB = 1u << 2;
 inline constexpr std::uint64_t CONTEXT_PASIDS = 1u << 3;
-inline constexpr std::uint64_t CONTEXT_DIRECTORY_SIZE = 2u << 9;  // PDTS: 2^(2 + 7) = 512 entries
 inline constexpr std::uint32_t PASIDS_PER_TABLE = 64;
-inline constexpr std::uint32_t MAX_PASID_BITS = 15;
+inline constexpr std::uint32_t MAX_PASID_BITS = 20;
 inline constexpr std::uint64_t PASID_WALKS_SNOOP = 1u << 23;
 
 inline constexpr std::uint32_t QUEUE_BYTES = 4096;

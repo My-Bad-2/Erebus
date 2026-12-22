@@ -298,18 +298,19 @@ struct FrequencyScaler {
 
   constexpr FrequencyScaler() noexcept = default;
   constexpr explicit FrequencyScaler(std::uint64_t hz) noexcept : freq_hz(hz) {
-    constexpr __uint128_t NS_PER_SEC = 1'000'000'000;
+    constexpr std::uint128_t NS_PER_SEC = 1'000'000'000;
     ns_to_ticks_mult = static_cast<std::uint64_t>(
-        ((static_cast<__uint128_t>(hz) << 32) + NS_PER_SEC / 2) / NS_PER_SEC);
+        ((static_cast<std::uint128_t>(hz) << 32) + NS_PER_SEC / 2) / NS_PER_SEC);
     ticks_to_ns_mult = hz != 0 ? static_cast<std::uint64_t>(((NS_PER_SEC << 32) + hz / 2) / hz) : 0;
   }
 
   [[nodiscard]] constexpr std::uint64_t ns_to_ticks(std::uint64_t ns) const noexcept {
-    return static_cast<std::uint64_t>((static_cast<__uint128_t>(ns) * ns_to_ticks_mult) >> 32);
+    return static_cast<std::uint64_t>((static_cast<std::uint128_t>(ns) * ns_to_ticks_mult) >> 32);
   }
 
   [[nodiscard]] constexpr std::uint64_t ticks_to_ns(std::uint64_t ticks) const noexcept {
-    return static_cast<std::uint64_t>((static_cast<__uint128_t>(ticks) * ticks_to_ns_mult) >> 32);
+    return static_cast<std::uint64_t>((static_cast<std::uint128_t>(ticks) * ticks_to_ns_mult) >>
+                                      32);
   }
 };
 
@@ -723,8 +724,8 @@ class Lapic {
         return 0;
       }
 
-      auto ns = (static_cast<__uint128_t>(1ull << 60) * 1'000'000'000) / scaler.freq_hz;
-      return static_cast<std::uint64_t>(std::min<__uint128_t>(ns, (~0ull) / 2));
+      auto ns = (static_cast<std::uint128_t>(1ull << 60) * 1'000'000'000) / scaler.freq_hz;
+      return static_cast<std::uint64_t>(std::min<std::uint128_t>(ns, (~0ull) / 2));
     }
 
     return m_bus_scaler.freq_hz != 0 ? m_bus_scaler.ticks_to_ns(MAX_TIMER_COUNT) : 0;

@@ -346,10 +346,15 @@ AddressSpace::AddressSpace(VirtualAddress base_addr) noexcept {
     return enable_aslr ? crypto::random::below(limit) * PAGE_SIZE : 0;
   };
 
-  constexpr std::size_t REGION_BYTES = 32ul * 1024 * PAGE_SIZE_1GB;  // 32 TiB each
   constexpr VirtualAddress KERNEL_UPPER_LIMIT{0xFFFFFFFF00000000ul};
   VirtualAddress max_limit =
       base_addr.is_upper_half() ? KERNEL_UPPER_LIMIT : VirtualAddress{hw::user::user_space_end()};
+  std::size_t avail =
+      max_limit > base_addr ? static_cast<std::size_t>(max_limit.value() - base_addr.value()) : 0;
+  std::size_t region_bytes = klib::maths::align_down(avail / 2, PAGE_SIZE_1GB);
+  if (region_bytes == 0) {
+    region_bytes = avail / 2;
+  }
 
   // Cap strictly within this half so kernel VMAs never collide with the kernel image or wrap.
   auto offset = [base_addr, max_limit](std::size_t bytes) {
@@ -358,10 +363,10 @@ AddressSpace::AddressSpace(VirtualAddress base_addr) noexcept {
   };
 
   VirtualAddress heap_start = offset(get_entropy(1024));
-  VirtualAddress mmap_start = offset(REGION_BYTES + get_entropy(4096));
+  VirtualAddress mmap_start = offset(region_bytes + get_entropy(4096));
 
-  m_heap_region = {.start = heap_start, .limit = offset(REGION_BYTES), .bump = heap_start};
-  m_mmap_region = {.start = mmap_start, .limit = offset(2 * REGION_BYTES), .bump = mmap_start};
+  m_heap_region = {.start = heap_start, .limit = offset(region_bytes), .bump = heap_start};
+  m_mmap_region = {.start = mmap_start, .limit = offset(2 * region_bytes), .bump = mmap_start};
 }
 
 std::expected<AddressSpace*, Error> AddressSpace::create(VirtualAddress base_addr) noexcept {

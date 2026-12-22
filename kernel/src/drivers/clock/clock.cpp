@@ -80,8 +80,8 @@ struct Reference {
 
     std::uint64_t tsc_ticks = hw::read_tsc() - tsc_start;
 
-    auto numer = static_cast<__uint128_t>(tsc_ticks) * ref.hz_num;
-    auto denom = static_cast<__uint128_t>(ticks) * ref.hz_den;
+    auto numer = static_cast<std::uint128_t>(tsc_ticks) * ref.hz_num;
+    auto denom = static_cast<std::uint128_t>(ticks) * ref.hz_den;
     sample = static_cast<std::uint64_t>((numer + denom / 2) / denom);
   }
 

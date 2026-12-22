@@ -1,6 +1,7 @@
 module erebus.kernel;
 
 import erebus.base;
+import erebus.containers;
 import std;
 import :base;
 import :devices;
@@ -24,8 +25,6 @@ import :vma;
 
 namespace kernel::core::syscall::handlers {
 namespace {
-constexpr std::size_t MAX_DMA_SEGMENTS = 32;
-
 // A PCI function as user code names it: segment << 16 | requester ID.
 [[nodiscard]] std::expected<hw::iommu::Source, Error> function_arg(std::uint64_t raw) noexcept {
   if (raw > 0xFFFFFFFF) [[unlikely]] {
@@ -158,8 +157,9 @@ std::int64_t dev_dma_alloc(const Frame& frame) noexcept {
   }
 
   memory::VirtualAddress segments_at = frame.address<3>();
-  std::size_t wanted = segments_at.is_null() ? 0 : std::min(frame.arg<4>(), MAX_DMA_SEGMENTS);
-  if (!hw::user::is_user_range(segments_at, wanted * sizeof(ipc::DmaSegment))) [[unlikely]] {
+  std::size_t req_count = segments_at.is_null() ? 0 : frame.arg<4>();
+  auto req_bytes = klib::maths::checked_mul(req_count, sizeof(ipc::DmaSegment));
+  if (!req_bytes || !hw::user::is_user_range(segments_at, *req_bytes)) [[unlikely]] {
     return encode_error(Error::InvalidArgument);
   }
 
@@ -185,8 +185,25 @@ std::int64_t dev_dma_alloc(const Frame& frame) noexcept {
     domain = std::move(*held_domain);
   }
 
-  std::array<ipc::DmaSegment, MAX_DMA_SEGMENTS> segments{};
-  std::span<ipc::DmaSegment> wanted_segments = std::span{segments}.first(wanted);
+  // Bound the kernel buffer by both caller request and actual buffer page count (capped by quota).
+  std::size_t max_pages =
+      klib::maths::div_round_up(std::min(*size, pool->object->quota()), memory::PAGE_SIZE);
+  std::size_t wanted = std::min(req_count, max_pages);
+
+  constexpr std::size_t INLINE_DMA_SEGMENTS = 32;
+  std::array<ipc::DmaSegment, INLINE_DMA_SEGMENTS> inline_segments{};
+  klib::Vector<ipc::DmaSegment> dyn_segments{};
+  std::span<ipc::DmaSegment> wanted_segments;
+  if (wanted <= INLINE_DMA_SEGMENTS) {
+    wanted_segments = std::span{inline_segments}.first(wanted);
+  } else {
+    if (!dyn_segments.resize(wanted)) [[unlikely]] {
+      return encode_error(Error::OutOfMemory);
+    }
+
+    wanted_segments = std::span{dyn_segments.data(), wanted};
+  }
+
   auto buffer = pool->object->allocate(**space, pool->rights, *size, true, *cache, wanted_segments,
                                        domain ? &*domain->object : nullptr,
                                        domain ? domain->rights : ipc::CapRights::None);

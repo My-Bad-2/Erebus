@@ -22,11 +22,7 @@ export import :sched_sync;
 import std;
 
 export namespace kernel::hw::iommu::vtd::detail {
-using iommu::detail::MAX_IOAPICS;
-using iommu::detail::MAX_RESERVED;
-using iommu::detail::MAX_UNITS;
 using Range = iommu::detail::SourceRange;
-inline constexpr std::size_t MAX_SCOPES = 32;
 
 struct IoApicScope {
   std::uint8_t id;
@@ -46,10 +42,8 @@ struct alignas(std::hardware_destructive_interference_size) Unit {
   bool coherent_walks{true};
   Caps caps{};
 
-  std::array<Range, MAX_SCOPES> scopes{};
-  std::size_t scope_count{0};
-  std::array<IoApicScope, MAX_IOAPICS> ioapics{};
-  std::size_t ioapic_count{0};
+  klib::Vector<Range> scopes{};
+  klib::Vector<IoApicScope> ioapics{};
 
   std::uint64_t* root{nullptr};
   std::array<std::uint64_t*, 512> contexts{};
@@ -74,11 +68,10 @@ struct alignas(std::hardware_destructive_interference_size) Unit {
 
 using Guard = utils::PreemptGuard<utils::QSpinlock>;
 
-extern std::array<Unit, MAX_UNITS> g_units;
+extern Unit* g_units;
 extern std::uint64_t* g_wait_page;
 extern std::size_t g_unit_count;
-extern std::array<ReservedRegion, MAX_RESERVED> g_reserved;
-extern std::size_t g_reserved_count;
+extern klib::Vector<ReservedRegion> g_reserved;
 
 extern std::uint8_t g_levels;
 extern bool g_coherent;
@@ -92,10 +85,13 @@ extern bool g_nested;
 extern bool g_passthrough;
 extern bool g_needs_after_map;
 extern std::uint32_t g_pasid_limit;
+extern std::uint8_t g_pasid_dir_pdts;
+extern std::size_t g_pasid_dir_entries;
+extern std::uint8_t g_pasid_dir_order;
 extern std::uint64_t g_iova_limit;
 
 [[nodiscard]] inline std::uint32_t index_of(const Unit& unit) noexcept {
-  return static_cast<std::uint32_t>(&unit - g_units.data());
+  return static_cast<std::uint32_t>(&unit - g_units);
 }
 
 [[nodiscard]] inline std::uint64_t* new_table(std::uint8_t order = 0) noexcept {

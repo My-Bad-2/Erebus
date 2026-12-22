@@ -12,6 +12,10 @@ struct FormatOptions {
   std::string_view label{"orbis"};
   std::uint64_t segment_bytes{DEFAULT_SEGMENT_BYTES};
   std::uint32_t reserved_meta_percent{4};
+  EncAlgo enc_algo{EncAlgo::None};
+  CompressionCodec compression{CompressionCodec::None};
+  VolumePolicyFlags policy_flags{VolumePolicyFlags::None};
+  std::optional<VolumeKey> kek{};
 };
 
 struct DirEntryView {
@@ -212,5 +216,26 @@ struct SessionTxSlot {
     capacity = *aligned;
     return {};
   }
+};
+
+struct DirtyThrottlePolicy {
+  std::uint8_t soft_dirty_percent{50};  // Flush dirty CoW pages via BlockCache
+  std::uint8_t hard_dirty_percent{75};  // Trigger full sync() when auto_checkpoint is true
+  std::uint64_t max_epoch_age_ns{5'000'000'000};  // 5s dirty epoch age (auto_checkpoint = true)
+  bool enabled{false};
+  bool auto_checkpoint{false};  // Off by default for deterministic unit tests; enabled in server
+};
+
+struct WritebackStats {
+  std::uint64_t dirty_since_ns{0};
+  std::uint64_t throttled_flushes{0};
+  std::uint64_t throttled_syncs{0};
+  std::uint64_t pressure_reclaims{0};
+};
+
+struct PressureReclaimStats {
+  std::size_t flushed_dirty_pages{0};
+  std::size_t reclaimed_clean_pages{0};
+  bool synced_epoch{false};
 };
 }  // namespace orbis

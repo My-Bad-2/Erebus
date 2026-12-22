@@ -99,7 +99,19 @@ class BPlusTree {
   using ReadGuard = typename Lock::ReadGuard;
   using WriteGuard = typename Lock::WriteGuard;
 
-  static constexpr std::size_t MAX_SPARE_NODES = 32;
+  static consteval std::size_t calc_max_spare_nodes() noexcept {
+    std::size_t height = 2;
+    std::size_t min_entries = 2 * MIN_KEYS;
+    constexpr std::size_t fanout = MIN_KEYS + 1;
+    while (min_entries <= std::numeric_limits<std::size_t>::max() / fanout) {
+      min_entries *= fanout;
+      ++height;
+    }
+
+    return height + 2;
+  }
+
+  static constexpr std::size_t MAX_SPARE_NODES = calc_max_spare_nodes();
 
   struct SparePool {
     Alloc& alloc;

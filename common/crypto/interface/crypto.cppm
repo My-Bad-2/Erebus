@@ -5,3 +5,4 @@ export import :blake2b;
 export import :blake3;
 export import :chacha20;
 export import :siphash;
+export import :aead;

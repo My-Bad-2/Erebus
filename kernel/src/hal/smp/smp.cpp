@@ -310,6 +310,7 @@ bool uses_cluster_destinations() noexcept { return g_cluster_dest; }
 void set_ap_main(void (*const main)() noexcept) noexcept { g_ap_main = main; }
 
 void initialize(memory::VirtualAddress bsp_stack_top) noexcept {
+  profile_manager.refresh_bsp_after_heap();
   const limine_mp_response* resp = boot::mp_request.response;
   g_reported = resp && resp->cpu_count != 0 ? static_cast<std::uint32_t>(resp->cpu_count) : 1;
   g_possible = possible_cpus();

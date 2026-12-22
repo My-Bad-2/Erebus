@@ -12,18 +12,30 @@ inline constexpr std::string_view DEFAULT_MOUNT_POINT = "/data";
 inline constexpr std::uint32_t DISCOVERY_MAX_ATTEMPTS = 60;
 inline constexpr std::uint64_t DISCOVERY_POLL_NS = 50 * 1000 * 1000;  // 50 ms
 
-struct ServerCtx {
+struct WorkerCtx {
   sys::CapId ep{sys::NULL_CAP};
   sys::CapId doorbell{sys::NULL_CAP};
-  vfs_server::FsServer* server{nullptr};
+  orbis_srv::OrbisDispatcher* dispatcher{nullptr};
+  bool pager_lane{false};
 };
 
 void server_worker(void* raw) noexcept {
-  auto* ctx = static_cast<ServerCtx*>(raw);
+  auto* ctx = static_cast<WorkerCtx*>(raw);
   rt::rpc::Server rpc_server{ctx->ep, ctx->doorbell};
-  (void)rpc_server.run(
-      [&](const rt::rpc::Request& req) noexcept { return ctx->server->handle_rpc(req); },
-      [&](std::uint64_t bits) noexcept { ctx->server->handle_doorbell(bits); });
+
+  if (ctx->pager_lane) {
+    (void)rpc_server.run(
+        [&](const rt::rpc::Request& req) noexcept {
+          return ctx->dispatcher->handle_pager_rpc(req);
+        },
+        [](std::uint64_t) noexcept {});
+  } else {
+    (void)rpc_server.run(
+        [&](const rt::rpc::Request& req) noexcept {
+          return ctx->dispatcher->handle_general_rpc(req);
+        },
+        [&](std::uint64_t bits) noexcept { ctx->dispatcher->handle_doorbell(bits); });
+  }
 }
 
 [[nodiscard]] sys::Result<rt::UniqueCap> connect_service_cap(
@@ -140,11 +152,16 @@ int main() noexcept {
   }
 
   auto fs_ep = sys::cap::create_endpoint();
+  auto pager_ep = sys::cap::create_endpoint();
   auto doorbell = sys::cap::create_notification();
-  if (!fs_ep || !doorbell) {
+  if (!fs_ep || !pager_ep || !doorbell) {
     rt::log::error("failed to create FS endpoint/doorbell");
     if (fs_ep) {
       (void)sys::cap::remove(sys::NULL_CAP, *fs_ep);
+    }
+
+    if (pager_ep) {
+      (void)sys::cap::remove(sys::NULL_CAP, *pager_ep);
     }
 
     if (doorbell) {
@@ -159,6 +176,7 @@ int main() noexcept {
   }
 
   rt::UniqueCap fs_ep_guard{*fs_ep};
+  rt::UniqueCap pager_ep_guard{*pager_ep};
   rt::UniqueCap doorbell_guard{*doorbell};
 
   // Snapshot volume metadata before spawning the worker thread to avoid racing with RPC traffic.
@@ -178,15 +196,21 @@ int main() noexcept {
   int exit_code = 0;
   {
     vfs_server::FsServer fs_server{backend, *doorbell, mount_flags};
-    ServerCtx srv_ctx{
-        .ep = *fs_ep,
-        .doorbell = *doorbell,
-        .server = &fs_server,
-    };
+    orbis_srv::OrbisDispatcher dispatcher{fs_server, backend, page_cache};
 
-    auto worker = rt::Thread::spawn("orbis-fs", server_worker, &srv_ctx);
-    if (!worker) {
-      rt::log::error("failed to spawn FS worker thread: {}", sys::to_string(worker.error()));
+    // Worker 0 binds the IoRing doorbell; Worker 1 serves concurrent general RPCs;
+    // Pager worker serves the isolated high-priority Pager/Fault lane.
+    std::array<WorkerCtx, 3> ctxs{{
+        {.ep = *fs_ep, .doorbell = *doorbell, .dispatcher = &dispatcher, .pager_lane = false},
+        {.ep = *fs_ep, .doorbell = sys::NULL_CAP, .dispatcher = &dispatcher, .pager_lane = false},
+        {.ep = *pager_ep, .doorbell = sys::NULL_CAP, .dispatcher = &dispatcher, .pager_lane = true},
+    }};
+
+    auto w0 = rt::Thread::spawn("orbis-fs-0", server_worker, &ctxs[0]);
+    auto w1 = rt::Thread::spawn("orbis-fs-1", server_worker, &ctxs[1]);
+    auto wp = rt::Thread::spawn("orbis-pager", server_worker, &ctxs[2]);
+    if (!w0 || !w1 || !wp) {
+      rt::log::error("failed to spawn Orbis worker pool");
       exit_code = 1;
     } else {
       auto vfs_cap = connect_service_cap(rt::vfs::MGR_SERVICE_NAME);
@@ -204,23 +228,33 @@ int main() noexcept {
           exit_code = 1;
         } else {
           mount_id = *mid;
-          rt::log::info("mounted '{}' (label='{}', gen={}, free={}/{} blocks, ro={})",
+          rt::log::info("mounted '{}' (label='{}', gen={}, free={}/{} blocks, ro={}, workers=2+1)",
                         DEFAULT_MOUNT_POINT, label_copy,
                         initial_stats ? initial_stats->generation : 0,
                         initial_stats ? initial_stats->user_free_blocks : 0,
                         initial_stats ? initial_stats->total_blocks : 0, initial_ro);
-          (void)worker->join();
+          (void)w0->join();
         }
 
         if (mount_id) {
           (void)vfs.unmount(*mount_id);
         }
       }
+    }
 
-      if (worker->joinable()) {
-        fs_ep_guard.revoke_and_reset();
-        (void)worker->join();
-      }
+    fs_ep_guard.revoke_and_reset();
+    pager_ep_guard.revoke_and_reset();
+    doorbell_guard.revoke_and_reset();
+    if (w0 && w0->joinable()) {
+      (void)w0->join();
+    }
+
+    if (w1 && w1->joinable()) {
+      (void)w1->join();
+    }
+
+    if (wp && wp->joinable()) {
+      (void)wp->join();
     }
   }
 

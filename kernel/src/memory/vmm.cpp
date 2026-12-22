@@ -49,10 +49,15 @@ struct DeviceBlock {
   std::uint64_t end;
 };
 
-// IOAPICs, IOMMU units, ECAM windows, the HPET and the local APIC, with room to spare.
-constexpr std::size_t MAX_DEVICE_BLOCKS = 64;
-std::array<DeviceBlock, MAX_DEVICE_BLOCKS> g_device_blocks{};
-std::atomic<std::size_t> g_device_block_count{0};
+struct DeviceBlockChunk {
+  static constexpr std::size_t CHUNK_SIZE = 16;
+  std::array<DeviceBlock, CHUNK_SIZE> blocks{};
+  std::atomic<std::size_t> count{0};
+  std::atomic<DeviceBlockChunk*> next{nullptr};
+};
+
+constinit DeviceBlockChunk g_first_device_chunk{};
+DeviceBlockChunk* g_tail_device_chunk{&g_first_device_chunk};
 utils::TicketSpinlock g_device_blocks_lock{};
 
 [[nodiscard]] constexpr CacheMode determine_cache_mode(std::uint64_t limine_type) noexcept {
@@ -202,13 +207,24 @@ std::expected<VirtualAddress, Error> map_device_registers(PhysicalAddress phys,
   // them. A block that can't be claimed isn't mapped; one that can't be mapped stays claimed.
   {
     utils::IrqSaveGuard guard{g_device_blocks_lock};
-    std::size_t count = g_device_block_count.load(std::memory_order_relaxed);
-    if (count == MAX_DEVICE_BLOCKS) [[unlikely]] {
-      return std::unexpected(Error::OutOfMemory);
+    DeviceBlockChunk* tail = g_tail_device_chunk;
+    std::size_t count = tail->count.load(std::memory_order_relaxed);
+    if (count == DeviceBlockChunk::CHUNK_SIZE) [[unlikely]] {
+      auto* next = static_cast<DeviceBlockChunk*>(
+          heap::kmalloc(sizeof(DeviceBlockChunk), alignof(DeviceBlockChunk)));
+      if (next == nullptr) [[unlikely]] {
+        return std::unexpected(Error::OutOfMemory);
+      }
+
+      std::construct_at(next);
+      tail->next.store(next, std::memory_order_release);
+      tail = next;
+      g_tail_device_chunk = next;
+      count = 0;
     }
 
-    g_device_blocks[count] = DeviceBlock{.start = base.value(), .end = end->value()};
-    g_device_block_count.store(count + 1, std::memory_order_release);
+    tail->blocks[count] = DeviceBlock{.start = base.value(), .end = end->value()};
+    tail->count.store(count + 1, std::memory_order_release);
   }
 
   return g_kernel_space->map_mmio(base, *span).transform([offset](VirtualAddress va) {
@@ -219,10 +235,13 @@ std::expected<VirtualAddress, Error> map_device_registers(PhysicalAddress phys,
 bool is_kernel_device(PhysicalAddress phys, std::size_t size) noexcept {
   std::uint64_t start = phys.value();
   std::uint64_t end = size > ~start ? ~0ul : start + size;
-  std::size_t count = g_device_block_count.load(std::memory_order_acquire);
-  for (std::size_t i = 0; i < count; ++i) {
-    if (start < g_device_blocks[i].end && g_device_blocks[i].start < end) {
-      return true;
+  for (const DeviceBlockChunk* chunk = &g_first_device_chunk; chunk != nullptr;
+       chunk = chunk->next.load(std::memory_order_acquire)) {
+    std::size_t count = chunk->count.load(std::memory_order_acquire);
+    for (std::size_t i = 0; i < count; ++i) {
+      if (start < chunk->blocks[i].end && chunk->blocks[i].start < end) {
+        return true;
+      }
     }
   }
 

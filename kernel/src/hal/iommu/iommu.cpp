@@ -34,8 +34,7 @@ namespace {
 Status g_status{};
 
 // Domain IDs in use, a bit each. 0 is never handed out.
-constexpr std::size_t MAX_DOMAIN_IDS = (1 << 12);
-std::uint64_t g_domain_ids[MAX_DOMAIN_IDS / 64]{1};
+klib::Vector<std::uint64_t> g_domain_ids{};
 utils::QSpinlock g_domain_id_lock{};
 
 std::atomic<std::uint64_t> g_faults{0};
@@ -228,8 +227,15 @@ void record_fault(const Fault& fault) noexcept {
 
 std::uint16_t take_domain_id(std::uint32_t limit) noexcept {
   utils::IrqSaveGuard guard{g_domain_id_lock};
-  std::size_t ids = std::min<std::size_t>(limit, MAX_DOMAIN_IDS);
-  for (std::size_t word = 0; word * 64 < ids; ++word) {
+  std::size_t ids = std::min<std::size_t>(limit, std::size_t{1} << 16);
+  std::size_t words = klib::maths::div_round_up(ids, std::size_t{64});
+  for (std::size_t word = 0; word < words; ++word) {
+    if (word == g_domain_ids.size()) {
+      if (!g_domain_ids.push_back(word == 0 ? 1 : 0)) [[unlikely]] {
+        return 0;
+      }
+    }
+
     if (std::uint64_t free = ~g_domain_ids[word]; free != 0) {
       auto bit = static_cast<std::size_t>(std::countr_zero(free));
       if (word * 64 + bit >= ids) {
@@ -245,8 +251,8 @@ std::uint16_t take_domain_id(std::uint32_t limit) noexcept {
 }
 
 void give_domain_id(std::uint16_t id) noexcept {
-  KASSERT(id != 0 && id < MAX_DOMAIN_IDS);
   utils::IrqSaveGuard guard{g_domain_id_lock};
+  KASSERT(id != 0 && id / 64 < g_domain_ids.size());
   g_domain_ids[id / 64] &= ~(std::uint64_t{1} << (id % 64));
 }
 }  // namespace detail
