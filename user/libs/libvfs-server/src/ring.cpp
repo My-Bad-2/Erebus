@@ -30,6 +30,11 @@ rt::vfs::FsCqe FsServer::process_sqe(RingSlot& r, const rt::vfs::FsSqe& sqe) noe
         r.last_handle = h;
       }
 
+      if (h->snap_id != 0) [[unlikely]] {
+        cqe.status = sys::Error::AccessDenied;
+        return cqe;
+      }
+
       node_id = h->node_id;
     } else if (!rt::vfs::has_right(root_rights(r.badge_flags), Rights::Admin)) [[unlikely]] {
       cqe.status = sys::Error::AccessDenied;
@@ -83,7 +88,8 @@ rt::vfs::FsCqe FsServer::process_sqe(RingSlot& r, const rt::vfs::FsSqe& sqe) noe
   }
 
   auto buf_end = ulib::maths::checked_add(sqe.buf_offset, sqe.len);
-  if (!buf_end || *buf_end > b->size) [[unlikely]] {
+  auto file_end = ulib::maths::checked_add(sqe.file_offset, sqe.len);
+  if (!buf_end || *buf_end > b->size || !file_end) [[unlikely]] {
     cqe.status = sys::Error::OutOfBounds;
     return cqe;
   }
@@ -95,7 +101,9 @@ rt::vfs::FsCqe FsServer::process_sqe(RingSlot& r, const rt::vfs::FsSqe& sqe) noe
     }
 
     std::span<std::byte> dst{b->ptr + sqe.buf_offset, static_cast<std::size_t>(sqe.len)};
-    auto n = m_backend.read(h->node_id, sqe.file_offset, dst);
+    auto n = (h->snap_id != 0)
+                 ? m_backend.read_in_snapshot(h->snap_id, h->node_id, sqe.file_offset, dst)
+                 : m_backend.read(h->node_id, sqe.file_offset, dst);
     if (!n) [[unlikely]] {
       cqe.status = n.error();
       return cqe;
@@ -105,7 +113,7 @@ rt::vfs::FsCqe FsServer::process_sqe(RingSlot& r, const rt::vfs::FsSqe& sqe) noe
     return cqe;
   }
 
-  if (!rt::vfs::has_right(h->rights, Rights::Write)) [[unlikely]] {
+  if (h->snap_id != 0 || !rt::vfs::has_right(h->rights, Rights::Write)) [[unlikely]] {
     cqe.status = sys::Error::AccessDenied;
     return cqe;
   }
@@ -121,13 +129,34 @@ rt::vfs::FsCqe FsServer::process_sqe(RingSlot& r, const rt::vfs::FsSqe& sqe) noe
   return cqe;
 }
 
-bool FsServer::drain_ring(RingSlot* slot) noexcept {
+bool FsServer::drain_ring(RingSlot* slot, YieldCheckFn should_yield, void* yield_ctx,
+                          bool* yielded_out) noexcept {
   rt::vfs::FsSqe sqe{};
   bool pushed_any = false;
   std::size_t processed = 0;
+  if (yielded_out != nullptr) {
+    *yielded_out = false;
+  }
 
   while (true) {
     while (processed < MAX_DRAIN_BATCH) {
+      if (processed > 0 && should_yield != nullptr && should_yield(yield_ctx)) [[unlikely]] {
+        if (pushed_any) {
+          slot->ring.flush();
+        }
+
+        if (!m_self_bell.is_null()) {
+          m_requeue_buckets |= std::uint64_t{1} << slot->bucket;
+          (void)sys::ipc::signal(m_self_bell);
+        }
+
+        if (yielded_out != nullptr) {
+          *yielded_out = true;
+        }
+
+        return true;
+      }
+
       auto got = slot->ring.try_next_request(sqe);
       if (!got) [[unlikely]] {
         close_ring(slot);
@@ -182,7 +211,8 @@ bool FsServer::drain_ring(RingSlot* slot) noexcept {
   }
 }
 
-void FsServer::handle_doorbell(std::uint64_t bits) noexcept {
+void FsServer::handle_doorbell_impl(std::uint64_t bits, YieldCheckFn should_yield,
+                                    void* yield_ctx) noexcept {
   constexpr std::uint64_t BUCKET_MASK = (std::uint64_t{1} << DOORBELL_BUCKETS) - 1;
   std::uint64_t pending = (bits & BUCKET_MASK) | std::exchange(m_requeue_buckets, 0);
   while (pending != 0) {
@@ -194,10 +224,24 @@ void FsServer::handle_doorbell(std::uint64_t bits) noexcept {
 
     for (RingSlot* r = m_doorbell_buckets[bucket]; r != nullptr;) {
       RingSlot* next = r->bucket_next;
-      (void)drain_ring(r);
+      bool yielded = false;
+      (void)drain_ring(r, should_yield, yield_ctx, &yielded);
+      if (yielded) [[unlikely]] {
+        m_requeue_buckets |= pending | (std::uint64_t{1} << bucket);
+        if (!m_self_bell.is_null()) {
+          (void)sys::ipc::signal(m_self_bell);
+        }
+
+        return;
+      }
+
       r = next;
     }
   }
+}
+
+void FsServer::handle_doorbell(std::uint64_t bits) noexcept {
+  handle_doorbell_impl(bits, nullptr, nullptr);
 }
 
 Reply FsServer::handle_open_ring(const rt::rpc::Request& req, std::uint64_t owner,
@@ -224,6 +268,11 @@ Reply FsServer::handle_open_ring(const rt::rpc::Request& req, std::uint64_t owne
   req.release_caps(2);
 
   auto* slot = new RingSlot{};
+  if (slot == nullptr) [[unlikely]] {
+    (void)sys::cap::remove(sys::NULL_CAP, ring_vmo);
+    (void)sys::cap::remove(sys::NULL_CAP, client_bell);
+    return Reply::error(sys::Error::OutOfMemory);
+  }
 
   auto mapped = sys::mem::map_object(ring_vmo, sys::AccessFlags::ReadWrite, 0, ring_pages);
   if (!mapped) [[unlikely]] {
@@ -243,8 +292,13 @@ Reply FsServer::handle_open_ring(const rt::rpc::Request& req, std::uint64_t owne
   slot->client_bell = client_bell;
   slot->layout = static_cast<rt::vfs::RingLayout*>(*mapped);
   slot->ring = rt::IoRingDriver<rt::vfs::FsSqe, rt::vfs::FsCqe, rt::vfs::RING_CAPACITY>{
-      slot->layout, m_doorbell_notif, client_bell};
+      slot->layout,
+      m_doorbell_notif,
+      client_bell,
+  };
+
   m_rings.insert(*slot);
+  m_rings_by_owner.insert(*slot);
   link_bucket(*slot, bucket);
 
   rt::vfs::FsSqe pre_queued{};

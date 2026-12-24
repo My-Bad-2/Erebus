@@ -524,6 +524,7 @@ Result<void> Volume<Dev, Cache, Rt>::list_snapshots(Fn&& visitor) noexcept {
                                        .created_gen = sv.created_gen,
                                        .created_extent_gen = sv.created_extent_gen,
                                        .created_ns = sv.created_ns,
+                                       .flags = sv.flags,
                                        .name = sv.name_view(),
                                    });
                                  });

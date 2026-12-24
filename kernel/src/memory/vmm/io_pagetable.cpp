@@ -297,7 +297,7 @@ std::expected<IoPageTable*, Error> IoPageTable::create(IoPteFormat format, std::
     return std::unexpected(Error::InvalidArgument);
   }
 
-  auto* tree = new (std::nothrow_t{}) IoPageTable(format, levels, coherent);
+  auto* tree = new IoPageTable(format, levels, coherent);
   if (tree == nullptr) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }

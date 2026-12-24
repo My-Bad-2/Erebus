@@ -33,24 +33,59 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(dir.error());
   }
 
-  auto [dir_node_id, dir_rights] = *dir;
-
   if (body->rights == Rights::None) [[unlikely]] {
     return Reply::error(sys::Error::InvalidFlags);
   }
 
   // Strict monotonic rights attenuation: child rights must be a subset of parent dir rights.
-  if (!rt::vfs::is_subset(body->rights, dir_rights)) [[unlikely]] {
+  if (!rt::vfs::is_subset(body->rights, dir->rights)) [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  if (*path != "/" && !rt::vfs::has_right(dir_rights, Rights::Traverse)) [[unlikely]] {
+  if (*path != "/" && !rt::vfs::has_right(dir->rights, Rights::Traverse)) [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
+  }
+
+  // Snapshot directory capabilities only permit read-only OpenExisting within that snapshot.
+  if (dir->snap_id != 0) {
+    constexpr Rights SNAP_ALLOWED =
+        Rights::Read | Rights::Execute | Rights::Stat | Rights::Traverse;
+    if (body->disposition != OpenDisposition::OpenExisting ||
+        !rt::vfs::is_subset(body->rights, SNAP_ALLOWED)) [[unlikely]] {
+      return Reply::error(sys::Error::AccessDenied);
+    }
+
+    auto* slot = new HandleSlot{};
+    if (slot == nullptr) [[unlikely]] {
+      return Reply::error(sys::Error::OutOfMemory);
+    }
+
+    auto opened = m_backend.open_in_snapshot(dir->snap_id, dir->node_id, *path);
+    if (!opened) [[unlikely]] {
+      delete slot;
+      return Reply::error(opened.error());
+    }
+
+    std::uint32_t handle_id = alloc_handle_id(owner);
+    slot->owner_badge = owner;
+    slot->handle_id = handle_id;
+    slot->snap_id = dir->snap_id;
+    slot->node_id = opened->node_id;
+    slot->rights = body->rights;
+    slot->share = body->share;
+    slot->kind = opened->stat.kind;
+    m_handles.insert(*slot);
+
+    return Reply::ok(rt::vfs::OpenReply{
+        .status = OpenStatus::Opened,
+        .handle_id = handle_id,
+        .stat = opened->stat,
+    });
   }
 
   bool may_create = body->disposition == OpenDisposition::CreateNew ||
                     body->disposition == OpenDisposition::OpenOrCreate;
-  if (may_create && !rt::vfs::has_right(dir_rights, Rights::ModifyDir)) [[unlikely]] {
+  if (may_create && !rt::vfs::has_right(dir->rights, Rights::ModifyDir)) [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
@@ -61,7 +96,7 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
 
   // Pre-check share mode on existing nodes before mutating backend state (e.g. Truncate).
   bool need_spare_node = true;
-  if (auto existing = m_backend.lookup_node(dir_node_id, *path)) {
+  if (auto existing = m_backend.lookup_node(dir->node_id, *path)) {
     if (!check_share_compat(*existing, body->rights, body->share)) [[unlikely]] {
       return Reply::error(sys::Error::WouldBlock);
     }
@@ -71,9 +106,17 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
   // Pre-allocate HandleSlot and spare NodeState before backend.open() so post-open tracking
   // cannot fail with OOM and leave orphaned newly-created files.
   auto* slot = new HandleSlot{};
-  NodeState* spare_node = need_spare_node ? new NodeState{} : nullptr;
+  if (slot == nullptr) [[unlikely]] {
+    return Reply::error(sys::Error::OutOfMemory);
+  }
 
-  auto opened = m_backend.open(dir_node_id, *path, body->rights, body->disposition, body->mode);
+  NodeState* spare_node = need_spare_node ? new NodeState{} : nullptr;
+  if (need_spare_node && spare_node == nullptr) [[unlikely]] {
+    delete slot;
+    return Reply::error(sys::Error::OutOfMemory);
+  }
+
+  auto opened = m_backend.open(dir->node_id, *path, body->rights, body->disposition, body->mode);
   if (!opened) [[unlikely]] {
     delete slot;
     delete spare_node;
@@ -118,6 +161,11 @@ Reply FsServer::handle_open(const rt::rpc::Request& req, std::uint64_t owner,
 
   if (find_node(opened->node_id) == nullptr && spare_node == nullptr) [[unlikely]] {
     spare_node = new NodeState{};
+    if (spare_node == nullptr) [[unlikely]] {
+      m_backend.close(opened->node_id);
+      delete slot;
+      return Reply::error(sys::Error::OutOfMemory);
+    }
   }
 
   track_node_open(opened->node_id, body->rights, body->share, spare_node);
@@ -172,7 +220,8 @@ Reply FsServer::handle_stat_handle(const rt::rpc::Request& req, std::uint64_t ow
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  auto st = m_backend.stat_node(slot->node_id);
+  auto st = (slot->snap_id != 0) ? m_backend.stat_node_in_snapshot(slot->snap_id, slot->node_id)
+                                 : m_backend.stat_node(slot->node_id);
   return st ? Reply::ok(*st) : Reply::error(st.error());
 }
 
@@ -190,12 +239,13 @@ Reply FsServer::handle_stat_path(const rt::rpc::Request& req, std::uint64_t owne
     return Reply::error(dir.error());
   }
 
-  if (!rt::vfs::has_right(dir->second, Rights::Stat) ||
-      (*path != "/" && !rt::vfs::has_right(dir->second, Rights::Traverse))) [[unlikely]] {
+  if (!rt::vfs::has_right(dir->rights, Rights::Stat) ||
+      (*path != "/" && !rt::vfs::has_right(dir->rights, Rights::Traverse))) [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  auto st = m_backend.stat_path(dir->first, *path);
+  auto st = (dir->snap_id != 0) ? m_backend.stat_path_in_snapshot(dir->snap_id, dir->node_id, *path)
+                                : m_backend.stat_path(dir->node_id, *path);
   return st ? Reply::ok(*st) : Reply::error(st.error());
 }
 
@@ -204,6 +254,10 @@ Reply FsServer::handle_read_inline(const rt::rpc::Request& req, std::uint64_t ow
   auto body = req.read<rt::vfs::ReadInlineReq>();
   if (!body || body->len > rt::vfs::MAX_INLINE_IO) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  if (!ulib::maths::checked_add<std::uint64_t>(body->offset, body->len)) [[unlikely]] {
+    return Reply::error(sys::Error::OutOfBounds);
   }
 
   const HandleSlot* slot = find_handle(owner, body->handle_id);
@@ -220,8 +274,10 @@ Reply FsServer::handle_read_inline(const rt::rpc::Request& req, std::uint64_t ow
   }
 
   rt::vfs::ReadInlineReply reply{};
-  auto n = m_backend.read(slot->node_id, body->offset,
-                          std::span<std::byte>{reply.data.data(), body->len});
+  std::span<std::byte> dst{reply.data.data(), body->len};
+  auto n = (slot->snap_id != 0)
+               ? m_backend.read_in_snapshot(slot->snap_id, slot->node_id, body->offset, dst)
+               : m_backend.read(slot->node_id, body->offset, dst);
   if (!n) [[unlikely]] {
     return Reply::error(n.error());
   }
@@ -238,12 +294,16 @@ Reply FsServer::handle_write_inline(const rt::rpc::Request& req, std::uint64_t o
     return Reply::error(sys::Error::InvalidArgument);
   }
 
+  if (!ulib::maths::checked_add<std::uint64_t>(body->offset, body->len)) [[unlikely]] {
+    return Reply::error(sys::Error::OutOfBounds);
+  }
+
   const HandleSlot* slot = find_handle(owner, body->handle_id);
   if (slot == nullptr) {
     return Reply::error(sys::Error::NotFound);
   }
 
-  if (!rt::vfs::has_right(slot->rights, Rights::Write)) [[unlikely]] {
+  if (slot->snap_id != 0 || !rt::vfs::has_right(slot->rights, Rights::Write)) [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
@@ -312,7 +372,8 @@ Reply FsServer::handle_vmo_io(const rt::rpc::Request& req, std::uint64_t owner,
   }
 
   auto buf_end = ulib::maths::checked_add(body->buf_offset, body->len);
-  if (!buf_end || *buf_end > buf->size) [[unlikely]] {
+  auto file_end = ulib::maths::checked_add(body->file_offset, body->len);
+  if (!buf_end || *buf_end > buf->size || !file_end) [[unlikely]] {
     return Reply::error(sys::Error::OutOfBounds);
   }
 
@@ -326,11 +387,13 @@ Reply FsServer::handle_vmo_io(const rt::rpc::Request& req, std::uint64_t owner,
     }
 
     std::span<std::byte> dst{buf->ptr + body->buf_offset, static_cast<std::size_t>(body->len)};
-    auto n = m_backend.read(slot->node_id, body->file_offset, dst);
+    auto n = (slot->snap_id != 0)
+                 ? m_backend.read_in_snapshot(slot->snap_id, slot->node_id, body->file_offset, dst)
+                 : m_backend.read(slot->node_id, body->file_offset, dst);
     return n ? Reply::ok(rt::vfs::IoReply{.bytes_transferred = *n}) : Reply::error(n.error());
   }
 
-  if (!rt::vfs::has_right(slot->rights, Rights::Write)) [[unlikely]] {
+  if (slot->snap_id != 0 || !rt::vfs::has_right(slot->rights, Rights::Write)) [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
@@ -351,7 +414,7 @@ Reply FsServer::handle_truncate(const rt::rpc::Request& req, std::uint64_t owner
     return Reply::error(sys::Error::NotFound);
   }
 
-  if (!rt::vfs::has_right(slot->rights, Rights::Write)) [[unlikely]] {
+  if (slot->snap_id != 0 || !rt::vfs::has_right(slot->rights, Rights::Write)) [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
@@ -385,8 +448,10 @@ Reply FsServer::handle_readdir(const rt::rpc::Request& req, std::uint64_t owner)
 
   rt::vfs::ReadDirReply reply{};
   auto limit = std::min<std::size_t>(body->max_entries, rt::vfs::MAX_READDIR_BATCH);
-  auto batch = m_backend.readdir(slot->node_id, body->cursor,
-                                 std::span<rt::vfs::DirEntry>{reply.entries.data(), limit});
+  std::span<rt::vfs::DirEntry> entries_span{reply.entries.data(), limit};
+  auto batch = (slot->snap_id != 0) ? m_backend.readdir_in_snapshot(slot->snap_id, slot->node_id,
+                                                                    body->cursor, entries_span)
+                                    : m_backend.readdir(slot->node_id, body->cursor, entries_span);
   if (!batch) [[unlikely]] {
     return Reply::error(batch.error());
   }
@@ -411,13 +476,13 @@ Reply FsServer::handle_mkdir(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(dir.error());
   }
 
-  if (!rt::vfs::has_right(dir->second, Rights::ModifyDir) ||
-      (rt::vfs::has_nested_components(*path) && !rt::vfs::has_right(dir->second, Rights::Traverse)))
+  if (dir->snap_id != 0 || !rt::vfs::has_right(dir->rights, Rights::ModifyDir) ||
+      (rt::vfs::has_nested_components(*path) && !rt::vfs::has_right(dir->rights, Rights::Traverse)))
       [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  auto res = m_backend.mkdir(dir->first, *path, body->mode);
+  auto res = m_backend.mkdir(dir->node_id, *path, body->mode);
   return res ? Reply::ok() : Reply::error(res.error());
 }
 
@@ -435,19 +500,19 @@ Reply FsServer::handle_unlink(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(dir.error());
   }
 
-  if (!rt::vfs::has_right(dir->second, Rights::ModifyDir) ||
-      (rt::vfs::has_nested_components(*path) && !rt::vfs::has_right(dir->second, Rights::Traverse)))
+  if (dir->snap_id != 0 || !rt::vfs::has_right(dir->rights, Rights::ModifyDir) ||
+      (rt::vfs::has_nested_components(*path) && !rt::vfs::has_right(dir->rights, Rights::Traverse)))
       [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  if (auto target = m_backend.lookup_node(dir->first, *path)) {
+  if (auto target = m_backend.lookup_link_node(dir->node_id, *path)) {
     if (!can_delete_node(*target)) [[unlikely]] {
       return Reply::error(sys::Error::WouldBlock);
     }
   }
 
-  auto res = m_backend.unlink(dir->first, *path);
+  auto res = m_backend.unlink(dir->node_id, *path);
   return res ? Reply::ok() : Reply::error(res.error());
 }
 
@@ -472,27 +537,28 @@ Reply FsServer::handle_rename(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(new_dir.error());
   }
 
-  if (!rt::vfs::has_right(old_dir->second, Rights::ModifyDir) ||
-      !rt::vfs::has_right(new_dir->second, Rights::ModifyDir) ||
+  if (old_dir->snap_id != 0 || new_dir->snap_id != 0 ||
+      !rt::vfs::has_right(old_dir->rights, Rights::ModifyDir) ||
+      !rt::vfs::has_right(new_dir->rights, Rights::ModifyDir) ||
       (rt::vfs::has_nested_components(*old_path) &&
-       !rt::vfs::has_right(old_dir->second, Rights::Traverse)) ||
+       !rt::vfs::has_right(old_dir->rights, Rights::Traverse)) ||
       (rt::vfs::has_nested_components(*new_path) &&
-       !rt::vfs::has_right(new_dir->second, Rights::Traverse))) [[unlikely]] {
+       !rt::vfs::has_right(new_dir->rights, Rights::Traverse))) [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  auto src = m_backend.lookup_node(old_dir->first, *old_path);
+  auto src = m_backend.lookup_link_node(old_dir->node_id, *old_path);
   if (src && !can_delete_node(*src)) [[unlikely]] {
     return Reply::error(sys::Error::WouldBlock);
   }
 
-  if (auto dst = m_backend.lookup_node(new_dir->first, *new_path)) {
+  if (auto dst = m_backend.lookup_link_node(new_dir->node_id, *new_path)) {
     if ((!src || *dst != *src) && !can_delete_node(*dst)) [[unlikely]] {
       return Reply::error(sys::Error::WouldBlock);
     }
   }
 
-  auto res = m_backend.rename(old_dir->first, *old_path, new_dir->first, *new_path);
+  auto res = m_backend.rename(old_dir->node_id, *old_path, new_dir->node_id, *new_path);
   return res ? Reply::ok() : Reply::error(res.error());
 }
 
@@ -510,6 +576,11 @@ Reply FsServer::handle_sync(const rt::rpc::Request& req, std::uint64_t owner,
     if (slot == nullptr) {
       return Reply::error(sys::Error::NotFound);
     }
+
+    if (slot->snap_id != 0) [[unlikely]] {
+      return Reply::error(sys::Error::AccessDenied);
+    }
+
     node_id = slot->node_id;
   } else if (!rt::vfs::has_right(root_rights(badge_flags), Rights::Admin)) [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
@@ -537,11 +608,14 @@ Reply FsServer::handle_get_backing_vmo(const rt::rpc::Request& req, std::uint64_
     return Reply::error(sys::Error::InvalidFlags);
   }
 
-  if (!rt::vfs::is_subset(req_r, slot->rights)) [[unlikely]] {
+  if (!rt::vfs::is_subset(req_r, slot->rights) ||
+      (slot->snap_id != 0 && rt::vfs::has_right(req_r, Rights::Write))) [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  auto backing = m_backend.get_backing_vmo(slot->node_id, req_r);
+  auto backing = (slot->snap_id != 0)
+                     ? m_backend.get_backing_vmo_in_snapshot(slot->snap_id, slot->node_id, req_r)
+                     : m_backend.get_backing_vmo(slot->node_id, req_r);
   if (!backing) [[unlikely]] {
     return Reply::error(backing.error());
   }
@@ -653,6 +727,10 @@ Reply FsServer::handle_set_attr(const rt::rpc::Request& req, std::uint64_t owner
     return Reply::error(slot.error());
   }
 
+  if ((*slot)->snap_id != 0) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
   auto res = m_backend.set_attr((*slot)->node_id, *body);
   return res ? Reply::ok() : Reply::error(res.error());
 }
@@ -682,12 +760,15 @@ Reply FsServer::handle_link(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(new_dir.error());
   }
 
-  if (!rt::vfs::has_right(old_dir->second, Rights::Traverse) ||
-      !rt::vfs::has_right(new_dir->second, Rights::ModifyDir)) [[unlikely]] {
+  if (old_dir->snap_id != 0 || new_dir->snap_id != 0 ||
+      !rt::vfs::has_right(old_dir->rights, Rights::Traverse) ||
+      !rt::vfs::has_right(new_dir->rights, Rights::ModifyDir) ||
+      (rt::vfs::has_nested_components(*new_path) &&
+       !rt::vfs::has_right(new_dir->rights, Rights::Traverse))) [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  auto res = m_backend.link(old_dir->first, *old_path, new_dir->first, *new_path);
+  auto res = m_backend.link(old_dir->node_id, *old_path, new_dir->node_id, *new_path);
   return res ? Reply::ok() : Reply::error(res.error());
 }
 
@@ -701,7 +782,8 @@ Reply FsServer::handle_symlink(const rt::rpc::Request& req, std::uint64_t owner,
 
   auto path = body->checked_path();
   auto target = body->checked_target();
-  if (!path || !target || !rt::vfs::is_canonical_path(*path) || *path == "/") [[unlikely]] {
+  if (!path || !target || !rt::vfs::is_canonical_path(*path) || *path == "/" ||
+      target->find('\0') != std::string_view::npos) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
 
@@ -710,11 +792,13 @@ Reply FsServer::handle_symlink(const rt::rpc::Request& req, std::uint64_t owner,
     return Reply::error(dir.error());
   }
 
-  if (!rt::vfs::has_right(dir->second, Rights::ModifyDir)) [[unlikely]] {
+  if (dir->snap_id != 0 || !rt::vfs::has_right(dir->rights, Rights::ModifyDir) ||
+      (rt::vfs::has_nested_components(*path) && !rt::vfs::has_right(dir->rights, Rights::Traverse)))
+      [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  auto res = m_backend.symlink(dir->first, *path, *target);
+  auto res = m_backend.symlink(dir->node_id, *path, *target);
   return res ? Reply::ok() : Reply::error(res.error());
 }
 
@@ -736,12 +820,16 @@ Reply FsServer::handle_readlink(const rt::rpc::Request& req, std::uint64_t owner
     return Reply::error(dir.error());
   }
 
-  if (!rt::vfs::has_right(dir->second, Rights::Stat)) [[unlikely]] {
+  if (!rt::vfs::has_right(dir->rights, Rights::Stat) ||
+      (rt::vfs::has_nested_components(*path) && !rt::vfs::has_right(dir->rights, Rights::Traverse)))
+      [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
   rt::vfs::ReadlinkReply reply{};
-  auto n = m_backend.readlink(dir->first, *path, reply.target);
+  auto n = (dir->snap_id != 0)
+               ? m_backend.readlink_in_snapshot(dir->snap_id, dir->node_id, *path, reply.target)
+               : m_backend.readlink(dir->node_id, *path, reply.target);
   if (!n) {
     return Reply::error(n.error());
   }
@@ -757,9 +845,17 @@ Reply FsServer::handle_fallocate(const rt::rpc::Request& req, std::uint64_t owne
     return Reply::error(body.error());
   }
 
+  if (!ulib::maths::checked_add<std::uint64_t>(body->offset, body->len)) [[unlikely]] {
+    return Reply::error(sys::Error::OutOfBounds);
+  }
+
   auto slot = require_handle(owner, body->handle_id, Rights::Write);
   if (!slot) {
     return Reply::error(slot.error());
+  }
+
+  if ((*slot)->snap_id != 0) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
   }
 
   if ((*slot)->kind == NodeKind::Directory) [[unlikely]] {
@@ -787,6 +883,10 @@ Reply FsServer::handle_reflink(const rt::rpc::Request& req, std::uint64_t owner)
     return Reply::error(dst.error());
   }
 
+  if ((*src)->snap_id != 0 || (*dst)->snap_id != 0) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
   if ((*src)->kind != NodeKind::Regular || (*dst)->kind != NodeKind::Regular) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
@@ -803,13 +903,21 @@ Reply FsServer::handle_set_xattr(const rt::rpc::Request& req, std::uint64_t owne
   }
 
   auto name = body->checked_name();
-  if (!name) [[unlikely]] {
+  if (!name || name->find('\0') != std::string_view::npos) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  if (!rt::vfs::is_valid_xattr_flags(body->flags)) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidFlags);
   }
 
   auto slot = require_handle(owner, body->handle_id, Rights::Write);
   if (!slot) {
     return Reply::error(slot.error());
+  }
+
+  if ((*slot)->snap_id != 0) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
   }
 
   std::span<const std::byte> val{};
@@ -841,7 +949,7 @@ Reply FsServer::handle_get_xattr(const rt::rpc::Request& req, std::uint64_t owne
   }
 
   auto name = body->checked_name();
-  if (!name) [[unlikely]] {
+  if (!name || name->find('\0') != std::string_view::npos) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
 
@@ -854,8 +962,10 @@ Reply FsServer::handle_get_xattr(const rt::rpc::Request& req, std::uint64_t owne
   if (body->buf_id == 0) {
     std::size_t cap =
         static_cast<std::size_t>(std::min<std::uint64_t>(body->max_len, rt::vfs::MAX_INLINE_IO));
-    auto n = m_backend.get_xattr((*slot)->node_id, *name,
-                                 std::span<std::byte>{reply.inline_val.data(), cap});
+    std::span<std::byte> dst{reply.inline_val.data(), cap};
+    auto n = ((*slot)->snap_id != 0)
+                 ? m_backend.get_xattr_in_snapshot((*slot)->snap_id, (*slot)->node_id, *name, dst)
+                 : m_backend.get_xattr((*slot)->node_id, *name, dst);
     if (!n) {
       return Reply::error(n.error());
     }
@@ -870,7 +980,9 @@ Reply FsServer::handle_get_xattr(const rt::rpc::Request& req, std::uint64_t owne
     return Reply::error(slice.error());
   }
 
-  auto n = m_backend.get_xattr((*slot)->node_id, *name, *slice);
+  auto n = ((*slot)->snap_id != 0)
+               ? m_backend.get_xattr_in_snapshot((*slot)->snap_id, (*slot)->node_id, *name, *slice)
+               : m_backend.get_xattr((*slot)->node_id, *name, *slice);
   if (!n) {
     return Reply::error(n.error());
   }
@@ -888,13 +1000,17 @@ Reply FsServer::handle_remove_xattr(const rt::rpc::Request& req, std::uint64_t o
   }
 
   auto name = body->checked_name();
-  if (!name) [[unlikely]] {
+  if (!name || name->find('\0') != std::string_view::npos) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
 
   auto slot = require_handle(owner, body->handle_id, Rights::Write);
   if (!slot) {
     return Reply::error(slot.error());
+  }
+
+  if ((*slot)->snap_id != 0) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
   }
 
   auto res = m_backend.remove_xattr((*slot)->node_id, *name);
@@ -914,7 +1030,10 @@ Reply FsServer::handle_list_xattr(const rt::rpc::Request& req, std::uint64_t own
   }
 
   rt::vfs::ListXattrReply reply{};
-  auto batch = m_backend.list_xattr((*slot)->node_id, body->cursor, reply.names);
+  auto batch = ((*slot)->snap_id != 0)
+                   ? m_backend.list_xattr_in_snapshot((*slot)->snap_id, (*slot)->node_id,
+                                                      body->cursor, reply.names)
+                   : m_backend.list_xattr((*slot)->node_id, body->cursor, reply.names);
   if (!batch) {
     return Reply::error(batch.error());
   }
@@ -936,6 +1055,10 @@ Reply FsServer::handle_set_acl(const rt::rpc::Request& req, std::uint64_t owner)
   auto slot = require_handle(owner, body->handle_id, Rights::Write);
   if (!slot) {
     return Reply::error(slot.error());
+  }
+
+  if ((*slot)->snap_id != 0) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
   }
 
   if (body->buf_id == 0) {
@@ -964,6 +1087,9 @@ Reply FsServer::handle_set_acl(const rt::rpc::Request& req, std::uint64_t owner)
   std::span<const rt::vfs::AclEntry> entries{};
   if (body->entry_count > 0) {
     tmp.reset(new rt::vfs::AclEntry[body->entry_count]);
+    if (!tmp) [[unlikely]] {
+      return Reply::error(sys::Error::OutOfMemory);
+    }
 
     std::memcpy(tmp.get(), slice->data(), slice->size());
     entries = std::span<const rt::vfs::AclEntry>{tmp.get(), body->entry_count};
@@ -988,8 +1114,10 @@ Reply FsServer::handle_get_acl(const rt::rpc::Request& req, std::uint64_t owner)
   rt::vfs::GetAclReply reply{};
   if (body->buf_id == 0) {
     std::size_t cap = std::min<std::size_t>(body->max_entries, rt::vfs::MAX_INLINE_ACL_ENTRIES);
-    auto n = m_backend.get_acl((*slot)->node_id,
-                               std::span<rt::vfs::AclEntry>{reply.entries.data(), cap});
+    std::span<rt::vfs::AclEntry> dst{reply.entries.data(), cap};
+    auto n = ((*slot)->snap_id != 0)
+                 ? m_backend.get_acl_in_snapshot((*slot)->snap_id, (*slot)->node_id, dst)
+                 : m_backend.get_acl((*slot)->node_id, dst);
     if (!n) {
       return Reply::error(n.error());
     }
@@ -1014,11 +1142,16 @@ Reply FsServer::handle_get_acl(const rt::rpc::Request& req, std::uint64_t owner)
   std::span<rt::vfs::AclEntry> dst{};
   if (body->max_entries > 0) {
     tmp.reset(new rt::vfs::AclEntry[body->max_entries]);
+    if (!tmp) [[unlikely]] {
+      return Reply::error(sys::Error::OutOfMemory);
+    }
 
     dst = std::span<rt::vfs::AclEntry>{tmp.get(), body->max_entries};
   }
 
-  auto n = m_backend.get_acl((*slot)->node_id, dst);
+  auto n = ((*slot)->snap_id != 0)
+               ? m_backend.get_acl_in_snapshot((*slot)->snap_id, (*slot)->node_id, dst)
+               : m_backend.get_acl((*slot)->node_id, dst);
   if (!n) {
     return Reply::error(n.error());
   }
@@ -1045,6 +1178,10 @@ Reply FsServer::handle_remove_acl(const rt::rpc::Request& req, std::uint64_t own
     return Reply::error(slot.error());
   }
 
+  if ((*slot)->snap_id != 0) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
   auto res = m_backend.remove_acl((*slot)->node_id);
   return res ? Reply::ok() : Reply::error(res.error());
 }
@@ -1062,7 +1199,8 @@ Reply FsServer::handle_snapshot_create(const rt::rpc::Request& req,
   }
 
   auto name = body->checked_name();
-  if (!name) [[unlikely]] {
+  if (!name || name->find('\0') != std::string_view::npos ||
+      name->find('/') != std::string_view::npos) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
 
@@ -1159,6 +1297,10 @@ Reply FsServer::handle_snapshot_read(const rt::rpc::Request& req, std::uint64_t 
     return Reply::error(sys::Error::InvalidArgument);
   }
 
+  if (!ulib::maths::checked_add<std::uint64_t>(body->file_offset, body->len)) [[unlikely]] {
+    return Reply::error(sys::Error::OutOfBounds);
+  }
+
   auto slice = resolve_vmo_slice(owner, body->buf_id, body->buf_offset, body->len, true);
   if (!slice) {
     return Reply::error(slice.error());
@@ -1166,6 +1308,66 @@ Reply FsServer::handle_snapshot_read(const rt::rpc::Request& req, std::uint64_t 
 
   auto n = m_backend.read_in_snapshot(body->snap_id, body->node_id, body->file_offset, *slice);
   return n ? Reply::ok(rt::vfs::IoReply{.bytes_transferred = *n}) : Reply::error(n.error());
+}
+
+Reply FsServer::handle_snapshot_open(const rt::rpc::Request& req, std::uint64_t owner,
+                                     MountFlags badge_flags) noexcept {
+  req.release_caps(0);
+  auto body = req.read<rt::vfs::SnapshotOpenReq>();
+  auto path = body ? body->checked_path() : std::nullopt;
+  if (!body || body->snap_id == 0 || !path || !rt::vfs::is_canonical_path(*path)) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  constexpr Rights SNAP_ALLOWED = Rights::Read | Rights::Execute | Rights::Stat | Rights::Traverse;
+  if (body->rights == Rights::None) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidFlags);
+  }
+
+  if (!rt::vfs::is_subset(body->rights, SNAP_ALLOWED)) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  auto dir = resolve_dir_cap(owner, badge_flags, body->dir_handle);
+  if (!dir) [[unlikely]] {
+    return Reply::error(dir.error());
+  }
+
+  if (dir->snap_id != 0 && dir->snap_id != body->snap_id) [[unlikely]] {
+    return Reply::error(sys::Error::InvalidArgument);
+  }
+
+  if (!rt::vfs::is_subset(body->rights, dir->rights) ||
+      (*path != "/" && !rt::vfs::has_right(dir->rights, Rights::Traverse))) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
+  auto* slot = new HandleSlot{};
+  if (slot == nullptr) [[unlikely]] {
+    return Reply::error(sys::Error::OutOfMemory);
+  }
+
+  auto opened = m_backend.open_in_snapshot(body->snap_id, dir->node_id, *path);
+  if (!opened) [[unlikely]] {
+    delete slot;
+    return Reply::error(opened.error());
+  }
+
+  std::uint32_t handle_id = alloc_handle_id(owner);
+  slot->owner_badge = owner;
+  slot->handle_id = handle_id;
+  slot->snap_id = body->snap_id;
+  slot->node_id = opened->node_id;
+  slot->rights = body->rights;
+  slot->share = rt::vfs::ShareMode::All;
+  slot->kind = opened->stat.kind;
+  m_handles.insert(*slot);
+
+  return Reply::ok(rt::vfs::OpenReply{
+      .status = OpenStatus::Opened,
+      .handle_id = handle_id,
+      .stat = opened->stat,
+  });
 }
 
 Reply FsServer::handle_tx_begin(const rt::rpc::Request& req, std::uint64_t owner,
@@ -1191,6 +1393,10 @@ Reply FsServer::handle_tx_stage_write(const rt::rpc::Request& req, std::uint64_t
     return Reply::error(slot.error());
   }
 
+  if ((*slot)->snap_id != 0) [[unlikely]] {
+    return Reply::error(sys::Error::AccessDenied);
+  }
+
   if ((*slot)->kind != NodeKind::Regular) [[unlikely]] {
     return Reply::error(sys::Error::InvalidArgument);
   }
@@ -1201,8 +1407,17 @@ Reply FsServer::handle_tx_stage_write(const rt::rpc::Request& req, std::uint64_t
       return Reply::error(sys::Error::InvalidArgument);
     }
 
+    if (!ulib::maths::checked_add<std::uint64_t>(body->file_offset, body->inline_len))
+        [[unlikely]] {
+      return Reply::error(sys::Error::OutOfBounds);
+    }
+
     data = std::span<const std::byte>{body->inline_data.data(), body->inline_len};
   } else {
+    if (!ulib::maths::checked_add<std::uint64_t>(body->file_offset, body->len)) [[unlikely]] {
+      return Reply::error(sys::Error::OutOfBounds);
+    }
+
     auto slice = resolve_vmo_slice(owner, body->buf_id, body->buf_offset, body->len, false);
     if (!slice) {
       return Reply::error(slice.error());
@@ -1241,13 +1456,18 @@ Reply FsServer::handle_tx_stage_rename(const rt::rpc::Request& req, std::uint64_
     return Reply::error(new_dir.error());
   }
 
-  if (!rt::vfs::has_right(old_dir->second, Rights::ModifyDir) ||
-      !rt::vfs::has_right(new_dir->second, Rights::ModifyDir)) [[unlikely]] {
+  if (old_dir->snap_id != 0 || new_dir->snap_id != 0 ||
+      !rt::vfs::has_right(old_dir->rights, Rights::ModifyDir) ||
+      !rt::vfs::has_right(new_dir->rights, Rights::ModifyDir) ||
+      (rt::vfs::has_nested_components(*old_path) &&
+       !rt::vfs::has_right(old_dir->rights, Rights::Traverse)) ||
+      (rt::vfs::has_nested_components(*new_path) &&
+       !rt::vfs::has_right(new_dir->rights, Rights::Traverse))) [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  auto res = m_backend.tx_stage_rename(owner, body->tx_id, old_dir->first, *old_path,
-                                       new_dir->first, *new_path);
+  auto res = m_backend.tx_stage_rename(owner, body->tx_id, old_dir->node_id, *old_path,
+                                       new_dir->node_id, *new_path);
   return res ? Reply::ok() : Reply::error(res.error());
 }
 
@@ -1269,11 +1489,13 @@ Reply FsServer::handle_tx_stage_unlink(const rt::rpc::Request& req, std::uint64_
     return Reply::error(dir.error());
   }
 
-  if (!rt::vfs::has_right(dir->second, Rights::ModifyDir)) [[unlikely]] {
+  if (dir->snap_id != 0 || !rt::vfs::has_right(dir->rights, Rights::ModifyDir) ||
+      (rt::vfs::has_nested_components(*path) && !rt::vfs::has_right(dir->rights, Rights::Traverse)))
+      [[unlikely]] {
     return Reply::error(sys::Error::AccessDenied);
   }
 
-  auto res = m_backend.tx_stage_unlink(owner, body->tx_id, dir->first, *path);
+  auto res = m_backend.tx_stage_unlink(owner, body->tx_id, dir->node_id, *path);
   return res ? Reply::ok() : Reply::error(res.error());
 }
 

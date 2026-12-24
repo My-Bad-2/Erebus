@@ -20,7 +20,6 @@ inline constexpr std::size_t MAX_INLINE_IO = 448;
 inline constexpr std::size_t MAX_READDIR_BATCH = 6;
 inline constexpr std::size_t RING_CAPACITY = 64;
 inline constexpr std::size_t MAX_REPARSE_HOPS = 8;
-inline constexpr std::size_t MAX_NAMESPACE_ENTRIES = 16;
 
 inline constexpr std::size_t MAX_INLINE_XATTR_PAYLOAD = 472;
 inline constexpr std::size_t MAX_XATTR_LIST_BYTES = 480;
@@ -114,6 +113,19 @@ enum class FsCaps : std::uint32_t {
   Snapshot = 1u << 11,
   Transaction = 1u << 12,
 };
+
+enum class XattrFlags : std::uint32_t {
+  None = 0,
+  Create = 1u << 0,
+  Replace = 1u << 1,
+};
+
+[[nodiscard]] constexpr bool is_valid_xattr_flags(std::uint32_t flags) noexcept {
+  constexpr std::uint32_t CREATE = std::to_underlying(XattrFlags::Create);
+  constexpr std::uint32_t REPLACE = std::to_underlying(XattrFlags::Replace);
+  constexpr std::uint32_t ALLOWED = CREATE | REPLACE;
+  return (flags & ~ALLOWED) == 0 && (flags & ALLOWED) != ALLOWED;
+}
 
 enum class SetAttrMask : std::uint32_t {
   None = 0,
@@ -279,6 +291,7 @@ enum class FsOp : std::uint32_t {
   TxStageUnlink = 44,     // TxStageUnlinkReq -> empty
   TxCommit = 45,          // TxIdReq -> empty
   TxAbort = 46,           // TxIdReq -> empty
+  SnapshotOpen = 47,      // SnapshotOpenReq -> OpenReply (read-only snapshot handle)
 };
 
 // Async IoRing Submission / Completion Entries (Mode 3)
@@ -948,6 +961,24 @@ struct SnapshotReadReq {
 };
 static_assert(sizeof(SnapshotReadReq) == 40);
 static_assert(rpc::Payload<SnapshotReadReq>);
+
+struct SnapshotOpenReq {
+  std::uint32_t snap_id{0};
+  std::uint32_t dir_handle{0};
+  Rights rights{Rights::Read | Rights::Stat};
+  std::uint16_t path_len{0};
+  std::uint16_t reserved{0};
+  std::array<char, MAX_PATH> path{};
+
+  [[nodiscard]] constexpr std::optional<std::string_view> checked_path() const noexcept {
+    return detail::checked_wire_path(path, path_len);
+  }
+
+  [[nodiscard]] constexpr std::string_view path_view() const noexcept {
+    return {path.data(), std::min<std::size_t>(path_len, MAX_PATH)};
+  }
+};
+static_assert(rpc::Payload<SnapshotOpenReq>);
 
 struct TxIdReq {
   std::uint64_t tx_id{0};

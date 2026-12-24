@@ -861,5 +861,22 @@ KTEST(VfsScalability, handles_multiplexed_rings_mounts_and_nodes) {
     KREQUIRE_OK(vfs_srv.mount_internal(sb.view(), *dup));
   }
   vfs_srv.unmount_all();
+
+  // >16 prefix bindings in Namespace (past old MAX_NAMESPACE_ENTRIES = 16).
+  rt::vfs::Namespace ns{};
+  for (std::uint32_t i = 0; i < 24; ++i) {
+    char pfx[32]{};
+    ulib::StringBuffer sb{pfx, sizeof(pfx)};
+    ulib::format_to(sb, "/ns{}", i);
+    KREQUIRE_OK(ns.bind(sb.view(), (*fs_h)->ep, rt::vfs::Rights::ReadOnly, false));
+  }
+  auto f_ns = ns.open("/ns23/seed", rt::vfs::Rights::Read | rt::vfs::Rights::Stat);
+  KREQUIRE_OK(f_ns);
+  std::array<std::byte, 4> ns_buf{};
+  KREQUIRE_EQ(f_ns->read(ns_buf).value(), 4u);
+  KEXPECT_EQ(std::memcmp(ns_buf.data(), "orbs", 4), 0);
+  f_ns->close();
+  KREQUIRE_OK(ns.unbind("/ns23"));
+  ns.clear();
 }
 }  // namespace user::testing

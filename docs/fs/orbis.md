@@ -277,8 +277,8 @@ Applications (package managers, databases, config writers) can group multiple fi
    - Issue global device `Flush`.
    - Write Superblock Ring slot `(G + 1) % 3` with `FUA`.
    - Release freed epoch `G` segments for reuse / `TRIM`.
-3. **Deterministic Mount Recovery**:
-   - Select the highest valid Superblock generation `G`.
+- **Deterministic Mount Recovery**:
+   - Select the highest valid Superblock generation `G` across primary/backup slots (including backup slots derived from primary slot 0 when mounting a shrunk volume whose `total_sectors` is smaller than the backing device).
    - Verify `incompat_flags` and `ro_compat_flags`.
    - Verify root pointers.
    - Scan all WAL shards from `wal_head_lsn`, stopping cleanly at any torn tail.
@@ -365,14 +365,30 @@ Verifying integrity before decompression eliminates untrusted-input parser explo
 2. `PageCacheBackend`: Userspace external-pager `SharedVmObject` with kernel `vmo_unmap_range()` PTE shootdown, or hybrid-kernel unified VMM page cache.
 3. `PlatformRuntime`: Async memory-pressure notifications, off-reactor SIMD crypto/compression worker pools, and capability/badge verification.
 
-### 7.2 Split Control Plane vs. Zero-Copy Data Plane
+### 7.2 Userspace Server (`user/orbis/`)
+
+The Ring 3 Orbis service (`orbis.elf`, module `erebus.svc.orbis`) is split into acyclic C++26 module partitions:
+
+- `transport` (`interface/transport.cppm`, `src/transport.cpp`, `src/runtime.cpp`):
+  - `BlkTransport`: satisfies `BlockTransport`, `MultiDeviceTransport`, `FdpBlockTransport`, and `ZnsBlockTransport`. Device 0 uses a direct pointer fast path; secondary devices live in an intrusive `ulib::AvlTree` keyed by `device_id` (`1..65535`, no fixed device cap). Pipelined DMA scales up to 16 in-flight slots, flushes partial waves on mid-wave errors, and rejects unmatched CQE tags immediately.
+  - `PageCache`: 4 KiB page pool stored as an intrusive singly-linked free-page stack inside free pages (no fixed pool cap, bounded by `m_max_bytes`). `purge_pool_secure()` zeroes pooled pages before unmapping.
+  - `Runtime`: spinlock-protected ChaCha CSPRNG seeded from time, TSC, PID/TID, and optional out-of-line `rdrand` gated by CPUID (safe on `x86-64-v2`).
+- `backend` (`interface/backend.cppm`, `src/backend.cpp`, `src/backend_ext.cpp`):
+  - `Backend`: implements `vfs_server::FsBackend` over `orbis::Volume`. Tracks backing VMOs in an AVL tree, enforces `FsVerity` verification before serving `GetBackingVmo`, follows symlinks on `open()` and `lookup_node()`, uses `lookup_link_node()` for `unlink`/`rename` ShareMode checks, enforces `XattrFlags::Create`/`Replace`, and uses stack buffers for ACLs up to `MAX_ACL_ENTRIES`. Tracks open snapshot references in an AVL tree and blocks `delete_snapshot()` while referenced. `lock_volume_and_scrub_caches()` zeroes cached plaintext backing VMOs, drops block cache pages, zeroes the SMK, and securely purges pooled pages.
+  - `SnapshotBackend`: strictly read-only `FsBackend` pinned to a single `snap_id` for mounting snapshots on the VFS.
+- `admin_protocol` (`interface/admin_protocol.cppm`): defines `orbis_admin` (`erebus.orbis.admin.v1`), `orbis_pager` (`erebus.orbis.pager.v1`), `AdminOp` (1..44), typed `rpc::Payload` messages, `MaintenanceConfig`, and `AdminClient`. `AdminClient::unlock_volume()` wipes KEK bytes from both the local request and `IpcBuffer::overflow_words` after RPC completion.
+- `dispatcher` (`interface/dispatcher.cppm`, `src/dispatcher.cpp`, `src/admin.cpp`):
+  - `PriorityGate`: starvation-free two-priority gate where high-priority Pager/Fault requests preempt general and maintenance workers. Exposes a lock-free `has_high_waiters()` hint on its own cache line.
+  - `OrbisDispatcher`: coordinates 2 general VFS workers (with preemptible `IoRing` doorbell draining), 1 isolated Pager/Fault lane (`orbis_pager`, rejecting mutating ops and checking `badge == 0` on `ReleaseOwner`), 1 admin worker (`orbis_admin`), and 1 maintenance loop (memory pressure polling with optional `sys::mem::info()` auto-pressure, idle epoch checkpoint, incremental GC, opt-in dedup, and online scrub). Background GC, dedup, and scrub skip ticks when `has_high_waiters()` is true. Read-only snapshot mounts (`OpenSnapshotMount` / `CloseSnapshotMount`) are tracked in an AVL tree without holding `m_snap_mounts_lock` across `m_gate` or thread joins.
+
+### 7.3 Split Control Plane vs. Zero-Copy Data Plane
 
 - **Control Plane (Badge-Authenticated RPC, `<= 504 B`)**: Handles `OpenAt`, `Create`, `Rename`, `Unlink`, `Stat`, `Snapshot`, `Fsync`, `TxCommit`, and `SetupIoRing`. Unforgeable kernel-stamped badges scope each client to its directory/subvolume capability, eliminating `..` escapes.
 - **Data Plane (Shared-Memory `IoRing` + `SharedVmObject`)**:
   - Batched compound ops (`openat + fstat + read + close`, `readdir_plus`, `TX_BEGIN..TX_COMMIT`) fire on a single doorbell.
   - Zero-copy block pass-through translates `(object_id, offset) -> (device_id, physical_lba)` and passes pinned `SharedVmObject` slice descriptors straight to `blk`/`nvme` for direct NVMe DMA with zero `memcpy` in the FS server.
 
-### 7.3 Edge Cases
+### 7.4 Edge Cases
 
 | Edge Case                               | Root Cause                                                                                               | Orbis v1 Solution                                                                                                                                                                        |
 | --------------------------------------- | -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -382,7 +398,7 @@ Verifying integrity before decompression eliminates untrusted-input parser explo
 | Bootstrap chicken-and-egg               | Root FS binary lives on the Orbis volume it needs to mount                                               | Early boot via `initrd` (minimal `blk` + `orbis`) or the `< 800 LOC` bootloader read-only subset, followed by direct root-capability handoff                                             |
 | Client crash mid-transaction / lock     | Client dies (`SIGKILL`) after `TX_BEGIN` or while holding byte-range locks                               | Bind transactions, handles, and leases to endpoint lifetime; kernel peer-closed notification triggers instant zero-disk rollback and lock release                                        |
 
-### 7.4 Two-Tier Bounded Memory & S3-FIFO Cache
+### 7.5 Two-Tier Bounded Memory & S3-FIFO Cache
 
 - **Hard Pinned Floor**: Segment Descriptor Table (24 B/seg) + Per-CPU WAL (1 MiB/core) + 8 MiB dirty epoch floor + 0.5 MiB Snapshot DAG:
   - ~12.9 MiB on a 0.25 TiB, 4-core VM

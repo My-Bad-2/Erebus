@@ -221,6 +221,12 @@ Result<void> Volume<Dev, Cache, Rt>::register_device(const DeviceDescriptor& des
     return std::unexpected(FsError::OutOfMemory);
   }
 
+  if (desc.device_id != 0) {
+    if (auto slot = get_or_create_sec_alloc(desc.device_id); !slot) {
+      return std::unexpected(slot.error());
+    }
+  }
+
   refresh_device_caches();
   m_devices_dirty = true;
   m_dirty = true;
@@ -525,7 +531,8 @@ Result<QuotaVal> Volume<Dev, Cache, Rt>::recompute_quota(std::uint64_t quota_id)
           }
 
           RefcountVal rc{};
-          bool shared = m_refcounts.get(ext.physical_lba, rc) && rc.refcount > 1;
+          bool shared =
+              ext.device_id == 0 && m_refcounts.get(ext.physical_lba, rc) && rc.refcount > 1;
           if (shared) {
             q.shared_bytes += ext.physical_len;
           } else {
@@ -725,13 +732,12 @@ Result<void> Volume<Dev, Cache, Rt>::quota_free_extent(std::uint32_t owner_uid,
   }
 
   RefcountVal before_rc{};
-  bool was_shared =
-      quotas_enabled() && m_refcounts.get(ext.physical_lba, before_rc) && before_rc.refcount > 1;
-  if (ext.device_id == 0) {
-    if (auto r = free_extent_blocks(ext.physical_lba, extent_stored_blocks(ext), ext.generation);
-        !r) {
-      return r;
-    }
+  bool was_shared = quotas_enabled() && ext.device_id == 0 &&
+                    m_refcounts.get(ext.physical_lba, before_rc) && before_rc.refcount > 1;
+  if (auto r = free_blocks_on(ext.device_id, ext.physical_lba, extent_stored_blocks(ext),
+                              ext.generation);
+      !r) {
+    return r;
   }
 
   if (!quotas_enabled()) {

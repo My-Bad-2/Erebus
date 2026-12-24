@@ -963,7 +963,7 @@ KTEST(OrbisServer, priority_gate_and_isolated_pager_lane) {
     KEXPECT_EQ(ctx.first_winner.load(std::memory_order_acquire), 2);
   }
 
-  // 2. OrbisDispatcher isolated pager lane: allows RO Open/Stat/Read, rejects mutating ops.
+  // OrbisDispatcher isolated pager lane: allows RO Open/Stat/Read, rejects mutating ops.
   auto disk_res = ramdisk::RamDiskBackend::create("orbis-pager-test", 512, 4096);  // 2 MiB
   KREQUIRE_OK(disk_res);
   auto blk_res = BlkHarness::start(*disk_res, "blk-pager-test");
@@ -987,7 +987,7 @@ KTEST(OrbisServer, priority_gate_and_isolated_pager_lane) {
 
   {
     vfs_server::FsServer fs_server{backend, *bell, rt::vfs::MountFlags::None};
-    orbis_srv::OrbisDispatcher dispatcher{fs_server, backend, cache};
+    orbis_srv::OrbisDispatcher dispatcher{fs_server, backend, cache, runtime};
 
     struct PagerCtx {
       sys::CapId ep{sys::NULL_CAP};
@@ -1058,5 +1058,671 @@ KTEST(OrbisServer, priority_gate_and_isolated_pager_lane) {
   (void)sys::cap::remove(sys::NULL_CAP, *ep);
   (void)sys::cap::remove(sys::NULL_CAP, *bell);
   t_res->close();
+}
+
+struct FullServerHarness {
+  orbis_srv::BlkTransport transport;
+  orbis_srv::PageCache cache{};
+  orbis_srv::Runtime runtime{};
+  orbis_srv::Backend backend;
+  sys::CapId fs_ep{sys::NULL_CAP};
+  sys::CapId pager_ep{sys::NULL_CAP};
+  sys::CapId admin_ep{sys::NULL_CAP};
+  sys::CapId bell{sys::NULL_CAP};
+  vfs_server::FsServer* fs_server{nullptr};
+  orbis_srv::OrbisDispatcher* dispatcher{nullptr};
+  rt::Thread w0{};
+  rt::Thread w1{};
+  rt::Thread wp{};
+  rt::Thread wa{};
+
+  FullServerHarness(orbis_srv::BlkTransport&& t, sys::CapId fep, sys::CapId pep, sys::CapId aep,
+                    sys::CapId bl) noexcept
+      : transport(std::move(t)),
+        backend(transport, cache, runtime),
+        fs_ep(fep),
+        pager_ep(pep),
+        admin_ep(aep),
+        bell(bl) {}
+
+  [[nodiscard]] static sys::Result<FullServerHarness*> start(
+      BlkHarness& blk, const orbis::FormatOptions& fmt_opts, bool format_fresh,
+      orbis_srv::MaintenanceConfig mcfg = {}) noexcept {
+    auto t = blk.open_transport();
+    if (!t) {
+      return std::unexpected(t.error());
+    }
+
+    auto fep = sys::cap::create_endpoint();
+    auto pep = sys::cap::create_endpoint();
+    auto aep = sys::cap::create_endpoint();
+    auto bl = sys::cap::create_notification();
+    if (!fep || !pep || !aep || !bl) {
+      for (auto c : {fep.value_or(sys::NULL_CAP), pep.value_or(sys::NULL_CAP),
+                     aep.value_or(sys::NULL_CAP), bl.value_or(sys::NULL_CAP)}) {
+        if (!c.is_null()) {
+          (void)sys::cap::remove(sys::NULL_CAP, c);
+        }
+      }
+
+      return std::unexpected(sys::Error::OutOfMemory);
+    }
+
+    auto* h = new (std::nothrow_t{}) FullServerHarness(std::move(*t), *fep, *pep, *aep, *bl);
+    if (h == nullptr) {
+      return std::unexpected(sys::Error::OutOfMemory);
+    }
+
+    if (format_fresh) {
+      if (!h->backend.format(fmt_opts)) {
+        delete h;
+        return std::unexpected(sys::Error::HardwareError);
+      }
+    }
+
+    if (!h->backend.mount()) {
+      delete h;
+      return std::unexpected(sys::Error::HardwareError);
+    }
+
+    h->fs_server = new (std::nothrow_t{}) vfs_server::FsServer(h->backend, h->bell);
+    h->dispatcher = new (std::nothrow_t{})
+        orbis_srv::OrbisDispatcher(*h->fs_server, h->backend, h->cache, h->runtime, mcfg);
+    if (h->fs_server == nullptr || h->dispatcher == nullptr) {
+      delete h;
+      return std::unexpected(sys::Error::OutOfMemory);
+    }
+
+    auto gen0 = rt::Thread::spawn(
+        "ofs-g0",
+        [](void* raw) noexcept {
+          auto* s = static_cast<FullServerHarness*>(raw);
+          rt::rpc::Server srv{s->fs_ep, s->bell};
+          (void)srv.run(
+              [s](const rt::rpc::Request& r) noexcept {
+                return s->dispatcher->handle_general_rpc(r);
+              },
+              [s](std::uint64_t b) noexcept { s->dispatcher->handle_doorbell(b); });
+        },
+        h);
+    auto gen1 = rt::Thread::spawn(
+        "ofs-g1",
+        [](void* raw) noexcept {
+          auto* s = static_cast<FullServerHarness*>(raw);
+          rt::rpc::Server srv{s->fs_ep, sys::NULL_CAP};
+          (void)srv.run(
+              [s](const rt::rpc::Request& r) noexcept {
+                return s->dispatcher->handle_general_rpc(r);
+              },
+              [](std::uint64_t) noexcept {});
+        },
+        h);
+    auto pag = rt::Thread::spawn(
+        "ofs-pg",
+        [](void* raw) noexcept {
+          auto* s = static_cast<FullServerHarness*>(raw);
+          rt::rpc::Server srv{s->pager_ep, sys::NULL_CAP};
+          (void)srv.run(
+              [s](const rt::rpc::Request& r) noexcept {
+                return s->dispatcher->handle_pager_rpc(r);
+              },
+              [](std::uint64_t) noexcept {});
+        },
+        h);
+    auto adm = rt::Thread::spawn(
+        "ofs-ad",
+        [](void* raw) noexcept {
+          auto* s = static_cast<FullServerHarness*>(raw);
+          rt::rpc::Server srv{s->admin_ep, sys::NULL_CAP};
+          (void)srv.run(
+              [s](const rt::rpc::Request& r) noexcept {
+                return s->dispatcher->handle_admin_rpc(r);
+              },
+              [](std::uint64_t) noexcept {});
+        },
+        h);
+    if (!gen0 || !gen1 || !pag || !adm) {
+      delete h;
+      return std::unexpected(sys::Error::OutOfMemory);
+    }
+
+    h->w0 = std::move(*gen0);
+    h->w1 = std::move(*gen1);
+    h->wp = std::move(*pag);
+    h->wa = std::move(*adm);
+    return h;
+  }
+
+  void stop_and_sync() noexcept {
+    if (dispatcher != nullptr) {
+      dispatcher->stop_maintenance();
+      dispatcher->close_all_snapshot_mounts();
+    }
+
+    for (sys::CapId* c : {&fs_ep, &pager_ep, &admin_ep}) {
+      if (!c->is_null()) {
+        (void)sys::cap::revoke(sys::NULL_CAP, *c);
+        (void)sys::cap::remove(sys::NULL_CAP, *c);
+        *c = sys::NULL_CAP;
+      }
+    }
+
+    for (rt::Thread* th : {&w0, &w1, &wp, &wa}) {
+      if (th->joinable()) {
+        (void)th->join();
+      }
+    }
+
+    delete dispatcher;
+    dispatcher = nullptr;
+    delete fs_server;
+    fs_server = nullptr;
+    (void)backend.shutdown_sync();
+    if (!bell.is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, bell);
+      bell = sys::NULL_CAP;
+    }
+  }
+
+  ~FullServerHarness() noexcept { stop_and_sync(); }
+};
+
+KTEST(OrbisServer, admin_policies_quotas_verity_compression_dedup_gc_and_shrink) {
+  auto ram = ramdisk::RamDiskBackend::create("orbis_adm", 512, 8192);  // 4 MiB (1024 blocks)
+  KREQUIRE_OK(ram);
+  auto blk_res = BlkHarness::start(*ram, "orbis-blk-adm");
+  KREQUIRE_OK(blk_res);
+  DeleteGuard<BlkHarness> blk_guard{*blk_res};
+
+  {
+    orbis::FormatOptions fmt{
+        .label = "orbis-adm",
+        .segment_bytes = orbis::MIN_SEGMENT_BYTES,
+        .compression = orbis::CompressionCodec::Lz4,
+        .meta_redundancy = orbis::RedundancyProfile::DupMeta,
+    };
+    auto srv_res = FullServerHarness::start(**blk_res, fmt, /*format_fresh=*/true);
+    KREQUIRE_OK(srv_res);
+    DeleteGuard<FullServerHarness> srv_guard{*srv_res};
+
+    auto cli_cap = mint_client((*srv_res)->fs_ep, 50);
+    KREQUIRE_OK(cli_cap);
+    rt::vfs::FsClient cli{cli_cap->get()};
+    orbis_srv::AdminClient adm{(*srv_res)->admin_ep};
+
+    auto vi = adm.get_volume_info();
+    KREQUIRE_OK(vi);
+    KEXPECT_EQ(vi->total_blocks, 1024u);
+    KEXPECT_EQ(vi->default_compression, orbis::CompressionCodec::Lz4);
+    KEXPECT_EQ(vi->dup_meta, 1u);
+    KEXPECT_EQ(vi->encrypted, 0u);
+
+    // Storage policy set/get/inherit/clear + stream hint.
+    KREQUIRE_OK(cli.mkdir("/cold"));
+    auto cold_dir = cli.open("/cold", rt::vfs::Rights::Read | rt::vfs::Rights::Stat);
+    KREQUIRE_OK(cold_dir);
+    std::uint64_t cold_ino = cold_dir->stat.node_id;
+    KREQUIRE_OK(cli.close(cold_dir->handle_id));
+
+    orbis::StoragePolicyVal pol{};
+    pol.mask = orbis::PolicyFieldMask::Stream | orbis::PolicyFieldMask::DedupOptIn |
+               orbis::PolicyFieldMask::Compression;
+    pol.preferred_stream = orbis::AllocStream::Cold;
+    pol.compression = orbis::CompressionCodec::Lz4;
+    pol.dedup_opt_in = 1;
+    KREQUIRE_OK(adm.set_storage_policy(cold_ino, pol));
+    auto gp = adm.get_storage_policy(cold_ino);
+    KREQUIRE_OK(gp);
+    KEXPECT_EQ(gp->present, 1u);
+    KEXPECT_EQ(gp->policy.preferred_stream, orbis::AllocStream::Cold);
+    KEXPECT_EQ(gp->policy.dedup_opt_in, 1u);
+
+    // Inherit into child file + write compressible data.
+    auto f1 = cli.open("/cold/a.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                       rt::vfs::OpenDisposition::CreateNew);
+    auto f2 = cli.open("/cold/b.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                       rt::vfs::OpenDisposition::CreateNew);
+    KREQUIRE_OK(f1);
+    KREQUIRE_OK(f2);
+    auto child_pol = adm.get_storage_policy(f1->stat.node_id);
+    KREQUIRE_OK(child_pol);
+    KEXPECT_EQ(child_pol->present, 1u);
+    KEXPECT_EQ(child_pol->policy.dedup_opt_in, 1u);
+
+    auto shbuf = rt::vfs::SharedBuffer::create(cli_cap->get(), 64 * 1024, /*writable=*/true);
+    KREQUIRE_OK(shbuf);
+    std::memset(shbuf->bytes().data(), 0x42, 64 * 1024);
+    KREQUIRE_EQ(cli.write_vmo(f1->handle_id, shbuf->buf_id(), 0, 0, 64 * 1024).value(), 64 * 1024);
+    KREQUIRE_EQ(cli.write_vmo(f2->handle_id, shbuf->buf_id(), 0, 0, 64 * 1024).value(), 64 * 1024);
+    KREQUIRE_OK(adm.set_stream_hint(f1->stat.node_id, orbis::AllocStream::Cold));
+    adm.clear_stream_hint(f1->stat.node_id).value();
+
+    // Extent count, compact, dedup scan & inode.
+    auto ec = adm.extent_count(f1->stat.node_id);
+    KREQUIRE_OK(ec);
+    KEXPECT(*ec >= 1u);
+    auto comp = adm.compact_file(f1->stat.node_id);
+    KREQUIRE_OK(comp);
+    auto di = adm.dedup_inode(f1->stat.node_id, 64);
+    KREQUIRE_OK(di);
+    auto ds = adm.dedup_scan(64);
+    KREQUIRE_OK(ds);
+    KEXPECT(ds->extents_scanned >= 1u);
+
+    // Quota set/get/recompute/enforcement/clear.
+    KREQUIRE_OK(adm.set_quota(orbis_srv::SetQuotaReq{
+        .quota_id = 0,
+        .soft_limit_bytes = 0,
+        .hard_limit_bytes = 0,
+        .inode_limit = 0,
+    }));
+    auto qr = adm.recompute_quota(0);
+    KREQUIRE_OK(qr);
+    KEXPECT(qr->inode_count >= 3u);
+    auto gq = adm.get_quota(0);
+    KREQUIRE_OK(gq);
+    KEXPECT_EQ(gq->present, 1u);
+
+    // Tighten quota hard limit to 1 byte -> new writes fail with QuotaExceeded.
+    KREQUIRE_OK(adm.set_quota(orbis_srv::SetQuotaReq{
+        .quota_id = 0,
+        .soft_limit_bytes = 1,
+        .hard_limit_bytes = 1,
+        .inode_limit = 0,
+    }));
+    auto fq = cli.open("/cold/q.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                       rt::vfs::OpenDisposition::CreateNew);
+    KREQUIRE_OK(fq);
+    KEXPECT_ERROR(cli.write_vmo(fq->handle_id, shbuf->buf_id(), 0, 0, 8192),
+                  sys::Error::QuotaExceeded);
+    KREQUIRE_OK(cli.close(fq->handle_id));
+    KREQUIRE_OK(adm.clear_quota(0));
+    KREQUIRE_OK(adm.clear_storage_policy(cold_ino));
+
+    // FsVerity: enable, measure, verify, read descriptor, Stat::flags, GetBackingVmo check.
+    auto vf =
+        cli.open("/verity.bin",
+                 rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat | rt::vfs::Rights::Execute,
+                 rt::vfs::OpenDisposition::CreateNew);
+    KREQUIRE_OK(vf);
+    std::array<std::byte, 4096> vpat{};
+    fill_seq(vpat, 123);
+    std::memcpy(shbuf->bytes().data(), vpat.data(), vpat.size());
+    KREQUIRE_EQ(cli.write_vmo(vf->handle_id, shbuf->buf_id(), 0, 0, vpat.size()).value(),
+                vpat.size());
+    auto digest = adm.enable_verity(vf->stat.node_id);
+    KREQUIRE_OK(digest);
+    auto measured = adm.measure_verity(vf->stat.node_id);
+    KREQUIRE_OK(measured);
+    KEXPECT_EQ(*digest, *measured);
+    KREQUIRE_OK(adm.verify_verity(vf->stat.node_id));
+    auto vdesc = adm.read_verity_descriptor(vf->stat.node_id);
+    KREQUIRE_OK(vdesc);
+    KEXPECT_EQ(vdesc->file_size, vpat.size());
+
+    auto vst = cli.stat_handle(vf->handle_id);
+    KREQUIRE_OK(vst);
+    KEXPECT((vst->flags & std::to_underlying(orbis::InodeFlags::FsVerity)) != 0);
+    KEXPECT((vst->flags & std::to_underlying(orbis::InodeFlags::Immutable)) != 0);
+
+    auto bv = cli.get_backing_vmo(vf->handle_id, rt::vfs::Rights::Read | rt::vfs::Rights::Execute);
+    KREQUIRE_OK(bv);
+    (void)sys::cap::remove(sys::NULL_CAP, bv->vmo);
+
+    // Dirty throttle, alloc stats, cache stats, drop caches, compression toggle.
+    KREQUIRE_OK(adm.set_dirty_throttle(orbis::DirtyThrottlePolicy{
+        .soft_dirty_percent = 40,
+        .hard_dirty_percent = 80,
+        .max_epoch_age_ns = 3'000'000'000,
+        .enabled = true,
+        .auto_checkpoint = true,
+    }));
+    auto dt = adm.get_dirty_throttle();
+    KREQUIRE_OK(dt);
+    KEXPECT_EQ(dt->soft_dirty_percent, 40u);
+    KEXPECT_EQ(dt->hard_dirty_percent, 80u);
+    KEXPECT(adm.get_alloc_stats().has_value());
+    KEXPECT(adm.get_cache_stats().has_value());
+    KREQUIRE_OK(adm.drop_caches());
+    KREQUIRE_OK(adm.set_volume_compression(orbis::CompressionCodec::None));
+    KREQUIRE_OK(adm.set_volume_compression(orbis::CompressionCodec::Lz4));
+
+    // GC, segment_live_blocks, evacuate_segment, fsck, scrub, shrink_volume.
+    KREQUIRE_OK(cli.close(f1->handle_id));
+    KREQUIRE_OK(cli.close(f2->handle_id));
+    KREQUIRE_OK(cli.close(vf->handle_id));
+    shbuf->close();
+
+    KREQUIRE_OK(cli.sync(0));
+    KEXPECT(adm.segment_live_blocks(0).has_value());
+    auto gc = adm.gc_segments(orbis_srv::GcReq{
+        .max_segments = 2,
+        .max_relocate_blocks = 128,
+        .min_free_percent = 0,
+        .relocate_metadata = 1,
+        .checkpoint = 1,
+    });
+    KREQUIRE_OK(gc);
+    KEXPECT(adm.fsck().has_value());
+    auto sc = adm.scrub(orbis_srv::ScrubReq{
+        .max_extents = 0,
+        .verify_data_checksums = 1,
+        .verify_snapshots = 1,
+        .bypass_cache = 1,
+    });
+    KREQUIRE_OK(sc);
+    KEXPECT_EQ(sc->checksum_errors, 0u);
+
+    auto shr = adm.shrink_volume(512);
+    KREQUIRE_OK(shr);
+    KEXPECT_EQ(shr->new_total_blocks, 512u);
+
+    auto stats = adm.get_stats();
+    KREQUIRE_OK(stats);
+    KEXPECT(stats->dispatcher.admin_ops >= 15u);
+    (*srv_res)->stop_and_sync();
+  }
+
+  // Remount shrunk 512-block volume on the original 1024-block device.
+  {
+    auto srv_res = FullServerHarness::start(**blk_res, {}, /*format_fresh=*/false);
+    KREQUIRE_OK(srv_res);
+    DeleteGuard<FullServerHarness> srv_guard{*srv_res};
+    orbis_srv::AdminClient adm{(*srv_res)->admin_ep};
+    auto vi = adm.get_volume_info();
+    KREQUIRE_OK(vi);
+    KEXPECT_EQ(vi->total_blocks, 512u);
+    KEXPECT(adm.fsck().has_value());
+    (*srv_res)->stop_and_sync();
+  }
+}
+
+KTEST(OrbisServer, encryption_strict_confidential_lock_and_zero_knowledge_ops) {
+  auto ram = ramdisk::RamDiskBackend::create("orbis_enc", 512, 8192);
+  KREQUIRE_OK(ram);
+  auto blk_res = BlkHarness::start(*ram, "orbis-blk-enc");
+  KREQUIRE_OK(blk_res);
+  DeleteGuard<BlkHarness> blk_guard{*blk_res};
+
+  orbis::VolumeKey good_kek{};
+  orbis::VolumeKey bad_kek{};
+  for (std::size_t i = 0; i < good_kek.size(); ++i) {
+    good_kek[i] = static_cast<std::byte>(0xA5u ^ i);
+    bad_kek[i] = static_cast<std::byte>(0x5Au ^ i);
+  }
+
+  std::uint32_t snap_id = 0;
+  std::array<std::byte, 4096> secret{};
+  fill_seq(secret, 201);
+
+  {
+    orbis::FormatOptions fmt{
+        .label = "orbis-enc",
+        .enc_algo = orbis::EncAlgo::XChaCha20Poly1305,
+        .compression = orbis::CompressionCodec::Lz4,
+        .kek = good_kek,
+    };
+    auto srv_res = FullServerHarness::start(**blk_res, fmt, /*format_fresh=*/true);
+    KREQUIRE_OK(srv_res);
+    DeleteGuard<FullServerHarness> srv_guard{*srv_res};
+
+    auto cli_cap = mint_client((*srv_res)->fs_ep, 77);
+    KREQUIRE_OK(cli_cap);
+    rt::vfs::FsClient cli{cli_cap->get()};
+    orbis_srv::AdminClient adm{(*srv_res)->admin_ep};
+
+    // Mount starts locked for encrypted volumes.
+    auto vi0 = adm.get_volume_info();
+    KREQUIRE_OK(vi0);
+    KEXPECT_EQ(vi0->encrypted, 1u);
+    KEXPECT_EQ(vi0->unlocked, 0u);
+
+    // Wrong KEK fails; right KEK unlocks.
+    KEXPECT_ERROR(adm.unlock_volume(bad_kek), sys::Error::IoError);
+    KREQUIRE_OK(adm.unlock_volume(good_kek));
+    auto vi1 = adm.get_volume_info();
+    KREQUIRE_OK(vi1);
+    KEXPECT_EQ(vi1->unlocked, 1u);
+
+    // Enable StrictConfidential.
+    KREQUIRE_OK(adm.set_strict_confidential(true));
+
+    auto f = cli.open("/secret.bin",
+                      rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat | rt::vfs::Rights::Execute,
+                      rt::vfs::OpenDisposition::CreateNew);
+    KREQUIRE_OK(f);
+    auto shbuf = rt::vfs::SharedBuffer::create(cli_cap->get(), 4096, /*writable=*/true);
+    KREQUIRE_OK(shbuf);
+    std::memcpy(shbuf->bytes().data(), secret.data(), secret.size());
+    KREQUIRE_EQ(cli.write_vmo(f->handle_id, shbuf->buf_id(), 0, 0, secret.size()).value(),
+                secret.size());
+    KREQUIRE_OK(cli.sync(0));
+    auto sid = cli.create_snapshot("enc-snap");
+    KREQUIRE_OK(sid);
+    snap_id = *sid;
+
+    auto vmo = cli.get_backing_vmo(f->handle_id, rt::vfs::Rights::Read);
+    KREQUIRE_OK(vmo);
+    (void)sys::cap::remove(sys::NULL_CAP, vmo->vmo);
+
+    // Lock volume: scrubs cached backing VMOs & blocks data I/O, while zero-knowledge ops succeed.
+    KREQUIRE_OK(adm.lock_volume());
+    auto vi2 = adm.get_volume_info();
+    KREQUIRE_OK(vi2);
+    KEXPECT_EQ(vi2->unlocked, 0u);
+    KEXPECT_ERROR(cli.read_vmo(f->handle_id, shbuf->buf_id(), 0, 0, 4096),
+                  sys::Error::PermissionDenied);
+    KEXPECT_ERROR(cli.get_backing_vmo(f->handle_id, rt::vfs::Rights::Read),
+                  sys::Error::PermissionDenied);
+
+    KEXPECT(adm.fsck().has_value());
+    auto sc = adm.scrub();
+    KREQUIRE_OK(sc);
+    KEXPECT_EQ(sc->checksum_errors, 0u);
+    KEXPECT(adm.gc_segments().has_value());
+    KREQUIRE_OK(cli.delete_snapshot(snap_id));
+
+    shbuf->close();
+    KREQUIRE_OK(cli.close(f->handle_id));
+    (*srv_res)->stop_and_sync();
+  }
+}
+
+KTEST(OrbisServer, snapshot_open_handles_ro_mount_busy_guard_and_symlink_open) {
+  auto ram = ramdisk::RamDiskBackend::create("orbis_snap", 512, 8192);
+  KREQUIRE_OK(ram);
+  auto blk_res = BlkHarness::start(*ram, "orbis-blk-snap");
+  KREQUIRE_OK(blk_res);
+  DeleteGuard<BlkHarness> blk_guard{*blk_res};
+
+  auto srv_res = FullServerHarness::start(**blk_res, {}, /*format_fresh=*/true);
+  KREQUIRE_OK(srv_res);
+  DeleteGuard<FullServerHarness> srv_guard{*srv_res};
+
+  auto cli_cap = mint_client((*srv_res)->fs_ep, 88);
+  KREQUIRE_OK(cli_cap);
+  rt::vfs::FsClient cli{cli_cap->get()};
+  orbis_srv::AdminClient adm{(*srv_res)->admin_ep};
+
+  // Symlink following on open() + symlink unlink ShareMode isolation.
+  auto tgt = cli.open("/real.txt", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                      rt::vfs::OpenDisposition::CreateNew,
+                      rt::vfs::ShareMode::Read | rt::vfs::ShareMode::Write);
+  KREQUIRE_OK(tgt);
+  std::string_view v1 = "snapshot-v1-data";
+  KREQUIRE_EQ(cli.write_inline(tgt->handle_id, 0, std::as_bytes(std::span{v1})).value(), v1.size());
+  KREQUIRE_OK(cli.symlink("/real.lnk", "/real.txt"));
+  // Opening via symlink resolves to /real.txt.
+  auto via_sym = cli.open("/real.lnk", rt::vfs::Rights::Read | rt::vfs::Rights::Stat,
+                          rt::vfs::OpenDisposition::OpenExisting);
+  KREQUIRE_OK(via_sym);
+  KEXPECT_EQ(via_sym->stat.node_id, tgt->stat.node_id);
+  KREQUIRE_OK(cli.close(via_sym->handle_id));
+  // Unlinking symlink succeeds even though target denies Delete.
+  KREQUIRE_OK(cli.unlink("/real.lnk"));
+  KREQUIRE_OK(cli.close(tgt->handle_id));
+
+  // Xattr Create/Replace flags.
+  auto xf = cli.open("/meta.txt", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                     rt::vfs::OpenDisposition::CreateNew);
+  KREQUIRE_OK(xf);
+  const std::string_view xv1 = "one";
+  const std::string_view xv2 = "two";
+  KEXPECT_ERROR(cli.set_xattr_inline(xf->handle_id, "user.k", std::as_bytes(std::span{xv1}),
+                                     std::to_underlying(rt::vfs::XattrFlags::Replace)),
+                sys::Error::NotFound);
+  KREQUIRE_OK(cli.set_xattr_inline(xf->handle_id, "user.k", std::as_bytes(std::span{xv1}),
+                                   std::to_underlying(rt::vfs::XattrFlags::Create)));
+  KEXPECT_ERROR(cli.set_xattr_inline(xf->handle_id, "user.k", std::as_bytes(std::span{xv2}),
+                                     std::to_underlying(rt::vfs::XattrFlags::Create)),
+                sys::Error::InvalidState);
+  KREQUIRE_OK(cli.set_xattr_inline(xf->handle_id, "user.k", std::as_bytes(std::span{xv2}),
+                                   std::to_underlying(rt::vfs::XattrFlags::Replace)));
+  KREQUIRE_OK(cli.close(xf->handle_id));
+
+  // Create snapshot, mutate live file, open via FsOp::SnapshotOpen.
+  auto snap_id = cli.create_snapshot("s1");
+  KREQUIRE_OK(snap_id);
+  auto live = cli.open("/real.txt", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat);
+  KREQUIRE_OK(live);
+  std::string_view v2 = "mutated-live-now";
+  KREQUIRE_EQ(cli.write_inline(live->handle_id, 0, std::as_bytes(std::span{v2})).value(),
+              v2.size());
+  KREQUIRE_OK(cli.close(live->handle_id));
+
+  auto sfile = cli.open_in_snapshot(
+      *snap_id, "/real.txt",
+      rt::vfs::Rights::Read | rt::vfs::Rights::Stat | rt::vfs::Rights::Execute);
+  KREQUIRE_OK(sfile);
+  std::array<std::byte, 32> sbuf{};
+  auto n = cli.read_inline(sfile->handle_id, 0, sbuf);
+  KREQUIRE_OK(n);
+  KEXPECT_EQ(*n, v1.size());
+  KEXPECT_EQ(std::memcmp(sbuf.data(), v1.data(), v1.size()), 0);
+  // Mutations on snapshot handle are rejected.
+  KEXPECT_ERROR(cli.write_inline(sfile->handle_id, 0, std::as_bytes(std::span{v2})),
+                sys::Error::AccessDenied);
+  KEXPECT_ERROR(cli.truncate(sfile->handle_id, 0), sys::Error::AccessDenied);
+  // Backing VMO works on snapshot handle.
+  auto sbv = cli.get_backing_vmo(sfile->handle_id, rt::vfs::Rights::Read);
+  KREQUIRE_OK(sbv);
+  (void)sys::cap::remove(sys::NULL_CAP, sbv->vmo);
+
+  // Busy guard prevents deleting snapshot while open.
+  KEXPECT_ERROR(cli.delete_snapshot(*snap_id), sys::Error::InvalidState);
+  KREQUIRE_OK(cli.close(sfile->handle_id));
+
+  // Read-only snapshot mount via AdminOp::OpenSnapshotMount.
+  auto sm = adm.open_snapshot_mount(*snap_id);
+  KREQUIRE_OK(sm);
+  rt::UniqueCap sm_ep{sm->endpoint};
+  vfs::VfsService vfs_svc{};
+  KREQUIRE_OK(vfs_svc.mount_internal("/snap", sm->endpoint, rt::vfs::MountFlags::ReadOnly));
+  rt::vfs::FsClient scli{sm->endpoint};
+  auto mroot = scli.open("/", rt::vfs::Rights::ReadOnly);
+  KREQUIRE_OK(mroot);
+  auto rd = scli.readdir(mroot->handle_id, 0);
+  KREQUIRE_OK(rd);
+  KEXPECT(rd->count >= 2u);
+  KREQUIRE_OK(scli.close(mroot->handle_id));
+  KEXPECT_ERROR(scli.mkdir("/nope"), sys::Error::AccessDenied);
+  KEXPECT_ERROR(cli.delete_snapshot(*snap_id), sys::Error::InvalidState);
+  vfs_svc.unmount_all();
+  (void)sm_ep.release();
+  KREQUIRE_OK(adm.close_snapshot_mount(*snap_id));
+  KREQUIRE_OK(cli.delete_snapshot(*snap_id));
+
+  (*srv_res)->stop_and_sync();
+  KEXPECT((*srv_res)->backend.volume().fsck().has_value());
+}
+
+KTEST(OrbisServer, unbounded_pool_high_device_ids_and_untrusted_ipc) {
+  // 1. PageCache intrusive pool holds > 32 pages (past old PAGE_POOL_CAPACITY = 16).
+  {
+    orbis_srv::PageCache cache{};
+    std::array<std::byte*, 40> pages{};
+    for (auto& p : pages) {
+      p = cache.alloc_aligned(sys::PAGE_SIZE);
+      KREQUIRE(p != nullptr);
+    }
+    for (auto* p : pages) {
+      cache.free_aligned(p, sys::PAGE_SIZE);
+    }
+    KEXPECT_EQ(cache.pooled_pages(), 40u);
+    cache.purge_pool_secure();
+    KEXPECT_EQ(cache.pooled_pages(), 0u);
+    KEXPECT_EQ(cache.pooled_bytes(), 0u);
+  }
+
+  // 2. Attach & register secondary device with id > 16 (past old MAX_DEVICES = 16),
+  // configure FDP/ZNS, detach offline, and verify untrusted admin IPC rejections.
+  auto ram0 = ramdisk::RamDiskBackend::create("orbis_p0", 512, 4096);
+  auto ram1 = ramdisk::RamDiskBackend::create("orbis_p1", 512, 2048);
+  KREQUIRE_OK(ram0);
+  KREQUIRE_OK(ram1);
+  auto blk0 = BlkHarness::start(*ram0, "orbis-blk-p0");
+  auto blk1 = BlkHarness::start(*ram1, "orbis-blk-p1");
+  KREQUIRE_OK(blk0);
+  KREQUIRE_OK(blk1);
+  DeleteGuard<BlkHarness> g0{*blk0};
+  DeleteGuard<BlkHarness> g1{*blk1};
+
+  auto srv_res = FullServerHarness::start(**blk0, {}, /*format_fresh=*/true);
+  KREQUIRE_OK(srv_res);
+  DeleteGuard<FullServerHarness> srv_guard{*srv_res};
+  orbis_srv::AdminClient adm{(*srv_res)->admin_ep};
+
+  auto sec_ep = sys::cap::mint(sys::NULL_CAP, (*blk1)->ep, sys::NULL_CAP,
+                               sys::CapRights::ClientCall | sys::CapRights::Grant, 99);
+  KREQUIRE_OK(sec_ep);
+  rt::blk::OpenedDevice sec_open{
+      .driver_ep = *sec_ep,
+      .local_device_id = (*blk1)->dev_id,
+      .info = (*blk1)->info,
+  };
+  constexpr std::uint16_t HIGH_ID = 42;
+  KREQUIRE_OK(adm.attach_device(HIGH_ID, sec_open));
+  (void)sys::cap::remove(sys::NULL_CAP, *sec_ep);
+
+  KREQUIRE_OK(adm.configure_transport(orbis_srv::ConfigureTransportReq{
+      .device_id = HIGH_ID,
+      .set_fdp = 1,
+      .fdp_enabled = 1,
+      .set_zns = 1,
+      .zns_zone_sectors = 64,
+  }));
+
+  orbis::DeviceDescriptor desc{};
+  desc.device_id = HIGH_ID;
+  desc.tier = orbis::DeviceTier::CapacityHdd;
+  desc.state = orbis::DeviceState::Online;
+  desc.sector_size = (*blk1)->info.block_size;
+  desc.total_blocks = (*blk1)->info.block_count / (orbis::BLOCK_SIZE / desc.sector_size);
+  KREQUIRE_OK(adm.register_device(desc));
+  auto got_desc = adm.get_device_info(HIGH_ID);
+  KREQUIRE_OK(got_desc);
+  KEXPECT(erebus::has_flag(got_desc->caps, orbis::DeviceCapFlags::Fdp));
+  KEXPECT(erebus::has_flag(got_desc->caps, orbis::DeviceCapFlags::Zns));
+  KEXPECT_EQ(adm.device_count().value(), 2u);
+
+  // Cannot detach an Online device.
+  KEXPECT_ERROR(adm.detach_device(HIGH_ID), sys::Error::InvalidState);
+  KREQUIRE_OK(adm.set_device_state(HIGH_ID, orbis::DeviceState::Offline));
+  KREQUIRE_OK(adm.detach_device(HIGH_ID));
+
+  // Untrusted admin IPC rejection checks.
+  KEXPECT_ERROR(rt::rpc::call_void((*srv_res)->admin_ep, 9999u), sys::Error::NotImplemented);
+  KEXPECT_ERROR(adm.set_volume_compression(static_cast<orbis::CompressionCodec>(99)),
+                sys::Error::InvalidArgument);
+  KEXPECT_ERROR(adm.memory_pressure(static_cast<orbis::MemoryPressure>(99)),
+                sys::Error::InvalidArgument);
+  KEXPECT_ERROR(adm.set_stream_hint(1, static_cast<orbis::AllocStream>(99)),
+                sys::Error::InvalidArgument);
+  KEXPECT_ERROR(adm.gc_segments(orbis_srv::GcReq{.min_free_percent = 101}),
+                sys::Error::InvalidArgument);
+  KEXPECT_ERROR(adm.shrink_volume(16), sys::Error::InvalidArgument);
+
+  (*srv_res)->stop_and_sync();
+  KEXPECT((*srv_res)->backend.volume().fsck().has_value());
 }
 }  // namespace user::testing

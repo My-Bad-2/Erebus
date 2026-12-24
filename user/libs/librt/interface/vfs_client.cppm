@@ -624,6 +624,39 @@ class FsClient {
             [](IoReply r) noexcept { return static_cast<std::size_t>(r.bytes_transferred); });
   }
 
+  [[nodiscard]] sys::Result<OpenOutcome> open_in_snapshot(
+      std::uint32_t snap_id, std::string_view rel_path, Rights rights = Rights::Read | Rights::Stat,
+      std::uint32_t dir_handle = 0) const noexcept {
+    if (snap_id == 0 || rel_path.empty() || rel_path.size() > MAX_PATH) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    SnapshotOpenReq req{
+        .snap_id = snap_id,
+        .dir_handle = dir_handle,
+        .rights = rights,
+        .path_len = static_cast<std::uint16_t>(rel_path.size()),
+    };
+    std::memcpy(req.path.data(), rel_path.data(), rel_path.size());
+
+    auto reader = rpc::call_raw(m_ep, std::to_underlying(FsOp::SnapshotOpen), req);
+    if (!reader) [[unlikely]] {
+      return std::unexpected(reader.error());
+    }
+
+    auto body = reader->read<OpenReply>();
+    reader->release_caps(0);
+    if (!body) [[unlikely]] {
+      return std::unexpected(body.error());
+    }
+
+    return OpenOutcome{
+        .status = body->status,
+        .handle_id = body->handle_id,
+        .stat = body->stat,
+    };
+  }
+
   [[nodiscard]] sys::Result<std::uint64_t> tx_begin() const noexcept {
     return rpc::call<TxIdReply>(m_ep, std::to_underlying(FsOp::TxBegin))
         .transform([](TxIdReply r) noexcept { return r.tx_id; });
@@ -1432,7 +1465,7 @@ class Namespace {
     }
   };
 
-  std::array<Entry, MAX_NAMESPACE_ENTRIES> m_entries{};
+  ulib::Vector<Entry> m_entries{};
 
   [[nodiscard]] const Entry* match_longest(std::string_view canon_path) const noexcept {
     const Entry* best = nullptr;
@@ -1560,25 +1593,12 @@ class Namespace {
   Namespace(const Namespace&) = delete;
   Namespace& operator=(const Namespace&) = delete;
 
-  Namespace(Namespace&& other) noexcept : m_entries(other.m_entries) {
-    for (auto& e : other.m_entries) {
-      e.fs_ep = sys::NULL_CAP;
-      e.owns_ep = false;
-      e.active = false;
-      e.prefix_len = 0;
-    }
-  }
+  Namespace(Namespace&& other) noexcept : m_entries(std::move(other.m_entries)) {}
 
   Namespace& operator=(Namespace&& other) noexcept {
     if (this != &other) {
       clear();
-      m_entries = other.m_entries;
-      for (auto& e : other.m_entries) {
-        e.fs_ep = sys::NULL_CAP;
-        e.owns_ep = false;
-        e.active = false;
-        e.prefix_len = 0;
-      }
+      m_entries = std::move(other.m_entries);
     }
 
     return *this;
@@ -1590,6 +1610,8 @@ class Namespace {
     for (auto& e : m_entries) {
       e.reset();
     }
+
+    m_entries.clear();
   }
 
   [[nodiscard]] sys::Result<void> bind(std::string_view prefix, sys::CapId fs_ep,
@@ -1624,8 +1646,19 @@ class Namespace {
       }
     }
 
-    if (free_slot == nullptr) [[unlikely]] {
-      return std::unexpected(sys::Error::QuotaExceeded);
+    if (free_slot == nullptr) {
+      Entry fresh{};
+      fresh.prefix_len = static_cast<std::uint16_t>(canon.size());
+      std::memcpy(fresh.prefix.data(), canon.data(), canon.size());
+      fresh.fs_ep = fs_ep;
+      fresh.max_rights = max_rights;
+      fresh.owns_ep = take_ownership;
+      fresh.active = true;
+      if (!m_entries.push_back(fresh)) [[unlikely]] {
+        return std::unexpected(sys::Error::OutOfMemory);
+      }
+
+      return {};
     }
 
     free_slot->prefix_len = static_cast<std::uint16_t>(canon.size());

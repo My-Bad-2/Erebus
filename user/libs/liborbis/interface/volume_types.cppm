@@ -41,6 +41,7 @@ struct SnapshotView {
   std::uint64_t created_gen{0};
   std::uint64_t created_extent_gen{0};
   std::uint64_t created_ns{0};
+  std::uint32_t flags{0};
   std::string_view name{};
 };
 

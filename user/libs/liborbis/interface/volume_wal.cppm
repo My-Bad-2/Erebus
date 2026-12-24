@@ -390,13 +390,14 @@ Result<bool> Volume<Dev, Cache, Rt>::replay_wal_ring() noexcept {
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<bool> Volume<Dev, Cache, Rt>::validate_superblock_geometry(
-    const SuperBlock& sb) const noexcept {
-  if (sb.generation == 0 || sb.total_sectors != m_total_blocks ||
-      sb.next_object_id < FIRST_USER_INODE_ID || sb.wal_ring_blocks == 0) {
+    const SuperBlock& sb, std::uint64_t device_blocks) const noexcept {
+  if (sb.generation == 0 || sb.total_sectors < MIN_VOLUME_BLOCKS ||
+      sb.total_sectors > device_blocks || sb.next_object_id < FIRST_USER_INODE_ID ||
+      sb.wal_ring_blocks == 0) {
     return false;
   }
 
-  auto slots = superblock_slot_lbas(m_total_blocks);
+  auto slots = superblock_slot_lbas(sb.total_sectors);
   auto wal_end = ulib::maths::checked_add(sb.wal_ring_start_lba, std::uint64_t{sb.wal_ring_blocks});
   if (sb.wal_ring_start_lba != SB_SLOT0_LBA + 1 || !wal_end || *wal_end >= slots[1] ||
       sb.next_alloc_lba < *wal_end || sb.next_alloc_lba > slots[2]) {
@@ -541,6 +542,7 @@ Result<void> Volume<Dev, Cache, Rt>::format(const FormatOptions& opts) noexcept 
 
   m_tree.set_dup_meta(m_dup_meta);
   m_devices.clear();
+  clear_sec_allocs();
   init_primary_device_descriptor();
 
   TreeAllocator alloc{*this, AllocClass::Reclaim, true, /*snapshot_aware=*/false};
@@ -643,11 +645,12 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
     return std::unexpected(spb.error());
   }
 
-  m_total_blocks = m_dev.total_sectors() / *spb;
-  if (m_total_blocks < MIN_VOLUME_BLOCKS) {
+  const std::uint64_t dev_blocks = m_dev.total_sectors() / *spb;
+  if (dev_blocks < MIN_VOLUME_BLOCKS) {
     return std::unexpected(FsError::CorruptSuperblock);
   }
 
+  m_total_blocks = dev_blocks;
   lock_volume();
 
   m_block_cache.reset();
@@ -671,6 +674,7 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
   m_tx_depth = 0;
 
   m_devices.clear();
+  clear_sec_allocs();
   m_devices_dirty = false;
 
   if (!init_wal_shards()) {
@@ -682,10 +686,44 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
     return std::unexpected(FsError::OutOfMemory);
   }
 
-  std::array<SuperBlock, 3> candidates;
+  std::array<std::uint64_t, 5> probe_lbas{};
+  std::size_t probe_count = 0;
+  auto add_probe_lba = [&](std::uint64_t lba) noexcept {
+    if (lba >= dev_blocks) {
+      return;
+    }
+
+    for (std::size_t i = 0; i < probe_count; ++i) {
+      if (probe_lbas[i] == lba) {
+        return;
+      }
+    }
+
+    if (probe_count < probe_lbas.size()) {
+      probe_lbas[probe_count++] = lba;
+    }
+  };
+
+  for (std::uint64_t slot_lba : superblock_slot_lbas(dev_blocks)) {
+    add_probe_lba(slot_lba);
+  }
+
+  // If primary slot 0 indicates a shrunk volume, also probe its backup superblock slots.
+  if (read_block_direct(SB_SLOT0_LBA, page.span())) {
+    SuperBlock primary{};
+    std::memcpy(&primary, page.data(), sizeof(primary));
+    if (verify_superblock_checksum(primary) && primary.total_sectors >= MIN_VOLUME_BLOCKS &&
+        primary.total_sectors < dev_blocks) {
+      for (std::uint64_t slot_lba : superblock_slot_lbas(primary.total_sectors)) {
+        add_probe_lba(slot_lba);
+      }
+    }
+  }
+
+  std::array<SuperBlock, 5> candidates;
   std::size_t cand_count = 0;
-  for (std::uint64_t slot_lba : superblock_slot_lbas(m_total_blocks)) {
-    if (!read_block_direct(slot_lba, page.span())) {
+  for (std::size_t i = 0; i < probe_count; ++i) {
+    if (!read_block_direct(probe_lbas[i], page.span())) {
       continue;
     }
 
@@ -695,7 +733,7 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
       continue;
     }
 
-    auto geom_ok = validate_superblock_geometry(cand);
+    auto geom_ok = validate_superblock_geometry(cand, dev_blocks);
     if (!geom_ok || !*geom_ok) {
       continue;
     }
@@ -724,6 +762,7 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
 
     m_block_cache.reset();
     m_sb = cand;
+    m_total_blocks = cand.total_sectors;
     m_dup_meta = erebus::has_flag(m_sb.crypto.policy_flags, VolumePolicyFlags::DupMeta);
     m_tree.set_dup_meta(m_dup_meta);
     m_read_only = (static_cast<RoCompatFlags>(cand.ro_compat_flags) & ~SUPPORTED_RO_COMPAT_FLAGS) !=
@@ -753,6 +792,11 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
       continue;
     }
 
+    if (auto sa = rebuild_secondary_allocators(); !sa) {
+      last_err = sa.error();
+      continue;
+    }
+
     mounted_ok = true;
     break;
   }
@@ -778,6 +822,11 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
     if (auto rs = load_refcounts_and_snapshots(); !rs) {
       m_mounted = false;
       return rs;
+    }
+
+    if (auto sa = rebuild_secondary_allocators(); !sa) {
+      m_mounted = false;
+      return sa;
     }
   }
 
@@ -809,6 +858,7 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
       m_mounted = false;
       return rm;
     }
+
     m_rmap_dirty = true;
   }
 
@@ -1089,6 +1139,7 @@ Result<void> Volume<Dev, Cache, Rt>::checkpoint_epoch_locked(std::uint64_t next_
   m_reusable_frees = std::move(post_sync_reusable);
   m_deferred_frees.reset();
   m_tx_frees.reset();
+  commit_secondary_deferred_frees();
 
   configure_wal_shards();
   m_dirty = false;
@@ -1473,6 +1524,7 @@ Result<void> Volume<Dev, Cache, Rt>::fsck() noexcept {
       Key scan_lo{};
       scan_lo.object_id = FIRST_USER_INODE_ID;
       scan_lo.record_type = RecordType::Inode;
+
       Key scan_hi{};
       scan_hi.object_id = std::numeric_limits<std::uint64_t>::max();
       scan_hi.offset_or_hash = std::numeric_limits<std::uint64_t>::max();
@@ -1526,7 +1578,8 @@ Result<void> Volume<Dev, Cache, Rt>::fsck() noexcept {
               }
 
               RefcountVal rc{};
-              bool shared = m_refcounts.get(ext.physical_lba, rc) && rc.refcount > 1;
+              bool shared =
+                  ext.device_id == 0 && m_refcounts.get(ext.physical_lba, rc) && rc.refcount > 1;
               std::uint64_t ex = shared ? 0 : ext.physical_len;
               std::uint64_t sh = shared ? ext.physical_len : 0;
               add_usage(VOLUME_QUOTA_ID, 0, ex, sh);

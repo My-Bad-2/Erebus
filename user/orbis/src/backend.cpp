@@ -1,5 +1,6 @@
 module erebus.svc.orbis;
 
+import erebus.crypto;
 import erebus.libc;
 import erebus.orbis;
 import erebus.rt;
@@ -15,87 +16,6 @@ using rt::vfs::OpenDisposition;
 using rt::vfs::OpenStatus;
 using rt::vfs::Rights;
 using rt::vfs::Stat;
-
-constexpr sys::Error Backend::to_sys_error(orbis::FsError err) noexcept {
-  switch (err) {
-    case orbis::FsError::Ok:
-      return sys::Error::Success;
-    case orbis::FsError::IoError:
-    case orbis::FsError::CorruptSuperblock:
-    case orbis::FsError::CorruptNode:
-    case orbis::FsError::CorruptWal:
-    case orbis::FsError::ChecksumMismatch:
-      return sys::Error::HardwareError;
-    case orbis::FsError::IncompatibleFeature:
-    case orbis::FsError::Unsupported:
-      return sys::Error::NotImplemented;
-    case orbis::FsError::ReadOnlyVolume:
-    case orbis::FsError::Immutable:
-      return sys::Error::AccessDenied;
-    case orbis::FsError::NotFound:
-      return sys::Error::NotFound;
-    case orbis::FsError::AlreadyExists:
-    case orbis::FsError::DirectoryNotEmpty:
-      return sys::Error::InvalidState;
-    case orbis::FsError::NotDirectory:
-    case orbis::FsError::IsDirectory:
-    case orbis::FsError::InvalidArgument:
-    case orbis::FsError::NameTooLong:
-      return sys::Error::InvalidArgument;
-    case orbis::FsError::OutOfMemory:
-      return sys::Error::OutOfMemory;
-    case orbis::FsError::OutOfBounds:
-      return sys::Error::OutOfBounds;
-    case orbis::FsError::AuthFailed:
-      return sys::Error::IoError;
-    case orbis::FsError::Locked:
-      return sys::Error::PermissionDenied;
-    case orbis::FsError::NoSpace:
-    case orbis::FsError::QuotaExceeded:
-      return sys::Error::QuotaExceeded;
-  }
-
-  return sys::Error::HardwareError;
-}
-
-constexpr NodeKind Backend::to_node_kind(orbis::FileType ft) noexcept {
-  switch (ft) {
-    case orbis::FileType::Regular:
-      return NodeKind::Regular;
-    case orbis::FileType::Directory:
-      return NodeKind::Directory;
-    case orbis::FileType::Symlink:
-      return NodeKind::Symlink;
-    case orbis::FileType::Unknown:
-      break;
-  }
-
-  return NodeKind::Unknown;
-}
-
-constexpr Stat Backend::make_stat(const orbis::InodeVal& ino) noexcept {
-  NodeKind kind = NodeKind::Unknown;
-  if (ino.is_dir()) {
-    kind = NodeKind::Directory;
-  } else if (ino.is_reg()) {
-    kind = NodeKind::Regular;
-  } else if (ino.is_symlink()) {
-    kind = NodeKind::Symlink;
-  }
-
-  return Stat{
-      .node_id = ino.object_id,
-      .size = ino.size,
-      .blocks = ino.blocks,
-      .ctime_ns = ino.ctime_ns,
-      .mtime_ns = ino.mtime_ns,
-      .atime_ns = ino.atime_ns,
-      .block_size = orbis::BLOCK_SIZE,
-      .nlink = ino.nlink,
-      .mode = ino.mode & orbis::MODE_PERM_MASK,
-      .kind = kind,
-  };
-}
 
 Backend::BackingVmoEntry* Backend::find_backing_vmo(std::uint64_t ino) noexcept {
   BackingVmoEntry* e = m_backing_vmos.lower_bound(
@@ -114,15 +34,31 @@ void Backend::invalidate_backing_vmo(std::uint64_t ino) noexcept {
   }
 }
 
-void Backend::clear_backing_vmos() noexcept {
+void Backend::clear_backing_vmos(bool secure_zero) noexcept {
   while (BackingVmoEntry* e = m_backing_vmos.first()) {
     m_backing_vmos.erase(*e);
     if (!e->vmo.is_null()) {
+      if (secure_zero && e->vmo_pages > 0) {
+        if (auto mapped =
+                sys::mem::map_object(e->vmo, sys::AccessFlags::ReadWrite, 0, e->vmo_pages)) {
+          ulib::crypto::secure_zero(std::span<std::byte>{static_cast<std::byte*>(*mapped),
+                                                         e->vmo_pages * sys::PAGE_SIZE});
+          (void)sys::mem::unmap(*mapped);
+        }
+      }
+
       (void)sys::cap::remove(sys::NULL_CAP, e->vmo);
     }
 
     delete e;
   }
+}
+
+void Backend::lock_volume_and_scrub_caches() noexcept {
+  clear_backing_vmos(/*secure_zero=*/m_vol.is_encrypted());
+  m_vol.drop_caches();
+  m_vol.lock_volume();
+  m_cache.purge_pool_secure();
 }
 
 sys::Result<std::uint64_t> Backend::resolve_path_depth(std::uint64_t dir_node_id,
@@ -325,12 +261,29 @@ sys::Result<vfs_server::BackendOpenResult> Backend::open(std::uint64_t dir_node_
     }
 
     target_ino = *existing;
-    if (disposition == OpenDisposition::TruncateExisting) {
-      auto st = m_vol.stat(target_ino);
+    auto st = m_vol.stat(target_ino);
+    if (!st) {
+      return std::unexpected(to_sys_error(st.error()));
+    }
+
+    if (st->is_symlink()) {
+      std::array<char, rt::vfs::MAX_PATH + 1> leaf_buf{};
+      leaf_buf[0] = '/';
+      std::memcpy(leaf_buf.data() + 1, leaf.data(), leaf.size());
+      auto followed = resolve_path_depth(
+          parent_ino, std::string_view{leaf_buf.data(), leaf.size() + 1}, /*follow_last=*/true, 0);
+      if (!followed) {
+        return std::unexpected(followed.error());
+      }
+
+      target_ino = *followed;
+      st = m_vol.stat(target_ino);
       if (!st) {
         return std::unexpected(to_sys_error(st.error()));
       }
+    }
 
+    if (disposition == OpenDisposition::TruncateExisting) {
       if (!st->is_reg()) {
         return std::unexpected(sys::Error::InvalidArgument);
       }
@@ -370,6 +323,8 @@ sys::Result<vfs_server::BackendOpenResult> Backend::open(std::uint64_t dir_node_
       (void)m_vol.close_inode(target_ino);
       return std::unexpected(to_sys_error(tr.error()));
     }
+
+    invalidate_backing_vmo(target_ino);
   }
 
   auto st = m_vol.stat(target_ino);
@@ -403,6 +358,11 @@ void Backend::close(std::uint64_t node_id) noexcept {
 sys::Result<std::uint64_t> Backend::lookup_node(std::uint64_t dir_node_id,
                                                 std::string_view rel_path) noexcept {
   return resolve_path(dir_node_id, rel_path);
+}
+
+sys::Result<std::uint64_t> Backend::lookup_link_node(std::uint64_t dir_node_id,
+                                                     std::string_view rel_path) noexcept {
+  return resolve_path_depth(dir_node_id, rel_path, /*follow_last=*/false, 0);
 }
 
 sys::Result<Stat> Backend::stat_node(std::uint64_t node_id) noexcept {
@@ -630,10 +590,19 @@ sys::Result<rt::vfs::BackingVmo> Backend::get_backing_vmo(std::uint64_t node_id,
   }
 
   if (entry == nullptr) {
-    std::uint64_t min_bytes = std::max<std::uint64_t>(st->size, sys::PAGE_SIZE);
-    std::size_t pages =
-        static_cast<std::size_t>(ulib::maths::align_up(min_bytes, sys::PAGE_SIZE) / sys::PAGE_SIZE);
+    if (erebus::has_flag(st->flags, orbis::InodeFlags::FsVerity)) {
+      if (auto v = m_vol.verify_verity(ino); !v) [[unlikely]] {
+        return std::unexpected(to_sys_error(v.error()));
+      }
+    }
 
+    std::uint64_t min_bytes = std::max<std::uint64_t>(st->size, sys::PAGE_SIZE);
+    auto aligned = ulib::maths::align_up_checked(min_bytes, std::uint64_t{sys::PAGE_SIZE});
+    if (!aligned || *aligned == 0) [[unlikely]] {
+      return std::unexpected(sys::Error::OutOfBounds);
+    }
+
+    std::size_t pages = static_cast<std::size_t>(*aligned / sys::PAGE_SIZE);
     auto vmo = sys::cap::create_vmo(pages * sys::PAGE_SIZE);
     if (!vmo) {
       return std::unexpected(vmo.error());
@@ -670,6 +639,9 @@ sys::Result<rt::vfs::BackingVmo> Backend::get_backing_vmo(std::uint64_t node_id,
     (void)sys::mem::unmap(base);
 
     auto* slot = new BackingVmoEntry{};
+    if (slot == nullptr) [[unlikely]] {
+      return std::unexpected(sys::Error::OutOfMemory);
+    }
 
     slot->ino = ino;
     slot->vmo = vmo_guard.release();
@@ -698,395 +670,5 @@ sys::Result<rt::vfs::BackingVmo> Backend::get_backing_vmo(std::uint64_t node_id,
       .file_size = entry->file_size,
       .vmo_pages = entry->vmo_pages,
   };
-}
-
-sys::Result<void> Backend::set_attr(std::uint64_t node_id,
-                                    const rt::vfs::SetAttrReq& attr) noexcept {
-  using rt::vfs::SetAttrMask;
-  std::uint64_t ino = to_ino(node_id);
-
-  if (rt::vfs::has_flag(attr.mask, SetAttrMask::Mode)) {
-    if (auto r = m_vol.chmod(ino, attr.mode & orbis::MODE_PERM_MASK); !r) {
-      return std::unexpected(to_sys_error(r.error()));
-    }
-  }
-
-  if (rt::vfs::has_flag(attr.mask, SetAttrMask::Uid) ||
-      rt::vfs::has_flag(attr.mask, SetAttrMask::Gid)) {
-    auto st = m_vol.stat(ino);
-    if (!st) {
-      return std::unexpected(to_sys_error(st.error()));
-    }
-
-    std::uint32_t uid = rt::vfs::has_flag(attr.mask, SetAttrMask::Uid) ? attr.uid : st->uid;
-    std::uint32_t gid = rt::vfs::has_flag(attr.mask, SetAttrMask::Gid) ? attr.gid : st->gid;
-    if (auto r = m_vol.chown(ino, uid, gid); !r) {
-      return std::unexpected(to_sys_error(r.error()));
-    }
-  }
-
-  if (rt::vfs::has_flag(attr.mask, SetAttrMask::Atime) ||
-      rt::vfs::has_flag(attr.mask, SetAttrMask::Mtime)) {
-    std::uint64_t atime =
-        rt::vfs::has_flag(attr.mask, SetAttrMask::Atime) ? attr.atime_ns : orbis::UTIME_OMIT;
-    std::uint64_t mtime =
-        rt::vfs::has_flag(attr.mask, SetAttrMask::Mtime) ? attr.mtime_ns : orbis::UTIME_OMIT;
-    if (auto r = m_vol.utimens(ino, atime, mtime); !r) {
-      return std::unexpected(to_sys_error(r.error()));
-    }
-  }
-
-  if (rt::vfs::has_flag(attr.mask, SetAttrMask::Flags)) {
-    if (auto r = m_vol.set_flags(ino, static_cast<orbis::InodeFlags>(attr.inode_flags)); !r) {
-      return std::unexpected(to_sys_error(r.error()));
-    }
-  }
-
-  return {};
-}
-
-sys::Result<void> Backend::link(std::uint64_t old_dir_node_id, std::string_view old_path,
-                                std::uint64_t new_dir_node_id, std::string_view new_path) noexcept {
-  auto target = resolve_path(old_dir_node_id, old_path);
-  if (!target) {
-    return std::unexpected(target.error());
-  }
-
-  auto dst = resolve_parent(new_dir_node_id, new_path);
-  if (!dst) {
-    return std::unexpected(dst.error());
-  }
-
-  auto r = m_vol.link(dst->first, dst->second, *target);
-  return r ? sys::Result<void>{} : std::unexpected(to_sys_error(r.error()));
-}
-
-sys::Result<void> Backend::symlink(std::uint64_t dir_node_id, std::string_view rel_path,
-                                   std::string_view target) noexcept {
-  auto parent = resolve_parent(dir_node_id, rel_path);
-  if (!parent) {
-    return std::unexpected(parent.error());
-  }
-
-  auto r = m_vol.symlink(parent->first, parent->second, target);
-  return r ? sys::Result<void>{} : std::unexpected(to_sys_error(r.error()));
-}
-
-sys::Result<std::size_t> Backend::readlink(std::uint64_t dir_node_id, std::string_view rel_path,
-                                           std::span<char> out) noexcept {
-  auto ino = resolve_path_depth(dir_node_id, rel_path, false, 0);
-  if (!ino) {
-    return std::unexpected(ino.error());
-  }
-
-  auto n = m_vol.readlink(*ino, out);
-  return n ? sys::Result<std::size_t>{*n} : std::unexpected(to_sys_error(n.error()));
-}
-
-sys::Result<void> Backend::fallocate(std::uint64_t node_id, std::uint64_t offset, std::uint64_t len,
-                                     std::uint32_t mode) noexcept {
-  if (mode != 0) [[unlikely]] {
-    return std::unexpected(sys::Error::InvalidFlags);
-  }
-
-  std::uint64_t ino = to_ino(node_id);
-  auto r = m_vol.fallocate(ino, offset, len);
-  if (!r) {
-    return std::unexpected(to_sys_error(r.error()));
-  }
-
-  invalidate_backing_vmo(ino);
-  return {};
-}
-
-sys::Result<void> Backend::reflink(std::uint64_t src_node_id, std::uint64_t dst_node_id) noexcept {
-  std::uint64_t dst = to_ino(dst_node_id);
-  auto r = m_vol.reflink(to_ino(src_node_id), dst);
-  if (!r) {
-    return std::unexpected(to_sys_error(r.error()));
-  }
-
-  invalidate_backing_vmo(dst);
-  return {};
-}
-
-sys::Result<void> Backend::set_xattr(std::uint64_t node_id, std::string_view name,
-                                     std::span<const std::byte> value,
-                                     std::uint32_t flags) noexcept {
-  (void)flags;
-  auto r = m_vol.setxattr(to_ino(node_id), name, value);
-  return r ? sys::Result<void>{} : std::unexpected(to_sys_error(r.error()));
-}
-
-sys::Result<std::size_t> Backend::get_xattr(std::uint64_t node_id, std::string_view name,
-                                            std::span<std::byte> out) noexcept {
-  auto n = m_vol.getxattr(to_ino(node_id), name, out);
-  return n ? sys::Result<std::size_t>{*n} : std::unexpected(to_sys_error(n.error()));
-}
-
-sys::Result<void> Backend::remove_xattr(std::uint64_t node_id, std::string_view name) noexcept {
-  auto r = m_vol.removexattr(to_ino(node_id), name);
-  return r ? sys::Result<void>{} : std::unexpected(to_sys_error(r.error()));
-}
-
-sys::Result<vfs_server::XattrListBatch> Backend::list_xattr(std::uint64_t node_id,
-                                                            std::uint32_t cursor,
-                                                            std::span<char> out) noexcept {
-  vfs_server::XattrListBatch batch{.next_cursor = cursor, .bytes_len = 0, .count = 0, .eof = true};
-  std::uint32_t idx = 0;
-
-  auto r = m_vol.listxattr(to_ino(node_id), [&](std::string_view name) noexcept -> bool {
-    if (idx++ < cursor) {
-      return true;
-    }
-
-    std::size_t need = name.size() + 1;
-    if (batch.bytes_len + need > out.size() || batch.count == 255) {
-      batch.eof = false;
-      return false;
-    }
-
-    std::memcpy(out.data() + batch.bytes_len, name.data(), name.size());
-    out[batch.bytes_len + name.size()] = '\0';
-    batch.bytes_len = static_cast<std::uint16_t>(batch.bytes_len + need);
-    ++batch.count;
-    batch.next_cursor = idx;
-    return true;
-  });
-
-  if (!r) {
-    return std::unexpected(to_sys_error(r.error()));
-  }
-
-  return batch;
-}
-
-sys::Result<void> Backend::set_acl(std::uint64_t node_id,
-                                   std::span<const rt::vfs::AclEntry> entries) noexcept {
-  std::unique_ptr<orbis::AclEntry[]> tmp{};
-  std::span<const orbis::AclEntry> converted{};
-  if (!entries.empty()) {
-    tmp.reset(new orbis::AclEntry[entries.size()]);
-
-    for (std::size_t i = 0; i < entries.size(); ++i) {
-      tmp[i] = orbis::AclEntry{
-          .tag = static_cast<orbis::AclTag>(entries[i].tag),
-          .type = static_cast<orbis::AclType>(entries[i].type),
-          .flags = entries[i].flags,
-          .perms = static_cast<orbis::AclPerm>(entries[i].perms),
-          .principal_id = entries[i].principal_id,
-          .reserved = entries[i].reserved,
-      };
-    }
-
-    converted = std::span<const orbis::AclEntry>{tmp.get(), entries.size()};
-  }
-
-  auto r = m_vol.set_acl(to_ino(node_id), converted);
-  return r ? sys::Result<void>{} : std::unexpected(to_sys_error(r.error()));
-}
-
-sys::Result<std::size_t> Backend::get_acl(std::uint64_t node_id,
-                                          std::span<rt::vfs::AclEntry> out) noexcept {
-  std::unique_ptr<orbis::AclEntry[]> tmp{};
-  std::span<orbis::AclEntry> dst{};
-  if (!out.empty()) {
-    tmp.reset(new orbis::AclEntry[out.size()]);
-
-    dst = std::span<orbis::AclEntry>{tmp.get(), out.size()};
-  }
-
-  auto n = m_vol.get_acl(to_ino(node_id), dst);
-  if (!n) {
-    return std::unexpected(to_sys_error(n.error()));
-  }
-
-  std::size_t copied = std::min<std::size_t>(*n, out.size());
-  for (std::size_t i = 0; i < copied; ++i) {
-    out[i] = rt::vfs::AclEntry{
-        .tag = std::to_underlying(tmp[i].tag),
-        .type = std::to_underlying(tmp[i].type),
-        .flags = tmp[i].flags,
-        .perms = std::to_underlying(tmp[i].perms),
-        .principal_id = tmp[i].principal_id,
-        .reserved = tmp[i].reserved,
-    };
-  }
-
-  return *n;
-}
-
-sys::Result<void> Backend::remove_acl(std::uint64_t node_id) noexcept {
-  auto r = m_vol.remove_acl(to_ino(node_id));
-  return r ? sys::Result<void>{} : std::unexpected(to_sys_error(r.error()));
-}
-
-sys::Result<std::uint32_t> Backend::create_snapshot(std::string_view name,
-                                                    std::uint32_t parent_snap_id) noexcept {
-  auto id = m_vol.create_snapshot(name, parent_snap_id);
-  return id ? sys::Result<std::uint32_t>{*id} : std::unexpected(to_sys_error(id.error()));
-}
-
-sys::Result<void> Backend::delete_snapshot(std::uint32_t snap_id) noexcept {
-  auto r = m_vol.delete_snapshot(snap_id);
-  return r ? sys::Result<void>{} : std::unexpected(to_sys_error(r.error()));
-}
-
-sys::Result<rt::vfs::SnapshotInfo> Backend::stat_snapshot(std::uint32_t snap_id) noexcept {
-  auto sv = m_vol.stat_snapshot(snap_id);
-  if (!sv) {
-    return std::unexpected(to_sys_error(sv.error()));
-  }
-
-  rt::vfs::SnapshotInfo info{
-      .snap_id = sv->snap_id,
-      .parent_snap_id = sv->parent_snap_id,
-      .created_gen = sv->created_gen,
-      .created_ns = sv->created_ns,
-      .flags = sv->flags,
-      .name_len = static_cast<std::uint32_t>(
-          std::min<std::size_t>(sv->name_len, rt::vfs::MAX_SNAPSHOT_NAME)),
-  };
-  if (info.name_len > 0) {
-    std::memcpy(info.name.data(), sv->name.data(), info.name_len);
-  }
-
-  return info;
-}
-
-sys::Result<vfs_server::SnapshotListBatch> Backend::list_snapshots(
-    std::uint32_t start_snap_id, std::span<rt::vfs::SnapshotInfo> out) noexcept {
-  vfs_server::SnapshotListBatch batch{.next_snap_id = start_snap_id, .count = 0, .eof = true};
-
-  auto r = m_vol.list_snapshots([&](const orbis::SnapshotView& sv) noexcept -> bool {
-    if (sv.snap_id < start_snap_id) {
-      return true;
-    }
-
-    if (batch.count >= out.size()) {
-      batch.eof = false;
-      return false;
-    }
-
-    rt::vfs::SnapshotInfo& dst = out[batch.count++];
-    dst = rt::vfs::SnapshotInfo{
-        .snap_id = sv.snap_id,
-        .parent_snap_id = sv.parent_snap_id,
-        .created_gen = sv.created_gen,
-        .created_ns = sv.created_ns,
-        .name_len = static_cast<std::uint32_t>(
-            std::min<std::size_t>(sv.name.size(), rt::vfs::MAX_SNAPSHOT_NAME)),
-    };
-    if (dst.name_len > 0) {
-      std::memcpy(dst.name.data(), sv.name.data(), dst.name_len);
-    }
-
-    batch.next_snap_id = sv.snap_id + 1;
-    return true;
-  });
-
-  if (!r) {
-    return std::unexpected(to_sys_error(r.error()));
-  }
-
-  return batch;
-}
-
-sys::Result<rt::vfs::Stat> Backend::stat_in_snapshot(std::uint32_t snap_id,
-                                                     std::string_view rel_path) noexcept {
-  if (!rt::vfs::is_canonical_path(rel_path)) [[unlikely]] {
-    return std::unexpected(sys::Error::InvalidArgument);
-  }
-
-  std::uint64_t cur = orbis::ROOT_INODE_ID;
-  if (rel_path != "/") {
-    std::size_t pos = 1;
-    while (pos < rel_path.size()) {
-      std::size_t slash = rel_path.find('/', pos);
-      std::string_view comp = (slash == std::string_view::npos) ? rel_path.substr(pos)
-                                                                : rel_path.substr(pos, slash - pos);
-      auto next = m_vol.lookup_in_snapshot(snap_id, cur, comp);
-      if (!next) {
-        return std::unexpected(to_sys_error(next.error()));
-      }
-
-      cur = *next;
-      if (slash == std::string_view::npos) {
-        break;
-      }
-
-      pos = slash + 1;
-    }
-  }
-
-  auto st = m_vol.stat_in_snapshot(snap_id, cur);
-  return st ? sys::Result<rt::vfs::Stat>{make_stat(*st)}
-            : std::unexpected(to_sys_error(st.error()));
-}
-
-sys::Result<std::size_t> Backend::read_in_snapshot(std::uint32_t snap_id, std::uint64_t node_id,
-                                                   std::uint64_t offset,
-                                                   std::span<std::byte> out) noexcept {
-  auto n = m_vol.read_in_snapshot(snap_id, to_ino(node_id), offset, out);
-  return n ? sys::Result<std::size_t>{*n} : std::unexpected(to_sys_error(n.error()));
-}
-
-sys::Result<std::uint64_t> Backend::tx_begin(std::uint64_t owner_badge) noexcept {
-  auto tx = m_vol.tx_begin(owner_badge);
-  return tx ? sys::Result<std::uint64_t>{*tx} : std::unexpected(to_sys_error(tx.error()));
-}
-
-sys::Result<void> Backend::tx_stage_write(std::uint64_t owner_badge, std::uint64_t tx_id,
-                                          std::uint64_t node_id, std::uint64_t offset,
-                                          std::span<const std::byte> data) noexcept {
-  auto r = m_vol.tx_stage_write(owner_badge, tx_id, to_ino(node_id), offset, data);
-  return r ? sys::Result<void>{} : std::unexpected(to_sys_error(r.error()));
-}
-
-sys::Result<void> Backend::tx_stage_rename(std::uint64_t owner_badge, std::uint64_t tx_id,
-                                           std::uint64_t old_dir_node_id, std::string_view old_path,
-                                           std::uint64_t new_dir_node_id,
-                                           std::string_view new_path) noexcept {
-  auto old_p = resolve_parent(old_dir_node_id, old_path);
-  if (!old_p) {
-    return std::unexpected(old_p.error());
-  }
-
-  auto new_p = resolve_parent(new_dir_node_id, new_path);
-  if (!new_p) {
-    return std::unexpected(new_p.error());
-  }
-
-  auto r = m_vol.tx_stage_rename(owner_badge, tx_id, old_p->first, old_p->second, new_p->first,
-                                 new_p->second);
-  return r ? sys::Result<void>{} : std::unexpected(to_sys_error(r.error()));
-}
-
-sys::Result<void> Backend::tx_stage_unlink(std::uint64_t owner_badge, std::uint64_t tx_id,
-                                           std::uint64_t dir_node_id,
-                                           std::string_view rel_path) noexcept {
-  auto parent = resolve_parent(dir_node_id, rel_path);
-  if (!parent) {
-    return std::unexpected(parent.error());
-  }
-
-  auto r = m_vol.tx_stage_unlink(owner_badge, tx_id, parent->first, parent->second);
-  return r ? sys::Result<void>{} : std::unexpected(to_sys_error(r.error()));
-}
-
-sys::Result<void> Backend::tx_commit(std::uint64_t owner_badge, std::uint64_t tx_id) noexcept {
-  auto r = m_vol.tx_commit(owner_badge, tx_id);
-  if (!r) {
-    return std::unexpected(to_sys_error(r.error()));
-  }
-
-  // A committed transaction may have written to any open file; drop cached RO VMOs cleanly.
-  clear_backing_vmos();
-  return {};
-}
-
-sys::Result<void> Backend::tx_abort(std::uint64_t owner_badge, std::uint64_t tx_id) noexcept {
-  auto r = m_vol.tx_abort(owner_badge, tx_id);
-  return r ? sys::Result<void>{} : std::unexpected(to_sys_error(r.error()));
 }
 }  // namespace user::orbis_srv

@@ -112,7 +112,7 @@ std::array<std::uint32_t, LINE_VECTOR_COUNT> g_line_vector_users{};
     chosen = static_cast<std::uint8_t>(IrqHandler::FIRST_LINE_VECTOR + best);
   }
 
-  auto* line = new (std::nothrow_t{}) GsiLine{};
+  auto* line = new GsiLine{};
   if (line == nullptr) [[unlikely]] {
     return std::unexpected(Error::OutOfMemory);
   }

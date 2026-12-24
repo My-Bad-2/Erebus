@@ -39,6 +39,19 @@ class Volume {
     std::uint64_t lsn{0};
   };
 
+  struct SecondaryAllocSlot {
+    std::uint16_t device_id{0};
+    std::uint64_t next_alloc_lba{1};  // LBA 0 is reserved as the unallocated sentinel.
+    ExtentMap<Cache> reusable_frees;
+    ExtentMap<Cache> deferred_frees;
+
+    SecondaryAllocSlot(std::uint16_t id, Cache& cache) noexcept
+        : device_id{id}, reusable_frees{cache}, deferred_frees{cache} {}
+  };
+
+  using SecondaryAllocMap = ulib::BPlusTree<std::uint16_t, SecondaryAllocSlot*, 64,
+                                            PageCacheAllocator<Cache>, ulib::NoLock>;
+
   using RefcountMap =
       ulib::BPlusTree<std::uint64_t, RefcountVal, 256, PageCacheAllocator<Cache>, ulib::NoLock>;
   using DirtyRefcountSet =
@@ -127,13 +140,31 @@ class Volume {
     bool devices_dirty_backup{false};
     bool rmap_dirty_backup{false};
     SegmentAllocStats alloc_stats_backup{};
+    Cache& cache_ref;
+    SecondaryAllocMap sec_allocs_backup;
 
     explicit TxSnapshot(Cache& cache) noexcept
         : reusable_backup{cache},
           deferred_backup{cache},
           refcounts_backup{PageCacheAllocator<Cache>{cache}},
           dirty_refcounts_backup{PageCacheAllocator<Cache>{cache}},
-          devices_backup{PageCacheAllocator<Cache>{cache}} {}
+          devices_backup{PageCacheAllocator<Cache>{cache}},
+          cache_ref{cache},
+          sec_allocs_backup{PageCacheAllocator<Cache>{cache}} {}
+
+    ~TxSnapshot() noexcept {
+      sec_allocs_backup.range(0, std::numeric_limits<std::uint16_t>::max(),
+                              [&](const std::uint16_t&, SecondaryAllocSlot* slot) noexcept {
+                                if (slot != nullptr) {
+                                  slot->~SecondaryAllocSlot();
+                                  cache_ref.free_aligned(reinterpret_cast<std::byte*>(slot),
+                                                         sizeof(SecondaryAllocSlot));
+                                }
+
+                                return true;
+                              });
+      sec_allocs_backup.clear();
+    }
   };
 
   // Rolls back superblock, free-extent maps, refcounts, snapshot watermarks, cache dirty slots,
@@ -174,6 +205,51 @@ class Volume {
                               });
         if (!ok) {
           return std::unexpected(FsError::OutOfMemory);
+        }
+      }
+
+      if (!m_vol.m_sec_allocs.empty()) {
+        FsError clone_err = FsError::Ok;
+        m_vol.m_sec_allocs.range(
+            0, std::numeric_limits<std::uint16_t>::max(),
+            [&](const std::uint16_t& id, SecondaryAllocSlot* src) noexcept {
+              if (src == nullptr) {
+                return true;
+              }
+
+              std::byte* raw = m_vol.m_cache.alloc_aligned(sizeof(SecondaryAllocSlot));
+              if (raw == nullptr) {
+                clone_err = FsError::OutOfMemory;
+                return false;
+              }
+
+              auto* copy = new (raw) SecondaryAllocSlot{id, m_vol.m_cache};
+              copy->next_alloc_lba = src->next_alloc_lba;
+              if (auto r = copy->reusable_frees.clone_from(src->reusable_frees); !r) {
+                clone_err = r.error();
+                copy->~SecondaryAllocSlot();
+                m_vol.m_cache.free_aligned(raw, sizeof(SecondaryAllocSlot));
+                return false;
+              }
+
+              if (auto r = copy->deferred_frees.clone_from(src->deferred_frees); !r) {
+                clone_err = r.error();
+                copy->~SecondaryAllocSlot();
+                m_vol.m_cache.free_aligned(raw, sizeof(SecondaryAllocSlot));
+                return false;
+              }
+
+              if (!m_snap.sec_allocs_backup.insert(id, copy)) {
+                clone_err = FsError::OutOfMemory;
+                copy->~SecondaryAllocSlot();
+                m_vol.m_cache.free_aligned(raw, sizeof(SecondaryAllocSlot));
+                return false;
+              }
+
+              return true;
+            });
+        if (clone_err != FsError::Ok) {
+          return std::unexpected(clone_err);
         }
       }
 
@@ -320,6 +396,9 @@ class Volume {
       m_vol.m_slab_use_seq = m_snap.slab_use_seq_backup;
       m_vol.m_alloc_stats = m_snap.alloc_stats_backup;
       m_vol.m_devices = std::move(m_snap.devices_backup);
+      m_vol.clear_sec_allocs();
+      m_vol.m_sec_allocs = std::move(m_snap.sec_allocs_backup);
+      m_snap.sec_allocs_backup.clear();
       m_vol.m_devices_dirty = m_snap.devices_dirty_backup;
       m_vol.refresh_device_caches();
 
@@ -506,6 +585,8 @@ class Volume {
   std::uint64_t m_gc_cursor_seg{0};
 
   DeviceMap m_devices;
+  SecondaryAllocMap m_sec_allocs;
+
   std::array<std::uint16_t, ALLOC_STREAM_COUNT> m_fdp_ruhs{0, 1, 2};
   std::array<std::uint16_t, 4> m_tier_device_cache{0, 0, 0, 0};
   bool m_devices_dirty{false};
@@ -1031,7 +1112,8 @@ class Volume {
   [[nodiscard]] Result<void> load_alloc_tree() noexcept;
   [[nodiscard]] Result<bool> replay_wal_ring() noexcept;
   [[nodiscard]] Result<void> checkpoint_epoch_locked(std::uint64_t next_gen) noexcept;
-  [[nodiscard]] Result<bool> validate_superblock_geometry(const SuperBlock& sb) const noexcept;
+  [[nodiscard]] Result<bool> validate_superblock_geometry(
+      const SuperBlock& sb, std::uint64_t device_blocks) const noexcept;
 
   [[nodiscard]] Result<std::optional<CoveringExtent>> find_covering_extent(
       std::uint64_t ino, std::uint64_t logical_off) noexcept;
@@ -1183,6 +1265,17 @@ class Volume {
   [[nodiscard]] Result<TreePtr> build_rmap_tree(std::uint64_t next_gen) noexcept;
   [[nodiscard]] Result<void> load_rmap_tree() noexcept;
 
+  [[nodiscard]] Result<SecondaryAllocSlot*> get_or_create_sec_alloc(
+      std::uint16_t device_id) noexcept;
+  void clear_sec_allocs() noexcept;
+  [[nodiscard]] Result<std::uint64_t> alloc_blocks_on(std::uint16_t device_id, std::uint64_t count,
+                                                      AllocClass cls, AllocStream stream) noexcept;
+  [[nodiscard]] Result<void> free_blocks_on(std::uint16_t device_id, std::uint64_t physical_lba,
+                                            std::uint64_t block_count,
+                                            std::uint64_t ext_gen) noexcept;
+  [[nodiscard]] Result<void> rebuild_secondary_allocators() noexcept;
+  void commit_secondary_deferred_frees() noexcept;
+
  public:
   Volume(Dev& dev, Cache& cache, Rt& rt,
          std::size_t cache_pages = DEFAULT_BLOCK_CACHE_PAGES) noexcept
@@ -1203,11 +1296,13 @@ class Volume {
         m_inode_parent_hint{PageCacheAllocator<Cache>{cache}},
         m_inode_stream_hint{PageCacheAllocator<Cache>{cache}},
         m_rmap{PageCacheAllocator<Cache>{cache}},
-        m_devices{PageCacheAllocator<Cache>{cache}} {}
+        m_devices{PageCacheAllocator<Cache>{cache}},
+        m_sec_allocs{PageCacheAllocator<Cache>{cache}} {}
 
   ~Volume() noexcept {
     lock_volume();
     clear_session_txs();
+    clear_sec_allocs();
   }
 
   Volume(const Volume&) = delete;

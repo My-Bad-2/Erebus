@@ -129,10 +129,10 @@ void FsServer::unlink_bucket(RingSlot& slot) noexcept {
   }
 }
 
-sys::Result<std::pair<std::uint64_t, Rights>> FsServer::resolve_dir_cap(
-    std::uint64_t owner, MountFlags badge_flags, std::uint32_t dir_handle) noexcept {
+sys::Result<FsServer::DirCap> FsServer::resolve_dir_cap(std::uint64_t owner, MountFlags badge_flags,
+                                                        std::uint32_t dir_handle) noexcept {
   if (dir_handle == 0) {
-    return std::pair{std::uint64_t{0}, root_rights(badge_flags)};
+    return DirCap{.node_id = 0, .rights = root_rights(badge_flags), .snap_id = 0};
   }
 
   HandleSlot* dir = find_handle(owner, dir_handle);
@@ -144,7 +144,11 @@ sys::Result<std::pair<std::uint64_t, Rights>> FsServer::resolve_dir_cap(
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  return std::pair{dir->node_id, rt::vfs::attenuate_by_mount(dir->rights, badge_flags)};
+  return DirCap{
+      .node_id = dir->node_id,
+      .rights = rt::vfs::attenuate_by_mount(dir->rights, badge_flags),
+      .snap_id = dir->snap_id,
+  };
 }
 
 bool FsServer::check_share_compat(std::uint64_t node_id, Rights rights, ShareMode share) noexcept {
@@ -240,30 +244,46 @@ std::uint32_t FsServer::alloc_ring_id() noexcept {
 }
 
 void FsServer::release_handle(HandleSlot* slot) noexcept {
-  for (RingSlot* r = m_rings.first(); r != nullptr; r = RingTree::next(*r)) {
+  RingSlot* r = m_rings_by_owner.lower_bound(
+      slot->owner_badge,
+      [](const RingSlot& s, std::uint64_t badge) noexcept { return s.owner_badge < badge; });
+  while (r != nullptr && r->owner_badge == slot->owner_badge) {
     if (r->last_handle == slot) {
       r->last_handle = nullptr;
       r->last_handle_id = 0;
     }
+
+    r = RingOwnerTree::next(*r);
   }
 
   std::uint64_t node_id = slot->node_id;
+  std::uint32_t snap_id = slot->snap_id;
   Rights rights = slot->rights;
   ShareMode share = slot->share;
 
   m_handles.erase(*slot);
   delete slot;
 
+  if (snap_id != 0) {
+    m_backend.close_in_snapshot(snap_id, node_id);
+    return;
+  }
+
   track_node_close(node_id, rights, share);
   m_backend.close(node_id);
 }
 
 void FsServer::clear_last_buf(const rt::SharedBufferSlot* slot) noexcept {
-  for (RingSlot* r = m_rings.first(); r != nullptr; r = RingTree::next(*r)) {
+  RingSlot* r = m_rings_by_owner.lower_bound(
+      slot->owner_badge,
+      [](const RingSlot& s, std::uint64_t badge) noexcept { return s.owner_badge < badge; });
+  while (r != nullptr && r->owner_badge == slot->owner_badge) {
     if (r->last_buf == slot) {
       r->last_buf = nullptr;
       r->last_buf_id = 0;
     }
+
+    r = RingOwnerTree::next(*r);
   }
 }
 
@@ -274,6 +294,7 @@ void FsServer::release_buffer(rt::SharedBufferSlot* slot) noexcept {
 
 void FsServer::close_ring(RingSlot* slot) noexcept {
   unlink_bucket(*slot);
+  m_rings_by_owner.erase(*slot);
   m_rings.erase(*slot);
 
   slot->ring = rt::IoRingDriver<rt::vfs::FsSqe, rt::vfs::FsCqe, rt::vfs::RING_CAPACITY>{
@@ -302,14 +323,19 @@ void FsServer::close_ring(RingSlot* slot) noexcept {
 }
 
 void FsServer::release_owner(std::uint64_t owner) noexcept {
-  for (RingSlot* r = m_rings.first(); r != nullptr;) {
-    RingSlot* next = RingTree::next(*r);
-    if (r->owner_badge == owner) {
-      close_ring(r);
+  while (true) {
+    RingSlot* r = m_rings_by_owner.lower_bound(
+        owner,
+        [](const RingSlot& s, std::uint64_t badge) noexcept { return s.owner_badge < badge; });
+    if (r == nullptr || r->owner_badge != owner) {
+      break;
     }
 
-    r = next;
+    close_ring(r);
   }
+
+  // Roll back uncommitted backend session transactions before closing handles.
+  m_backend.release_owner(owner);
 
   while (true) {
     HandleSlot* slot = m_handles.lower_bound(
@@ -324,7 +350,6 @@ void FsServer::release_owner(std::uint64_t owner) noexcept {
 
   m_buffers.release_owner(
       owner, [this](const rt::SharedBufferSlot* slot) noexcept { clear_last_buf(slot); });
-  m_backend.release_owner(owner);
 }
 
 Reply FsServer::handle_rpc(const rt::rpc::Request& req) noexcept {
@@ -414,6 +439,8 @@ Reply FsServer::handle_rpc(const rt::rpc::Request& req) noexcept {
       return handle_snapshot_stat_path(req, badge_flags);
     case FsOp::SnapshotRead:
       return handle_snapshot_read(req, owner, badge_flags);
+    case FsOp::SnapshotOpen:
+      return handle_snapshot_open(req, owner, badge_flags);
     case FsOp::TxBegin:
       return handle_tx_begin(req, owner, badge_flags);
     case FsOp::TxStageWrite:

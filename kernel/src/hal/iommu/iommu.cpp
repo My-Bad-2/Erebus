@@ -369,7 +369,7 @@ std::expected<Domain*, Error> create_domain(bool first_stage) noexcept {
   }
 
   auto table = memory::vmm::IoPageTable::create(format, levels, coherent);
-  auto* domain = table ? new (std::nothrow_t{}) Domain{} : nullptr;
+  auto* domain = table ? new Domain{} : nullptr;
   if (domain == nullptr) [[unlikely]] {
     if (table) {
       delete *table;
@@ -540,7 +540,7 @@ std::expected<Domain*, Error> create_passthrough_domain() noexcept {
     return std::unexpected(Error::OutOfMemory);
   }
 
-  auto* domain = new (std::nothrow_t{}) Domain{};
+  auto* domain = new Domain{};
   if (domain == nullptr) [[unlikely]] {
     detail::give_domain_id(id);
     return std::unexpected(Error::OutOfMemory);

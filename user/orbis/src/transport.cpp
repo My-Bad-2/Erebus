@@ -6,13 +6,10 @@ import erebus.libc;
 import erebus.orbis;
 import erebus.rt;
 import erebus.sys;
-import erebus.vfs_server;
 import std;
 
 namespace user::orbis_srv {
 namespace {
-constexpr std::size_t MAX_PIPELINE_SLOTS = 4;
-
 struct PendingSlot {
   std::uint64_t tag{0};
   std::size_t dst_off{0};
@@ -21,36 +18,6 @@ struct PendingSlot {
   std::uint32_t expected_blocks{0};
   bool active{false};
 };
-
-[[nodiscard]] bool has_hw_rdrand() noexcept {
-  std::uint32_t eax = 1;
-  std::uint32_t ebx = 0;
-  std::uint32_t ecx = 0;
-  std::uint32_t edx = 0;
-  asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
-  return (ecx & (1u << 30)) != 0;
-}
-
-[[nodiscard]] bool try_rdrand64(std::uint64_t& out) noexcept {
-  for (int attempt = 0; attempt < 8; ++attempt) {
-    unsigned char ok = 0;
-    std::uint64_t val = 0;
-    asm volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok));
-    if (ok != 0) {
-      out = val;
-      return true;
-    }
-  }
-
-  return false;
-}
-
-[[nodiscard]] std::uint64_t read_tsc() noexcept {
-  std::uint32_t lo = 0;
-  std::uint32_t hi = 0;
-  asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
-  return (static_cast<std::uint64_t>(hi) << 32) | lo;
-}
 
 [[nodiscard]] constexpr orbis::FsError map_blk_error(sys::Error err) noexcept {
   switch (err) {
@@ -65,45 +32,87 @@ struct PendingSlot {
   }
 }
 
-[[nodiscard]] bool is_all_zero(std::span<const std::byte> data) noexcept {
-  for (std::byte b : data) {
-    if (b != std::byte{0}) {
-      return false;
-    }
+[[nodiscard]] std::size_t choose_pipeline_slots(std::uint32_t count,
+                                                std::size_t total_window_sectors) noexcept {
+  if (count <= total_window_sectors || total_window_sectors < 2) {
+    return 1;
   }
 
-  return true;
+  constexpr std::size_t RING_LIMIT = rt::blk::RING_CAPACITY / 2;
+  std::size_t limit =
+      std::min({BlkTransport::MAX_PIPELINE_SLOTS, total_window_sectors, RING_LIMIT});
+  std::size_t slots = 1;
+  while (slots * 2 <= limit) {
+    slots *= 2;
+  }
+
+  return slots;
 }
 }  // namespace
 
+void BlkTransport::DeviceChannel::close() noexcept {
+  queue.close();
+
+  if (!driver_ep.get().is_null() && buf_id != 0) {
+    (void)rt::blk::DriverClient{driver_ep.get()}.unregister_buffer(buf_id);
+    buf_id = 0;
+  }
+
+  if (io_buf != nullptr) {
+    (void)sys::mem::unmap(io_buf);
+    io_buf = nullptr;
+    io_buf_bytes = 0;
+  }
+
+  io_vmo.reset();
+  driver_ep.reset();
+  info = {};
+  next_tag = 1;
+  fdp_on = false;
+  zns_zone_secs = 0;
+}
+
+BlkTransport::DeviceChannel* BlkTransport::find_channel(std::uint16_t device_id) noexcept {
+  if (device_id == 0) {
+    return m_primary;
+  }
+
+  DeviceChannel* ch = m_secondary.lower_bound(
+      device_id,
+      [](const DeviceChannel& c, std::uint16_t id) noexcept { return c.device_id < id; });
+  return (ch != nullptr && ch->device_id == device_id) ? ch : nullptr;
+}
+
+const BlkTransport::DeviceChannel* BlkTransport::find_channel(
+    std::uint16_t device_id) const noexcept {
+  if (device_id == 0) {
+    return m_primary;
+  }
+
+  const DeviceChannel* ch = m_secondary.lower_bound(
+      device_id,
+      [](const DeviceChannel& c, std::uint16_t id) noexcept { return c.device_id < id; });
+  return (ch != nullptr && ch->device_id == device_id) ? ch : nullptr;
+}
+
 BlkTransport::BlkTransport(BlkTransport&& other) noexcept
-    : m_driver_ep(std::move(other.m_driver_ep)),
-      m_info(other.m_info),
-      m_queue(std::move(other.m_queue)),
-      m_io_vmo(std::move(other.m_io_vmo)),
-      m_io_buf(std::exchange(other.m_io_buf, nullptr)),
-      m_io_buf_bytes(std::exchange(other.m_io_buf_bytes, 0)),
-      m_buf_id(std::exchange(other.m_buf_id, 0)),
-      m_next_tag(std::exchange(other.m_next_tag, 1)) {}
+    : m_primary(std::exchange(other.m_primary, nullptr)),
+      m_secondary(std::move(other.m_secondary)),
+      m_device_count(std::exchange(other.m_device_count, 0)) {}
 
 BlkTransport& BlkTransport::operator=(BlkTransport&& other) noexcept {
   if (this != &other) {
     close();
-    m_driver_ep = std::move(other.m_driver_ep);
-    m_info = other.m_info;
-    m_queue = std::move(other.m_queue);
-    m_io_vmo = std::move(other.m_io_vmo);
-    m_io_buf = std::exchange(other.m_io_buf, nullptr);
-    m_io_buf_bytes = std::exchange(other.m_io_buf_bytes, 0);
-    m_buf_id = std::exchange(other.m_buf_id, 0);
-    m_next_tag = std::exchange(other.m_next_tag, 1);
+    m_primary = std::exchange(other.m_primary, nullptr);
+    m_secondary = std::move(other.m_secondary);
+    m_device_count = std::exchange(other.m_device_count, 0);
   }
 
   return *this;
 }
 
-sys::Result<BlkTransport> BlkTransport::open(rt::blk::OpenedDevice opened,
-                                             std::size_t io_window_bytes) noexcept {
+sys::Result<BlkTransport::DeviceChannel*> BlkTransport::open_channel(
+    std::uint16_t device_id, rt::blk::OpenedDevice opened, std::size_t io_window_bytes) noexcept {
   rt::UniqueCap driver_ep{opened.driver_ep};
   if (driver_ep.get().is_null() || opened.local_device_id == 0 || opened.info.block_size == 0 ||
       !ulib::maths::is_pow2(opened.info.block_size) || opened.info.block_size > orbis::BLOCK_SIZE)
@@ -118,21 +127,29 @@ sys::Result<BlkTransport> BlkTransport::open(rt::blk::OpenedDevice opened,
 
   std::size_t clamped = std::max(io_window_bytes, std::size_t{orbis::BLOCK_SIZE});
   auto window_aligned = ulib::maths::align_up_checked(clamped, sys::PAGE_SIZE);
-  if (!window_aligned || *window_aligned == 0) [[unlikely]] {
+  if (!window_aligned || *window_aligned == 0 ||
+      *window_aligned > std::numeric_limits<std::uint32_t>::max()) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
   std::size_t window_bytes = *window_aligned;
   std::size_t window_pages = window_bytes / sys::PAGE_SIZE;
 
+  auto* ch = new DeviceChannel{};
+  if (ch == nullptr) [[unlikely]] {
+    return std::unexpected(sys::Error::OutOfMemory);
+  }
+
   auto vmo = sys::cap::create_vmo(window_bytes);
   if (!vmo) [[unlikely]] {
+    delete ch;
     return std::unexpected(vmo.error());
   }
 
   rt::UniqueCap io_vmo{*vmo};
   auto mapped = sys::mem::map_object(io_vmo.get(), sys::AccessFlags::ReadWrite, 0, window_pages);
   if (!mapped) [[unlikely]] {
+    delete ch;
     return std::unexpected(mapped.error());
   }
 
@@ -141,6 +158,7 @@ sys::Result<BlkTransport> BlkTransport::open(rt::blk::OpenedDevice opened,
   auto buf_id = client.register_buffer(io_vmo.get(), window_bytes, /*writable=*/true);
   if (!buf_id) [[unlikely]] {
     (void)sys::mem::unmap(io_buf);
+    delete ch;
     return std::unexpected(buf_id.error());
   }
 
@@ -148,36 +166,99 @@ sys::Result<BlkTransport> BlkTransport::open(rt::blk::OpenedDevice opened,
   if (!queue) [[unlikely]] {
     (void)client.unregister_buffer(*buf_id);
     (void)sys::mem::unmap(io_buf);
+    delete ch;
     return std::unexpected(queue.error());
   }
 
-  return BlkTransport{
-      std::move(driver_ep), opened.info, std::move(*queue), std::move(io_vmo), io_buf,
-      window_bytes,         *buf_id,
-  };
+  ch->device_id = device_id;
+  ch->driver_ep = std::move(driver_ep);
+  ch->info = opened.info;
+  ch->queue = std::move(*queue);
+  ch->io_vmo = std::move(io_vmo);
+  ch->io_buf = io_buf;
+  ch->io_buf_bytes = window_bytes;
+  ch->buf_id = *buf_id;
+  ch->next_tag = 1;
+  return ch;
+}
+
+sys::Result<BlkTransport> BlkTransport::open(rt::blk::OpenedDevice opened,
+                                             std::size_t io_window_bytes) noexcept {
+  auto ch = open_channel(0, opened, io_window_bytes);
+  if (!ch) [[unlikely]] {
+    return std::unexpected(ch.error());
+  }
+
+  BlkTransport t{};
+  t.m_primary = *ch;
+  t.m_device_count = 1;
+  return t;
+}
+
+sys::Result<void> BlkTransport::attach_device(std::uint16_t device_id, rt::blk::OpenedDevice opened,
+                                              std::size_t io_window_bytes) noexcept {
+  if (device_id == 0) [[unlikely]] {
+    if (!opened.driver_ep.is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, opened.driver_ep);
+    }
+
+    return std::unexpected(sys::Error::InvalidArgument);
+  }
+
+  auto ch = open_channel(device_id, opened, io_window_bytes);
+  if (!ch) [[unlikely]] {
+    return std::unexpected(ch.error());
+  }
+
+  if (DeviceChannel* existing = find_channel(device_id); existing != nullptr) {
+    m_secondary.erase(*existing);
+    existing->close();
+    delete existing;
+    --m_device_count;
+  }
+
+  m_secondary.insert(**ch);
+  ++m_device_count;
+  return {};
+}
+
+void BlkTransport::detach_device(std::uint16_t device_id) noexcept {
+  if (device_id == 0) {
+    return;
+  }
+
+  DeviceChannel* ch = find_channel(device_id);
+  if (ch == nullptr) {
+    return;
+  }
+
+  m_secondary.erase(*ch);
+  ch->close();
+  delete ch;
+  if (m_device_count > 0) {
+    --m_device_count;
+  }
 }
 
 void BlkTransport::close() noexcept {
-  m_queue.close();
-
-  if (!m_driver_ep.get().is_null() && m_buf_id != 0) {
-    (void)rt::blk::DriverClient{m_driver_ep.get()}.unregister_buffer(m_buf_id);
-    m_buf_id = 0;
+  while (DeviceChannel* ch = m_secondary.first()) {
+    m_secondary.erase(*ch);
+    ch->close();
+    delete ch;
   }
 
-  if (m_io_buf != nullptr) {
-    (void)sys::mem::unmap(m_io_buf);
-    m_io_buf = nullptr;
-    m_io_buf_bytes = 0;
+  if (m_primary != nullptr) {
+    m_primary->close();
+    delete m_primary;
+    m_primary = nullptr;
   }
 
-  m_io_vmo.reset();
-  m_driver_ep.reset();
+  m_device_count = 0;
 }
 
-orbis::Result<void> BlkTransport::submit_and_verify(const rt::blk::SqEntry& sqe,
+orbis::Result<void> BlkTransport::submit_and_verify(DeviceChannel& ch, const rt::blk::SqEntry& sqe,
                                                     std::uint32_t expected_blocks) noexcept {
-  auto cqe = m_queue.submit_sync(sqe);
+  auto cqe = ch.queue.submit_sync(sqe);
   if (!cqe) [[unlikely]] {
     return std::unexpected(map_blk_error(cqe.error()));
   }
@@ -197,9 +278,10 @@ orbis::Result<void> BlkTransport::submit_and_verify(const rt::blk::SqEntry& sqe,
   return {};
 }
 
-orbis::Result<void> BlkTransport::read_sectors(std::uint64_t lba, std::uint32_t count,
+orbis::Result<void> BlkTransport::read_channel(DeviceChannel& ch, std::uint64_t lba,
+                                               std::uint32_t count,
                                                std::span<std::byte> out) noexcept {
-  if (!is_open()) [[unlikely]] {
+  if (!ch.is_open()) [[unlikely]] {
     return std::unexpected(orbis::FsError::IoError);
   }
 
@@ -208,24 +290,21 @@ orbis::Result<void> BlkTransport::read_sectors(std::uint64_t lba, std::uint32_t 
   }
 
   auto end_lba = ulib::maths::checked_add(lba, static_cast<std::uint64_t>(count));
-  auto total_bytes = ulib::maths::checked_mul<std::uint64_t>(count, m_info.block_size);
-  if (!end_lba || *end_lba > m_info.block_count || !total_bytes || out.size() < *total_bytes)
+  auto total_bytes = ulib::maths::checked_mul<std::uint64_t>(count, ch.info.block_size);
+  if (!end_lba || *end_lba > ch.info.block_count || !total_bytes || out.size() < *total_bytes)
       [[unlikely]] {
     return std::unexpected(orbis::FsError::OutOfBounds);
   }
 
-  std::size_t total_window_sectors = m_io_buf_bytes / m_info.block_size;
+  std::size_t total_window_sectors = ch.io_buf_bytes / ch.info.block_size;
   if (total_window_sectors == 0) [[unlikely]] {
     return std::unexpected(orbis::FsError::InvalidArgument);
   }
 
-  std::size_t slot_count =
-      (count > total_window_sectors && total_window_sectors >= MAX_PIPELINE_SLOTS)
-          ? MAX_PIPELINE_SLOTS
-          : 1;
+  std::size_t slot_count = choose_pipeline_slots(count, total_window_sectors);
   auto slot_sectors = static_cast<std::uint32_t>(std::min<std::size_t>(
       total_window_sectors / slot_count, std::numeric_limits<std::uint32_t>::max()));
-  std::size_t slot_stride = std::size_t{slot_sectors} * m_info.block_size;
+  std::size_t slot_stride = std::size_t{slot_sectors} * ch.info.block_size;
 
   std::array<PendingSlot, MAX_PIPELINE_SLOTS> inflight{};
   std::size_t active = 0;
@@ -235,8 +314,8 @@ orbis::Result<void> BlkTransport::read_sectors(std::uint64_t lba, std::uint32_t 
   orbis::FsError first_err = orbis::FsError::Ok;
 
   while (remaining > 0 || active > 0) {
-    // Submit a wave of up to slot_count SQEs and ring the doorbell once.
     std::size_t submitted = 0;
+    bool rang_last = false;
     for (std::size_t s = 0; s < slot_count && remaining > 0 && first_err == orbis::FsError::Ok;
          ++s) {
       if (inflight[s].active) {
@@ -244,26 +323,27 @@ orbis::Result<void> BlkTransport::read_sectors(std::uint64_t lba, std::uint32_t 
       }
 
       std::uint32_t chunk = std::min(remaining, slot_sectors);
-      std::size_t chunk_bytes = std::size_t{chunk} * m_info.block_size;
-      std::uint64_t tag = m_next_tag++;
+      std::size_t chunk_bytes = std::size_t{chunk} * ch.info.block_size;
+      std::uint64_t tag = ch.next_tag++;
 
       rt::blk::SqEntry sqe{
           .user_data = tag,
           .lba = cur_lba,
           .count = chunk,
-          .buf_id = m_buf_id,
+          .buf_id = ch.buf_id,
           .buf_offset = static_cast<std::uint32_t>(s * slot_stride),
           .op = rt::blk::IoOp::Read,
           .flags = rt::blk::IoFlags::None,
       };
 
       bool is_last_in_wave = (remaining == chunk) || (active + 1 == slot_count);
-      auto pushed = m_queue.submit(sqe, is_last_in_wave);
+      auto pushed = ch.queue.submit(sqe, is_last_in_wave);
       if (!pushed || !*pushed) [[unlikely]] {
         first_err = pushed ? orbis::FsError::IoError : map_blk_error(pushed.error());
         break;
       }
 
+      rang_last = is_last_in_wave;
       inflight[s] = PendingSlot{
           .tag = tag,
           .dst_off = dst_off,
@@ -279,11 +359,16 @@ orbis::Result<void> BlkTransport::read_sectors(std::uint64_t lba, std::uint32_t 
       remaining -= chunk;
     }
 
-    if (submitted == 0 && active == 0) {
+    // Flush any queued entries when a mid-wave submit fails before ringing the doorbell.
+    if (submitted > 0 && !rang_last) {
+      ch.queue.flush();
+    }
+
+    if (active == 0) {
       break;
     }
 
-    auto cqe = m_queue.wait_complete();
+    auto cqe = ch.queue.wait_complete();
     if (!cqe) [[unlikely]] {
       return std::unexpected(map_blk_error(cqe.error()));
     }
@@ -307,28 +392,29 @@ orbis::Result<void> BlkTransport::read_sectors(std::uint64_t lba, std::uint32_t 
           first_err = orbis::FsError::IoError;
         }
       } else if (first_err == orbis::FsError::Ok) {
-        std::memcpy(out.data() + inflight[s].dst_off, m_io_buf + inflight[s].buf_off,
+        std::memcpy(out.data() + inflight[s].dst_off, ch.io_buf + inflight[s].buf_off,
                     inflight[s].bytes);
       }
 
       break;
     }
 
-    if (!matched && first_err == orbis::FsError::Ok) [[unlikely]] {
-      first_err = orbis::FsError::IoError;
+    if (!matched) [[unlikely]] {
+      return std::unexpected(orbis::FsError::IoError);
     }
   }
 
   return first_err == orbis::FsError::Ok ? orbis::Result<void>{} : std::unexpected(first_err);
 }
 
-orbis::Result<void> BlkTransport::write_sectors(std::uint64_t lba, std::uint32_t count,
-                                                std::span<const std::byte> in, bool fua) noexcept {
-  if (!is_open()) [[unlikely]] {
+orbis::Result<void> BlkTransport::write_channel(DeviceChannel& ch, std::uint64_t lba,
+                                                std::uint32_t count, std::span<const std::byte> in,
+                                                bool fua, std::uint16_t placement_handle) noexcept {
+  if (!ch.is_open()) [[unlikely]] {
     return std::unexpected(orbis::FsError::IoError);
   }
 
-  if (is_read_only()) [[unlikely]] {
+  if (ch.is_read_only()) [[unlikely]] {
     return std::unexpected(orbis::FsError::ReadOnlyVolume);
   }
 
@@ -337,27 +423,24 @@ orbis::Result<void> BlkTransport::write_sectors(std::uint64_t lba, std::uint32_t
   }
 
   auto end_lba = ulib::maths::checked_add<std::uint64_t>(lba, count);
-  auto total_bytes = ulib::maths::checked_mul<std::uint64_t>(count, m_info.block_size);
-  if (!end_lba || *end_lba > m_info.block_count || !total_bytes || in.size() < *total_bytes)
+  auto total_bytes = ulib::maths::checked_mul<std::uint64_t>(count, ch.info.block_size);
+  if (!end_lba || *end_lba > ch.info.block_count || !total_bytes || in.size() < *total_bytes)
       [[unlikely]] {
     return std::unexpected(orbis::FsError::OutOfBounds);
   }
 
-  bool hw_fua = rt::blk::has_flag(m_info.flags, rt::blk::DeviceFlags::SupportsFua);
+  bool hw_fua = rt::blk::has_flag(ch.info.flags, rt::blk::DeviceFlags::SupportsFua);
   auto io_flags = (fua && hw_fua) ? rt::blk::IoFlags::Fua : rt::blk::IoFlags::None;
 
-  std::size_t total_window_sectors = m_io_buf_bytes / m_info.block_size;
+  std::size_t total_window_sectors = ch.io_buf_bytes / ch.info.block_size;
   if (total_window_sectors == 0) [[unlikely]] {
     return std::unexpected(orbis::FsError::InvalidArgument);
   }
 
-  std::size_t slot_count =
-      (count > total_window_sectors && total_window_sectors >= MAX_PIPELINE_SLOTS)
-          ? MAX_PIPELINE_SLOTS
-          : 1;
+  std::size_t slot_count = choose_pipeline_slots(count, total_window_sectors);
   auto slot_sectors = static_cast<std::uint32_t>(std::min<std::size_t>(
       total_window_sectors / slot_count, std::numeric_limits<std::uint32_t>::max()));
-  std::size_t slot_stride = std::size_t{slot_sectors} * m_info.block_size;
+  std::size_t slot_stride = std::size_t{slot_sectors} * ch.info.block_size;
 
   std::array<PendingSlot, MAX_PIPELINE_SLOTS> inflight{};
   std::size_t active = 0;
@@ -368,6 +451,7 @@ orbis::Result<void> BlkTransport::write_sectors(std::uint64_t lba, std::uint32_t
 
   while (remaining > 0 || active > 0) {
     std::size_t submitted = 0;
+    bool rang_last = false;
     for (std::size_t s = 0; s < slot_count && remaining > 0 && first_err == orbis::FsError::Ok;
          ++s) {
       if (inflight[s].active) {
@@ -375,28 +459,30 @@ orbis::Result<void> BlkTransport::write_sectors(std::uint64_t lba, std::uint32_t
       }
 
       std::uint32_t chunk = std::min(remaining, slot_sectors);
-      std::size_t chunk_bytes = std::size_t{chunk} * m_info.block_size;
+      std::size_t chunk_bytes = std::size_t{chunk} * ch.info.block_size;
       std::size_t buf_off = s * slot_stride;
-      std::memcpy(m_io_buf + buf_off, in.data() + src_off, chunk_bytes);
+      std::memcpy(ch.io_buf + buf_off, in.data() + src_off, chunk_bytes);
 
-      std::uint64_t tag = m_next_tag++;
+      std::uint64_t tag = ch.next_tag++;
       rt::blk::SqEntry sqe{
           .user_data = tag,
           .lba = cur_lba,
           .count = chunk,
-          .buf_id = m_buf_id,
+          .buf_id = ch.buf_id,
           .buf_offset = static_cast<std::uint32_t>(buf_off),
           .op = rt::blk::IoOp::Write,
           .flags = io_flags,
+          .reserved = ch.fdp_on ? placement_handle : std::uint16_t{0},
       };
 
       bool is_last_in_wave = (remaining == chunk) || (active + 1 == slot_count);
-      auto pushed = m_queue.submit(sqe, is_last_in_wave);
+      auto pushed = ch.queue.submit(sqe, is_last_in_wave);
       if (!pushed || !*pushed) [[unlikely]] {
         first_err = pushed ? orbis::FsError::IoError : map_blk_error(pushed.error());
         break;
       }
 
+      rang_last = is_last_in_wave;
       inflight[s] = PendingSlot{
           .tag = tag,
           .expected_blocks = chunk,
@@ -409,11 +495,15 @@ orbis::Result<void> BlkTransport::write_sectors(std::uint64_t lba, std::uint32_t
       remaining -= chunk;
     }
 
-    if (submitted == 0 && active == 0) {
+    if (submitted > 0 && !rang_last) {
+      ch.queue.flush();
+    }
+
+    if (active == 0) {
       break;
     }
 
-    auto cqe = m_queue.wait_complete();
+    auto cqe = ch.queue.wait_complete();
     if (!cqe) [[unlikely]] {
       return std::unexpected(map_blk_error(cqe.error()));
     }
@@ -441,8 +531,8 @@ orbis::Result<void> BlkTransport::write_sectors(std::uint64_t lba, std::uint32_t
       break;
     }
 
-    if (!matched && first_err == orbis::FsError::Ok) [[unlikely]] {
-      first_err = orbis::FsError::IoError;
+    if (!matched) [[unlikely]] {
+      return std::unexpected(orbis::FsError::IoError);
     }
   }
 
@@ -450,29 +540,28 @@ orbis::Result<void> BlkTransport::write_sectors(std::uint64_t lba, std::uint32_t
     return std::unexpected(first_err);
   }
 
-  // Emulate FUA durability via explicit flush when the device lacks native FUA.
   if (fua && !hw_fua) {
-    return flush();
+    return flush_channel(ch);
   }
 
   return {};
 }
 
-orbis::Result<void> BlkTransport::flush() noexcept {
-  if (!is_open()) [[unlikely]] {
+orbis::Result<void> BlkTransport::flush_channel(DeviceChannel& ch) noexcept {
+  if (!ch.is_open()) [[unlikely]] {
     return std::unexpected(orbis::FsError::IoError);
   }
 
-  if (is_read_only()) [[unlikely]] {
+  if (ch.is_read_only()) [[unlikely]] {
     return std::unexpected(orbis::FsError::ReadOnlyVolume);
   }
 
-  if (!rt::blk::has_flag(m_info.flags, rt::blk::DeviceFlags::SupportsFlush)) {
+  if (!rt::blk::has_flag(ch.info.flags, rt::blk::DeviceFlags::SupportsFlush)) {
     return {};
   }
 
   rt::blk::SqEntry sqe{
-      .user_data = m_next_tag++,
+      .user_data = ch.next_tag++,
       .lba = 0,
       .count = 0,
       .buf_id = 0,
@@ -481,29 +570,30 @@ orbis::Result<void> BlkTransport::flush() noexcept {
       .flags = rt::blk::IoFlags::None,
   };
 
-  return submit_and_verify(sqe, 0);
+  return submit_and_verify(ch, sqe, 0);
 }
 
-orbis::Result<void> BlkTransport::discard(std::uint64_t lba, std::uint32_t count) noexcept {
-  if (!is_open()) [[unlikely]] {
+orbis::Result<void> BlkTransport::discard_channel(DeviceChannel& ch, std::uint64_t lba,
+                                                  std::uint32_t count) noexcept {
+  if (!ch.is_open()) [[unlikely]] {
     return std::unexpected(orbis::FsError::IoError);
   }
 
-  if (is_read_only()) [[unlikely]] {
+  if (ch.is_read_only()) [[unlikely]] {
     return std::unexpected(orbis::FsError::ReadOnlyVolume);
   }
 
-  if (count == 0 || !rt::blk::has_flag(m_info.flags, rt::blk::DeviceFlags::SupportsDiscard)) {
+  if (count == 0 || !rt::blk::has_flag(ch.info.flags, rt::blk::DeviceFlags::SupportsDiscard)) {
     return {};
   }
 
   auto end_lba = ulib::maths::checked_add(lba, static_cast<std::uint64_t>(count));
-  if (!end_lba || *end_lba > m_info.block_count) [[unlikely]] {
+  if (!end_lba || *end_lba > ch.info.block_count) [[unlikely]] {
     return std::unexpected(orbis::FsError::OutOfBounds);
   }
 
   rt::blk::SqEntry sqe{
-      .user_data = m_next_tag++,
+      .user_data = ch.next_tag++,
       .lba = lba,
       .count = count,
       .buf_id = 0,
@@ -512,197 +602,133 @@ orbis::Result<void> BlkTransport::discard(std::uint64_t lba, std::uint32_t count
       .flags = rt::blk::IoFlags::None,
   };
 
-  return submit_and_verify(sqe, 0);
+  return submit_and_verify(ch, sqe, 0);
 }
 
-void PageCache::evict_pool_for(std::size_t needed) noexcept {
-  while (m_pool_count > 0) {
-    if (m_allocated_bytes <= m_max_bytes && m_pooled_bytes <= m_max_bytes - m_allocated_bytes &&
-        needed <= (m_max_bytes - m_allocated_bytes) - m_pooled_bytes) {
-      return;
-    }
-
-    std::byte* page = m_page_pool[--m_pool_count];
-    m_page_pool[m_pool_count] = nullptr;
-    m_pooled_bytes = (m_pooled_bytes >= sys::PAGE_SIZE) ? (m_pooled_bytes - sys::PAGE_SIZE) : 0;
-    (void)sys::mem::unmap(page);
+orbis::Result<void> BlkTransport::read_sectors(std::uint64_t lba, std::uint32_t count,
+                                               std::span<std::byte> out) noexcept {
+  if (m_primary == nullptr) [[unlikely]] {
+    return std::unexpected(orbis::FsError::IoError);
   }
+
+  return read_channel(*m_primary, lba, count, out);
 }
 
-void PageCache::purge_pool() noexcept {
-  while (m_pool_count > 0) {
-    std::byte* page = m_page_pool[--m_pool_count];
-    m_page_pool[m_pool_count] = nullptr;
-    (void)sys::mem::unmap(page);
+orbis::Result<void> BlkTransport::write_sectors(std::uint64_t lba, std::uint32_t count,
+                                                std::span<const std::byte> in, bool fua) noexcept {
+  if (m_primary == nullptr) [[unlikely]] {
+    return std::unexpected(orbis::FsError::IoError);
   }
 
-  m_pooled_bytes = 0;
+  return write_channel(*m_primary, lba, count, in, fua, 0);
 }
 
-std::byte* PageCache::alloc_aligned(std::size_t bytes) noexcept {
-  if (bytes == 0) {
-    return nullptr;
+orbis::Result<void> BlkTransport::flush() noexcept {
+  if (m_primary == nullptr) [[unlikely]] {
+    return std::unexpected(orbis::FsError::IoError);
   }
 
-  if (bytes == sys::PAGE_SIZE) {
-    if (m_pool_count > 0) {
-      std::byte* page = m_page_pool[--m_pool_count];
-      m_page_pool[m_pool_count] = nullptr;
-      m_pooled_bytes = (m_pooled_bytes >= sys::PAGE_SIZE) ? (m_pooled_bytes - sys::PAGE_SIZE) : 0;
-      m_allocated_bytes += sys::PAGE_SIZE;
-      ++m_allocation_count;
-      return page;
-    }
-
-    if (m_allocated_bytes > m_max_bytes || sys::PAGE_SIZE > m_max_bytes - m_allocated_bytes)
-        [[unlikely]] {
-      return nullptr;
-    }
-
-    auto mem = sys::mem::allocate(sys::PAGE_SIZE, sys::AccessFlags::ReadWrite);
-    if (!mem) [[unlikely]] {
-      return nullptr;
-    }
-
-    m_allocated_bytes += sys::PAGE_SIZE;
-    ++m_allocation_count;
-    return static_cast<std::byte*>(*mem);
-  }
-
-  if (bytes > sys::PAGE_SIZE) {
-    auto aligned = ulib::maths::align_up_checked(bytes, sys::PAGE_SIZE);
-    if (!aligned || m_allocated_bytes > m_max_bytes || *aligned > m_max_bytes - m_allocated_bytes)
-        [[unlikely]] {
-      return nullptr;
-    }
-
-    evict_pool_for(*aligned);
-
-    auto mem = sys::mem::allocate(*aligned, sys::AccessFlags::ReadWrite);
-    if (!mem) [[unlikely]] {
-      return nullptr;
-    }
-
-    m_allocated_bytes += *aligned;
-    ++m_allocation_count;
-    return static_cast<std::byte*>(*mem);
-  }
-
-  if (m_allocated_bytes > m_max_bytes || bytes > m_max_bytes - m_allocated_bytes) [[unlikely]] {
-    return nullptr;
-  }
-
-  evict_pool_for(bytes);
-
-  void* raw = rt::heap::alloc_aligned(SMALL_ALIGN, bytes);
-  if (raw == nullptr) [[unlikely]] {
-    return nullptr;
-  }
-
-  m_allocated_bytes += bytes;
-  ++m_allocation_count;
-  return static_cast<std::byte*>(raw);
+  return flush_channel(*m_primary);
 }
 
-void PageCache::free_aligned(std::byte* ptr, std::size_t bytes) noexcept {
-  if (ptr == nullptr) {
-    return;
+orbis::Result<void> BlkTransport::discard(std::uint64_t lba, std::uint32_t count) noexcept {
+  if (m_primary == nullptr) [[unlikely]] {
+    return std::unexpected(orbis::FsError::IoError);
   }
 
-  if (bytes == sys::PAGE_SIZE && m_pool_count < PAGE_POOL_CAPACITY &&
-      m_allocated_bytes >= sys::PAGE_SIZE && m_allocated_bytes <= m_max_bytes &&
-      m_pooled_bytes <= m_max_bytes - m_allocated_bytes) {
-    m_page_pool[m_pool_count++] = ptr;
-    m_allocated_bytes -= sys::PAGE_SIZE;
-    m_pooled_bytes += sys::PAGE_SIZE;
-  } else if (bytes >= sys::PAGE_SIZE) {
-    auto aligned = ulib::maths::align_up_checked(bytes, sys::PAGE_SIZE).value_or(bytes);
-    (void)sys::mem::unmap(ptr);
-    m_allocated_bytes = (m_allocated_bytes >= aligned) ? (m_allocated_bytes - aligned) : 0;
-  } else {
-    rt::heap::free(ptr);
-    m_allocated_bytes = (m_allocated_bytes >= bytes) ? (m_allocated_bytes - bytes) : 0;
-  }
-
-  if (m_allocation_count > 0) {
-    --m_allocation_count;
-  }
+  return discard_channel(*m_primary, lba, count);
 }
 
-Runtime::Runtime() noexcept {
-  std::array<std::uint64_t, 8> pool{};
-  pool[0] = sys::time::now();
-  pool[1] = read_tsc();
-  pool[2] = sys::proc::id().value_or(0);
-  pool[3] = static_cast<std::uint64_t>(sys::thread::id());
-  pool[4] = reinterpret_cast<std::uintptr_t>(this);
-  pool[5] = reinterpret_cast<std::uintptr_t>(&pool);
-
-  if (has_hw_rdrand()) {
-    (void)try_rdrand64(pool[6]);
-    (void)try_rdrand64(pool[7]);
-  } else {
-    pool[6] = read_tsc() ^ 0x9E3779B97F4A7C15ul;
-    pool[7] = sys::time::now() ^ 0xBF58476D1CE4E5B9ul;
+orbis::Result<void> BlkTransport::write_sectors_hinted(std::uint64_t lba, std::uint32_t count,
+                                                       std::span<const std::byte> in, bool fua,
+                                                       std::uint16_t placement_handle) noexcept {
+  if (m_primary == nullptr) [[unlikely]] {
+    return std::unexpected(orbis::FsError::IoError);
   }
 
-  ulib::crypto::chacha20::Key seed{};
-  ulib::crypto::Blake3::hash_derive_key(seed, "orbis-erebus-runtime-csprng",
-                                        std::as_bytes(std::span{pool}));
-  m_rng.reseed(seed);
-  ulib::crypto::secure_zero(pool);
-  ulib::crypto::secure_zero(seed);
+  return write_channel(*m_primary, lba, count, in, fua, placement_handle);
 }
 
-std::uint64_t Runtime::now_ns() noexcept { return sys::time::now(); }
-void Runtime::fill_random(std::span<std::byte> out) noexcept {
-  if (!out.empty()) {
-    m_rng.fill(out);
+orbis::Result<void> BlkTransport::write_device_sectors_hinted(
+    std::uint16_t device_id, std::uint64_t lba, std::uint32_t count, std::span<const std::byte> in,
+    bool fua, std::uint16_t placement_handle) noexcept {
+  DeviceChannel* ch = find_channel(device_id);
+  if (ch == nullptr || !ch->is_open()) [[unlikely]] {
+    return std::unexpected(orbis::FsError::NotFound);
   }
+
+  return write_channel(*ch, lba, count, in, fua, placement_handle);
 }
 
-bool is_orbis_partition(const rt::blk::DeviceInfo& info) noexcept {
-  if (info.is_gpt == 0 || info.block_size == 0 || !ulib::maths::is_pow2(info.block_size) ||
-      info.block_size > orbis::BLOCK_SIZE) {
-    return false;
+orbis::Result<void> BlkTransport::zone_reset(std::uint64_t zone_start_lba) noexcept {
+  if (m_primary == nullptr || !m_primary->is_open()) [[unlikely]] {
+    return std::unexpected(orbis::FsError::IoError);
   }
 
-  if (info.type_guid != orbis::ORBIS_GPT_TYPE_GUID) {
-    return false;
+  auto& ch = *m_primary;
+  if (ch.zns_zone_secs == 0 ||
+      !rt::blk::has_flag(ch.info.flags, rt::blk::DeviceFlags::SupportsDiscard)) {
+    return std::unexpected(orbis::FsError::Unsupported);
   }
 
-  std::uint64_t spb = orbis::BLOCK_SIZE / info.block_size;
-  return (info.block_count / spb) >= orbis::MIN_VOLUME_BLOCKS;
-}
-
-orbis::Result<bool> is_blank_partition(BlkTransport& transport) noexcept {
-  std::uint32_t sec_sz = transport.sector_size();
-  if (sec_sz == 0 || !ulib::maths::is_pow2(sec_sz) || sec_sz > orbis::BLOCK_SIZE) [[unlikely]] {
+  auto zone_end = ulib::maths::checked_add(zone_start_lba, ch.zns_zone_secs);
+  if ((zone_start_lba % ch.zns_zone_secs) != 0 || !zone_end || *zone_end > ch.info.block_count ||
+      ch.zns_zone_secs > std::numeric_limits<std::uint32_t>::max()) [[unlikely]] {
     return std::unexpected(orbis::FsError::InvalidArgument);
   }
 
-  std::uint32_t spb = orbis::BLOCK_SIZE / sec_sz;
-  std::uint64_t total_blocks = transport.total_sectors() / spb;
-  if (total_blocks < orbis::MIN_VOLUME_BLOCKS) [[unlikely]] {
-    return std::unexpected(orbis::FsError::NoSpace);
+  return discard_channel(ch, zone_start_lba, static_cast<std::uint32_t>(ch.zns_zone_secs));
+}
+
+std::uint32_t BlkTransport::device_sector_size(std::uint16_t device_id) const noexcept {
+  const DeviceChannel* ch = find_channel(device_id);
+  return (ch != nullptr && ch->is_open()) ? ch->info.block_size : 0;
+}
+
+std::uint64_t BlkTransport::device_total_sectors(std::uint16_t device_id) const noexcept {
+  const DeviceChannel* ch = find_channel(device_id);
+  return (ch != nullptr && ch->is_open()) ? ch->info.block_count : 0;
+}
+
+orbis::Result<void> BlkTransport::read_device_sectors(std::uint16_t device_id, std::uint64_t lba,
+                                                      std::uint32_t count,
+                                                      std::span<std::byte> out) noexcept {
+  DeviceChannel* ch = find_channel(device_id);
+  if (ch == nullptr || !ch->is_open()) [[unlikely]] {
+    return std::unexpected(orbis::FsError::NotFound);
   }
 
-  std::array<std::byte, orbis::BLOCK_SIZE> buf{};
-  for (std::uint64_t slot_lba : orbis::superblock_slot_lbas(total_blocks)) {
-    auto sec_lba = ulib::maths::checked_mul(slot_lba, std::uint64_t{spb});
-    if (!sec_lba) [[unlikely]] {
-      return std::unexpected(orbis::FsError::OutOfBounds);
-    }
+  return read_channel(*ch, lba, count, out);
+}
 
-    if (auto r = transport.read_sectors(*sec_lba, spb, buf); !r) [[unlikely]] {
-      return std::unexpected(r.error());
-    }
-
-    if (!is_all_zero(buf)) {
-      return false;
-    }
+orbis::Result<void> BlkTransport::write_device_sectors(std::uint16_t device_id, std::uint64_t lba,
+                                                       std::uint32_t count,
+                                                       std::span<const std::byte> in,
+                                                       bool fua) noexcept {
+  DeviceChannel* ch = find_channel(device_id);
+  if (ch == nullptr || !ch->is_open()) [[unlikely]] {
+    return std::unexpected(orbis::FsError::NotFound);
   }
 
-  return true;
+  return write_channel(*ch, lba, count, in, fua, 0);
+}
+
+orbis::Result<void> BlkTransport::flush_device(std::uint16_t device_id) noexcept {
+  DeviceChannel* ch = find_channel(device_id);
+  if (ch == nullptr || !ch->is_open()) [[unlikely]] {
+    return std::unexpected(orbis::FsError::NotFound);
+  }
+
+  return flush_channel(*ch);
+}
+
+orbis::Result<void> BlkTransport::discard_device(std::uint16_t device_id, std::uint64_t lba,
+                                                 std::uint32_t count) noexcept {
+  DeviceChannel* ch = find_channel(device_id);
+  if (ch == nullptr || !ch->is_open()) [[unlikely]] {
+    return std::unexpected(orbis::FsError::NotFound);
+  }
+
+  return discard_channel(*ch, lba, count);
 }
 }  // namespace user::orbis_srv

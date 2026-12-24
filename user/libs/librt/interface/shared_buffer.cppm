@@ -96,6 +96,10 @@ class SharedBufferTable {
                                                       std::uint64_t size_bytes,
                                                       bool writable) noexcept {
     auto* slot = new SharedBufferSlot{};
+    if (slot == nullptr) [[unlikely]] {
+      (void)sys::cap::remove(sys::NULL_CAP, vmo);
+      return std::unexpected(sys::Error::OutOfMemory);
+    }
 
     auto access = writable ? sys::AccessFlags::ReadWrite : sys::AccessFlags::Read;
     std::size_t pages = static_cast<std::size_t>(size_bytes / sys::PAGE_SIZE);

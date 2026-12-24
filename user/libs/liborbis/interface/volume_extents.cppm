@@ -1781,8 +1781,9 @@ Result<std::pair<ExtentPtr, ValFlags>> Volume<Dev, Cache, Rt>::write_transformed
                         (cls == AllocClass::User) && (stream == AllocStream::Hot) &&
                         (logical_offset == 0) && (stored_blocks <= SMALL_FILE_MAX_BLOCKS);
 
-  auto new_lba = use_small_slab ? alloc_small_file_blocks(ino, stored_blocks, cls)
-                                : alloc_blocks(stored_blocks, cls, stream);
+  auto new_lba = (dev_id != 0) ? alloc_blocks_on(dev_id, stored_blocks, cls, stream)
+                               : (use_small_slab ? alloc_small_file_blocks(ino, stored_blocks, cls)
+                                                 : alloc_blocks(stored_blocks, cls, stream));
   if (!new_lba) {
     if (encrypt && staged.valid()) {
       ulib::crypto::secure_zero(staged.span());
@@ -2246,8 +2247,11 @@ Result<void> Volume<Dev, Cache, Rt>::read_and_heal_extent_raw(
     for (std::uint32_t c = 1; c < copies; ++c) {
       std::uint64_t mirror_lba = ext.physical_lba + static_cast<std::uint64_t>(c) * phys_blocks;
       if (read_blocks_on(ext.device_id, mirror_lba, phys_blocks, out_raw) && verify_raw(out_raw)) {
-        (void)write_blocks_on(ext.device_id, ext.physical_lba, phys_blocks, out_raw, false);
-        ++m_data_self_heal_count;
+        if (!m_read_only &&
+            write_blocks_on(ext.device_id, ext.physical_lba, phys_blocks, out_raw, /*fua=*/true)) {
+          ++m_data_self_heal_count;
+        }
+
         return finish_healed();
       }
     }
@@ -2273,8 +2277,11 @@ Result<void> Volume<Dev, Cache, Rt>::read_and_heal_extent_raw(
         }
 
         if (verify_raw(out_raw)) {
-          (void)write_blocks_on(ext.device_id, ext.physical_lba + bad_b, 1, slot_span, false);
-          ++m_data_self_heal_count;
+          if (!m_read_only && write_blocks_on(ext.device_id, ext.physical_lba + bad_b, 1, slot_span,
+                                              /*fua=*/true)) {
+            ++m_data_self_heal_count;
+          }
+
           return finish_healed();
         }
 

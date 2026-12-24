@@ -18,6 +18,7 @@ class FsServer {
   struct HandleSlot : ulib::AvlNode {
     std::uint64_t owner_badge{0};
     std::uint32_t handle_id{0};
+    std::uint32_t snap_id{0};
     std::uint64_t node_id{0};
     rt::vfs::Rights rights{rt::vfs::Rights::None};
     rt::vfs::ShareMode share{rt::vfs::ShareMode::All};
@@ -48,7 +49,9 @@ class FsServer {
     }
   };
 
-  struct RingSlot : ulib::AvlNode {
+  struct RingSlot {
+    ulib::AvlNode id_link{};
+    ulib::AvlNode owner_link{};
     std::uint32_t ring_id{0};
     std::uint64_t owner_badge{0};
     rt::vfs::MountFlags badge_flags{rt::vfs::MountFlags::None};
@@ -66,15 +69,22 @@ class FsServer {
     std::uint8_t bucket{0};
   };
 
-  struct RingTraits {
+  struct RingIdTraits : ulib::AvlMember<RingSlot, &RingSlot::id_link> {
     [[nodiscard]] static bool less(const RingSlot& a, const RingSlot& b) noexcept {
       return a.ring_id < b.ring_id;
     }
   };
 
+  struct RingOwnerTraits : ulib::AvlMember<RingSlot, &RingSlot::owner_link> {
+    [[nodiscard]] static bool less(const RingSlot& a, const RingSlot& b) noexcept {
+      return a.owner_badge != b.owner_badge ? a.owner_badge < b.owner_badge : a.ring_id < b.ring_id;
+    }
+  };
+
   using HandleTree = ulib::AvlTree<HandleSlot, HandleTraits>;
   using NodeTree = ulib::AvlTree<NodeState, NodeStateTraits>;
-  using RingTree = ulib::AvlTree<RingSlot, RingTraits>;
+  using RingTree = ulib::AvlTree<RingSlot, RingIdTraits>;
+  using RingOwnerTree = ulib::AvlTree<RingSlot, RingOwnerTraits>;
 
   FsBackend& m_backend;
   sys::CapId m_doorbell_notif{sys::NULL_CAP};
@@ -88,6 +98,7 @@ class FsServer {
   NodeTree m_nodes{};
   rt::SharedBufferTable m_buffers{};
   RingTree m_rings{};
+  RingOwnerTree m_rings_by_owner{};
   std::array<RingSlot*, DOORBELL_BUCKETS> m_doorbell_buckets{};
   std::array<std::size_t, DOORBELL_BUCKETS> m_bucket_counts{};
 
@@ -101,8 +112,15 @@ class FsServer {
   void link_bucket(RingSlot& slot, std::uint8_t bucket) noexcept;
   void unlink_bucket(RingSlot& slot) noexcept;
 
-  [[nodiscard]] sys::Result<std::pair<std::uint64_t, rt::vfs::Rights>> resolve_dir_cap(
-      std::uint64_t owner, rt::vfs::MountFlags badge_flags, std::uint32_t dir_handle) noexcept;
+  struct DirCap {
+    std::uint64_t node_id{0};
+    rt::vfs::Rights rights{rt::vfs::Rights::None};
+    std::uint32_t snap_id{0};
+  };
+
+  [[nodiscard]] sys::Result<DirCap> resolve_dir_cap(std::uint64_t owner,
+                                                    rt::vfs::MountFlags badge_flags,
+                                                    std::uint32_t dir_handle) noexcept;
 
   [[nodiscard]] bool check_share_compat(std::uint64_t node_id, rt::vfs::Rights rights,
                                         rt::vfs::ShareMode share) noexcept;
@@ -122,7 +140,11 @@ class FsServer {
   void release_owner(std::uint64_t owner) noexcept;
 
   // Returns false if `slot` was closed and deleted while draining.
-  [[nodiscard]] bool drain_ring(RingSlot* slot) noexcept;
+  using YieldCheckFn = bool (*)(void*) noexcept;
+  [[nodiscard]] bool drain_ring(RingSlot* slot, YieldCheckFn should_yield = nullptr,
+                                void* yield_ctx = nullptr, bool* yielded_out = nullptr) noexcept;
+  void handle_doorbell_impl(std::uint64_t bits, YieldCheckFn should_yield,
+                            void* yield_ctx) noexcept;
   [[nodiscard]] rt::vfs::FsCqe process_sqe(RingSlot& r, const rt::vfs::FsSqe& sqe) noexcept;
 
   [[nodiscard]] rt::rpc::Reply handle_open(const rt::rpc::Request& req, std::uint64_t owner,
@@ -213,6 +235,9 @@ class FsServer {
   [[nodiscard]] rt::rpc::Reply handle_snapshot_read(const rt::rpc::Request& req,
                                                     std::uint64_t owner,
                                                     rt::vfs::MountFlags badge_flags) noexcept;
+  [[nodiscard]] rt::rpc::Reply handle_snapshot_open(const rt::rpc::Request& req,
+                                                    std::uint64_t owner,
+                                                    rt::vfs::MountFlags badge_flags) noexcept;
   [[nodiscard]] rt::rpc::Reply handle_tx_begin(const rt::rpc::Request& req, std::uint64_t owner,
                                                rt::vfs::MountFlags badge_flags) noexcept;
   [[nodiscard]] rt::rpc::Reply handle_tx_stage_write(const rt::rpc::Request& req,
@@ -242,5 +267,12 @@ class FsServer {
 
   [[nodiscard]] rt::rpc::Reply handle_rpc(const rt::rpc::Request& req) noexcept;
   void handle_doorbell(std::uint64_t bits) noexcept;
+
+  template <typename ShouldYieldFn>
+  void handle_doorbell(std::uint64_t bits, ShouldYieldFn&& should_yield) noexcept {
+    handle_doorbell_impl(
+        bits, [](void* raw) noexcept -> bool { return (*static_cast<ShouldYieldFn*>(raw))(); },
+        &should_yield);
+  }
 };
 }  // namespace user::vfs_server

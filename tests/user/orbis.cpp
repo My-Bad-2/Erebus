@@ -2474,10 +2474,12 @@ struct MultiDevTestDisk {
                                           std::span<std::byte> out) noexcept {
     return dev0.read_sectors(lba, count, out);
   }
+
   [[nodiscard]] Result<void> write_sectors(std::uint64_t lba, std::uint32_t count,
                                            std::span<const std::byte> in, bool fua) noexcept {
     return dev0.write_sectors(lba, count, in, fua);
   }
+
   [[nodiscard]] Result<void> flush() noexcept { return dev0.flush(); }
   [[nodiscard]] Result<void> discard(std::uint64_t lba, std::uint32_t count) noexcept {
     return dev0.discard(lba, count);
@@ -2887,5 +2889,957 @@ KTEST(Orbis, tx_rollback_rmap_undo_and_gc_cost_benefit) {
   KREQUIRE(gc.has_value());
   KEXPECT_EQ(gc->segments_evacuated, 1u);
   KEXPECT(vol.fsck().has_value());
+}
+
+namespace {
+
+struct CrashRng {
+  std::uint64_t state{0x9E3779B97F4A7C15ULL};
+
+  explicit CrashRng(std::uint64_t seed) noexcept : state{seed ? seed : 0x9E3779B97F4A7C15ULL} {}
+
+  [[nodiscard]] std::uint64_t next() noexcept {
+    std::uint64_t x = state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    state = x;
+    return x * 0x2545F4914F6CDD1DULL;
+  }
+
+  [[nodiscard]] std::size_t uniform(std::size_t bound) noexcept {
+    return bound == 0 ? 0 : static_cast<std::size_t>(next() % bound);
+  }
+};
+
+enum class CrashOpKind : std::uint8_t {
+  Write = 0,
+  Discard = 1,
+  Flush = 2,
+};
+
+struct CrashOp {
+  CrashOpKind kind{CrashOpKind::Write};
+  std::uint16_t device_id{0};
+  bool fua{false};
+  std::uint64_t lba{0};
+  std::uint32_t count{0};
+  std::size_t payload_off{0};
+  std::size_t payload_len{0};
+};
+
+// Deterministic multi-device power-loss recorder and crash-image synthesizer.
+// Satisfies both BlockTransport and MultiDeviceTransport.
+struct CrashDisk {
+  static constexpr std::uint32_t SEC_SZ = TEST_SECTOR_SIZE;
+
+  std::uint64_t blocks0{0};
+  std::uint64_t blocks1{0};
+  std::uint64_t secs0{0};
+  std::uint64_t secs1{0};
+
+  std::byte* live0{nullptr};
+  std::byte* live1{nullptr};
+  std::byte* base0{nullptr};
+  std::byte* base1{nullptr};
+
+  CrashOp* ops{nullptr};
+  std::size_t op_count{0};
+  std::size_t op_cap{0};
+
+  std::byte* pool{nullptr};
+  std::size_t pool_len{0};
+  std::size_t pool_cap{0};
+
+  bool recording{false};
+  std::uint64_t dev1_writes{0};
+
+  explicit CrashDisk(std::uint64_t b0 = 1024, std::uint64_t b1 = 0) noexcept
+      : blocks0{b0},
+        blocks1{b1},
+        secs0{b0 * (BLOCK_SIZE / SEC_SZ)},
+        secs1{b1 * (BLOCK_SIZE / SEC_SZ)} {
+    live0 = new std::byte[bytes0()]{};
+    base0 = new std::byte[bytes0()]{};
+    if (bytes1() > 0) {
+      live1 = new std::byte[bytes1()]{};
+      base1 = new std::byte[bytes1()]{};
+    }
+  }
+
+  ~CrashDisk() noexcept {
+    delete[] live0;
+    delete[] live1;
+    delete[] base0;
+    delete[] base1;
+    delete[] ops;
+    delete[] pool;
+  }
+
+  CrashDisk(const CrashDisk&) = delete;
+  CrashDisk& operator=(const CrashDisk&) = delete;
+
+  [[nodiscard]] std::size_t bytes0() const noexcept {
+    return static_cast<std::size_t>(secs0) * SEC_SZ;
+  }
+  [[nodiscard]] std::size_t bytes1() const noexcept {
+    return static_cast<std::size_t>(secs1) * SEC_SZ;
+  }
+
+  void begin_recording() noexcept {
+    std::memcpy(base0, live0, bytes0());
+    if (bytes1() > 0) {
+      std::memcpy(base1, live1, bytes1());
+    }
+    op_count = 0;
+    pool_len = 0;
+    recording = true;
+  }
+
+  void stop_recording() noexcept { recording = false; }
+
+  // BlockTransport (device 0)
+  [[nodiscard]] std::uint32_t sector_size() const noexcept { return SEC_SZ; }
+  [[nodiscard]] std::uint64_t total_sectors() const noexcept { return secs0; }
+
+  [[nodiscard]] Result<void> read_sectors(std::uint64_t lba, std::uint32_t count,
+                                          std::span<std::byte> out) noexcept {
+    return read_device_sectors(0, lba, count, out);
+  }
+  [[nodiscard]] Result<void> write_sectors(std::uint64_t lba, std::uint32_t count,
+                                           std::span<const std::byte> in, bool fua) noexcept {
+    return write_device_sectors(0, lba, count, in, fua);
+  }
+  [[nodiscard]] Result<void> flush() noexcept { return flush_device(0); }
+  [[nodiscard]] Result<void> discard(std::uint64_t lba, std::uint32_t count) noexcept {
+    return discard_device(0, lba, count);
+  }
+
+  // MultiDeviceTransport
+  [[nodiscard]] std::uint32_t device_sector_size(std::uint16_t) const noexcept { return SEC_SZ; }
+  [[nodiscard]] std::uint64_t device_total_sectors(std::uint16_t id) const noexcept {
+    return id == 1 ? secs1 : secs0;
+  }
+
+  [[nodiscard]] Result<void> read_device_sectors(std::uint16_t id, std::uint64_t lba,
+                                                 std::uint32_t count,
+                                                 std::span<std::byte> out) noexcept {
+    const std::uint64_t total = (id == 1) ? secs1 : secs0;
+    const std::byte* src = (id == 1) ? live1 : live0;
+    const std::size_t len = static_cast<std::size_t>(count) * SEC_SZ;
+    if (src == nullptr || lba > total || count > total - lba || len > out.size()) {
+      return std::unexpected(FsError::OutOfBounds);
+    }
+    std::memcpy(out.data(), src + static_cast<std::size_t>(lba) * SEC_SZ, len);
+    return {};
+  }
+
+  [[nodiscard]] Result<void> write_device_sectors(std::uint16_t id, std::uint64_t lba,
+                                                  std::uint32_t count,
+                                                  std::span<const std::byte> in,
+                                                  bool fua) noexcept {
+    const std::uint64_t total = (id == 1) ? secs1 : secs0;
+    std::byte* dst = (id == 1) ? live1 : live0;
+    const std::size_t len = static_cast<std::size_t>(count) * SEC_SZ;
+    if (dst == nullptr || lba > total || count > total - lba || len > in.size()) {
+      return std::unexpected(FsError::OutOfBounds);
+    }
+    if (id == 1) {
+      ++dev1_writes;
+    }
+    std::memcpy(dst + static_cast<std::size_t>(lba) * SEC_SZ, in.data(), len);
+    if (recording) {
+      record_write(id, lba, count, in.data(), len, fua);
+    }
+    return {};
+  }
+
+  [[nodiscard]] Result<void> flush_device(std::uint16_t id) noexcept {
+    if (recording) {
+      append_op(CrashOp{.kind = CrashOpKind::Flush, .device_id = id});
+    }
+    return {};
+  }
+
+  [[nodiscard]] Result<void> discard_device(std::uint16_t id, std::uint64_t lba,
+                                            std::uint32_t count) noexcept {
+    const std::uint64_t total = (id == 1) ? secs1 : secs0;
+    std::byte* dst = (id == 1) ? live1 : live0;
+    const std::size_t len = static_cast<std::size_t>(count) * SEC_SZ;
+    if (dst == nullptr || lba > total || count > total - lba) {
+      return std::unexpected(FsError::OutOfBounds);
+    }
+    std::memset(dst + static_cast<std::size_t>(lba) * SEC_SZ, 0, len);
+    if (recording) {
+      append_op(CrashOp{.kind = CrashOpKind::Discard, .device_id = id, .lba = lba, .count = count});
+    }
+    return {};
+  }
+
+  void apply_op(const CrashOp& op, std::byte* img0, std::byte* img1,
+                std::uint32_t max_sectors = std::numeric_limits<std::uint32_t>::max(),
+                bool half_tear_last = false, bool corrupt_tail = false) const noexcept {
+    if (op.kind == CrashOpKind::Flush) {
+      return;
+    }
+    std::byte* dst = (op.device_id == 1) ? img1 : img0;
+    if (dst == nullptr) {
+      return;
+    }
+    const std::uint32_t secs = (max_sectors < op.count) ? max_sectors : op.count;
+    if (secs == 0) {
+      return;
+    }
+    const std::size_t byte_off = static_cast<std::size_t>(op.lba) * SEC_SZ;
+    const std::size_t full_bytes = static_cast<std::size_t>(secs) * SEC_SZ;
+
+    if (op.kind == CrashOpKind::Discard) {
+      std::memset(dst + byte_off, 0, full_bytes);
+      return;
+    }
+
+    if (!half_tear_last) {
+      std::memcpy(dst + byte_off, pool + op.payload_off, full_bytes);
+    } else {
+      // Tear the final sector at 256B: first half has new bytes, second half keeps
+      // stale bytes or receives 0x5A corruption to exercise checksum/CRC rejection.
+      const std::size_t prefix = (secs > 1) ? static_cast<std::size_t>(secs - 1) * SEC_SZ : 0;
+      const std::size_t half = SEC_SZ / 2;
+      if (prefix > 0) {
+        std::memcpy(dst + byte_off, pool + op.payload_off, prefix);
+      }
+      std::memcpy(dst + byte_off + prefix, pool + op.payload_off + prefix, half);
+      if (corrupt_tail) {
+        std::memset(dst + byte_off + prefix + half, 0x5A, SEC_SZ - half);
+      }
+    }
+  }
+
+  // Synthesizes up to ~target_images deterministic crash images across all recorded
+  // flush/FUA epochs and invokes fn(scratch_disk, image_index) on each.
+  template <typename Fn>
+  std::size_t for_each_crash_image(std::uint64_t seed, std::size_t target_images, Fn&& fn) const {
+    CrashRng rng{seed};
+    const std::uint64_t scratch_b1 = (blocks1 > 0) ? blocks1 : 64;
+    MultiDevTestDisk scratch{blocks0, scratch_b1};
+
+    auto* cur0 = new std::byte[bytes0()];
+    auto* cur1 = (bytes1() > 0) ? new std::byte[bytes1()] : nullptr;
+    std::memcpy(cur0, base0, bytes0());
+    if (cur1 != nullptr) {
+      std::memcpy(cur1, base1, bytes1());
+    }
+
+    auto sync_scratch = [&](const std::byte* src0, const std::byte* src1) noexcept {
+      std::memcpy(scratch.dev0.volatile_img, src0, bytes0());
+      std::memcpy(scratch.dev0.durable_img, src0, bytes0());
+      if (src1 != nullptr && bytes1() > 0) {
+        std::memcpy(scratch.dev1.volatile_img, src1, bytes1());
+        std::memcpy(scratch.dev1.durable_img, src1, bytes1());
+      }
+    };
+
+    // Count active barrier epochs so the target budget distributes evenly from start to end.
+    std::size_t total_epochs = 0;
+    std::size_t fua_only_epochs = 0;
+    {
+      std::size_t i = 0;
+      while (i < op_count) {
+        std::size_t j = i;
+        while (j < op_count && ops[j].kind != CrashOpKind::Flush && !ops[j].fua) {
+          ++j;
+        }
+        const bool has_barrier = (j < op_count);
+        const bool barrier_is_fua = has_barrier && ops[j].fua;
+        const std::size_t pending_n = j - i;
+        if (pending_n > 0) {
+          ++total_epochs;
+        } else if (barrier_is_fua) {
+          ++fua_only_epochs;
+        }
+        i = (j < op_count) ? (j + 1) : op_count;
+      }
+    }
+    if (total_epochs == 0 && fua_only_epochs == 0) {
+      delete[] cur0;
+      delete[] cur1;
+      return 0;
+    }
+
+    const std::size_t fua_only_reserve = std::min(fua_only_epochs * 4, target_images);
+    const std::size_t remaining_budget =
+        target_images > fua_only_reserve ? (target_images - fua_only_reserve) : 0;
+    const std::size_t base_quota =
+        total_epochs > 0 ? ((remaining_budget + total_epochs - 1) / total_epochs) : 0;
+    std::size_t emitted = 0;
+
+    auto emit_current = [&]() {
+      std::memcpy(scratch.dev0.durable_img, scratch.dev0.volatile_img, bytes0());
+      if (bytes1() > 0) {
+        std::memcpy(scratch.dev1.durable_img, scratch.dev1.volatile_img, bytes1());
+      }
+      fn(scratch, emitted);
+      ++emitted;
+    };
+
+    std::size_t pos = 0;
+    std::size_t epoch_idx = 0;
+    while (pos < op_count) {
+      std::size_t end = pos;
+      while (end < op_count && ops[end].kind != CrashOpKind::Flush && !ops[end].fua) {
+        ++end;
+      }
+      const bool has_barrier = (end < op_count);
+      const bool barrier_is_fua = has_barrier && ops[end].fua;
+      const std::size_t pending_n = end - pos;
+
+      // Compute per-epoch sample budget (always at least 4 samples for active epochs).
+      std::size_t quota = base_quota;
+      if (quota < 4) {
+        quota = 4;
+      }
+      if (pending_n == 0 && !barrier_is_fua) {
+        quota = 0;
+      } else if (pending_n == 0 && barrier_is_fua) {
+        quota = 4;
+      }
+
+      // Scratch permutation buffer for reordered subsets (capped at 256 ops/epoch).
+      std::array<std::size_t, 256> perm{};
+      const std::size_t perm_n = (pending_n < perm.size()) ? pending_n : perm.size();
+
+      std::size_t epoch_emitted = 0;
+
+      // Mode 1: Clean pre-barrier drop (0 pending ops applied).
+      if (epoch_emitted < quota) {
+        sync_scratch(cur0, cur1);
+        emit_current();
+        ++epoch_emitted;
+      }
+
+      // Mode 2: Torn FUA write (e.g., torn superblock / WAL frame / DUP_META node)
+      // with both dropped and applied pre-barrier pending writes.
+      if (barrier_is_fua && epoch_emitted < quota) {
+        const CrashOp& fua_op = ops[end];
+        for (int variant = 0; variant < 3 && epoch_emitted < quota; ++variant) {
+          sync_scratch(cur0, cur1);
+          if (variant != 0) {
+            for (std::size_t k = 0; k < pending_n; ++k) {
+              apply_op(ops[pos + k], scratch.dev0.volatile_img, scratch.dev1.volatile_img);
+            }
+          }
+          const std::uint32_t tear_secs =
+              (fua_op.count > 1 && variant == 1)
+                  ? static_cast<std::uint32_t>(1 + rng.uniform(fua_op.count - 1))
+                  : 1;
+          apply_op(fua_op, scratch.dev0.volatile_img, scratch.dev1.volatile_img, tear_secs,
+                   /*half_tear_last=*/true, /*corrupt_tail=*/(variant == 2));
+          emit_current();
+          ++epoch_emitted;
+        }
+      }
+
+      // Mode 3: Cross-device skew when both dev0 and dev1 have writes in this epoch.
+      if (bytes1() > 0 && pending_n > 0 && epoch_emitted < quota) {
+        bool has_d0 = false;
+        bool has_d1 = false;
+        for (std::size_t k = 0; k < pending_n; ++k) {
+          if (ops[pos + k].device_id == 0) has_d0 = true;
+          if (ops[pos + k].device_id == 1) has_d1 = true;
+        }
+        if (has_d0 && has_d1) {
+          for (std::uint16_t keep_dev = 0; keep_dev < 2 && epoch_emitted < quota; ++keep_dev) {
+            sync_scratch(cur0, cur1);
+            for (std::size_t k = 0; k < pending_n; ++k) {
+              if (ops[pos + k].device_id == keep_dev) {
+                apply_op(ops[pos + k], scratch.dev0.volatile_img, scratch.dev1.volatile_img);
+              }
+            }
+            emit_current();
+            ++epoch_emitted;
+          }
+        }
+      }
+
+      // Mode 4: Prefix drops, reordered subsets, and torn pending writes.
+      while (epoch_emitted < quota && pending_n > 0) {
+        sync_scratch(cur0, cur1);
+        const std::size_t mode = epoch_emitted % 3;
+
+        if (mode == 0) {
+          // Prefix drop: apply [0 .. k) in order.
+          const std::size_t k = 1 + rng.uniform(pending_n);
+          for (std::size_t t = 0; t < k; ++t) {
+            apply_op(ops[pos + t], scratch.dev0.volatile_img, scratch.dev1.volatile_img);
+          }
+        } else if (mode == 1) {
+          // Reordered subset: Fisher-Yates shuffle + random subset.
+          for (std::size_t t = 0; t < perm_n; ++t) {
+            perm[t] = pos + t;
+          }
+          for (std::size_t t = perm_n; t > 1; --t) {
+            const std::size_t sw = rng.uniform(t);
+            const std::size_t tmp = perm[t - 1];
+            perm[t - 1] = perm[sw];
+            perm[sw] = tmp;
+          }
+          const std::size_t pick = 1 + rng.uniform(perm_n);
+          for (std::size_t t = 0; t < pick; ++t) {
+            apply_op(ops[perm[t]], scratch.dev0.volatile_img, scratch.dev1.volatile_img);
+          }
+        } else {
+          // Torn multi-sector or mid-512B-sector write on top of a random subset.
+          const std::size_t victim = pos + rng.uniform(pending_n);
+          for (std::size_t t = 0; t < pending_n; ++t) {
+            const std::size_t idx = pos + t;
+            if (idx != victim && (rng.next() & 1u) != 0u) {
+              apply_op(ops[idx], scratch.dev0.volatile_img, scratch.dev1.volatile_img);
+            }
+          }
+          const CrashOp& vop = ops[victim];
+          const std::uint32_t tear_secs =
+              (vop.count > 1) ? static_cast<std::uint32_t>(1 + rng.uniform(vop.count)) : 1;
+          const bool half = (rng.next() & 1u) != 0u;
+          const bool corrupt = (rng.next() & 1u) != 0u;
+          apply_op(vop, scratch.dev0.volatile_img, scratch.dev1.volatile_img, tear_secs, half,
+                   corrupt);
+        }
+
+        emit_current();
+        ++epoch_emitted;
+      }
+
+      // Advance durable baseline through the entire epoch (including barrier op).
+      const std::size_t advance_end = has_barrier ? (end + 1) : op_count;
+      for (std::size_t k = pos; k < advance_end; ++k) {
+        apply_op(ops[k], cur0, cur1);
+      }
+
+      pos = advance_end;
+      ++epoch_idx;
+    }
+
+    // Final post-workload durable image.
+    sync_scratch(cur0, cur1);
+    emit_current();
+
+    delete[] cur0;
+    delete[] cur1;
+    return emitted;
+  }
+
+ private:
+  void append_op(const CrashOp& op) noexcept {
+    if (op_count == op_cap) {
+      const std::size_t next_cap = op_cap == 0 ? 512 : op_cap * 2;
+      auto* next = new CrashOp[next_cap];
+      if (ops != nullptr) {
+        std::memcpy(next, ops, op_count * sizeof(CrashOp));
+        delete[] ops;
+      }
+      ops = next;
+      op_cap = next_cap;
+    }
+    ops[op_count++] = op;
+  }
+
+  void record_write(std::uint16_t id, std::uint64_t lba, std::uint32_t count, const std::byte* data,
+                    std::size_t len, bool fua) noexcept {
+    if (pool_len + len > pool_cap) {
+      std::size_t next_cap = pool_cap == 0 ? (256 * 1024) : pool_cap * 2;
+      while (next_cap < pool_len + len) {
+        next_cap *= 2;
+      }
+      auto* next = new std::byte[next_cap];
+      if (pool != nullptr) {
+        std::memcpy(next, pool, pool_len);
+        delete[] pool;
+      }
+      pool = next;
+      pool_cap = next_cap;
+    }
+    const std::size_t off = pool_len;
+    std::memcpy(pool + off, data, len);
+    pool_len += len;
+    append_op(CrashOp{
+        .kind = CrashOpKind::Write,
+        .device_id = id,
+        .fua = fua,
+        .lba = lba,
+        .count = count,
+        .payload_off = off,
+        .payload_len = len,
+    });
+  }
+};
+static_assert(MultiDeviceTransport<CrashDisk>);
+
+using CrashVol = Volume<CrashDisk, TrackingCache, TestRuntime>;
+using ReplayVol = Volume<MultiDevTestDisk, TrackingCache, TestRuntime>;
+
+template <typename CheckFn>
+void verify_crash_image(MultiDevTestDisk& scratch, CheckFn&& check_fn) {
+  TrackingCache cache{};
+  TestRuntime rt{};
+  {
+    ReplayVol vol{scratch, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KREQUIRE(vol.fsck().has_value());
+
+    auto sc = vol.scrub(ScrubOptions{
+        .max_extents = 0,
+        .verify_data_checksums = true,
+        .verify_snapshots = true,
+        .bypass_cache = true,
+    });
+    KREQUIRE(sc.has_value());
+    KREQUIRE_EQ(sc->checksum_errors, 0u);
+
+    check_fn(vol);
+  }
+  KREQUIRE_EQ(cache.live_allocs, 0u);
+  KREQUIRE_EQ(cache.live_bytes, 0u);
+}
+
+[[nodiscard]] bool matches_pattern(std::span<const std::byte> actual,
+                                   std::span<const std::byte> expected) noexcept {
+  return actual.size() == expected.size() &&
+         std::memcmp(actual.data(), expected.data(), actual.size()) == 0;
+}
+
+}  // namespace
+
+KTEST(Orbis, crash_disk_power_loss_matrix) {
+  std::size_t total_crash_images = 0;
+
+  // ---------------------------------------------------------------------------
+  // 1. Multi-shard WAL: cross-shard writes, fsync_inode, flush_wal_shard, unlink
+  // ---------------------------------------------------------------------------
+  {
+    CrashDisk disk{1024, 0};
+    TrackingCache cache{};
+    TestRuntime rt{};
+    std::array<std::byte, 8192> anchor_data{};
+    std::array<std::byte, 8192> s0_v1{};
+    std::array<std::byte, 8192> s0_v2{};
+    std::array<std::byte, 8192> s2_data{};
+    fill_pattern(anchor_data, 11);
+    fill_pattern(s0_v1, 21);
+    fill_pattern(s0_v2, 22);
+    fill_pattern(s2_data, 33);
+
+    std::uint64_t anchor_ino = 0;
+    std::uint64_t f0_ino = 0;
+    {
+      CrashVol vol{disk, cache, rt};
+      KREQUIRE(vol.format(FormatOptions{.label = "wal_crash"}).has_value());
+      anchor_ino = *vol.create_file(ROOT_INODE_ID, "anchor.bin", 0644);
+      f0_ino = *vol.create_file(ROOT_INODE_ID, "shard0.bin", 0644);
+      KREQUIRE_EQ(*vol.write(anchor_ino, 0, anchor_data), anchor_data.size());
+      KREQUIRE_EQ(*vol.write(f0_ino, 0, s0_v1), s0_v1.size());
+      KREQUIRE(vol.sync().has_value());
+
+      disk.begin_recording();
+      vol.set_active_wal_shard(0);
+      KREQUIRE_EQ(*vol.write(f0_ino, 0, s0_v2), s0_v2.size());
+      KREQUIRE(vol.fsync_inode(f0_ino, 0).has_value());
+
+      vol.set_active_wal_shard(2);
+      auto f2 = vol.create_file(ROOT_INODE_ID, "shard2.bin", 0644);
+      KREQUIRE(f2.has_value());
+      KREQUIRE_EQ(*vol.write(*f2, 0, s2_data), s2_data.size());
+      KREQUIRE(vol.fsync_inode(*f2, 2).has_value());
+
+      vol.set_active_wal_shard(3);
+      auto tmp = vol.create_file(ROOT_INODE_ID, "ephemeral.bin", 0644);
+      KREQUIRE(tmp.has_value());
+      KREQUIRE_EQ(*vol.write(*tmp, 0, s0_v1), s0_v1.size());
+      KREQUIRE(vol.flush_wal_shard(3).has_value());
+      KREQUIRE(vol.unlink(ROOT_INODE_ID, "ephemeral.bin").has_value());
+      KREQUIRE(vol.sync().has_value());
+      disk.stop_recording();
+    }
+
+    total_crash_images +=
+        disk.for_each_crash_image(0x1001ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+          verify_crash_image(img, [&](ReplayVol& v) {
+            std::array<std::byte, 8192> out{};
+            KREQUIRE_EQ(*v.read(anchor_ino, 0, out), out.size());
+            KREQUIRE(matches_pattern(out, anchor_data));
+
+            KREQUIRE_EQ(*v.read(f0_ino, 0, out), out.size());
+            KREQUIRE(matches_pattern(out, s0_v1) || matches_pattern(out, s0_v2));
+
+            if (auto f2 = v.lookup(ROOT_INODE_ID, "shard2.bin"); f2.has_value()) {
+              auto st = v.stat(*f2);
+              KREQUIRE(st.has_value());
+              if (st->size == s2_data.size()) {
+                KREQUIRE_EQ(*v.read(*f2, 0, out), out.size());
+                KREQUIRE(matches_pattern(out, s2_data));
+              } else {
+                KREQUIRE_EQ(st->size, 0u);
+              }
+            }
+          });
+        });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Snapshots: create_snapshot, CoW overwrite, nested snapshot, delete_snapshot
+  // ---------------------------------------------------------------------------
+  {
+    CrashDisk disk{1024, 0};
+    TrackingCache cache{};
+    TestRuntime rt{};
+    std::array<std::byte, 8192> v1{};
+    std::array<std::byte, 8192> v2{};
+    std::array<std::byte, 8192> v3{};
+    fill_pattern(v1, 41);
+    fill_pattern(v2, 42);
+    fill_pattern(v3, 43);
+
+    std::uint64_t base_ino = 0;
+    std::uint32_t snap1_id = 0;
+    {
+      CrashVol vol{disk, cache, rt};
+      KREQUIRE(vol.format(FormatOptions{.label = "snap_crash"}).has_value());
+      base_ino = *vol.create_file(ROOT_INODE_ID, "base.bin", 0644);
+      KREQUIRE_EQ(*vol.write(base_ino, 0, v1), v1.size());
+      KREQUIRE(vol.sync().has_value());
+      snap1_id = *vol.create_snapshot("snap1");
+      KREQUIRE(vol.sync().has_value());
+
+      disk.begin_recording();
+      KREQUIRE_EQ(*vol.write(base_ino, 0, v2), v2.size());
+      auto snap2 = vol.create_snapshot("snap2", snap1_id);
+      KREQUIRE(snap2.has_value());
+      KREQUIRE_EQ(*vol.write(base_ino, 0, v3), v3.size());
+      KREQUIRE(vol.sync().has_value());
+      KREQUIRE(vol.delete_snapshot(*snap2).has_value());
+      KREQUIRE(vol.sync().has_value());
+      disk.stop_recording();
+    }
+
+    total_crash_images +=
+        disk.for_each_crash_image(0x2002ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+          verify_crash_image(img, [&](ReplayVol& v) {
+            std::array<std::byte, 8192> out{};
+            // snap1 was durable before recording; it must always return exact v1 bytes.
+            KREQUIRE_EQ(*v.read_in_snapshot(snap1_id, base_ino, 0, out), out.size());
+            KREQUIRE(matches_pattern(out, v1));
+
+            // Live file must be one of {v1, v2, v3} — never mixed.
+            KREQUIRE_EQ(*v.read(base_ino, 0, out), out.size());
+            KREQUIRE(matches_pattern(out, v1) || matches_pattern(out, v2) ||
+                     matches_pattern(out, v3));
+          });
+        });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. GC & online shrink (with rmap_root relocation)
+  // ---------------------------------------------------------------------------
+  {
+    CrashDisk disk{1024, 0};
+    TrackingCache cache{};
+    TestRuntime rt{};
+    std::array<std::byte, BLOCK_SIZE> buf{};
+    std::array<std::uint64_t, 12> keep_inos{};
+
+    {
+      CrashVol vol{disk, cache, rt};
+      KREQUIRE(vol.format(FormatOptions{
+                              .label = "gc_shrink",
+                              .segment_bytes = MIN_SEGMENT_BYTES,
+                          })
+                   .has_value());
+
+      for (std::size_t i = 0; i < keep_inos.size(); ++i) {
+        std::array<char, 8> name{'k', static_cast<char>('0' + i / 10),
+                                 static_cast<char>('0' + i % 10), '\0'};
+        keep_inos[i] = *vol.create_file(ROOT_INODE_ID, std::string_view{name.data(), 3}, 0644);
+        fill_pattern(buf, static_cast<std::uint8_t>(50 + i));
+        KREQUIRE_EQ(*vol.write(keep_inos[i], 0, buf), buf.size());
+      }
+      for (std::size_t i = 0; i < 16; ++i) {
+        std::array<char, 8> name{'t', static_cast<char>('0' + i / 10),
+                                 static_cast<char>('0' + i % 10), '\0'};
+        auto tf = *vol.create_file(ROOT_INODE_ID, std::string_view{name.data(), 3}, 0644);
+        fill_pattern(buf, static_cast<std::uint8_t>(100 + i));
+        KREQUIRE_EQ(*vol.write(tf, 0, buf), buf.size());
+      }
+      KREQUIRE(vol.sync().has_value());
+
+      disk.begin_recording();
+      for (std::size_t i = 0; i < 16; ++i) {
+        std::array<char, 8> name{'t', static_cast<char>('0' + i / 10),
+                                 static_cast<char>('0' + i % 10), '\0'};
+        KREQUIRE(vol.unlink(ROOT_INODE_ID, std::string_view{name.data(), 3}).has_value());
+      }
+      KREQUIRE(vol.sync().has_value());
+      KREQUIRE(vol.gc_segments(GcOptions{
+                                   .max_segments = 4,
+                                   .max_relocate_blocks = 256,
+                                   .min_free_percent = 10,
+                                   .relocate_metadata = true,
+                                   .checkpoint = true,
+                               })
+                   .has_value());
+      KREQUIRE(vol.shrink_volume(512).has_value());
+      disk.stop_recording();
+    }
+
+    total_crash_images +=
+        disk.for_each_crash_image(0x3003ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+          verify_crash_image(img, [&](ReplayVol& v) {
+            std::array<std::byte, BLOCK_SIZE> out{};
+            std::array<std::byte, BLOCK_SIZE> exp{};
+            for (std::size_t i = 0; i < keep_inos.size(); ++i) {
+              fill_pattern(exp, static_cast<std::uint8_t>(50 + i));
+              KREQUIRE_EQ(*v.read(keep_inos[i], 0, out), out.size());
+              KREQUIRE(matches_pattern(out, exp));
+            }
+          });
+        });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. DUP_META: metadata-heavy splits, renames, unlinks + torn FUA nodes
+  // ---------------------------------------------------------------------------
+  {
+    CrashDisk disk{1024, 0};
+    TrackingCache cache{};
+    TestRuntime rt{};
+    std::array<std::byte, BLOCK_SIZE> anchor_data{};
+    fill_pattern(anchor_data, 77);
+    std::uint64_t anchor_ino = 0;
+
+    {
+      CrashVol vol{disk, cache, rt};
+      KREQUIRE(vol.format(FormatOptions{
+                              .label = "dup_meta",
+                              .meta_redundancy = RedundancyProfile::DupMeta,
+                          })
+                   .has_value());
+      anchor_ino = *vol.create_file(ROOT_INODE_ID, "dup_anchor.bin", 0644);
+      KREQUIRE_EQ(*vol.write(anchor_ino, 0, anchor_data), anchor_data.size());
+      KREQUIRE(vol.sync().has_value());
+
+      disk.begin_recording();
+      auto dir = vol.mkdir(ROOT_INODE_ID, "sub", 0755);
+      KREQUIRE(dir.has_value());
+      for (std::size_t i = 0; i < 16; ++i) {
+        std::array<char, 8> name{'d', static_cast<char>('0' + i / 10),
+                                 static_cast<char>('0' + i % 10), '\0'};
+        auto f = vol.create_file(*dir, std::string_view{name.data(), 3}, 0644);
+        KREQUIRE(f.has_value());
+        std::array<std::byte, BLOCK_SIZE> p{};
+        fill_pattern(p, static_cast<std::uint8_t>(80 + i));
+        KREQUIRE_EQ(*vol.write(*f, 0, p), p.size());
+        if ((i % 4) == 3) {
+          KREQUIRE(vol.sync().has_value());
+        }
+      }
+      KREQUIRE(vol.rename(*dir, "d00", ROOT_INODE_ID, "moved00").has_value());
+      KREQUIRE(vol.unlink(*dir, "d01").has_value());
+      KREQUIRE(vol.sync().has_value());
+      disk.stop_recording();
+    }
+
+    total_crash_images +=
+        disk.for_each_crash_image(0x4004ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+          verify_crash_image(img, [&](ReplayVol& v) {
+            std::array<std::byte, BLOCK_SIZE> out{};
+            KREQUIRE_EQ(*v.read(anchor_ino, 0, out), out.size());
+            KREQUIRE(matches_pattern(out, anchor_data));
+          });
+        });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. Mirror2 & EcRs: redundant data stripes across overwrites and syncs
+  // ---------------------------------------------------------------------------
+  {
+    CrashDisk disk{1024, 0};
+    TrackingCache cache{};
+    TestRuntime rt{};
+    std::array<std::byte, 16384> m2_v1{};
+    std::array<std::byte, 16384> m2_v2{};
+    std::array<std::byte, 16384> ec_v1{};
+    std::array<std::byte, 16384> ec_v2{};
+    fill_pattern(m2_v1, 17);
+    fill_pattern(m2_v2, 18);
+    fill_pattern(ec_v1, 63);
+    fill_pattern(ec_v2, 64);
+
+    std::uint64_t m2_ino = 0;
+    std::uint64_t ec_ino = 0;
+    {
+      CrashVol vol{disk, cache, rt};
+      KREQUIRE(vol.format(FormatOptions{.label = "raid_crash"}).has_value());
+      m2_ino = *vol.create_file(ROOT_INODE_ID, "mirror2.bin", 0644);
+      ec_ino = *vol.create_file(ROOT_INODE_ID, "ecrs.bin", 0644);
+
+      StoragePolicyVal p_m2{};
+      p_m2.mask = PolicyFieldMask::Redundancy;
+      p_m2.redundancy = RedundancyProfile::Mirror2;
+      KREQUIRE(vol.set_storage_policy(m2_ino, p_m2).has_value());
+
+      StoragePolicyVal p_ec{};
+      p_ec.mask = PolicyFieldMask::Redundancy;
+      p_ec.redundancy = RedundancyProfile::EcRs;
+      KREQUIRE(vol.set_storage_policy(ec_ino, p_ec).has_value());
+
+      KREQUIRE_EQ(*vol.write(m2_ino, 0, m2_v1), m2_v1.size());
+      KREQUIRE_EQ(*vol.write(ec_ino, 0, ec_v1), ec_v1.size());
+      KREQUIRE(vol.sync().has_value());
+
+      disk.begin_recording();
+      KREQUIRE_EQ(*vol.write(m2_ino, 0, m2_v2), m2_v2.size());
+      KREQUIRE(vol.sync().has_value());
+      KREQUIRE_EQ(*vol.write(ec_ino, 0, ec_v2), ec_v2.size());
+      KREQUIRE(vol.sync().has_value());
+      disk.stop_recording();
+    }
+
+    total_crash_images +=
+        disk.for_each_crash_image(0x5005ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+          verify_crash_image(img, [&](ReplayVol& v) {
+            std::array<std::byte, 16384> out{};
+            KREQUIRE_EQ(*v.read(m2_ino, 0, out), out.size());
+            KREQUIRE(matches_pattern(out, m2_v1) || matches_pattern(out, m2_v2));
+
+            KREQUIRE_EQ(*v.read(ec_ino, 0, out), out.size());
+            KREQUIRE(matches_pattern(out, ec_v1) || matches_pattern(out, ec_v2));
+          });
+        });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. rmap_root persistence: multi-epoch RMAP checkpoints + crash recovery
+  // ---------------------------------------------------------------------------
+  {
+    CrashDisk disk{1024, 0};
+    TrackingCache cache{};
+    TestRuntime rt{};
+    std::array<std::byte, BLOCK_SIZE> p1{};
+    std::array<std::byte, BLOCK_SIZE> p2{};
+    fill_pattern(p1, 91);
+    fill_pattern(p2, 92);
+    std::array<std::uint64_t, 8> inos{};
+
+    {
+      CrashVol vol{disk, cache, rt};
+      KREQUIRE(vol.format(FormatOptions{.label = "rmap_crash"}).has_value());
+      for (std::size_t i = 0; i < inos.size(); ++i) {
+        std::array<char, 8> name{'m', static_cast<char>('0' + i), '\0'};
+        inos[i] = *vol.create_file(ROOT_INODE_ID, std::string_view{name.data(), 2}, 0644);
+        KREQUIRE_EQ(*vol.write(inos[i], 0, p1), p1.size());
+      }
+      KREQUIRE(vol.sync().has_value());
+      KREQUIRE(!vol.superblock().rmap_root.empty());
+
+      disk.begin_recording();
+      for (std::size_t i = 0; i < 4; ++i) {
+        KREQUIRE_EQ(*vol.write(inos[i], 0, p2), p2.size());
+      }
+      KREQUIRE(vol.sync().has_value());
+      for (std::size_t i = 4; i < inos.size(); ++i) {
+        KREQUIRE_EQ(*vol.write(inos[i], 0, p2), p2.size());
+      }
+      KREQUIRE(vol.sync().has_value());
+      disk.stop_recording();
+    }
+
+    bool saw_loaded_from_disk = false;
+    total_crash_images +=
+        disk.for_each_crash_image(0x6006ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+          verify_crash_image(img, [&](ReplayVol& v) {
+            KREQUIRE(v.rmap_entry_count() >= inos.size());
+            if (v.rmap_loaded_from_disk()) {
+              saw_loaded_from_disk = true;
+            }
+            std::array<std::byte, BLOCK_SIZE> out{};
+            for (std::size_t i = 0; i < inos.size(); ++i) {
+              KREQUIRE_EQ(*v.read(inos[i], 0, out), out.size());
+              KREQUIRE(matches_pattern(out, p1) || matches_pattern(out, p2));
+            }
+          });
+        });
+    KEXPECT(saw_loaded_from_disk);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7. Multi-device pool commits: dev0 + dev1 tiering & cross-device skew
+  // ---------------------------------------------------------------------------
+  {
+    CrashDisk disk{1024, 512};
+    TrackingCache cache{};
+    TestRuntime rt{};
+    std::array<std::byte, 8192> hot_v1{};
+    std::array<std::byte, 8192> hot_v2{};
+    std::array<std::byte, 8192> cold_v1{};
+    std::array<std::byte, 8192> cold_v2{};
+    fill_pattern(hot_v1, 111);
+    fill_pattern(hot_v2, 112);
+    fill_pattern(cold_v1, 121);
+    fill_pattern(cold_v2, 122);
+
+    std::uint64_t hot_ino = 0;
+    std::uint64_t cold_ino = 0;
+    {
+      CrashVol vol{disk, cache, rt};
+      KREQUIRE(vol.format(FormatOptions{.label = "pool_crash"}).has_value());
+
+      DeviceDescriptor cold_dev{};
+      cold_dev.device_id = 1;
+      cold_dev.tier = DeviceTier::CapacityHdd;
+      cold_dev.state = DeviceState::Online;
+      cold_dev.total_blocks = 512;
+      cold_dev.sector_size = BLOCK_SIZE;
+      KREQUIRE(vol.register_device(cold_dev).has_value());
+
+      hot_ino = *vol.create_file(ROOT_INODE_ID, "hot.bin", 0644);
+      cold_ino = *vol.create_file(ROOT_INODE_ID, "cold.bin", 0644);
+
+      StoragePolicyVal pol{};
+      pol.mask = PolicyFieldMask::Tier;
+      pol.target_tier = DeviceTier::CapacityHdd;
+      KREQUIRE(vol.set_storage_policy(cold_ino, pol).has_value());
+
+      KREQUIRE_EQ(*vol.write(hot_ino, 0, hot_v1), hot_v1.size());
+      KREQUIRE_EQ(*vol.write(cold_ino, 0, cold_v1), cold_v1.size());
+      KREQUIRE(vol.sync().has_value());
+      KREQUIRE(disk.dev1_writes >= 1u);
+
+      disk.begin_recording();
+      KREQUIRE_EQ(*vol.write(hot_ino, 0, hot_v2), hot_v2.size());
+      KREQUIRE_EQ(*vol.write(cold_ino, 0, cold_v2), cold_v2.size());
+      KREQUIRE(vol.sync().has_value());
+
+      auto extra = vol.create_file(ROOT_INODE_ID, "cold_extra.bin", 0644);
+      KREQUIRE(extra.has_value());
+      KREQUIRE(vol.set_storage_policy(*extra, pol).has_value());
+      KREQUIRE_EQ(*vol.write(*extra, 0, cold_v1), cold_v1.size());
+      KREQUIRE(vol.sync().has_value());
+      KREQUIRE(vol.unlink(ROOT_INODE_ID, "cold_extra.bin").has_value());
+      KREQUIRE(vol.sync().has_value());
+      disk.stop_recording();
+    }
+
+    total_crash_images +=
+        disk.for_each_crash_image(0x7007ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+          verify_crash_image(img, [&](ReplayVol& v) {
+            std::array<std::byte, 8192> out{};
+            KREQUIRE_EQ(*v.read(hot_ino, 0, out), out.size());
+            KREQUIRE(matches_pattern(out, hot_v1) || matches_pattern(out, hot_v2));
+
+            KREQUIRE_EQ(*v.read(cold_ino, 0, out), out.size());
+            KREQUIRE(matches_pattern(out, cold_v1) || matches_pattern(out, cold_v2));
+          });
+        });
+  }
+
+  KEXPECT(total_crash_images >= 1000u);
 }
 }  // namespace user::testing

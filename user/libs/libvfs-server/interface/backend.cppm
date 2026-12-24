@@ -61,6 +61,12 @@ class FsBackend {
   [[nodiscard]] virtual sys::Result<std::uint64_t> lookup_node(
       std::uint64_t dir_node_id, std::string_view rel_path) noexcept = 0;
 
+  // Resolves the final component without following symlinks (used for unlink/rename ShareMode).
+  [[nodiscard]] virtual sys::Result<std::uint64_t> lookup_link_node(
+      std::uint64_t dir_node_id, std::string_view rel_path) noexcept {
+    return lookup_node(dir_node_id, rel_path);
+  }
+
   [[nodiscard]] virtual sys::Result<rt::vfs::Stat> stat_node(std::uint64_t node_id) noexcept = 0;
   [[nodiscard]] virtual sys::Result<rt::vfs::Stat> stat_path(
       std::uint64_t dir_node_id, std::string_view rel_path) noexcept = 0;
@@ -250,6 +256,91 @@ class FsBackend {
     (void)node_id;
     (void)offset;
     (void)out;
+    return std::unexpected(sys::Error::NotImplemented);
+  }
+
+  [[nodiscard]] virtual sys::Result<BackendOpenResult> open_in_snapshot(
+      std::uint32_t snap_id, std::uint64_t dir_node_id, std::string_view rel_path) noexcept {
+    (void)snap_id;
+    (void)dir_node_id;
+    (void)rel_path;
+    return std::unexpected(sys::Error::NotImplemented);
+  }
+
+  virtual void close_in_snapshot(std::uint32_t snap_id, std::uint64_t node_id) noexcept {
+    (void)snap_id;
+    (void)node_id;
+  }
+
+  [[nodiscard]] virtual sys::Result<rt::vfs::Stat> stat_node_in_snapshot(
+      std::uint32_t snap_id, std::uint64_t node_id) noexcept {
+    (void)snap_id;
+    (void)node_id;
+    return std::unexpected(sys::Error::NotImplemented);
+  }
+
+  [[nodiscard]] virtual sys::Result<rt::vfs::Stat> stat_path_in_snapshot(
+      std::uint32_t snap_id, std::uint64_t dir_node_id, std::string_view rel_path) noexcept {
+    if (dir_node_id != 0) {
+      return std::unexpected(sys::Error::NotImplemented);
+    }
+
+    return stat_in_snapshot(snap_id, rel_path);
+  }
+
+  [[nodiscard]] virtual sys::Result<ReadDirBatch> readdir_in_snapshot(
+      std::uint32_t snap_id, std::uint64_t dir_node_id, std::uint64_t cursor,
+      std::span<rt::vfs::DirEntry> out) noexcept {
+    (void)snap_id;
+    (void)dir_node_id;
+    (void)cursor;
+    (void)out;
+    return std::unexpected(sys::Error::NotImplemented);
+  }
+
+  [[nodiscard]] virtual sys::Result<std::size_t> readlink_in_snapshot(
+      std::uint32_t snap_id, std::uint64_t dir_node_id, std::string_view rel_path,
+      std::span<char> out) noexcept {
+    (void)snap_id;
+    (void)dir_node_id;
+    (void)rel_path;
+    (void)out;
+    return std::unexpected(sys::Error::NotImplemented);
+  }
+
+  [[nodiscard]] virtual sys::Result<std::size_t> get_xattr_in_snapshot(
+      std::uint32_t snap_id, std::uint64_t node_id, std::string_view name,
+      std::span<std::byte> out) noexcept {
+    (void)snap_id;
+    (void)node_id;
+    (void)name;
+    (void)out;
+    return std::unexpected(sys::Error::NotImplemented);
+  }
+
+  [[nodiscard]] virtual sys::Result<XattrListBatch> list_xattr_in_snapshot(
+      std::uint32_t snap_id, std::uint64_t node_id, std::uint32_t cursor,
+      std::span<char> out) noexcept {
+    (void)snap_id;
+    (void)node_id;
+    (void)cursor;
+    (void)out;
+    return std::unexpected(sys::Error::NotImplemented);
+  }
+
+  [[nodiscard]] virtual sys::Result<std::size_t> get_acl_in_snapshot(
+      std::uint32_t snap_id, std::uint64_t node_id, std::span<rt::vfs::AclEntry> out) noexcept {
+    (void)snap_id;
+    (void)node_id;
+    (void)out;
+    return std::unexpected(sys::Error::NotImplemented);
+  }
+
+  [[nodiscard]] virtual sys::Result<rt::vfs::BackingVmo> get_backing_vmo_in_snapshot(
+      std::uint32_t snap_id, std::uint64_t node_id, rt::vfs::Rights rights) noexcept {
+    (void)snap_id;
+    (void)node_id;
+    (void)rights;
     return std::unexpected(sys::Error::NotImplemented);
   }
 
