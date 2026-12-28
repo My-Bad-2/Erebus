@@ -673,6 +673,31 @@ class CowBTree {
     return res;
   }
 
+  static void capture_old_leaf_value(std::span<const std::byte> cur_span, const NodeHeader& hdr,
+                                     const Key& key, OldValueCapture* old_out) noexcept {
+    if (old_out == nullptr) {
+      return;
+    }
+
+    std::uint16_t idx = leaf_lower_bound(cur_span, hdr.item_count, key);
+    if (idx >= hdr.item_count) {
+      return;
+    }
+
+    LeafSlot s = load_leaf_slot(cur_span, idx);
+    if (s.key != key) {
+      return;
+    }
+
+    std::size_t n = std::min<std::size_t>(s.val_len, old_out->buf.size());
+    if (n > 0) {
+      std::memcpy(old_out->buf.data(), cur_span.data() + s.val_offset, n);
+    }
+
+    old_out->len = s.val_len;
+    old_out->found = true;
+  }
+
   template <BlockAllocator Alloc>
   [[nodiscard]] Result<SplitResult> put_leaf(const TreePtr& node_ptr,
                                              std::span<const std::byte> cur_span,
@@ -680,21 +705,7 @@ class CowBTree {
                                              std::span<const std::byte> val,
                                              std::uint64_t generation, Alloc& alloc,
                                              OldValueCapture* old_out = nullptr) noexcept {
-    if (old_out != nullptr) {
-      std::uint16_t idx = leaf_lower_bound(cur_span, hdr.item_count, key);
-      if (idx < hdr.item_count) {
-        LeafSlot s = load_leaf_slot(cur_span, idx);
-        if (s.key == key) {
-          std::size_t n = std::min<std::size_t>(s.val_len, old_out->buf.size());
-          if (n > 0) {
-            std::memcpy(old_out->buf.data(), cur_span.data() + s.val_offset, n);
-          }
-
-          old_out->len = s.val_len;
-          old_out->found = true;
-        }
-      }
-    }
+    capture_old_leaf_value(cur_span, hdr, key, old_out);
 
     AlignedPage<Cache> out_page{m_cache};
     if (!out_page.valid()) {
@@ -1735,111 +1746,114 @@ class CowBTree {
     return res->first;
   }
 
+  [[nodiscard]] static Result<std::size_t> read_leaf_value(std::span<const std::byte> page,
+                                                           std::uint16_t item_count, const Key& key,
+                                                           std::span<std::byte> out_val) noexcept {
+    std::uint16_t idx = leaf_lower_bound(page, item_count, key);
+    if (idx >= item_count) {
+      return std::unexpected(FsError::NotFound);
+    }
+
+    LeafSlot s = load_leaf_slot(page, idx);
+    if (s.key != key) {
+      return std::unexpected(FsError::NotFound);
+    }
+
+    if (s.val_len > out_val.size()) {
+      return std::unexpected(FsError::InvalidArgument);
+    }
+
+    if (s.val_len > 0) {
+      std::memcpy(out_val.data(), page.data() + s.val_offset, s.val_len);
+    }
+
+    return s.val_len;
+  }
+
+  [[nodiscard]] Result<std::size_t> step_cached_get(const TreePtr& cur, std::uint8_t expected_level,
+                                                    const Key& key, std::span<std::byte> out_val,
+                                                    TreePtr& next_cur, std::uint8_t& next_level,
+                                                    bool& has_next, bool& need_heal) noexcept {
+    has_next = false;
+    need_heal = false;
+    auto pinned = m_block_cache->get_or_read(cur.lba);
+    if (!pinned) {
+      need_heal = (cur.flags & TREE_PTR_FLAG_DUP_META) != 0;
+      return std::unexpected(pinned.error());
+    }
+
+    auto hdr = validate_node_page(cur, pinned->span(), expected_level);
+    if (!hdr) {
+      need_heal = (cur.flags & TREE_PTR_FLAG_DUP_META) != 0;
+      return std::unexpected(hdr.error());
+    }
+
+    if (hdr->level == 0) {
+      return read_leaf_value(pinned->span(), hdr->item_count, key, out_val);
+    }
+
+    std::uint16_t child_idx = internal_find_child(pinned->span(), hdr->item_count, key);
+    next_cur = load_internal_slot(pinned->span(), child_idx).child;
+    next_level = static_cast<std::uint8_t>(hdr->level - 1);
+    has_next = true;
+    return 0;
+  }
+
+  [[nodiscard]] Result<std::size_t> get_cached(const TreePtr& root, const Key& key,
+                                               std::span<std::byte> out_val) noexcept {
+    TreePtr cur = root;
+    std::uint8_t expected_level = root.level;
+
+    while (true) {
+      TreePtr next_cur{};
+      std::uint8_t next_level = 0;
+      bool has_next = false;
+      bool need_heal = false;
+      auto res = step_cached_get(cur, expected_level, key, out_val, next_cur, next_level, has_next,
+                                 need_heal);
+      if (res && !has_next) {
+        return res;
+      }
+
+      if (has_next) {
+        cur = next_cur;
+        expected_level = next_level;
+        continue;
+      }
+
+      if (!need_heal) {
+        return res;
+      }
+
+      // PinnedPage is released in step_cached_get; attempt DUP_META mirror healing on scratch.
+      AlignedPage<Cache> heal_page{m_cache};
+      if (!heal_page.valid()) {
+        return std::unexpected(FsError::OutOfMemory);
+      }
+
+      auto healed = try_heal_dup_node(cur, heal_page.span(), expected_level);
+      if (!healed) {
+        return res;
+      }
+
+      if (healed->level == 0) {
+        return read_leaf_value(heal_page.span(), healed->item_count, key, out_val);
+      }
+
+      std::uint16_t child_idx = internal_find_child(heal_page.span(), healed->item_count, key);
+      cur = load_internal_slot(heal_page.span(), child_idx).child;
+      expected_level = static_cast<std::uint8_t>(healed->level - 1);
+    }
+  }
+
   [[nodiscard]] Result<std::size_t> get(const TreePtr& root, const Key& key,
                                         std::span<std::byte> out_val) noexcept {
     if (root.empty() || root.level >= MAX_DEPTH) {
       return std::unexpected(FsError::NotFound);
     }
 
-    TreePtr cur = root;
-    std::uint8_t expected_level = root.level;
-
     if (m_block_cache != nullptr) {
-      while (true) {
-        bool need_heal = false;
-        FsError primary_err = FsError::Ok;
-        bool has_next = false;
-        TreePtr next_cur{};
-        std::uint8_t next_level = 0;
-
-        {
-          auto pinned = m_block_cache->get_or_read(cur.lba);
-          if (!pinned) {
-            primary_err = pinned.error();
-            need_heal = (cur.flags & TREE_PTR_FLAG_DUP_META) != 0;
-          } else {
-            auto hdr = validate_node_page(cur, pinned->span(), expected_level);
-            if (!hdr) {
-              primary_err = hdr.error();
-              need_heal = (cur.flags & TREE_PTR_FLAG_DUP_META) != 0;
-            } else {
-              if (hdr->level == 0) {
-                std::uint16_t idx = leaf_lower_bound(pinned->span(), hdr->item_count, key);
-                if (idx >= hdr->item_count) {
-                  return std::unexpected(FsError::NotFound);
-                }
-
-                LeafSlot s = load_leaf_slot(pinned->span(), idx);
-                if (s.key != key) {
-                  return std::unexpected(FsError::NotFound);
-                }
-
-                if (s.val_len > out_val.size()) {
-                  return std::unexpected(FsError::InvalidArgument);
-                }
-
-                if (s.val_len > 0) {
-                  std::memcpy(out_val.data(), pinned->data() + s.val_offset, s.val_len);
-                }
-
-                return s.val_len;
-              }
-
-              std::uint16_t child_idx = internal_find_child(pinned->span(), hdr->item_count, key);
-              next_cur = load_internal_slot(pinned->span(), child_idx).child;
-              next_level = static_cast<std::uint8_t>(hdr->level - 1);
-              has_next = true;
-            }
-          }
-        }
-
-        if (has_next) {
-          cur = next_cur;
-          expected_level = next_level;
-          continue;
-        }
-
-        if (!need_heal) {
-          return std::unexpected(primary_err);
-        }
-
-        // PinnedPage is released above; attempt DUP_META mirror healing on a scratch page.
-        AlignedPage<Cache> heal_page{m_cache};
-        if (!heal_page.valid()) {
-          return std::unexpected(FsError::OutOfMemory);
-        }
-
-        auto healed = try_heal_dup_node(cur, heal_page.span(), expected_level);
-        if (!healed) {
-          return std::unexpected(primary_err);
-        }
-
-        if (healed->level == 0) {
-          std::uint16_t idx = leaf_lower_bound(heal_page.span(), healed->item_count, key);
-          if (idx >= healed->item_count) {
-            return std::unexpected(FsError::NotFound);
-          }
-
-          LeafSlot s = load_leaf_slot(heal_page.span(), idx);
-          if (s.key != key) {
-            return std::unexpected(FsError::NotFound);
-          }
-
-          if (s.val_len > out_val.size()) {
-            return std::unexpected(FsError::InvalidArgument);
-          }
-
-          if (s.val_len > 0) {
-            std::memcpy(out_val.data(), heal_page.data() + s.val_offset, s.val_len);
-          }
-
-          return s.val_len;
-        }
-
-        std::uint16_t child_idx = internal_find_child(heal_page.span(), healed->item_count, key);
-        cur = load_internal_slot(heal_page.span(), child_idx).child;
-        expected_level = static_cast<std::uint8_t>(healed->level - 1);
-      }
+      return get_cached(root, key, out_val);
     }
 
     AlignedPage<Cache> page{m_cache};
@@ -1847,6 +1861,8 @@ class CowBTree {
       return std::unexpected(FsError::OutOfMemory);
     }
 
+    TreePtr cur = root;
+    std::uint8_t expected_level = root.level;
     while (true) {
       auto hdr = read_node(cur, page.span(), expected_level);
       if (!hdr) {
@@ -1854,25 +1870,7 @@ class CowBTree {
       }
 
       if (hdr->level == 0) {
-        std::uint16_t idx = leaf_lower_bound(page.span(), hdr->item_count, key);
-        if (idx >= hdr->item_count) {
-          return std::unexpected(FsError::NotFound);
-        }
-
-        LeafSlot s = load_leaf_slot(page.span(), idx);
-        if (s.key != key) {
-          return std::unexpected(FsError::NotFound);
-        }
-
-        if (s.val_len > out_val.size()) {
-          return std::unexpected(FsError::InvalidArgument);
-        }
-
-        if (s.val_len > 0) {
-          std::memcpy(out_val.data(), page.data() + s.val_offset, s.val_len);
-        }
-
-        return s.val_len;
+        return read_leaf_value(page.span(), hdr->item_count, key, out_val);
       }
 
       std::uint16_t child_idx = internal_find_child(page.span(), hdr->item_count, key);

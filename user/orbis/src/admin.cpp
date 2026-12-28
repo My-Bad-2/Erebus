@@ -214,70 +214,27 @@ Reply OrbisDispatcher::handle_attach_device(const rt::rpc::Request& req) noexcep
   return r ? Reply::ok() : Reply::error(r.error());
 }
 
-Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
-  auto op = static_cast<AdminOp>(req.label());
-  m_admin_ops.fetch_add(1, std::memory_order_relaxed);
-
-  // Ops that manage capabilities or thread lifetimes outside m_gate.
-  switch (op) {
-    case AdminOp::AttachDevice:
-      return handle_attach_device(req);
-    case AdminOp::OpenSnapshotMount: {
-      req.release_caps(0);
-      auto body = req.read<SnapshotMountReq>();
-      if (!body) [[unlikely]] {
-        return Reply::error(body.error());
-      }
-
-      return open_snapshot_mount_locked(body->snap_id);
-    }
-    case AdminOp::CloseSnapshotMount: {
-      req.release_caps(0);
-      auto body = req.read<SnapshotMountReq>();
-      if (!body) [[unlikely]] {
-        return Reply::error(body.error());
-      }
-
-      return close_snapshot_mount(body->snap_id);
-    }
-    case AdminOp::MemoryPressure: {
-      req.release_caps(0);
-      auto body = req.read<PressureReq>();
-      if (!body || !is_valid_memory_pressure(body->level)) [[unlikely]] {
-        return Reply::error(sys::Error::InvalidArgument);
-      }
-
-      m_runtime.set_memory_pressure(body->level);
-      auto r = handle_memory_pressure(body->level);
-      if (!r) {
-        return Reply::error(Backend::to_sys_error(r.error()));
-      }
-
-      return Reply::ok(PressureReply{
-          .flushed_dirty_pages = r->flushed_dirty_pages,
-          .reclaimed_clean_pages = r->reclaimed_clean_pages,
-          .synced_epoch = static_cast<std::uint8_t>(r->synced_epoch ? 1 : 0),
-      });
-    }
-    default:
-      break;
+namespace {
+void zero_ipc_overflow() noexcept {
+  if (auto* buf = sys::ipc::default_buffer(); buf != nullptr) {
+    ulib::crypto::secure_zero(std::as_writable_bytes(std::span{buf->overflow_words}));
   }
+}
 
-  req.release_caps(0);
-  PriorityGate::Guard guard{m_gate, /*high=*/false};
+[[nodiscard]] Reply reply_void(const orbis::Result<void>& r) noexcept {
+  return r ? Reply::ok() : Reply::error(Backend::to_sys_error(r.error()));
+}
+}  // namespace
+
+std::optional<Reply> OrbisDispatcher::handle_policy_quota_admin(
+    AdminOp op, const rt::rpc::Request& req) noexcept {
   auto& vol = m_backend.volume();
-
   switch (op) {
     case AdminOp::SetStoragePolicy: {
       auto body = req.read<SetStoragePolicyReq>();
-      if (!body) [[unlikely]] {
-        return Reply::error(body.error());
-      }
-
-      auto r = vol.set_storage_policy(body->ino, body->policy);
-      return r ? Reply::ok() : Reply::error(Backend::to_sys_error(r.error()));
+      return body ? reply_void(vol.set_storage_policy(body->ino, body->policy))
+                  : Reply::error(body.error());
     }
-
     case AdminOp::GetStoragePolicy: {
       auto body = req.read<InodeReq>();
       if (!body) [[unlikely]] {
@@ -297,28 +254,16 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
 
       return Reply::ok(rep);
     }
-
     case AdminOp::ClearStoragePolicy: {
       auto body = req.read<InodeReq>();
-      if (!body) [[unlikely]] {
-        return Reply::error(body.error());
-      }
-
-      auto r = vol.clear_storage_policy(body->ino);
-      return r ? Reply::ok() : Reply::error(Backend::to_sys_error(r.error()));
+      return body ? reply_void(vol.clear_storage_policy(body->ino)) : Reply::error(body.error());
     }
-
     case AdminOp::SetQuota: {
       auto body = req.read<SetQuotaReq>();
-      if (!body) [[unlikely]] {
-        return Reply::error(body.error());
-      }
-
-      auto r = vol.set_quota(body->quota_id, body->soft_limit_bytes, body->hard_limit_bytes,
-                             body->inode_limit);
-      return r ? Reply::ok() : Reply::error(Backend::to_sys_error(r.error()));
+      return body ? reply_void(vol.set_quota(body->quota_id, body->soft_limit_bytes,
+                                             body->hard_limit_bytes, body->inode_limit))
+                  : Reply::error(body.error());
     }
-
     case AdminOp::GetQuota: {
       auto body = req.read<QuotaIdReq>();
       if (!body) [[unlikely]] {
@@ -338,17 +283,10 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
 
       return Reply::ok(rep);
     }
-
     case AdminOp::ClearQuota: {
       auto body = req.read<QuotaIdReq>();
-      if (!body) [[unlikely]] {
-        return Reply::error(body.error());
-      }
-
-      auto r = vol.clear_quota(body->quota_id);
-      return r ? Reply::ok() : Reply::error(Backend::to_sys_error(r.error()));
+      return body ? reply_void(vol.clear_quota(body->quota_id)) : Reply::error(body.error());
     }
-
     case AdminOp::RecomputeQuota: {
       auto body = req.read<QuotaIdReq>();
       if (!body) [[unlikely]] {
@@ -356,13 +294,18 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       }
 
       auto r = vol.recompute_quota(body->quota_id);
-      if (!r) {
-        return Reply::error(Backend::to_sys_error(r.error()));
-      }
-
-      return Reply::ok(QuotaReply{.present = 1, .quota = *r});
+      return r ? Reply::ok(QuotaReply{.present = 1, .quota = *r})
+               : Reply::error(Backend::to_sys_error(r.error()));
     }
+    default:
+      return std::nullopt;
+  }
+}
 
+std::optional<Reply> OrbisDispatcher::handle_verity_extent_admin(
+    AdminOp op, const rt::rpc::Request& req) noexcept {
+  auto& vol = m_backend.volume();
+  switch (op) {
     case AdminOp::EnableVerity: {
       auto body = req.read<InodeReq>();
       if (!body) [[unlikely]] {
@@ -377,7 +320,6 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       m_backend.invalidate_backing_vmo_for(body->ino);
       return Reply::ok(VerityDigestReply{.digest = *r});
     }
-
     case AdminOp::MeasureVerity: {
       auto body = req.read<InodeReq>();
       if (!body) [[unlikely]] {
@@ -388,17 +330,10 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       return r ? Reply::ok(VerityDigestReply{.digest = *r})
                : Reply::error(Backend::to_sys_error(r.error()));
     }
-
     case AdminOp::VerifyVerity: {
       auto body = req.read<InodeReq>();
-      if (!body) [[unlikely]] {
-        return Reply::error(body.error());
-      }
-
-      auto r = vol.verify_verity(body->ino);
-      return r ? Reply::ok() : Reply::error(Backend::to_sys_error(r.error()));
+      return body ? reply_void(vol.verify_verity(body->ino)) : Reply::error(body.error());
     }
-
     case AdminOp::ReadVerityDescriptor: {
       auto body = req.read<InodeReq>();
       if (!body) [[unlikely]] {
@@ -409,7 +344,6 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       return r ? Reply::ok(VerityDescriptorReply{.desc = *r})
                : Reply::error(Backend::to_sys_error(r.error()));
     }
-
     case AdminOp::CompactFile: {
       auto body = req.read<InodeReq>();
       if (!body) [[unlikely]] {
@@ -420,7 +354,6 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       return r ? Reply::ok(CountReply{.count = static_cast<std::uint64_t>(*r)})
                : Reply::error(Backend::to_sys_error(r.error()));
     }
-
     case AdminOp::ExtentCount: {
       auto body = req.read<InodeReq>();
       if (!body) [[unlikely]] {
@@ -431,17 +364,14 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       return r ? Reply::ok(CountReply{.count = static_cast<std::uint64_t>(*r)})
                : Reply::error(Backend::to_sys_error(r.error()));
     }
-
     case AdminOp::SetStreamHint: {
       auto body = req.read<SetStreamHintReq>();
       if (!body || !is_valid_alloc_stream(body->stream)) [[unlikely]] {
         return Reply::error(sys::Error::InvalidArgument);
       }
 
-      auto r = vol.set_inode_stream_hint(body->ino, body->stream);
-      return r ? Reply::ok() : Reply::error(Backend::to_sys_error(r.error()));
+      return reply_void(vol.set_inode_stream_hint(body->ino, body->stream));
     }
-
     case AdminOp::ClearStreamHint: {
       auto body = req.read<InodeReq>();
       if (!body) [[unlikely]] {
@@ -451,16 +381,20 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       vol.clear_inode_stream_hint(body->ino);
       return Reply::ok();
     }
+    default:
+      return std::nullopt;
+  }
+}
 
+std::optional<Reply> OrbisDispatcher::handle_maintenance_gc_admin(
+    AdminOp op, const rt::rpc::Request& req) noexcept {
+  auto& vol = m_backend.volume();
+  switch (op) {
     case AdminOp::SegmentLiveBlocks: {
       auto body = req.read<SegmentIdReq>();
-      if (!body) [[unlikely]] {
-        return Reply::error(body.error());
-      }
-
-      return Reply::ok(CountReply{.count = vol.segment_live_blocks(body->seg_id)});
+      return body ? Reply::ok(CountReply{.count = vol.segment_live_blocks(body->seg_id)})
+                  : Reply::error(body.error());
     }
-
     case AdminOp::EvacuateSegment: {
       auto body = req.read<EvacuateSegmentReq>();
       if (!body || body->relocate_metadata > 1 || body->checkpoint > 1) [[unlikely]] {
@@ -471,7 +405,6 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
           vol.evacuate_segment(body->seg_id, body->relocate_metadata != 0, body->checkpoint != 0);
       return r ? Reply::ok(GcReply{.stats = *r}) : Reply::error(Backend::to_sys_error(r.error()));
     }
-
     case AdminOp::DedupInode: {
       auto body = req.read<DedupReq>();
       if (!body || body->max_extents == 0) [[unlikely]] {
@@ -482,7 +415,6 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       return r ? Reply::ok(DedupReply{.stats = *r})
                : Reply::error(Backend::to_sys_error(r.error()));
     }
-
     case AdminOp::DedupScan: {
       auto body = req.read<DedupReq>();
       if (!body || body->max_extents == 0) [[unlikely]] {
@@ -493,7 +425,6 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       return r ? Reply::ok(DedupReply{.stats = *r})
                : Reply::error(Backend::to_sys_error(r.error()));
     }
-
     case AdminOp::GcSegments: {
       auto body = req.read<GcReq>();
       if (!body || body->min_free_percent > 100 || body->relocate_metadata > 1 ||
@@ -507,11 +438,11 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
           .min_free_percent = body->min_free_percent,
           .relocate_metadata = body->relocate_metadata != 0,
           .checkpoint = body->checkpoint != 0,
+          .device_id = body->device_id,
       };
       auto r = vol.gc_segments(opts);
       return r ? Reply::ok(GcReply{.stats = *r}) : Reply::error(Backend::to_sys_error(r.error()));
     }
-
     case AdminOp::ShrinkVolume: {
       auto body = req.read<ShrinkReq>();
       if (!body || body->new_total_blocks < orbis::MIN_VOLUME_BLOCKS) [[unlikely]] {
@@ -522,12 +453,32 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       return r ? Reply::ok(ShrinkReply{.stats = *r})
                : Reply::error(Backend::to_sys_error(r.error()));
     }
+    case AdminOp::GrowVolume: {
+      auto body = req.read<GrowReq>();
+      if (!body) [[unlikely]] {
+        return Reply::error(body.error());
+      }
 
-    case AdminOp::Fsck: {
-      auto r = vol.fsck();
-      return r ? Reply::ok() : Reply::error(Backend::to_sys_error(r.error()));
+      auto r = vol.grow_volume(body->new_total_blocks);
+      return r ? Reply::ok(GrowReply{.stats = *r}) : Reply::error(Backend::to_sys_error(r.error()));
     }
+    case AdminOp::MigrateTiers: {
+      auto body = req.read<MigrateTiersReq>();
+      if (!body || body->checkpoint > 1) [[unlikely]] {
+        return Reply::error(sys::Error::InvalidArgument);
+      }
 
+      orbis::TierMigrateOptions opts{
+          .max_extents = body->max_extents,
+          .max_blocks = body->max_blocks,
+          .checkpoint = body->checkpoint != 0,
+      };
+      auto r = vol.migrate_tiers(opts);
+      return r ? Reply::ok(MigrateTiersReply{.stats = *r})
+               : Reply::error(Backend::to_sys_error(r.error()));
+    }
+    case AdminOp::Fsck:
+      return reply_void(vol.fsck());
     case AdminOp::Scrub: {
       auto body = req.read<ScrubReq>();
       if (!body || body->verify_data_checksums > 1 || body->verify_snapshots > 1 ||
@@ -545,7 +496,17 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       return r ? Reply::ok(ScrubReply{.stats = *r})
                : Reply::error(Backend::to_sys_error(r.error()));
     }
+    default:
+      return std::nullopt;
+  }
+}
 
+std::optional<Reply> OrbisDispatcher::handle_device_transport_admin(
+    AdminOp op, const rt::rpc::Request& req) noexcept {
+  auto& vol = m_backend.volume();
+  auto& transport = m_backend.transport();
+
+  switch (op) {
     case AdminOp::RegisterDevice: {
       auto body = req.read<RegisterDeviceReq>();
       if (!body) [[unlikely]] {
@@ -553,47 +514,47 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       }
 
       orbis::DeviceDescriptor desc = body->desc;
-      if (desc.state == orbis::DeviceState::Online || desc.state == orbis::DeviceState::Degraded) {
-        if (!m_backend.transport().is_device_open(desc.device_id)) [[unlikely]] {
-          return Reply::error(sys::Error::NotFound);
-        }
-
-        std::uint32_t sec_sz = m_backend.transport().device_sector_size(desc.device_id);
-        if (sec_sz == 0 || desc.sector_size != sec_sz) [[unlikely]] {
-          return Reply::error(sys::Error::InvalidArgument);
-        }
-
-        std::uint64_t spb = orbis::BLOCK_SIZE / sec_sz;
-        std::uint64_t max_blocks = m_backend.transport().device_total_sectors(desc.device_id) / spb;
-        if (desc.total_blocks > max_blocks) [[unlikely]] {
-          return Reply::error(sys::Error::OutOfBounds);
-        }
-
-        if (m_backend.transport().fdp_enabled(desc.device_id)) {
-          desc.caps = desc.caps | orbis::DeviceCapFlags::Fdp;
-        }
-
-        std::uint64_t zsecs = m_backend.transport().zns_zone_sectors(desc.device_id);
-        if (zsecs > 0) {
-          desc.caps = desc.caps | orbis::DeviceCapFlags::Zns;
-          desc.zone_blocks = static_cast<std::uint32_t>(zsecs / spb);
-        }
+      bool needs_live =
+          (desc.state == orbis::DeviceState::Online || desc.state == orbis::DeviceState::Degraded);
+      if (!needs_live) {
+        return reply_void(vol.register_device(desc));
       }
 
-      auto r = vol.register_device(desc);
-      return r ? Reply::ok() : Reply::error(Backend::to_sys_error(r.error()));
-    }
+      if (!transport.is_device_open(desc.device_id)) [[unlikely]] {
+        return Reply::error(sys::Error::NotFound);
+      }
 
+      std::uint32_t sec_sz = transport.device_sector_size(desc.device_id);
+      if (sec_sz == 0 || desc.sector_size != sec_sz) [[unlikely]] {
+        return Reply::error(sys::Error::InvalidArgument);
+      }
+
+      std::uint64_t spb = orbis::BLOCK_SIZE / sec_sz;
+      std::uint64_t max_blocks = transport.device_total_sectors(desc.device_id) / spb;
+      if (desc.total_blocks > max_blocks) [[unlikely]] {
+        return Reply::error(sys::Error::OutOfBounds);
+      }
+
+      if (transport.fdp_enabled(desc.device_id)) {
+        desc.caps = desc.caps | orbis::DeviceCapFlags::Fdp;
+      }
+
+      std::uint64_t zsecs = transport.zns_zone_sectors(desc.device_id);
+      if (zsecs > 0) {
+        desc.caps = desc.caps | orbis::DeviceCapFlags::Zns;
+        desc.zone_blocks = static_cast<std::uint32_t>(zsecs / spb);
+      }
+
+      return reply_void(vol.register_device(desc));
+    }
     case AdminOp::SetDeviceState: {
       auto body = req.read<SetDeviceStateReq>();
       if (!body || !is_valid_device_state(body->state)) [[unlikely]] {
         return Reply::error(sys::Error::InvalidArgument);
       }
 
-      auto r = vol.set_device_state(body->device_id, body->state);
-      return r ? Reply::ok() : Reply::error(Backend::to_sys_error(r.error()));
+      return reply_void(vol.set_device_state(body->device_id, body->state));
     }
-
     case AdminOp::GetDeviceInfo: {
       auto body = req.read<DeviceIdReq>();
       if (!body) [[unlikely]] {
@@ -604,56 +565,87 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       return r ? Reply::ok(DeviceInfoReply{.desc = *r})
                : Reply::error(Backend::to_sys_error(r.error()));
     }
-
-    case AdminOp::DeviceCount: {
+    case AdminOp::DeviceCount:
       return Reply::ok(DeviceCountReply{.count = vol.device_count()});
-    }
-
     case AdminOp::DetachDevice: {
       auto body = req.read<DeviceIdReq>();
       if (!body || body->device_id == 0) [[unlikely]] {
         return Reply::error(sys::Error::InvalidArgument);
       }
 
-      if (auto desc = vol.device_descriptor(body->device_id)) {
-        if (desc->state != orbis::DeviceState::Offline) {
-          return Reply::error(sys::Error::InvalidState);
-        }
+      auto desc = vol.device_descriptor(body->device_id);
+      if (desc && desc->state != orbis::DeviceState::Offline) {
+        return Reply::error(sys::Error::InvalidState);
       }
 
-      m_backend.transport().detach_device(body->device_id);
+      transport.detach_device(body->device_id);
       return Reply::ok();
     }
+    case AdminOp::EvacuateDevice: {
+      auto body = req.read<EvacuateDeviceReq>();
+      if (!body || body->device_id == 0) [[unlikely]] {
+        return Reply::error(sys::Error::InvalidArgument);
+      }
 
+      auto r = vol.evacuate_device(body->device_id, body->max_blocks);
+      return r ? Reply::ok(EvacuateDeviceReply{.stats = *r})
+               : Reply::error(Backend::to_sys_error(r.error()));
+    }
+    case AdminOp::RemoveDevice: {
+      auto body = req.read<DeviceIdReq>();
+      if (!body || body->device_id == 0) [[unlikely]] {
+        return Reply::error(sys::Error::InvalidArgument);
+      }
+
+      auto r = vol.remove_device(body->device_id);
+      if (!r) {
+        return Reply::error(Backend::to_sys_error(r.error()));
+      }
+
+      transport.detach_device(body->device_id);
+      return Reply::ok();
+    }
     case AdminOp::ConfigureTransport: {
       auto body = req.read<ConfigureTransportReq>();
       if (!body || body->set_fdp > 1 || body->fdp_enabled > 1 || body->set_zns > 1) [[unlikely]] {
         return Reply::error(sys::Error::InvalidArgument);
       }
 
-      if (!m_backend.transport().is_device_open(body->device_id)) [[unlikely]] {
+      if (!transport.is_device_open(body->device_id)) [[unlikely]] {
         return Reply::error(sys::Error::NotFound);
       }
 
       if (body->set_fdp != 0) {
-        m_backend.transport().set_fdp_enabled(body->fdp_enabled != 0, body->device_id);
+        transport.set_fdp_enabled(body->fdp_enabled != 0, body->device_id);
       }
 
-      if (body->set_zns != 0) {
-        if (body->zns_zone_sectors != 0) {
-          std::uint32_t sec_sz = m_backend.transport().device_sector_size(body->device_id);
-          std::uint64_t spb = sec_sz > 0 ? (orbis::BLOCK_SIZE / sec_sz) : 0;
-          if (spb == 0 || (body->zns_zone_sectors % spb) != 0) [[unlikely]] {
-            return Reply::error(sys::Error::InvalidArgument);
-          }
+      if (body->set_zns == 0) {
+        return Reply::ok();
+      }
+
+      if (body->zns_zone_sectors != 0) {
+        std::uint32_t sec_sz = transport.device_sector_size(body->device_id);
+        std::uint64_t total_secs = transport.device_total_sectors(body->device_id);
+        std::uint64_t spb = sec_sz > 0 ? (orbis::BLOCK_SIZE / sec_sz) : 0;
+        if (spb == 0 || (body->zns_zone_sectors % spb) != 0 ||
+            body->zns_zone_sectors > total_secs ||
+            body->zns_zone_sectors > std::numeric_limits<std::uint32_t>::max()) [[unlikely]] {
+          return Reply::error(sys::Error::InvalidArgument);
         }
-
-        m_backend.transport().set_zns_zone_sectors(body->zns_zone_sectors, body->device_id);
       }
 
+      transport.set_zns_zone_sectors(body->zns_zone_sectors, body->device_id);
       return Reply::ok();
     }
+    default:
+      return std::nullopt;
+  }
+}
 
+std::optional<Reply> OrbisDispatcher::handle_crypto_config_admin(
+    AdminOp op, const rt::rpc::Request& req) noexcept {
+  auto& vol = m_backend.volume();
+  switch (op) {
     case AdminOp::UnlockVolume: {
       auto body = req.read<UnlockVolumeReq>();
       if (!body) [[unlikely]] {
@@ -662,53 +654,49 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
 
       auto r = vol.unlock_volume(body->kek);
       ulib::crypto::secure_zero(body->kek);
-      if (auto* buf = sys::ipc::default_buffer(); buf != nullptr) {
-        ulib::crypto::secure_zero(std::as_writable_bytes(std::span{buf->overflow_words}));
-      }
-
-      return r ? Reply::ok() : Reply::error(Backend::to_sys_error(r.error()));
+      zero_ipc_overflow();
+      return reply_void(r);
     }
-
-    case AdminOp::LockVolume: {
+    case AdminOp::LockVolume:
       m_backend.lock_volume_and_scrub_caches();
       return Reply::ok();
-    }
+    case AdminOp::RotateKek: {
+      auto body = req.read<RotateKekReq>();
+      if (!body) [[unlikely]] {
+        return Reply::error(body.error());
+      }
 
+      auto r = vol.rotate_kek(body->old_kek, body->new_kek);
+      ulib::crypto::secure_zero(body->old_kek);
+      ulib::crypto::secure_zero(body->new_kek);
+      zero_ipc_overflow();
+      return reply_void(r);
+    }
     case AdminOp::SetVolumeCompression: {
       auto body = req.read<SetCompressionReq>();
       if (!body || !is_valid_compression(body->codec)) [[unlikely]] {
         return Reply::error(sys::Error::InvalidArgument);
       }
 
-      auto r = vol.set_volume_compression(body->codec);
-      return r ? Reply::ok() : Reply::error(Backend::to_sys_error(r.error()));
+      return reply_void(vol.set_volume_compression(body->codec));
     }
-
     case AdminOp::SetStrictConfidential: {
       auto body = req.read<SetBoolReq>();
       if (!body || body->enabled > 1) [[unlikely]] {
         return Reply::error(sys::Error::InvalidArgument);
       }
 
-      auto r = vol.set_strict_confidential(body->enabled != 0);
-      return r ? Reply::ok() : Reply::error(Backend::to_sys_error(r.error()));
+      return reply_void(vol.set_strict_confidential(body->enabled != 0));
     }
-
-    case AdminOp::GetAllocStats: {
+    case AdminOp::GetAllocStats:
       return Reply::ok(AllocStatsReply{.stats = vol.alloc_stats()});
-    }
-
-    case AdminOp::GetCacheStats: {
+    case AdminOp::GetCacheStats:
       return Reply::ok(CacheStatsReply{.stats = vol.cache_stats()});
-    }
-
-    case AdminOp::DropCaches: {
+    case AdminOp::DropCaches:
       vol.drop_caches();
       m_cache.purge_pool();
       m_backend.reclaim_backing_vmos();
       return Reply::ok();
-    }
-
     case AdminOp::SetDirtyThrottle: {
       auto body = req.read<DirtyThrottleMsg>();
       if (!body || body->enabled > 1 || body->auto_checkpoint > 1 ||
@@ -727,7 +715,6 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
       });
       return Reply::ok();
     }
-
     case AdminOp::GetDirtyThrottle: {
       const auto& p = vol.dirty_throttle_policy();
       return Reply::ok(DirtyThrottleMsg{
@@ -738,7 +725,6 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
           .auto_checkpoint = static_cast<std::uint8_t>(p.auto_checkpoint ? 1 : 0),
       });
     }
-
     case AdminOp::GetVolumeInfo: {
       VolumeInfoReply rep{};
       const auto& sb = vol.superblock();
@@ -769,8 +755,7 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
 
       return Reply::ok(rep);
     }
-
-    case AdminOp::GetStats: {
+    case AdminOp::GetStats:
       return Reply::ok(AdminStatsReply{
           .writeback = vol.writeback_stats(),
           .meta_self_heals = vol.meta_self_heal_count(),
@@ -779,13 +764,73 @@ Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
           .device_count = vol.device_count(),
           .dispatcher = stats(),
       });
-    }
+    default:
+      return std::nullopt;
+  }
+}
 
+Reply OrbisDispatcher::handle_admin_rpc(const rt::rpc::Request& req) noexcept {
+  auto op = static_cast<AdminOp>(req.label());
+  m_admin_ops.fetch_add(1, std::memory_order_relaxed);
+
+  // Ops that manage capabilities or thread lifetimes outside m_gate.
+  switch (op) {
     case AdminOp::AttachDevice:
-    case AdminOp::OpenSnapshotMount:
-    case AdminOp::CloseSnapshotMount:
-    case AdminOp::MemoryPressure:
+      return handle_attach_device(req);
+    case AdminOp::OpenSnapshotMount: {
+      req.release_caps(0);
+      auto body = req.read<SnapshotMountReq>();
+      return body ? open_snapshot_mount_locked(body->snap_id) : Reply::error(body.error());
+    }
+    case AdminOp::CloseSnapshotMount: {
+      req.release_caps(0);
+      auto body = req.read<SnapshotMountReq>();
+      return body ? close_snapshot_mount(body->snap_id) : Reply::error(body.error());
+    }
+    case AdminOp::MemoryPressure: {
+      req.release_caps(0);
+      auto body = req.read<PressureReq>();
+      if (!body || !is_valid_memory_pressure(body->level)) [[unlikely]] {
+        return Reply::error(sys::Error::InvalidArgument);
+      }
+
+      m_runtime.set_memory_pressure(body->level);
+      auto r = handle_memory_pressure(body->level);
+      if (!r) {
+        return Reply::error(Backend::to_sys_error(r.error()));
+      }
+
+      return Reply::ok(PressureReply{
+          .flushed_dirty_pages = r->flushed_dirty_pages,
+          .reclaimed_clean_pages = r->reclaimed_clean_pages,
+          .synced_epoch = static_cast<std::uint8_t>(r->synced_epoch ? 1 : 0),
+      });
+    }
+    default:
       break;
+  }
+
+  req.release_caps(0);
+  PriorityGate::Guard guard{m_gate, /*high=*/false};
+
+  if (auto rep = handle_policy_quota_admin(op, req)) {
+    return std::move(*rep);
+  }
+
+  if (auto rep = handle_verity_extent_admin(op, req)) {
+    return std::move(*rep);
+  }
+
+  if (auto rep = handle_maintenance_gc_admin(op, req)) {
+    return std::move(*rep);
+  }
+
+  if (auto rep = handle_device_transport_admin(op, req)) {
+    return std::move(*rep);
+  }
+
+  if (auto rep = handle_crypto_config_admin(op, req)) {
+    return std::move(*rep);
   }
 
   return Reply::error(sys::Error::NotImplemented);

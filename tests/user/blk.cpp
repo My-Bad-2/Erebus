@@ -625,4 +625,106 @@ KTEST(BlkManager, scalability_batches_slices_multiplexed_queues_and_large_gpt) {
   KEXPECT_OK(mgr_thread->join());
   KEXPECT_OK(drv_thread->join());
 }
+
+KTEST(Blk, hotplug_watch_unwatch_and_remove_devices) {
+  auto drv_ep = sys::cap::create_endpoint();
+  auto drv_bell = sys::cap::create_notification();
+  auto mgr_ep = sys::cap::create_endpoint();
+  auto probe_notif = sys::cap::create_notification();
+  auto watch_notif = sys::cap::create_notification();
+  KREQUIRE_OK(drv_ep);
+  KREQUIRE_OK(drv_bell);
+  KREQUIRE_OK(mgr_ep);
+  KREQUIRE_OK(probe_notif);
+  KREQUIRE_OK(watch_notif);
+
+  auto disk1 = ramdisk::RamDiskBackend::create("hp1", SECTOR_SIZE, 128);
+  auto disk2 = ramdisk::RamDiskBackend::create("hp2", SECTOR_SIZE, 128);
+  KREQUIRE_OK(disk1);
+  KREQUIRE_OK(disk2);
+
+  blk_server::BlockDriverServer drv_srv{*drv_bell};
+  auto id1 = drv_srv.add_backend(*disk1);
+  auto id2 = drv_srv.add_backend(*disk2);
+  KREQUIRE_OK(id1);
+  KREQUIRE_OK(id2);
+
+  blk_mgr::BlockManagerService mgr_srv{*probe_notif};
+  struct DrvCtx {
+    sys::CapId ep;
+    sys::CapId bell;
+    blk_server::BlockDriverServer* srv;
+  } drv_ctx{*drv_ep, *drv_bell, &drv_srv};
+  struct MgrCtx {
+    sys::CapId ep;
+    blk_mgr::BlockManagerService* srv;
+  } mgr_ctx{*mgr_ep, &mgr_srv};
+
+  auto drv_th = rt::Thread::spawn(
+      "blk-hp-drv",
+      [](void* raw) noexcept {
+        auto* ctx = static_cast<DrvCtx*>(raw);
+        rt::rpc::Server srv{ctx->ep, ctx->bell};
+        (void)srv.run(
+            [ctx](const rt::rpc::Request& req) noexcept { return ctx->srv->handle_rpc(req); },
+            [ctx](std::uint64_t bits) noexcept { ctx->srv->handle_doorbell(bits); });
+      },
+      &drv_ctx);
+  auto mgr_th = rt::Thread::spawn(
+      "blk-hp-mgr",
+      [](void* raw) noexcept {
+        auto* ctx = static_cast<MgrCtx*>(raw);
+        rt::rpc::Server srv{ctx->ep};
+        (void)srv.run(
+            [ctx](const rt::rpc::Request& req) noexcept { return ctx->srv->handle(req); });
+      },
+      &mgr_ctx);
+  KREQUIRE_OK(drv_th);
+  KREQUIRE_OK(mgr_th);
+
+  rt::blk::ManagerClient client{*mgr_ep};
+  auto wid = client.watch_devices(*watch_notif);
+  KREQUIRE_OK(wid);
+
+  auto drv_mgr_cap = sys::cap::mint(sys::NULL_CAP, *mgr_ep, sys::NULL_CAP,
+                                    sys::CapRights::ClientCall | sys::CapRights::Grant, 91);
+  KREQUIRE_OK(drv_mgr_cap);
+  rt::blk::ManagerClient drv_mgr{*drv_mgr_cap};
+
+  std::array<std::uint32_t, 1> first{*id1};
+  auto driver_id = drv_mgr.register_driver(*drv_ep, first);
+  KREQUIRE_OK(driver_id);
+  mgr_srv.probe_pending_disks();
+  KEXPECT_OK(sys::ipc::wait(*watch_notif, 500'000'000ull));
+  KEXPECT_EQ(client.list_devices(0)->total, 1u);
+
+  // Hot-add disk2 and expect watcher notification.
+  std::array<std::uint32_t, 1> second{*id2};
+  KREQUIRE_OK(drv_mgr.add_driver_devices(*driver_id, second));
+  mgr_srv.probe_pending_disks();
+  KEXPECT_OK(sys::ipc::wait(*watch_notif, 500'000'000ull));
+  KEXPECT_EQ(client.list_devices(0)->total, 2u);
+
+  // Remove disk2 and expect watcher notification.
+  KREQUIRE_OK(drv_mgr.remove_driver_devices(*driver_id, second));
+  KEXPECT_OK(sys::ipc::wait(*watch_notif, 500'000'000ull));
+  KEXPECT_EQ(client.list_devices(0)->total, 1u);
+
+  // Unwatch stops further notifications.
+  KREQUIRE_OK(client.unwatch_devices(*wid));
+  KREQUIRE_OK(drv_mgr.remove_driver_devices(*driver_id, first));
+  KEXPECT_EQ(client.list_devices(0)->total, 0u);
+
+  (void)sys::cap::remove(sys::NULL_CAP, *drv_mgr_cap);
+  (void)sys::cap::revoke(sys::NULL_CAP, *mgr_ep);
+  (void)sys::cap::remove(sys::NULL_CAP, *mgr_ep);
+  (void)sys::cap::revoke(sys::NULL_CAP, *drv_ep);
+  (void)sys::cap::remove(sys::NULL_CAP, *drv_ep);
+  (void)sys::cap::revoke(sys::NULL_CAP, *drv_bell);
+  (void)sys::cap::remove(sys::NULL_CAP, *drv_bell);
+  (void)sys::cap::remove(sys::NULL_CAP, *probe_notif);
+  (void)sys::cap::remove(sys::NULL_CAP, *watch_notif);
+  KEXPECT_OK(mgr_th->join());
+  KEXPECT_OK(drv_th->join());
+}
 }  // namespace user::testing

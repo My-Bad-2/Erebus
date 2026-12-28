@@ -6,14 +6,16 @@ export import :volume_decl;
 
 namespace orbis {
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
-Result<void> Volume<Dev, Cache, Rt>::inc_extent_refcount(std::uint64_t physical_lba,
+Result<void> Volume<Dev, Cache, Rt>::inc_extent_refcount(std::uint16_t device_id,
+                                                         std::uint64_t physical_lba,
                                                          std::uint32_t block_count) noexcept {
   if (physical_lba == 0 || block_count == 0) {
     return {};
   }
 
+  RefcountKey rk{.device_id = device_id, .physical_lba = physical_lba};
   RefcountVal cur{};
-  if (m_refcounts.get(physical_lba, cur)) {
+  if (m_refcounts.get(rk, cur)) {
     if (cur.refcount == std::numeric_limits<std::uint32_t>::max()) {
       return std::unexpected(FsError::NoSpace);
     }
@@ -25,7 +27,7 @@ Result<void> Volume<Dev, Cache, Rt>::inc_extent_refcount(std::uint64_t physical_
     cur.refcount = 2;  // 1 implicit owner + 1 new clone
   }
 
-  if (!m_refcounts.insert(physical_lba, cur) || !m_dirty_refcounts.insert(physical_lba, 1)) {
+  if (!m_refcounts.insert(rk, cur) || !m_dirty_refcounts.insert(rk, 1)) {
     return std::unexpected(FsError::OutOfMemory);
   }
 
@@ -35,28 +37,37 @@ Result<void> Volume<Dev, Cache, Rt>::inc_extent_refcount(std::uint64_t physical_
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
-Result<void> Volume<Dev, Cache, Rt>::free_extent_blocks(std::uint64_t physical_lba,
+Result<void> Volume<Dev, Cache, Rt>::free_extent_blocks(std::uint16_t device_id,
+                                                        std::uint64_t physical_lba,
                                                         std::uint64_t block_count,
-                                                        std::uint64_t ext_gen) noexcept {
+                                                        std::uint64_t ext_gen,
+                                                        bool check_refcount) noexcept {
   if (physical_lba == 0 || block_count == 0) {
     return {};
   }
 
-  RefcountVal cur{};
-  if (m_refcounts.get(physical_lba, cur) && cur.refcount > 1) {
-    --cur.refcount;
-    if (cur.refcount <= 1) {
-      (void)m_refcounts.erase(physical_lba);
-    } else if (!m_refcounts.insert(physical_lba, cur)) {
-      return std::unexpected(FsError::OutOfMemory);
-    }
+  if (check_refcount) {
+    RefcountKey rk{.device_id = device_id, .physical_lba = physical_lba};
+    RefcountVal cur{};
+    if (m_refcounts.get(rk, cur) && cur.refcount > 1) {
+      --cur.refcount;
+      if (cur.refcount <= 1) {
+        (void)m_refcounts.erase(rk);
+      } else if (!m_refcounts.insert(rk, cur)) {
+        return std::unexpected(FsError::OutOfMemory);
+      }
 
-    if (!m_dirty_refcounts.insert(physical_lba, 1)) {
-      return std::unexpected(FsError::OutOfMemory);
-    }
+      if (!m_dirty_refcounts.insert(rk, 1)) {
+        return std::unexpected(FsError::OutOfMemory);
+      }
 
-    m_refcounts_dirty = true;
-    return {};
+      m_refcounts_dirty = true;
+      return {};
+    }
+  }
+
+  if (device_id != 0) {
+    return free_blocks_on(device_id, physical_lba, block_count, ext_gen, /*check_refcount=*/false);
   }
 
   // Extents allocated before the newest snapshot watermark stay pinned until delete_snapshot().
@@ -79,27 +90,29 @@ Result<void> Volume<Dev, Cache, Rt>::load_refcounts_and_snapshots() noexcept {
   m_max_snap_gen = 0;
   m_max_snap_extent_gen = 0;
 
-  Key rc_lo = refcount_key(0);
-  Key rc_hi = refcount_key(std::numeric_limits<std::uint64_t>::max());
+  Key rc_lo = refcount_key(0, 0);
+  Key rc_hi = refcount_key(std::numeric_limits<std::uint16_t>::max(),
+                           std::numeric_limits<std::uint64_t>::max());
   FsError scan_err = FsError::Ok;
-  if (auto r =
-          m_tree.scan_range(m_sb.main_root, rc_lo, rc_hi,
-                            [&](const Key&, std::span<const std::byte> raw) noexcept {
-                              auto dec = decode_val(raw);
-                              if (!dec || dec->second.size() != sizeof(RefcountVal)) {
-                                scan_err = FsError::CorruptNode;
-                                return false;
-                              }
+  if (auto r = m_tree.scan_range(m_sb.main_root, rc_lo, rc_hi,
+                                 [&](const Key& k, std::span<const std::byte> raw) noexcept {
+                                   auto dec = decode_val(raw);
+                                   if (!dec || dec->second.size() != sizeof(RefcountVal)) {
+                                     scan_err = FsError::CorruptNode;
+                                     return false;
+                                   }
 
-                              RefcountVal rv{};
-                              std::memcpy(&rv, dec->second.data(), sizeof(rv));
-                              if (rv.refcount > 1 && !m_refcounts.insert(rv.physical_lba, rv)) {
-                                scan_err = FsError::OutOfMemory;
-                                return false;
-                              }
+                                   RefcountVal rv{};
+                                   std::memcpy(&rv, dec->second.data(), sizeof(rv));
+                                   RefcountKey rk{.device_id = k.disambiguator,
+                                                  .physical_lba = rv.physical_lba};
+                                   if (rv.refcount > 1 && !m_refcounts.insert(rk, rv)) {
+                                     scan_err = FsError::OutOfMemory;
+                                     return false;
+                                   }
 
-                              return true;
-                            });
+                                   return true;
+                                 });
       !r) {
     return r;
   }
@@ -163,29 +176,32 @@ Result<void> Volume<Dev, Cache, Rt>::flush_refcounts_to_tree(std::uint64_t next_
   }
 
   Result<void> err{};
-  m_dirty_refcounts.range(
-      0, std::numeric_limits<std::uint64_t>::max(),
-      [&](const std::uint64_t& lba, std::uint8_t) noexcept {
-        RefcountVal rv{};
-        if (m_refcounts.get(lba, rv) && rv.refcount > 1) {
-          if (auto r = put_main_record(refcount_key(lba), std::as_bytes(std::span{&rv, 1}),
-                                       next_gen, AllocClass::Reclaim, ValFlags::None,
-                                       /*stage_wal=*/false);
-              !r) {
-            err = r;
-            return false;
-          }
-        } else {
-          if (auto er = erase_main_record(refcount_key(lba), next_gen, AllocClass::Reclaim,
-                                          /*stage_wal=*/false);
-              !er && er.error() != FsError::NotFound) {
-            err = er;
-            return false;
-          }
-        }
+  RefcountKey dlo{.device_id = 0, .physical_lba = 0};
+  RefcountKey dhi{.device_id = std::numeric_limits<std::uint16_t>::max(),
+                  .physical_lba = std::numeric_limits<std::uint64_t>::max()};
+  m_dirty_refcounts.range(dlo, dhi, [&](const RefcountKey& rk, std::uint8_t) noexcept {
+    RefcountVal rv{};
+    if (m_refcounts.get(rk, rv) && rv.refcount > 1) {
+      if (auto r = put_main_record(refcount_key(rk.device_id, rk.physical_lba),
+                                   std::as_bytes(std::span{&rv, 1}), next_gen, AllocClass::Reclaim,
+                                   ValFlags::None,
+                                   /*stage_wal=*/false);
+          !r) {
+        err = r;
+        return false;
+      }
+    } else {
+      if (auto er = erase_main_record(refcount_key(rk.device_id, rk.physical_lba), next_gen,
+                                      AllocClass::Reclaim,
+                                      /*stage_wal=*/false);
+          !er && er.error() != FsError::NotFound) {
+        err = er;
+        return false;
+      }
+    }
 
-        return true;
-      });
+    return true;
+  });
   if (!err) {
     return err;
   }
@@ -197,11 +213,13 @@ Result<void> Volume<Dev, Cache, Rt>::flush_refcounts_to_tree(std::uint64_t next_
 
 // When `reclaim_out == nullptr`, records all reachable nodes and non-Unwritten data extents into
 // `live`. Otherwise records nodes/extents exclusive to `root` into `*reclaim_out`, pruning any
-// subtree whose root node is already present in `live`.
+// subtree whose root node is already present in `live`. Secondary-device extents are routed into
+// `*sec_dst` when provided.
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<void> Volume<Dev, Cache, Rt>::collect_tree_blocks(const TreePtr& root,
                                                          ExtentMap<Cache>& live,
-                                                         ExtentMap<Cache>* reclaim_out) noexcept {
+                                                         ExtentMap<Cache>* reclaim_out,
+                                                         SecondaryExtentSets* sec_dst) noexcept {
   return m_tree.walk_tree(
       root,
       [&](const TreePtr& ptr) noexcept -> Result<bool> {
@@ -234,7 +252,8 @@ Result<void> Volume<Dev, Cache, Rt>::collect_tree_blocks(const TreePtr& root,
         }
 
         auto dec = decode_val(raw);
-        if (!dec || dec->second.size() != sizeof(ExtentPtr)) {
+        auto de = dec ? decode_extent_payload(dec->second) : std::nullopt;
+        if (!dec || !de) {
           return std::unexpected(FsError::CorruptNode);
         }
 
@@ -242,20 +261,46 @@ Result<void> Volume<Dev, Cache, Rt>::collect_tree_blocks(const TreePtr& root,
           return true;
         }
 
-        ExtentPtr ext{};
-        std::memcpy(&ext, dec->second.data(), sizeof(ext));
-        if (ext.physical_lba == 0 || ext.physical_len == 0 || ext.device_id != 0) {
+        if (de->ext.physical_lba == 0 || de->ext.physical_len == 0) {
           return true;
         }
 
-        if ((ext.physical_len % BLOCK_SIZE) != 0) {
+        if ((de->ext.physical_len % BLOCK_SIZE) != 0) {
           return std::unexpected(FsError::CorruptNode);
         }
 
-        std::uint64_t blks = extent_stored_blocks(ext);
-        ExtentMap<Cache>& dst = (reclaim_out != nullptr) ? *reclaim_out : live;
-        if (auto r = dst.insert(ext.physical_lba, blks); !r) {
-          return std::unexpected(r.error());
+        Result<void> stripe_err{};
+        for_each_extent_stripe(*de, [&](std::uint8_t, std::uint16_t s_dev, std::uint64_t s_lba,
+                                        std::uint32_t s_blks) noexcept {
+          if (!stripe_err || s_lba == 0 || s_blks == 0) {
+            return;
+          }
+
+          if (s_dev != 0) {
+            if (sec_dst == nullptr) {
+              return;
+            }
+
+            auto dst_map = sec_dst->get_or_create(s_dev);
+            if (!dst_map) {
+              stripe_err = std::unexpected(dst_map.error());
+              return;
+            }
+
+            if (auto r = (*dst_map)->insert(s_lba, s_blks); !r) {
+              stripe_err = std::unexpected(r.error());
+            }
+
+            return;
+          }
+
+          ExtentMap<Cache>& dst = (reclaim_out != nullptr) ? *reclaim_out : live;
+          if (auto r = dst.insert(s_lba, s_blks); !r) {
+            stripe_err = std::unexpected(r.error());
+          }
+        });
+        if (!stripe_err) {
+          return std::unexpected(stripe_err.error());
         }
 
         return true;
@@ -392,7 +437,8 @@ Result<void> Volume<Dev, Cache, Rt>::delete_snapshot(std::uint32_t snap_id) noex
 
   // Collect every block still referenced by the live main_root and all surviving snapshots.
   ExtentMap<Cache> live_blocks{m_cache};
-  if (auto r = collect_tree_blocks(m_sb.main_root, live_blocks, nullptr); !r) {
+  SecondaryExtentSets sec_live{m_cache};
+  if (auto r = collect_tree_blocks(m_sb.main_root, live_blocks, nullptr, &sec_live); !r) {
     return r;
   }
 
@@ -403,33 +449,34 @@ Result<void> Volume<Dev, Cache, Rt>::delete_snapshot(std::uint32_t snap_id) noex
   if (!m_sb.snap_root.empty()) {
     Key lo = snapshot_key(0);
     Key hi = snapshot_key(std::numeric_limits<std::uint32_t>::max());
-    if (auto r = m_tree.scan_range(
-            m_sb.snap_root, lo, hi,
-            [&](const Key&, std::span<const std::byte> raw) noexcept {
-              auto dec = decode_val(raw);
-              if (!dec || dec->second.size() != sizeof(SnapshotVal)) {
-                scan_err = FsError::CorruptNode;
-                return false;
-              }
+    if (auto r = m_tree.scan_range(m_sb.snap_root, lo, hi,
+                                   [&](const Key&, std::span<const std::byte> raw) noexcept {
+                                     auto dec = decode_val(raw);
+                                     if (!dec || dec->second.size() != sizeof(SnapshotVal)) {
+                                       scan_err = FsError::CorruptNode;
+                                       return false;
+                                     }
 
-              SnapshotVal sv{};
-              std::memcpy(&sv, dec->second.data(), sizeof(sv));
-              ++remaining;
-              if (sv.created_gen > max_gen) {
-                max_gen = sv.created_gen;
-              }
+                                     SnapshotVal sv{};
+                                     std::memcpy(&sv, dec->second.data(), sizeof(sv));
+                                     ++remaining;
+                                     if (sv.created_gen > max_gen) {
+                                       max_gen = sv.created_gen;
+                                     }
 
-              if (sv.created_extent_gen > max_ext_gen) {
-                max_ext_gen = sv.created_extent_gen;
-              }
+                                     if (sv.created_extent_gen > max_ext_gen) {
+                                       max_ext_gen = sv.created_extent_gen;
+                                     }
 
-              if (auto cr = collect_tree_blocks(sv.main_root, live_blocks, nullptr); !cr) {
-                scan_err = cr.error();
-                return false;
-              }
+                                     if (auto cr = collect_tree_blocks(sv.main_root, live_blocks,
+                                                                       nullptr, &sec_live);
+                                         !cr) {
+                                       scan_err = cr.error();
+                                       return false;
+                                     }
 
-              return true;
-            });
+                                     return true;
+                                   });
         !r) {
       return r;
     }
@@ -442,7 +489,9 @@ Result<void> Volume<Dev, Cache, Rt>::delete_snapshot(std::uint32_t snap_id) noex
   // Gather candidate blocks from the deleted snapshot, pruning subtrees shared with `live_blocks`,
   // then subtract `live_blocks` so partially shared data extents can never be reclaimed.
   ExtentMap<Cache> reclaim_blocks{m_cache};
-  if (auto r = collect_tree_blocks(dead_sv->main_root, live_blocks, &reclaim_blocks); !r) {
+  SecondaryExtentSets sec_reclaim{m_cache};
+  if (auto r = collect_tree_blocks(dead_sv->main_root, live_blocks, &reclaim_blocks, &sec_reclaim);
+      !r) {
     return r;
   }
 
@@ -454,6 +503,68 @@ Result<void> Volume<Dev, Cache, Rt>::delete_snapshot(std::uint32_t snap_id) noex
     if (auto r = m_deferred_frees.merge_from(reclaim_blocks); !r) {
       return r;
     }
+  }
+
+  FsError sec_err = FsError::Ok;
+  sec_reclaim.for_each([&](const std::uint16_t& dev_id, ExtentMap<Cache>* rmap) noexcept {
+    if (rmap == nullptr || rmap->total_blocks() == 0) {
+      return true;
+    }
+
+    if (ExtentMap<Cache>* lmap = sec_live.find(dev_id); lmap != nullptr) {
+      if (auto r = rmap->subtract_from(*lmap); !r) {
+        sec_err = r.error();
+        return false;
+      }
+    }
+
+    if (rmap->total_blocks() == 0) {
+      return true;
+    }
+
+    auto slot_res = get_or_create_sec_alloc(dev_id);
+    if (!slot_res) {
+      sec_err = slot_res.error();
+      return false;
+    }
+
+    SecondaryAllocSlot* slot = *slot_res;
+    if (auto r = rmap->subtract_from(slot->reusable_frees); !r) {
+      sec_err = r.error();
+      return false;
+    }
+
+    if (auto r = rmap->subtract_from(slot->deferred_frees); !r) {
+      sec_err = r.error();
+      return false;
+    }
+
+    std::uint64_t reclaimed = rmap->total_blocks();
+    if (reclaimed == 0) {
+      return true;
+    }
+
+    if (auto r = slot->deferred_frees.merge_from(*rmap); !r) {
+      sec_err = r.error();
+      return false;
+    }
+
+    DeviceDescriptor desc{};
+    if (m_devices.get(dev_id, desc)) {
+      desc.allocated_blocks =
+          desc.allocated_blocks >= reclaimed ? (desc.allocated_blocks - reclaimed) : 0;
+      if (!m_devices.insert(dev_id, desc)) {
+        sec_err = FsError::OutOfMemory;
+        return false;
+      }
+
+      m_devices_dirty = true;
+    }
+
+    return true;
+  });
+  if (sec_err != FsError::Ok) {
+    return std::unexpected(sec_err);
   }
 
   m_active_snap_count = remaining;
@@ -642,6 +753,109 @@ Result<std::size_t> Volume<Dev, Cache, Rt>::get_acl_in_snapshot(std::uint32_t sn
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::clear_reflink_destination(std::uint64_t dst_ino,
+                                                               const InodeVal& dst,
+                                                               std::uint64_t gen) noexcept {
+  if (dst.blocks != 0) {
+    return erase_all_extents(dst_ino, gen, AllocClass::User);
+  }
+
+  if (dst.size > 0 && quotas_enabled()) {
+    auto delta = -static_cast<std::int64_t>(dst.size);
+    if (auto q = quota_check_and_bill_bytes(dst.uid, delta, 0, gen, AllocClass::Reclaim); !q) {
+      return q;
+    }
+  }
+
+  auto er = erase_main_record(inline_key(dst_ino), gen, AllocClass::User);
+  return (er || er.error() == FsError::NotFound) ? Result<void>{} : er;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::reflink_encrypted_extent(std::uint64_t src_ino,
+                                                              std::uint64_t dst_ino, const Key& k,
+                                                              const DecodedExtent& de,
+                                                              ValFlags src_flags,
+                                                              std::uint64_t gen) noexcept {
+  if (!m_unlocked) {
+    return std::unexpected(FsError::Locked);
+  }
+
+  std::uint32_t log_blks = static_cast<std::uint32_t>(de.ext.logical_len / BLOCK_SIZE);
+  if (log_blks == 0 || log_blks > MAX_EXTENT_BLOCKS || (de.ext.logical_len % BLOCK_SIZE) != 0) {
+    return std::unexpected(FsError::CorruptNode);
+  }
+
+  AlignedPage<Cache> plain{m_cache, static_cast<std::size_t>(de.ext.logical_len)};
+  if (!plain.valid()) {
+    return std::unexpected(FsError::OutOfMemory);
+  }
+
+  auto plain_span = plain.span().first(static_cast<std::size_t>(de.ext.logical_len));
+  if (auto rr =
+          read_and_verify_extent_range(src_ino, k.offset_or_hash, de, src_flags, 0, plain_span);
+      !rr) {
+    ulib::crypto::secure_zero(plain.span());
+    return rr;
+  }
+
+  auto resealed = write_transformed_extent(dst_ino, k.offset_or_hash, plain_span, AllocClass::User);
+  ulib::crypto::secure_zero(plain.span());
+  if (!resealed) {
+    return std::unexpected(resealed.error());
+  }
+
+  auto [dst_de, dst_flags] = *resealed;
+  Key dst_k = k;
+  dst_k.object_id = dst_ino;
+  std::array<std::byte, MAX_EXTENT_RECORD_BYTES> enc_buf{};
+  auto dst_bytes = encode_extent_payload(dst_de, enc_buf);
+  return put_main_record(dst_k, dst_bytes, gen, AllocClass::User, dst_flags);
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::reflink_unencrypted_extent(
+    const InodeVal& src, const InodeVal& dst, const Key& k, const DecodedExtent& de,
+    ValFlags src_flags, std::span<const std::byte> raw_payload, std::uint64_t gen) noexcept {
+  if (!erebus::has_flag(src_flags, ValFlags::Unwritten) && de.ext.physical_len > 0) {
+    RefcountKey prev_key{.device_id = de.ext.device_id, .physical_lba = de.ext.physical_lba};
+    RefcountVal prev_rc{};
+    bool was_exclusive = !m_refcounts.get(prev_key, prev_rc) || prev_rc.refcount <= 1;
+
+    if (quotas_enabled()) {
+      auto len = static_cast<std::int64_t>(de.ext.physical_len);
+      if (was_exclusive) {
+        if (auto qs = quota_check_and_bill_bytes(src.uid, -len, len, gen, AllocClass::Reclaim);
+            !qs) {
+          return qs;
+        }
+      }
+
+      if (auto qd = quota_check_and_bill_bytes(dst.uid, 0, len, gen, AllocClass::User); !qd) {
+        return qd;
+      }
+    }
+
+    Result<void> rc_err{};
+    for_each_extent_stripe(de, [&](std::uint8_t, std::uint16_t s_dev, std::uint64_t s_lba,
+                                   std::uint32_t s_blks) noexcept {
+      if (rc_err) {
+        if (auto rc = inc_extent_refcount(s_dev, s_lba, s_blks); !rc) {
+          rc_err = rc;
+        }
+      }
+    });
+    if (!rc_err) {
+      return rc_err;
+    }
+  }
+
+  Key dst_k = k;
+  dst_k.object_id = dst.object_id;
+  return put_main_record(dst_k, raw_payload, gen, AllocClass::User, src_flags);
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<void> Volume<Dev, Cache, Rt>::reflink(std::uint64_t src_ino,
                                              std::uint64_t dst_ino) noexcept {
   if (auto w = check_writable(); !w) {
@@ -680,21 +894,8 @@ Result<void> Volume<Dev, Cache, Rt>::reflink(std::uint64_t src_ino,
   }
 
   std::uint64_t gen = m_sb.generation + 1;
-  if (dst->blocks == 0) {
-    if (dst->size > 0 && quotas_enabled()) {
-      if (auto q = quota_check_and_bill_bytes(dst->uid, -static_cast<std::int64_t>(dst->size), 0,
-                                              gen, AllocClass::Reclaim);
-          !q) {
-        return q;
-      }
-    }
-
-    if (auto er = erase_main_record(inline_key(dst_ino), gen, AllocClass::User);
-        !er && er.error() != FsError::NotFound) {
-      return er;
-    }
-  } else if (auto er = erase_all_extents(dst_ino, gen, AllocClass::User); !er) {
-    return er;
+  if (auto cr = clear_reflink_destination(dst_ino, *dst, gen); !cr) {
+    return cr;
   }
 
   if (src->blocks == 0) {
@@ -706,9 +907,8 @@ Result<void> Volume<Dev, Cache, Rt>::reflink(std::uint64_t src_ino,
       }
 
       if (quotas_enabled()) {
-        if (auto q = quota_check_and_bill_bytes(dst->uid, static_cast<std::int64_t>(rec->second), 0,
-                                                gen, AllocClass::User);
-            !q) {
+        auto delta = static_cast<std::int64_t>(rec->second);
+        if (auto q = quota_check_and_bill_bytes(dst->uid, delta, 0, gen, AllocClass::User); !q) {
           return q;
         }
       }
@@ -726,114 +926,30 @@ Result<void> Volume<Dev, Cache, Rt>::reflink(std::uint64_t src_ino,
                         std::numeric_limits<std::uint16_t>::max());
     FsError clone_err = FsError::Ok;
 
-    if (auto r = m_tree.scan_range(
-            src_root, lo, hi,
-            [&](const Key& k, std::span<const std::byte> raw) noexcept {
-              auto dec = decode_val(raw);
-              if (!dec || dec->second.size() != sizeof(ExtentPtr)) {
-                clone_err = FsError::CorruptNode;
-                return false;
-              }
+    auto sr = m_tree.scan_range(
+        src_root, lo, hi, [&](const Key& k, std::span<const std::byte> raw) noexcept {
+          auto dec = decode_val(raw);
+          auto de = dec ? decode_extent_payload(dec->second) : std::nullopt;
+          if (!dec || !de) {
+            clone_err = FsError::CorruptNode;
+            return false;
+          }
 
-              ExtentPtr ext{};
-              std::memcpy(&ext, dec->second.data(), sizeof(ext));
-              ValFlags src_flags = dec->first.val_flags;
-              Key dst_k = k;
-              dst_k.object_id = dst_ino;
+          ValFlags src_flags = dec->first.val_flags;
+          // Encrypted extents bind per-inode keys and anti-swap AAD, so re-seal under dst_ino.
+          auto r =
+              erebus::has_flag(src_flags, ValFlags::Encrypted)
+                  ? reflink_encrypted_extent(src_ino, dst_ino, k, *de, src_flags, gen)
+                  : reflink_unencrypted_extent(*src, *dst, k, *de, src_flags, dec->second, gen);
+          if (!r) {
+            clone_err = r.error();
+            return false;
+          }
 
-              // Encrypted extents are bound to per-inode keys and anti-swap AAD (object_id),
-              // so re-seal them under dst_ino to preserve cryptographic isolation.
-              if (erebus::has_flag(src_flags, ValFlags::Encrypted)) {
-                if (!m_unlocked) {
-                  clone_err = FsError::Locked;
-                  return false;
-                }
-
-                std::uint32_t log_blks = static_cast<std::uint32_t>(ext.logical_len / BLOCK_SIZE);
-                if (log_blks == 0 || log_blks > MAX_EXTENT_BLOCKS ||
-                    (ext.logical_len % BLOCK_SIZE) != 0) {
-                  clone_err = FsError::CorruptNode;
-                  return false;
-                }
-
-                AlignedPage<Cache> plain{m_cache, static_cast<std::size_t>(ext.logical_len)};
-                if (!plain.valid()) {
-                  clone_err = FsError::OutOfMemory;
-                  return false;
-                }
-
-                if (auto rr = read_and_verify_extent_range(
-                        src_ino, k.offset_or_hash, ext, src_flags, 0,
-                        plain.span().first(static_cast<std::size_t>(ext.logical_len)));
-                    !rr) {
-                  ulib::crypto::secure_zero(plain.span());
-                  clone_err = rr.error();
-                  return false;
-                }
-
-                auto resealed = write_transformed_extent(
-                    dst_ino, k.offset_or_hash,
-                    plain.span().first(static_cast<std::size_t>(ext.logical_len)),
-                    AllocClass::User);
-                ulib::crypto::secure_zero(plain.span());
-                if (!resealed) {
-                  clone_err = resealed.error();
-                  return false;
-                }
-
-                auto [dst_ext, dst_flags] = *resealed;
-                if (auto pr = put_main_record(dst_k, std::as_bytes(std::span{&dst_ext, 1}), gen,
-                                              AllocClass::User, dst_flags);
-                    !pr) {
-                  clone_err = pr.error();
-                  return false;
-                }
-
-                return true;
-              }
-
-              // Unencrypted (including compressed-only) extents stay O(1) zero-copy clones.
-              if (!erebus::has_flag(src_flags, ValFlags::Unwritten) && ext.physical_len > 0) {
-                RefcountVal prev_rc{};
-                bool was_exclusive =
-                    !m_refcounts.get(ext.physical_lba, prev_rc) || prev_rc.refcount <= 1;
-
-                if (quotas_enabled()) {
-                  auto len = static_cast<std::int64_t>(ext.physical_len);
-                  if (was_exclusive) {
-                    // Transition src owner's exclusive bytes -> shared (net 0), then bill dst.
-                    if (auto qs = quota_check_and_bill_bytes(src->uid, -len, len, gen,
-                                                             AllocClass::Reclaim);
-                        !qs) {
-                      clone_err = qs.error();
-                      return false;
-                    }
-                  }
-
-                  if (auto qd = quota_check_and_bill_bytes(dst->uid, 0, len, gen, AllocClass::User);
-                      !qd) {
-                    clone_err = qd.error();
-                    return false;
-                  }
-                }
-
-                if (auto rc = inc_extent_refcount(ext.physical_lba, extent_stored_blocks(ext));
-                    !rc) {
-                  clone_err = rc.error();
-                  return false;
-                }
-              }
-
-              if (auto pr = put_main_record(dst_k, dec->second, gen, AllocClass::User, src_flags);
-                  !pr) {
-                clone_err = pr.error();
-                return false;
-              }
-
-              return true;
-            });
-        !r) {
-      return r;
+          return true;
+        });
+    if (!sr) {
+      return sr;
     }
 
     if (clone_err != FsError::Ok) {

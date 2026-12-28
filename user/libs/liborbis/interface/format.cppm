@@ -367,7 +367,8 @@ struct VolumeCryptoHeader {
   std::array<std::byte, 24> smk_wrap_nonce{};
   VolumeKey wrapped_smk{};
   Checksum128 smk_wrap_tag{};
-  std::array<std::byte, 8> reserved2{};
+  std::uint32_t kek_epoch{0};
+  std::uint32_t reserved2{0};
 };
 static_assert(sizeof(VolumeCryptoHeader) == 96);
 static_assert(std::is_trivially_copyable_v<VolumeCryptoHeader>);
@@ -932,9 +933,158 @@ struct RmapDiskEntry {
   std::uint64_t logical_offset{0};
   std::uint32_t block_count{0};
   std::uint16_t disambiguator{0};
-  std::uint16_t reserved{0};
+  std::uint16_t device_id{0};
 };
 static_assert(sizeof(RmapDiskEntry) == 32);
 static_assert(std::is_trivially_copyable_v<RmapDiskEntry>);
 static_assert(std::has_unique_object_representations_v<RmapDiskEntry>);
+
+// Optional cross-device replica stripe descriptor appended after ExtentPtr when a
+// Mirror2 / Mirror3 / EcRs extent places extra stripes on distinct online pool devices.
+struct StripeReplica {
+  std::uint16_t device_id{0};
+  std::uint16_t reserved0{0};
+  std::uint32_t reserved1{0};
+  std::uint64_t physical_lba{0};
+};
+static_assert(sizeof(StripeReplica) == 16);
+static_assert(std::is_trivially_copyable_v<StripeReplica>);
+static_assert(std::has_unique_object_representations_v<StripeReplica>);
+
+inline constexpr std::size_t MAX_EXTENT_REPLICAS = 2;
+inline constexpr std::size_t MAX_EXTENT_RECORD_BYTES =
+    sizeof(ExtentPtr) + MAX_EXTENT_REPLICAS * sizeof(StripeReplica);
+static_assert(MAX_EXTENT_RECORD_BYTES == 80);
+
+struct DecodedExtent {
+  ExtentPtr ext{};
+  std::uint8_t replica_count{0};
+  std::array<StripeReplica, MAX_EXTENT_REPLICAS> replicas{};
+
+  [[nodiscard]] constexpr bool is_cross_device() const noexcept { return replica_count > 0; }
+
+  [[nodiscard]] constexpr std::uint32_t data_blocks() const noexcept {
+    return (ext.physical_len > 0 && (ext.physical_len % BLOCK_SIZE) == 0)
+               ? (ext.physical_len / BLOCK_SIZE)
+               : 0;
+  }
+
+  [[nodiscard]] constexpr std::uint32_t primary_stored_blocks() const noexcept {
+    return is_cross_device() ? data_blocks() : extent_stored_blocks(ext);
+  }
+
+  [[nodiscard]] constexpr std::uint32_t replica_stored_blocks() const noexcept {
+    return extent_redundancy(ext) == RedundancyProfile::EcRs ? 1u : data_blocks();
+  }
+
+  [[nodiscard]] constexpr std::size_t encoded_size() const noexcept {
+    return sizeof(ExtentPtr) + static_cast<std::size_t>(replica_count) * sizeof(StripeReplica);
+  }
+};
+
+[[nodiscard]] inline std::optional<DecodedExtent> decode_extent_payload(
+    std::span<const std::byte> raw) noexcept {
+  if (raw.size() < sizeof(ExtentPtr)) {
+    return std::nullopt;
+  }
+
+  std::size_t rem = raw.size() - sizeof(ExtentPtr);
+  if ((rem % sizeof(StripeReplica)) != 0) {
+    return std::nullopt;
+  }
+
+  std::size_t count = rem / sizeof(StripeReplica);
+  if (count > MAX_EXTENT_REPLICAS) {
+    return std::nullopt;
+  }
+
+  DecodedExtent out{};
+  std::memcpy(&out.ext, raw.data(), sizeof(ExtentPtr));
+  out.replica_count = static_cast<std::uint8_t>(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    std::memcpy(&out.replicas[i], raw.data() + sizeof(ExtentPtr) + i * sizeof(StripeReplica),
+                sizeof(StripeReplica));
+  }
+
+  return out;
+}
+
+[[nodiscard]] inline std::span<const std::byte> encode_extent_payload(
+    const DecodedExtent& de, std::span<std::byte, MAX_EXTENT_RECORD_BYTES> buf) noexcept {
+  std::memcpy(buf.data(), &de.ext, sizeof(ExtentPtr));
+  std::size_t count = std::min<std::size_t>(de.replica_count, MAX_EXTENT_REPLICAS);
+  for (std::size_t i = 0; i < count; ++i) {
+    std::memcpy(buf.data() + sizeof(ExtentPtr) + i * sizeof(StripeReplica), &de.replicas[i],
+                sizeof(StripeReplica));
+  }
+
+  return std::span<const std::byte>{buf.data(), sizeof(ExtentPtr) + count * sizeof(StripeReplica)};
+}
+
+// Invokes fn(stripe_idx, device_id, physical_lba, stored_blocks) for primary (0) and each
+// cross-device replica stripe (1..replica_count).
+template <typename Fn>
+constexpr void for_each_extent_stripe(const DecodedExtent& de, Fn&& fn) noexcept {
+  std::uint32_t pblks = de.primary_stored_blocks();
+  if (pblks > 0 && de.ext.physical_lba != 0) {
+    fn(std::uint8_t{0}, de.ext.device_id, de.ext.physical_lba, pblks);
+  }
+
+  std::uint32_t rblks = de.replica_stored_blocks();
+  if (rblks == 0) {
+    return;
+  }
+
+  std::size_t count = std::min<std::size_t>(de.replica_count, MAX_EXTENT_REPLICAS);
+  for (std::size_t i = 0; i < count; ++i) {
+    if (de.replicas[i].physical_lba != 0) {
+      fn(static_cast<std::uint8_t>(i + 1), de.replicas[i].device_id, de.replicas[i].physical_lba,
+         rblks);
+    }
+  }
+}
+
+[[nodiscard]] inline std::optional<std::uint8_t> find_extent_stripe_index(
+    const DecodedExtent& de, std::uint16_t device_id, std::uint64_t lba) noexcept {
+  if (de.ext.device_id == device_id && de.ext.physical_lba == lba) {
+    return std::uint8_t{0};
+  }
+
+  std::size_t count = std::min<std::size_t>(de.replica_count, MAX_EXTENT_REPLICAS);
+  for (std::size_t i = 0; i < count; ++i) {
+    if (de.replicas[i].device_id == device_id && de.replicas[i].physical_lba == lba) {
+      return static_cast<std::uint8_t>(i + 1);
+    }
+  }
+
+  return std::nullopt;
+}
+
+[[nodiscard]] inline bool extent_uses_device(const DecodedExtent& de,
+                                             std::uint16_t device_id) noexcept {
+  if (de.ext.device_id == device_id) {
+    return true;
+  }
+
+  std::size_t count = std::min<std::size_t>(de.replica_count, MAX_EXTENT_REPLICAS);
+  for (std::size_t i = 0; i < count; ++i) {
+    if (de.replicas[i].device_id == device_id) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+inline void xor_block_inplace(std::span<std::byte, BLOCK_SIZE> dst,
+                              std::span<const std::byte, BLOCK_SIZE> src) noexcept {
+  for (std::size_t off = 0; off < BLOCK_SIZE; off += sizeof(std::uint64_t)) {
+    std::uint64_t a = 0;
+    std::uint64_t b = 0;
+    std::memcpy(&a, dst.data() + off, sizeof(a));
+    std::memcpy(&b, src.data() + off, sizeof(b));
+    a ^= b;
+    std::memcpy(dst.data() + off, &a, sizeof(a));
+  }
+}
 }  // namespace orbis

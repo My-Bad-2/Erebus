@@ -12,6 +12,27 @@ std::uint16_t Volume<Dev, Cache, Rt>::fdp_ruh_for_stream(AllocStream stream) con
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+std::uint16_t Volume<Dev, Cache, Rt>::fdp_ruh_for_device(std::uint16_t device_id,
+                                                         AllocStream stream) const noexcept {
+  std::uint16_t ruh = fdp_ruh_for_stream(stream);
+  DeviceDescriptor desc{};
+  if (!m_devices.get(device_id, desc)) {
+    return ruh;
+  }
+
+  switch (stream) {
+    case AllocStream::Hot:
+      return desc.fdp_ruh_hot;
+    case AllocStream::Warm:
+      return desc.fdp_ruh_warm;
+    case AllocStream::Cold:
+      return desc.fdp_ruh_cold;
+  }
+
+  return ruh;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<void> Volume<Dev, Cache, Rt>::write_blocks(std::uint64_t block_lba,
                                                   std::uint32_t block_count,
                                                   std::span<const std::byte> in, bool fua,
@@ -102,12 +123,13 @@ void Volume<Dev, Cache, Rt>::reset_segment_zone_best_effort(std::uint64_t seg_id
     std::uint64_t scan_lo = zone_start_blk >= MAX_STORED_EXTENT_BLOCKS
                                 ? (zone_start_blk - MAX_STORED_EXTENT_BLOCKS + 1)
                                 : 0;
-    RmapKey lo{.physical_lba = scan_lo};
+    RmapKey lo{.physical_lba = scan_lo, .device_id = 0};
     RmapKey hi{
         .physical_lba = *zone_end_blk > 0 ? (*zone_end_blk - 1) : 0,
         .object_id = std::numeric_limits<std::uint64_t>::max(),
         .logical_offset = std::numeric_limits<std::uint64_t>::max(),
         .disambiguator = std::numeric_limits<std::uint16_t>::max(),
+        .device_id = 0,
     };
     bool has_live_data = false;
     m_rmap.range(lo, hi, [&](const RmapKey& rk, const std::uint32_t& phys_blks) noexcept {
@@ -324,6 +346,10 @@ Result<std::optional<std::uint64_t>> Volume<Dev, Cache, Rt>::reserve_slab_window
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 bool Volume<Dev, Cache, Rt>::has_alloc_exclusion() const noexcept {
+  if (m_alloc_exclude_dev != 0) {
+    return false;
+  }
+
   return (m_alloc_exclude_lo < m_alloc_exclude_hi) || (m_alloc_exclude_single != 0);
 }
 
@@ -469,6 +495,65 @@ Result<std::uint64_t> Volume<Dev, Cache, Rt>::alloc_blocks(std::uint64_t count, 
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<std::optional<std::uint64_t>> Volume<Dev, Cache, Rt>::alloc_from_existing_slab(
+    std::uint64_t group_id, std::uint32_t count) noexcept {
+  for (SmallFileSlab& slab : m_small_slabs) {
+    if (!slab.active || slab.group_id != group_id) {
+      continue;
+    }
+
+    std::uint64_t cand = slab.base_lba + slab.used_blocks;
+    bool fits =
+        (slab.used_blocks + count <= slab.total_blocks) && m_reusable_frees.contains(cand, count);
+    if (!fits) {
+      // Slab is full or was reclaimed by space-pressure fallback; retire and open a fresh one.
+      slab.active = false;
+      continue;
+    }
+
+    if (auto r = m_reusable_frees.carve(cand, count); !r) {
+      return std::unexpected(r.error());
+    }
+
+    slab.used_blocks += count;
+    slab.last_use_seq = ++m_slab_use_seq;
+    if (slab.used_blocks >= slab.total_blocks) {
+      slab.active = false;
+    }
+
+    if (m_tx_depth > 0) {
+      (void)m_tx_allocs.insert(cand, count);
+    }
+
+    ++m_alloc_stats.slab_hits;
+    m_alloc_stats.stream_alloc_blocks[static_cast<std::size_t>(AllocStream::Hot)] += count;
+    return std::optional<std::uint64_t>{cand};
+  }
+
+  return std::optional<std::uint64_t>{};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+typename Volume<Dev, Cache, Rt>::SmallFileSlab*
+Volume<Dev, Cache, Rt>::select_slab_victim() noexcept {
+  for (SmallFileSlab& s : m_small_slabs) {
+    if (!s.active) {
+      return &s;
+    }
+  }
+
+  SmallFileSlab* victim = &m_small_slabs[0];
+  for (std::size_t i = 1; i < SMALL_FILE_SLAB_CACHE_SIZE; ++i) {
+    if (m_small_slabs[i].last_use_seq < victim->last_use_seq) {
+      victim = &m_small_slabs[i];
+    }
+  }
+
+  ++m_alloc_stats.slab_evictions;
+  return victim;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<std::uint64_t> Volume<Dev, Cache, Rt>::alloc_small_file_blocks(std::uint64_t ino,
                                                                       std::uint32_t count,
                                                                       AllocClass cls) noexcept {
@@ -485,37 +570,13 @@ Result<std::uint64_t> Volume<Dev, Cache, Rt>::alloc_small_file_blocks(std::uint6
   std::uint64_t group_id = 0;
   (void)m_inode_parent_hint.get(ino, group_id);
 
-  // Try existing active slab for this directory group.
-  for (SmallFileSlab& slab : m_small_slabs) {
-    if (!slab.active || slab.group_id != group_id) {
-      continue;
-    }
+  auto existing = alloc_from_existing_slab(group_id, count);
+  if (!existing) {
+    return std::unexpected(existing.error());
+  }
 
-    if (slab.used_blocks + count <= slab.total_blocks) {
-      std::uint64_t cand = slab.base_lba + slab.used_blocks;
-      if (m_reusable_frees.contains(cand, count)) {
-        if (auto r = m_reusable_frees.carve(cand, count); !r) {
-          return std::unexpected(r.error());
-        }
-
-        slab.used_blocks += count;
-        slab.last_use_seq = ++m_slab_use_seq;
-        if (slab.used_blocks >= slab.total_blocks) {
-          slab.active = false;
-        }
-
-        if (m_tx_depth > 0) {
-          (void)m_tx_allocs.insert(cand, count);
-        }
-
-        ++m_alloc_stats.slab_hits;
-        m_alloc_stats.stream_alloc_blocks[static_cast<std::size_t>(AllocStream::Hot)] += count;
-        return cand;
-      }
-    }
-
-    // Slab is full or was reclaimed by space-pressure fallback; retire and open a fresh one.
-    slab.active = false;
+  if (*existing) {
+    return **existing;
   }
 
   // Reserve a fresh 64 KiB (16-block) contiguous window in the Hot stream.
@@ -524,49 +585,31 @@ Result<std::uint64_t> Volume<Dev, Cache, Rt>::alloc_small_file_blocks(std::uint6
     return std::unexpected(win.error());
   }
 
-  if (*win && m_reusable_frees.contains(**win, count)) {
-    if (auto r = m_reusable_frees.carve(**win, count); !r) {
-      return std::unexpected(r.error());
-    }
-
-    SmallFileSlab* target = nullptr;
-    for (SmallFileSlab& s : m_small_slabs) {
-      if (!s.active) {
-        target = &s;
-        break;
-      }
-    }
-
-    if (target == nullptr) {
-      target = &m_small_slabs[0];
-      for (std::size_t i = 1; i < SMALL_FILE_SLAB_CACHE_SIZE; ++i) {
-        if (m_small_slabs[i].last_use_seq < target->last_use_seq) {
-          target = &m_small_slabs[i];
-        }
-      }
-
-      ++m_alloc_stats.slab_evictions;
-    }
-
-    *target = SmallFileSlab{
-        .group_id = group_id,
-        .base_lba = **win,
-        .used_blocks = count,
-        .total_blocks = SMALL_FILE_SLAB_BLOCKS,
-        .last_use_seq = ++m_slab_use_seq,
-        .active = (count < SMALL_FILE_SLAB_BLOCKS),
-    };
-
-    if (m_tx_depth > 0) {
-      (void)m_tx_allocs.insert(**win, count);
-    }
-
-    ++m_alloc_stats.slab_opens;
-    m_alloc_stats.stream_alloc_blocks[static_cast<std::size_t>(AllocStream::Hot)] += count;
-    return **win;
+  if (!*win || !m_reusable_frees.contains(**win, count)) {
+    return alloc_blocks(count, cls, AllocStream::Hot);
   }
 
-  return alloc_blocks(count, cls, AllocStream::Hot);
+  if (auto r = m_reusable_frees.carve(**win, count); !r) {
+    return std::unexpected(r.error());
+  }
+
+  SmallFileSlab* target = select_slab_victim();
+  *target = SmallFileSlab{
+      .group_id = group_id,
+      .base_lba = **win,
+      .used_blocks = count,
+      .total_blocks = SMALL_FILE_SLAB_BLOCKS,
+      .last_use_seq = ++m_slab_use_seq,
+      .active = (count < SMALL_FILE_SLAB_BLOCKS),
+  };
+
+  if (m_tx_depth > 0) {
+    (void)m_tx_allocs.insert(**win, count);
+  }
+
+  ++m_alloc_stats.slab_opens;
+  m_alloc_stats.stream_alloc_blocks[static_cast<std::size_t>(AllocStream::Hot)] += count;
+  return **win;
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
@@ -670,21 +713,36 @@ Result<void> Volume<Dev, Cache, Rt>::write_blocks_on(std::uint16_t device_id,
                                                      std::span<const std::byte> in, bool fua,
                                                      AllocStream stream) noexcept {
   if constexpr (MultiDeviceTransport<Dev>) {
-    if (device_id != 0) {
-      auto geom = validate_device_io(device_id, block_lba, block_count, in.size());
-      if (!geom) [[unlikely]] {
-        return std::unexpected(geom.error());
-      }
-
-      std::size_t byte_len = static_cast<std::size_t>(block_count) * BLOCK_SIZE;
-      return m_dev.write_device_sectors(device_id, geom->first, geom->second, in.first(byte_len),
-                                        fua);
+    if (device_id == 0) {
+      return write_blocks(block_lba, block_count, in, fua, stream);
     }
+
+    auto geom = validate_device_io(device_id, block_lba, block_count, in.size());
+    if (!geom) [[unlikely]] {
+      return std::unexpected(geom.error());
+    }
+
+    std::size_t byte_len = static_cast<std::size_t>(block_count) * BLOCK_SIZE;
+    if constexpr (requires(Dev& d, const Dev& cd) {
+                    { cd.fdp_enabled(device_id) } noexcept -> std::same_as<bool>;
+                    {
+                      d.write_device_sectors_hinted(device_id, geom->first, geom->second,
+                                                    in.first(byte_len), fua, std::uint16_t{})
+                    } noexcept -> std::same_as<Result<void>>;
+                  }) {
+      if (m_dev.fdp_enabled(device_id)) {
+        std::uint16_t ruh = fdp_ruh_for_device(device_id, stream);
+        return m_dev.write_device_sectors_hinted(device_id, geom->first, geom->second,
+                                                 in.first(byte_len), fua, ruh);
+      }
+    }
+
+    return m_dev.write_device_sectors(device_id, geom->first, geom->second, in.first(byte_len),
+                                      fua);
   } else {
     (void)device_id;
+    return write_blocks(block_lba, block_count, in, fua, stream);
   }
-
-  return write_blocks(block_lba, block_count, in, fua, stream);
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
@@ -698,6 +756,10 @@ Result<void> Volume<Dev, Cache, Rt>::flush_all_devices() noexcept {
     m_devices.range(1, std::numeric_limits<std::uint16_t>::max(),
                     [&](const std::uint16_t& id, const DeviceDescriptor& desc) noexcept {
                       if (desc.state != DeviceState::Offline) {
+                        if (m_in_mount_recovery && m_dev.device_sector_size(id) == 0) {
+                          return true;
+                        }
+
                         if (auto r = m_dev.flush_device(id); !r) {
                           err = r;
                           return false;
@@ -754,6 +816,38 @@ void Volume<Dev, Cache, Rt>::clear_sec_allocs() noexcept {
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<std::uint64_t> Volume<Dev, Cache, Rt>::alloc_secondary_excluding(
+    SecondaryAllocSlot* slot, std::uint64_t total_blocks, std::uint64_t count) noexcept {
+  if (auto reused = slot->reusable_frees.alloc_in_range(1, m_alloc_exclude_lo, count)) {
+    return *reused;
+  }
+
+  if (auto reused2 = slot->reusable_frees.alloc_in_range(m_alloc_exclude_hi, total_blocks, count)) {
+    return *reused2;
+  }
+
+  std::uint64_t cand = slot->next_alloc_lba;
+  auto cand_end = ulib::maths::checked_add(cand, count);
+  if (cand_end && cand < m_alloc_exclude_hi && *cand_end > m_alloc_exclude_lo) {
+    if (m_alloc_exclude_hi > cand) {
+      if (auto r = slot->reusable_frees.insert(cand, m_alloc_exclude_hi - cand); !r) {
+        return std::unexpected(r.error());
+      }
+    }
+
+    cand = m_alloc_exclude_hi;
+    cand_end = ulib::maths::checked_add(cand, count);
+  }
+
+  if (!cand_end || *cand_end > total_blocks) {
+    return std::unexpected(FsError::NoSpace);
+  }
+
+  slot->next_alloc_lba = *cand_end;
+  return cand;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<std::uint64_t> Volume<Dev, Cache, Rt>::alloc_blocks_on(std::uint16_t device_id,
                                                               std::uint64_t count, AllocClass cls,
                                                               AllocStream stream) noexcept {
@@ -777,7 +871,15 @@ Result<std::uint64_t> Volume<Dev, Cache, Rt>::alloc_blocks_on(std::uint16_t devi
 
   SecondaryAllocSlot* slot = *slot_res;
   std::uint64_t lba = 0;
-  if (auto reused = slot->reusable_frees.alloc_first_fit(count)) {
+  bool has_excl = (m_alloc_exclude_dev == device_id) && (m_alloc_exclude_lo < m_alloc_exclude_hi);
+  if (has_excl) {
+    auto res = alloc_secondary_excluding(slot, desc.total_blocks, count);
+    if (!res) {
+      return std::unexpected(res.error());
+    }
+
+    lba = *res;
+  } else if (auto reused = slot->reusable_frees.alloc_first_fit(count)) {
     lba = *reused;
   } else {
     auto end = ulib::maths::checked_add(slot->next_alloc_lba, count);
@@ -802,13 +904,34 @@ template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<void> Volume<Dev, Cache, Rt>::free_blocks_on(std::uint16_t device_id,
                                                     std::uint64_t physical_lba,
                                                     std::uint64_t block_count,
-                                                    std::uint64_t ext_gen) noexcept {
+                                                    std::uint64_t ext_gen,
+                                                    bool check_refcount) noexcept {
   if (device_id == 0) {
-    return free_extent_blocks(physical_lba, block_count, ext_gen);
+    return free_extent_blocks(0, physical_lba, block_count, ext_gen, check_refcount);
   }
 
   if (physical_lba == 0 || block_count == 0) {
     return {};
+  }
+
+  if (check_refcount) {
+    RefcountKey rk{.device_id = device_id, .physical_lba = physical_lba};
+    RefcountVal cur{};
+    if (m_refcounts.get(rk, cur) && cur.refcount > 1) {
+      --cur.refcount;
+      if (cur.refcount <= 1) {
+        (void)m_refcounts.erase(rk);
+      } else if (!m_refcounts.insert(rk, cur)) {
+        return std::unexpected(FsError::OutOfMemory);
+      }
+
+      if (!m_dirty_refcounts.insert(rk, 1)) {
+        return std::unexpected(FsError::OutOfMemory);
+      }
+
+      m_refcounts_dirty = true;
+      return {};
+    }
   }
 
   if (m_active_snap_count > 0 && ext_gen < m_max_snap_extent_gen) {
@@ -898,7 +1021,8 @@ Result<void> Volume<Dev, Cache, Rt>::rebuild_secondary_allocators() noexcept {
           }
 
           auto dec = decode_val(raw);
-          if (!dec || dec->second.size() != sizeof(ExtentPtr)) {
+          auto de = dec ? decode_extent_payload(dec->second) : std::nullopt;
+          if (!dec || !de) {
             scan_err = FsError::CorruptNode;
             return false;
           }
@@ -907,22 +1031,21 @@ Result<void> Volume<Dev, Cache, Rt>::rebuild_secondary_allocators() noexcept {
             return true;
           }
 
-          ExtentPtr ext{};
-          std::memcpy(&ext, dec->second.data(), sizeof(ext));
-          if (ext.device_id == 0 || ext.physical_lba == 0 || ext.physical_len == 0) {
-            return true;
-          }
-
-          SecondaryAllocSlot* slot = nullptr;
-          if (m_sec_allocs.get(ext.device_id, slot) && slot != nullptr) {
-            if (auto c = slot->reusable_frees.carve(ext.physical_lba, extent_stored_blocks(ext));
-                !c) {
-              scan_err = c.error();
-              return false;
+          for_each_extent_stripe(*de, [&](std::uint8_t, std::uint16_t s_dev, std::uint64_t s_lba,
+                                          std::uint32_t s_blks) noexcept {
+            if (s_dev == 0 || s_lba == 0 || s_blks == 0 || scan_err != FsError::Ok) {
+              return;
             }
-          }
 
-          return true;
+            SecondaryAllocSlot* slot = nullptr;
+            if (m_sec_allocs.get(s_dev, slot) && slot != nullptr) {
+              if (auto c = slot->reusable_frees.carve(s_lba, s_blks); !c) {
+                scan_err = c.error();
+              }
+            }
+          });
+
+          return scan_err == FsError::Ok;
         });
     if (!r) {
       return r;
@@ -982,34 +1105,113 @@ Result<void> Volume<Dev, Cache, Rt>::rebuild_secondary_allocators() noexcept {
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
-void Volume<Dev, Cache, Rt>::commit_secondary_deferred_frees() noexcept {
-  m_sec_allocs.range(
-      1, std::numeric_limits<std::uint16_t>::max(),
-      [&](const std::uint16_t& id, SecondaryAllocSlot* slot) noexcept {
-        if (slot == nullptr || slot->deferred_frees.total_blocks() == 0) {
-          return true;
-        }
+void Volume<Dev, Cache, Rt>::discard_secondary_frees(std::uint16_t id,
+                                                     SecondaryAllocSlot* slot) noexcept {
+  if constexpr (MultiDeviceTransport<Dev>) {
+    std::uint32_t sec_sz = m_dev.device_sector_size(id);
+    if (sec_sz == 0 || sec_sz > BLOCK_SIZE || !ulib::maths::is_pow2(sec_sz)) {
+      return;
+    }
 
-        if constexpr (MultiDeviceTransport<Dev>) {
-          std::uint32_t sec_sz = m_dev.device_sector_size(id);
-          if (sec_sz > 0 && sec_sz <= BLOCK_SIZE && ulib::maths::is_pow2(sec_sz)) {
-            std::uint32_t spb = BLOCK_SIZE / sec_sz;
-            slot->deferred_frees.for_each(
-                [&](const std::uint64_t& lba, const std::uint64_t& count) noexcept {
-                  auto sec_lba = ulib::maths::checked_mul(lba, std::uint64_t{spb});
-                  auto sec_cnt = ulib::maths::checked_mul(count, std::uint64_t{spb});
-                  if (sec_lba && sec_cnt && *sec_cnt <= std::numeric_limits<std::uint32_t>::max()) {
-                    (void)m_dev.discard_device(id, *sec_lba, static_cast<std::uint32_t>(*sec_cnt));
-                  }
-
-                  return true;
-                });
+    std::uint32_t spb = BLOCK_SIZE / sec_sz;
+    slot->deferred_frees.for_each(
+        [&](const std::uint64_t& lba, const std::uint64_t& count) noexcept {
+          auto sec_lba = ulib::maths::checked_mul(lba, std::uint64_t{spb});
+          auto sec_cnt = ulib::maths::checked_mul(count, std::uint64_t{spb});
+          if (sec_lba && sec_cnt && *sec_cnt <= std::numeric_limits<std::uint32_t>::max()) {
+            (void)m_dev.discard_device(id, *sec_lba, static_cast<std::uint32_t>(*sec_cnt));
           }
+
+          return true;
+        });
+  } else {
+    (void)id;
+    (void)slot;
+  }
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+void Volume<Dev, Cache, Rt>::reset_secondary_zns_zones(std::uint16_t id,
+                                                       SecondaryAllocSlot* slot) noexcept {
+  if constexpr (MultiDeviceTransport<Dev> &&
+                requires(Dev& d, const Dev& cd, std::uint16_t did, std::uint64_t zlba) {
+                  { cd.zns_zone_sectors(did) } noexcept -> std::same_as<std::uint64_t>;
+                  { d.zone_reset_device(did, zlba) } noexcept -> std::same_as<Result<void>>;
+                }) {
+    if (m_active_snap_count != 0) {
+      return;
+    }
+
+    std::uint64_t zsecs = m_dev.zns_zone_sectors(id);
+    std::uint32_t sec_sz = m_dev.device_sector_size(id);
+    DeviceDescriptor desc{};
+    if (zsecs == 0 || sec_sz == 0 || sec_sz > BLOCK_SIZE || !ulib::maths::is_pow2(sec_sz) ||
+        !m_devices.get(id, desc)) {
+      return;
+    }
+
+    std::uint32_t spb = BLOCK_SIZE / sec_sz;
+    if ((zsecs % spb) != 0) {
+      return;
+    }
+
+    std::uint64_t zone_blocks = zsecs / spb;
+    if (zone_blocks == 0) {
+      return;
+    }
+
+    std::uint64_t last_zone = std::numeric_limits<std::uint64_t>::max();
+    slot->deferred_frees.for_each([&](const std::uint64_t& lba,
+                                      const std::uint64_t& count) noexcept {
+      if (count == 0) {
+        return true;
+      }
+
+      std::uint64_t z_lo = lba / zone_blocks;
+      std::uint64_t z_hi = (lba + count - 1) / zone_blocks;
+      for (std::uint64_t z = z_lo; z <= z_hi; ++z) {
+        if (z == last_zone) {
+          continue;
         }
 
-        (void)slot->reusable_frees.merge_from(slot->deferred_frees);
-        slot->deferred_frees.reset();
-        return true;
-      });
+        last_zone = z;
+        std::uint64_t z_start = z * zone_blocks;
+        auto z_end = ulib::maths::checked_add(z_start, zone_blocks);
+        if (z_start == 0 || !z_end || *z_end > desc.total_blocks) {
+          continue;
+        }
+
+        std::uint64_t alloc_end = std::min(*z_end, slot->next_alloc_lba);
+        if (alloc_end > z_start && !slot->reusable_frees.contains(z_start, alloc_end - z_start)) {
+          continue;
+        }
+
+        if (auto z_lba = ulib::maths::checked_mul(z_start, std::uint64_t{spb})) {
+          (void)m_dev.zone_reset_device(id, *z_lba);
+        }
+      }
+
+      return true;
+    });
+  } else {
+    (void)id;
+    (void)slot;
+  }
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+void Volume<Dev, Cache, Rt>::commit_secondary_deferred_frees() noexcept {
+  m_sec_allocs.range(1, std::numeric_limits<std::uint16_t>::max(),
+                     [&](const std::uint16_t& id, SecondaryAllocSlot* slot) noexcept {
+                       if (slot == nullptr || slot->deferred_frees.total_blocks() == 0) {
+                         return true;
+                       }
+
+                       discard_secondary_frees(id, slot);
+                       (void)slot->reusable_frees.merge_from(slot->deferred_frees);
+                       reset_secondary_zns_zones(id, slot);
+                       slot->deferred_frees.reset();
+                       return true;
+                     });
 }
 }  // namespace orbis

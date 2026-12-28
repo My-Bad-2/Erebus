@@ -310,6 +310,7 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
   IdentifyControllerInfo ctrl_info = parse_identify_controller(ctrl_raw, mpsmin);
   m_supports_flush = ctrl_info.supports_flush;
   m_supports_dsm = ctrl_info.supports_dsm;
+  m_supports_fdp = ctrl_info.supports_fdp;
   m_model = ctrl_info.model;
   m_max_transfer_bytes = ctrl_info.max_transfer_bytes != 0
                              ? std::min(BOUNCE_BYTES, ctrl_info.max_transfer_bytes)
@@ -334,6 +335,7 @@ sys::Result<void> NvmeController::probe_namespaces(std::uint32_t ctrl_index,
     rt::blk::DeviceFlags flags = rt::blk::DeviceFlags::None;
     if (m_supports_flush) flags = flags | rt::blk::DeviceFlags::SupportsFlush;
     if (m_supports_dsm) flags = flags | rt::blk::DeviceFlags::SupportsDiscard;
+    if (m_supports_fdp) flags = flags | rt::blk::DeviceFlags::SupportsFdp;
     flags = flags | rt::blk::DeviceFlags::SupportsFua;
 
     rt::blk::DeviceInfo info{
@@ -480,8 +482,10 @@ sys::Result<void> NvmeController::execute_zero_copy(std::uint32_t nsid, std::uin
       prp2 = m_zc_prp_buf.device_addr();
     }
 
-    SqEntry cmd =
-        SqEntry::rw(is_write, nsid, start_lba + done_blocks, chunk_blocks, prp1, prp2, fua);
+    bool use_fdp =
+        is_write && m_supports_fdp && rt::blk::has_flag(req.flags, rt::blk::IoFlags::PlacementHint);
+    SqEntry cmd = SqEntry::rw(is_write, nsid, start_lba + done_blocks, chunk_blocks, prp1, prp2,
+                              fua, use_fdp, req.placement_handle);
     auto res = submit_sync(m_io, cmd, use_irq);
     if (!res) [[unlikely]] {
       return std::unexpected(res.error());
@@ -802,7 +806,10 @@ sys::Result<std::uint32_t> NvmeController::execute_io(std::uint32_t nsid,
       std::memcpy(m_bounce_buf.virt(), req.data.data() + byte_off, chunk_bytes);
     }
 
-    SqEntry cmd = SqEntry::rw(is_write, nsid, lba, chunk_blocks, 0, 0, fua);
+    bool use_fdp =
+        is_write && m_supports_fdp && rt::blk::has_flag(req.flags, rt::blk::IoFlags::PlacementHint);
+    SqEntry cmd =
+        SqEntry::rw(is_write, nsid, lba, chunk_blocks, 0, 0, fua, use_fdp, req.placement_handle);
     set_bounce_prps(cmd, chunk_bytes);
 
     auto res = submit_sync(m_io, cmd, use_irq);

@@ -37,20 +37,22 @@ void Backend::invalidate_backing_vmo(std::uint64_t ino) noexcept {
 void Backend::clear_backing_vmos(bool secure_zero) noexcept {
   while (BackingVmoEntry* e = m_backing_vmos.first()) {
     m_backing_vmos.erase(*e);
-    if (!e->vmo.is_null()) {
-      if (secure_zero && e->vmo_pages > 0) {
-        if (auto mapped =
-                sys::mem::map_object(e->vmo, sys::AccessFlags::ReadWrite, 0, e->vmo_pages)) {
-          ulib::crypto::secure_zero(std::span<std::byte>{static_cast<std::byte*>(*mapped),
-                                                         e->vmo_pages * sys::PAGE_SIZE});
-          (void)sys::mem::unmap(*mapped);
-        }
-      }
-
-      (void)sys::cap::remove(sys::NULL_CAP, e->vmo);
+    sys::CapId vmo = e->vmo;
+    std::size_t pages = e->vmo_pages;
+    delete e;
+    if (vmo.is_null()) {
+      continue;
     }
 
-    delete e;
+    if (secure_zero && pages > 0) {
+      if (auto mapped = sys::mem::map_object(vmo, sys::AccessFlags::ReadWrite, 0, pages)) {
+        ulib::crypto::secure_zero(
+            std::span<std::byte>{static_cast<std::byte*>(*mapped), pages * sys::PAGE_SIZE});
+        (void)sys::mem::unmap(*mapped);
+      }
+    }
+
+    (void)sys::cap::remove(sys::NULL_CAP, vmo);
   }
 }
 
@@ -61,25 +63,64 @@ void Backend::lock_volume_and_scrub_caches() noexcept {
   m_cache.purge_pool_secure();
 }
 
-sys::Result<std::uint64_t> Backend::resolve_path_depth(std::uint64_t dir_node_id,
-                                                       std::string_view rel_path, bool follow_last,
-                                                       std::uint32_t depth) noexcept {
+sys::Result<std::uint64_t> Backend::follow_symlink_step(std::optional<std::uint32_t> snap_id,
+                                                        std::uint64_t dir_ino,
+                                                        std::uint64_t link_ino,
+                                                        std::uint32_t depth) noexcept {
+  if (depth >= MAX_SYMLINK_DEPTH) [[unlikely]] {
+    return std::unexpected(sys::Error::InvalidState);
+  }
+
+  std::array<char, rt::vfs::MAX_PATH> target_buf{};
+  auto n = snap_id ? m_vol.readlink_in_snapshot(*snap_id, link_ino, target_buf)
+                   : m_vol.readlink(link_ino, target_buf);
+  if (!n) {
+    return std::unexpected(to_sys_error(n.error()));
+  }
+
+  std::string_view target{target_buf.data(), *n};
+  bool is_abs = target.starts_with('/');
+  std::uint64_t base_dir = is_abs ? orbis::ROOT_INODE_ID : dir_ino;
+
+  std::array<char, rt::vfs::MAX_PATH + 1> abs_buf{};
+  std::string_view raw_target = target;
+  if (!is_abs) {
+    if (target.size() > rt::vfs::MAX_PATH) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    abs_buf[0] = '/';
+    std::memcpy(abs_buf.data() + 1, target.data(), target.size());
+    raw_target = std::string_view{abs_buf.data(), target.size() + 1};
+  }
+
+  std::array<char, rt::vfs::MAX_PATH> canon_buf{};
+  auto canon_len = rt::vfs::canonicalize_path(raw_target, canon_buf);
+  if (!canon_len) {
+    return std::unexpected(canon_len.error());
+  }
+
+  return resolve_path_common(snap_id, base_dir, std::string_view{canon_buf.data(), *canon_len},
+                             /*follow_last=*/true, depth + 1);
+}
+
+sys::Result<std::uint64_t> Backend::resolve_path_common(std::optional<std::uint32_t> snap_id,
+                                                        std::uint64_t dir_node_id,
+                                                        std::string_view rel_path, bool follow_last,
+                                                        std::uint32_t depth) noexcept {
   if (!rt::vfs::is_canonical_path(rel_path)) [[unlikely]] {
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
   std::uint64_t cur = to_ino(dir_node_id);
   if (rel_path == "/") {
-    auto st = m_vol.stat(cur);
+    auto st = snap_id ? m_vol.stat_in_snapshot(*snap_id, cur) : m_vol.stat(cur);
     if (!st) {
       return std::unexpected(to_sys_error(st.error()));
     }
 
-    if (!st->is_dir()) [[unlikely]] {
-      return std::unexpected(sys::Error::InvalidArgument);
-    }
-
-    return cur;
+    return st->is_dir() ? sys::Result<std::uint64_t>{cur}
+                        : std::unexpected(sys::Error::InvalidArgument);
   }
 
   std::size_t pos = 1;
@@ -88,60 +129,27 @@ sys::Result<std::uint64_t> Backend::resolve_path_depth(std::uint64_t dir_node_id
     bool is_last = (slash == std::string_view::npos);
     std::string_view comp = is_last ? rel_path.substr(pos) : rel_path.substr(pos, slash - pos);
 
-    auto next = m_vol.lookup(cur, comp);
+    auto next = snap_id ? m_vol.lookup_in_snapshot(*snap_id, cur, comp) : m_vol.lookup(cur, comp);
     if (!next) {
       return std::unexpected(to_sys_error(next.error()));
     }
 
-    if (!is_last || follow_last) {
-      auto st = m_vol.stat(*next);
-      if (!st) {
-        return std::unexpected(to_sys_error(st.error()));
+    if (is_last && !follow_last) {
+      return *next;
+    }
+
+    auto st = snap_id ? m_vol.stat_in_snapshot(*snap_id, *next) : m_vol.stat(*next);
+    if (!st) {
+      return std::unexpected(to_sys_error(st.error()));
+    }
+
+    if (st->is_symlink()) {
+      auto resolved = follow_symlink_step(snap_id, cur, *next, depth);
+      if (!resolved) {
+        return std::unexpected(resolved.error());
       }
 
-      if (st->is_symlink()) {
-        if (depth >= MAX_SYMLINK_DEPTH) [[unlikely]] {
-          return std::unexpected(sys::Error::InvalidState);
-        }
-
-        std::array<char, rt::vfs::MAX_PATH> target_buf{};
-        auto n = m_vol.readlink(*next, target_buf);
-        if (!n) {
-          return std::unexpected(to_sys_error(n.error()));
-        }
-
-        std::string_view target{target_buf.data(), *n};
-        bool is_abs = target.starts_with('/');
-        std::uint64_t base_dir = is_abs ? orbis::ROOT_INODE_ID : cur;
-
-        std::array<char, rt::vfs::MAX_PATH + 1> abs_buf{};
-        std::string_view raw_target = target;
-        if (!is_abs) {
-          if (target.size() > rt::vfs::MAX_PATH) [[unlikely]] {
-            return std::unexpected(sys::Error::InvalidArgument);
-          }
-
-          abs_buf[0] = '/';
-          std::memcpy(abs_buf.data() + 1, target.data(), target.size());
-          raw_target = std::string_view{abs_buf.data(), target.size() + 1};
-        }
-
-        std::array<char, rt::vfs::MAX_PATH> canon_buf{};
-        auto canon_len = rt::vfs::canonicalize_path(raw_target, canon_buf);
-        if (!canon_len) {
-          return std::unexpected(canon_len.error());
-        }
-
-        auto resolved = resolve_path_depth(base_dir, std::string_view{canon_buf.data(), *canon_len},
-                                           true, depth + 1);
-        if (!resolved) {
-          return std::unexpected(resolved.error());
-        }
-
-        cur = *resolved;
-      } else {
-        cur = *next;
-      }
+      cur = *resolved;
     } else {
       cur = *next;
     }
@@ -154,6 +162,12 @@ sys::Result<std::uint64_t> Backend::resolve_path_depth(std::uint64_t dir_node_id
   }
 
   return cur;
+}
+
+sys::Result<std::uint64_t> Backend::resolve_path_depth(std::uint64_t dir_node_id,
+                                                       std::string_view rel_path, bool follow_last,
+                                                       std::uint32_t depth) noexcept {
+  return resolve_path_common(std::nullopt, dir_node_id, rel_path, follow_last, depth);
 }
 
 sys::Result<std::uint64_t> Backend::resolve_path(std::uint64_t dir_node_id,
@@ -207,90 +221,40 @@ rt::vfs::FsInfoReply Backend::info() const noexcept {
   };
 }
 
-sys::Result<vfs_server::BackendOpenResult> Backend::open(std::uint64_t dir_node_id,
-                                                         std::string_view rel_path, Rights rights,
-                                                         OpenDisposition disposition,
-                                                         std::uint32_t mode) noexcept {
-  (void)rights;
-  if (!rt::vfs::is_valid_disposition(disposition)) [[unlikely]] {
-    return std::unexpected(sys::Error::InvalidFlags);
+sys::Result<vfs_server::BackendOpenResult> Backend::open_root_dir(
+    std::uint64_t dir_node_id, OpenDisposition disposition) noexcept {
+  if (disposition == OpenDisposition::CreateNew || disposition == OpenDisposition::TruncateExisting)
+      [[unlikely]] {
+    return std::unexpected(sys::Error::InvalidState);
   }
 
-  if (rel_path == "/") {
-    if (disposition == OpenDisposition::CreateNew ||
-        disposition == OpenDisposition::TruncateExisting) [[unlikely]] {
-      return std::unexpected(sys::Error::InvalidState);
-    }
-
-    std::uint64_t ino = to_ino(dir_node_id);
-    auto st = m_vol.stat(ino);
-    if (!st) {
-      return std::unexpected(to_sys_error(st.error()));
-    }
-
-    if (!st->is_dir()) [[unlikely]] {
-      return std::unexpected(sys::Error::InvalidArgument);
-    }
-
-    if (auto opened = m_vol.open_inode(ino); !opened) {
-      return std::unexpected(to_sys_error(opened.error()));
-    }
-
-    return vfs_server::BackendOpenResult{
-        .status = OpenStatus::Opened,
-        .node_id = ino,
-        .stat = make_stat(*st),
-    };
+  std::uint64_t ino = to_ino(dir_node_id);
+  auto st = m_vol.stat(ino);
+  if (!st) {
+    return std::unexpected(to_sys_error(st.error()));
   }
 
-  auto parent_res = resolve_parent(dir_node_id, rel_path);
-  if (!parent_res) {
-    return std::unexpected(parent_res.error());
+  if (!st->is_dir()) [[unlikely]] {
+    return std::unexpected(sys::Error::InvalidArgument);
   }
 
-  auto [parent_ino, leaf] = *parent_res;
+  if (auto opened = m_vol.open_inode(ino); !opened) {
+    return std::unexpected(to_sys_error(opened.error()));
+  }
+
+  return vfs_server::BackendOpenResult{
+      .status = OpenStatus::Opened,
+      .node_id = ino,
+      .stat = make_stat(*st),
+  };
+}
+
+sys::Result<std::pair<std::uint64_t, bool>> Backend::resolve_open_target(
+    std::uint64_t parent_ino, std::string_view leaf, OpenDisposition disposition,
+    std::uint32_t mode, bool& created_new) noexcept {
+  created_new = false;
   auto existing = m_vol.lookup(parent_ino, leaf);
-
-  std::uint64_t target_ino = 0;
-  bool created_new = false;
-  bool do_truncate = false;
-
-  if (existing) {
-    if (disposition == OpenDisposition::CreateNew) {
-      return std::unexpected(sys::Error::InvalidState);
-    }
-
-    target_ino = *existing;
-    auto st = m_vol.stat(target_ino);
-    if (!st) {
-      return std::unexpected(to_sys_error(st.error()));
-    }
-
-    if (st->is_symlink()) {
-      std::array<char, rt::vfs::MAX_PATH + 1> leaf_buf{};
-      leaf_buf[0] = '/';
-      std::memcpy(leaf_buf.data() + 1, leaf.data(), leaf.size());
-      auto followed = resolve_path_depth(
-          parent_ino, std::string_view{leaf_buf.data(), leaf.size() + 1}, /*follow_last=*/true, 0);
-      if (!followed) {
-        return std::unexpected(followed.error());
-      }
-
-      target_ino = *followed;
-      st = m_vol.stat(target_ino);
-      if (!st) {
-        return std::unexpected(to_sys_error(st.error()));
-      }
-    }
-
-    if (disposition == OpenDisposition::TruncateExisting) {
-      if (!st->is_reg()) {
-        return std::unexpected(sys::Error::InvalidArgument);
-      }
-
-      do_truncate = true;
-    }
-  } else {
+  if (!existing) {
     if (existing.error() != orbis::FsError::NotFound) {
       return std::unexpected(to_sys_error(existing.error()));
     }
@@ -305,10 +269,70 @@ sys::Result<vfs_server::BackendOpenResult> Backend::open(std::uint64_t dir_node_
       return std::unexpected(to_sys_error(created.error()));
     }
 
-    target_ino = *created;
     created_new = true;
+    return std::pair{*created, false};
   }
 
+  if (disposition == OpenDisposition::CreateNew) {
+    return std::unexpected(sys::Error::InvalidState);
+  }
+
+  std::uint64_t target_ino = *existing;
+  auto st = m_vol.stat(target_ino);
+  if (!st) {
+    return std::unexpected(to_sys_error(st.error()));
+  }
+
+  if (st->is_symlink()) {
+    std::array<char, rt::vfs::MAX_PATH + 1> leaf_buf{};
+    leaf_buf[0] = '/';
+    std::memcpy(leaf_buf.data() + 1, leaf.data(), leaf.size());
+    auto followed = resolve_path_depth(
+        parent_ino, std::string_view{leaf_buf.data(), leaf.size() + 1}, /*follow_last=*/true, 0);
+    if (!followed) {
+      return std::unexpected(followed.error());
+    }
+
+    target_ino = *followed;
+    st = m_vol.stat(target_ino);
+    if (!st) {
+      return std::unexpected(to_sys_error(st.error()));
+    }
+  }
+
+  if (disposition == OpenDisposition::TruncateExisting && !st->is_reg()) {
+    return std::unexpected(sys::Error::InvalidArgument);
+  }
+
+  return std::pair{target_ino, disposition == OpenDisposition::TruncateExisting};
+}
+
+sys::Result<vfs_server::BackendOpenResult> Backend::open(std::uint64_t dir_node_id,
+                                                         std::string_view rel_path, Rights rights,
+                                                         OpenDisposition disposition,
+                                                         std::uint32_t mode) noexcept {
+  (void)rights;
+  if (!rt::vfs::is_valid_disposition(disposition)) [[unlikely]] {
+    return std::unexpected(sys::Error::InvalidFlags);
+  }
+
+  if (rel_path == "/") {
+    return open_root_dir(dir_node_id, disposition);
+  }
+
+  auto parent_res = resolve_parent(dir_node_id, rel_path);
+  if (!parent_res) {
+    return std::unexpected(parent_res.error());
+  }
+
+  auto [parent_ino, leaf] = *parent_res;
+  bool created_new = false;
+  auto resolved = resolve_open_target(parent_ino, leaf, disposition, mode, created_new);
+  if (!resolved) {
+    return std::unexpected(resolved.error());
+  }
+
+  auto [target_ino, do_truncate] = *resolved;
   // Acquire the open reference before truncating so an OOM in open_inode never wipes existing data.
   if (auto opened = m_vol.open_inode(target_ino); !opened) {
     if (created_new) {

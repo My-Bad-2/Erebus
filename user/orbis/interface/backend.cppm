@@ -342,6 +342,15 @@ class Backend final : public vfs_server::FsBackend {
   [[nodiscard]] const SnapRefEntry* find_snap_ref(std::uint32_t snap_id) const noexcept;
   void clear_snap_refs() noexcept;
 
+  [[nodiscard]] sys::Result<std::uint64_t> follow_symlink_step(std::optional<std::uint32_t> snap_id,
+                                                               std::uint64_t dir_ino,
+                                                               std::uint64_t link_ino,
+                                                               std::uint32_t depth) noexcept;
+  [[nodiscard]] sys::Result<std::uint64_t> resolve_path_common(std::optional<std::uint32_t> snap_id,
+                                                               std::uint64_t dir_node_id,
+                                                               std::string_view rel_path,
+                                                               bool follow_last,
+                                                               std::uint32_t depth) noexcept;
   [[nodiscard]] sys::Result<std::uint64_t> resolve_path_depth(std::uint64_t dir_node_id,
                                                               std::string_view rel_path,
                                                               bool follow_last,
@@ -349,6 +358,11 @@ class Backend final : public vfs_server::FsBackend {
   [[nodiscard]] sys::Result<std::uint64_t> resolve_path_in_snapshot_depth(
       std::uint32_t snap_id, std::uint64_t dir_node_id, std::string_view rel_path, bool follow_last,
       std::uint32_t depth) noexcept;
+  [[nodiscard]] sys::Result<vfs_server::BackendOpenResult> open_root_dir(
+      std::uint64_t dir_node_id, rt::vfs::OpenDisposition disposition) noexcept;
+  [[nodiscard]] sys::Result<std::pair<std::uint64_t, bool>> resolve_open_target(
+      std::uint64_t parent_ino, std::string_view leaf, rt::vfs::OpenDisposition disposition,
+      std::uint32_t mode, bool& created_new) noexcept;
 
   [[nodiscard]] sys::Result<rt::vfs::BackingVmo> build_ephemeral_backing_vmo(
       std::uint64_t ino, const orbis::InodeVal& st, rt::vfs::Rights rights) noexcept;
@@ -508,4 +522,340 @@ class SnapshotBackend final : public vfs_server::FsBackend {
     return std::unexpected(sys::Error::AccessDenied);
   }
 };
+
+struct SecondaryBindSummary {
+  std::size_t attached_existing{0};
+  std::size_t registered_new{0};
+  std::size_t marked_offline{0};
+  std::size_t detached_missing{0};
+  std::size_t reonline_existing{0};
+  bool synced{false};
+};
+
+namespace detail {
+[[nodiscard]] inline bool is_nonzero_uuid(const std::array<std::uint8_t, 16>& uuid) noexcept {
+  for (std::uint8_t b : uuid) {
+    if (b != 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+[[nodiscard]] inline orbis::DeviceCapFlags device_caps_from_blk_flags(
+    rt::blk::DeviceFlags flags) noexcept {
+  orbis::DeviceCapFlags caps = orbis::DeviceCapFlags::None;
+  if (rt::blk::has_flag(flags, rt::blk::DeviceFlags::SupportsDiscard)) {
+    caps = caps | orbis::DeviceCapFlags::Trim;
+  }
+
+  if (!rt::blk::has_flag(flags, rt::blk::DeviceFlags::SupportsFua)) {
+    caps = caps | orbis::DeviceCapFlags::VolatileCache;
+  }
+
+  if (rt::blk::has_flag(flags, rt::blk::DeviceFlags::SupportsFdp)) {
+    caps = caps | orbis::DeviceCapFlags::Fdp;
+  }
+
+  return caps;
+}
+
+[[nodiscard]] inline std::optional<std::size_t> find_matching_part_by_uuid(
+    std::span<const rt::blk::DeviceInfo> parts, ulib::Vector<std::uint8_t>& consumed,
+    const orbis::Uuid& uuid) noexcept {
+  for (std::size_t i = 0; i < parts.size() && i < consumed.size(); ++i) {
+    if (consumed[i] != 0) {
+      continue;
+    }
+
+    if (is_nonzero_uuid(parts[i].unique_guid) &&
+        std::bit_cast<orbis::Uuid>(parts[i].unique_guid) == uuid) {
+      consumed[i] = 1;
+      return i;
+    }
+  }
+
+  return std::nullopt;
+}
+
+template <typename OpenFn>
+[[nodiscard]] inline bool attach_verified_secondary_device(BlkTransport& transport,
+                                                           const rt::blk::DeviceInfo& part,
+                                                           const orbis::DeviceDescriptor& desc,
+                                                           OpenFn&& open_device,
+                                                           const char* log_prefix) noexcept {
+  auto sec_opened = open_device(part.device_id);
+  if (!sec_opened) {
+    rt::log::warn("{}failed to open secondary device '{}' (id={}) for pool id {}: {}", log_prefix,
+                  part.name_view(), part.device_id, desc.device_id,
+                  sys::to_string(sec_opened.error()));
+    return false;
+  }
+
+  if (auto att = transport.attach_device(desc.device_id, *sec_opened); !att) {
+    rt::log::warn("{}failed to attach secondary device '{}' at pool id {}: {}", log_prefix,
+                  part.name_view(), desc.device_id, sys::to_string(att.error()));
+    return false;
+  }
+
+  std::uint32_t sec_sz = transport.device_sector_size(desc.device_id);
+  std::uint64_t spb =
+      (sec_sz > 0 && sec_sz <= orbis::BLOCK_SIZE) ? (orbis::BLOCK_SIZE / sec_sz) : 0;
+  std::uint64_t dev_blocks = spb > 0 ? (transport.device_total_sectors(desc.device_id) / spb) : 0;
+  if (sec_sz != desc.sector_size || dev_blocks < desc.total_blocks) {
+    rt::log::warn(
+        "{}geometry mismatch for secondary device '{}' at pool id {} (got {}x{} B, "
+        "expected >={}x{} B); detaching",
+        log_prefix, part.name_view(), desc.device_id, dev_blocks, sec_sz, desc.total_blocks,
+        desc.sector_size);
+    transport.detach_device(desc.device_id);
+    return false;
+  }
+
+  return true;
+}
+
+[[nodiscard]] inline std::optional<std::uint16_t> allocate_pool_device_id(
+    const Backend::VolumeType& vol, const BlkTransport& transport,
+    std::uint32_t& next_id) noexcept {
+  while (next_id <= std::numeric_limits<std::uint16_t>::max()) {
+    auto cand = static_cast<std::uint16_t>(next_id);
+    if (!vol.device_descriptor(cand) && !transport.is_device_open(cand)) {
+      return cand;
+    }
+
+    ++next_id;
+  }
+
+  return std::nullopt;
+}
+
+template <typename OpenFn>
+inline void register_new_secondary_devices(Backend& backend,
+                                           const rt::blk::DeviceInfo& primary_info,
+                                           std::span<const rt::blk::DeviceInfo> secondary_parts,
+                                           const ulib::Vector<std::uint8_t>& consumed,
+                                           bool require_nonzero_uuid, OpenFn&& open_device,
+                                           SecondaryBindSummary& summary, bool& dirty) noexcept {
+  if (backend.is_read_only()) {
+    return;
+  }
+
+  auto& vol = backend.volume();
+  auto& transport = backend.transport();
+  std::uint32_t next_id = 1;
+
+  for (std::size_t i = 0; i < secondary_parts.size() && i < consumed.size(); ++i) {
+    if (consumed[i] != 0) {
+      continue;
+    }
+
+    const auto& part = secondary_parts[i];
+    if (require_nonzero_uuid && !is_nonzero_uuid(part.unique_guid)) {
+      continue;
+    }
+
+    if (is_nonzero_uuid(primary_info.unique_guid) && part.unique_guid == primary_info.unique_guid) {
+      continue;
+    }
+
+    auto dev_id = allocate_pool_device_id(vol, transport, next_id);
+    if (!dev_id) {
+      rt::log::warn("no free pool device IDs remaining for '{}'", part.name_view());
+      return;
+    }
+
+    auto sec_opened = open_device(part.device_id);
+    if (!sec_opened) {
+      rt::log::warn("failed to open new secondary device '{}' (id={}): {}", part.name_view(),
+                    part.device_id, sys::to_string(sec_opened.error()));
+      continue;
+    }
+
+    if (auto att = transport.attach_device(*dev_id, *sec_opened); !att) {
+      rt::log::warn("failed to attach new secondary device '{}' at pool id {}: {}",
+                    part.name_view(), *dev_id, sys::to_string(att.error()));
+      continue;
+    }
+
+    std::uint32_t sec_sz = transport.device_sector_size(*dev_id);
+    if (sec_sz == 0) {
+      transport.detach_device(*dev_id);
+      continue;
+    }
+
+    std::uint64_t spb = orbis::BLOCK_SIZE / sec_sz;
+    orbis::DeviceDescriptor desc{};
+    desc.device_id = *dev_id;
+    desc.tier = orbis::DeviceTier::CapacityHdd;
+    desc.state = orbis::DeviceState::Online;
+    desc.caps = device_caps_from_blk_flags(part.flags);
+    desc.total_blocks = transport.device_total_sectors(*dev_id) / spb;
+    desc.sector_size = sec_sz;
+    desc.dev_uuid = std::bit_cast<orbis::Uuid>(part.unique_guid);
+
+    if (auto reg = vol.register_device(desc); !reg) {
+      rt::log::warn("failed to register new pool device {} (fs_err={})", *dev_id,
+                    static_cast<unsigned>(reg.error()));
+      transport.detach_device(*dev_id);
+      continue;
+    }
+
+    rt::log::info("registered new secondary device '{}' as pool id {} ({} sectors x {} B)",
+                  part.name_view(), *dev_id, part.block_count, part.block_size);
+    ++summary.registered_new;
+    dirty = true;
+    ++next_id;
+  }
+}
+
+[[nodiscard]] inline ulib::Vector<orbis::DeviceDescriptor> collect_persisted_secondary_devices(
+    const Backend::VolumeType& vol) noexcept {
+  ulib::Vector<orbis::DeviceDescriptor> persisted{};
+  vol.for_each_device([&](const orbis::DeviceDescriptor& desc) noexcept {
+    if (desc.device_id != 0) {
+      (void)persisted.push_back(desc);
+    }
+
+    return true;
+  });
+  return persisted;
+}
+
+[[nodiscard]] inline ulib::Vector<std::uint8_t> init_consumed_flags(std::size_t count) noexcept {
+  ulib::Vector<std::uint8_t> consumed{};
+  for (std::size_t i = 0; i < count; ++i) {
+    if (!consumed.push_back(0)) {
+      break;
+    }
+  }
+
+  return consumed;
+}
+}  // namespace detail
+
+// Matches secondary partitions to persisted DeviceDescriptors by dev_uuid (never enumeration
+// order). Marks missing previously-registered devices Offline, assigns fresh unused IDs to
+// genuinely new partitions, and syncs once if pool metadata changed.
+template <typename OpenFn>
+SecondaryBindSummary bind_secondary_pool_devices(
+    Backend& backend, const rt::blk::DeviceInfo& primary_info,
+    std::span<const rt::blk::DeviceInfo> secondary_parts, OpenFn&& open_device) noexcept {
+  SecondaryBindSummary summary{};
+  auto& vol = backend.volume();
+  auto& transport = backend.transport();
+  auto persisted = detail::collect_persisted_secondary_devices(vol);
+  auto consumed = detail::init_consumed_flags(secondary_parts.size());
+  bool dirty = false;
+
+  // Pass 1: re-attach persisted secondary devices strictly by dev_uuid.
+  for (const orbis::DeviceDescriptor& desc : persisted) {
+    bool attached = transport.is_device_open(desc.device_id);
+    auto idx = attached
+                   ? std::nullopt
+                   : detail::find_matching_part_by_uuid(secondary_parts, consumed, desc.dev_uuid);
+    if (idx) {
+      const auto& part = secondary_parts[*idx];
+      attached = detail::attach_verified_secondary_device(transport, part, desc, open_device, "");
+      if (attached) {
+        ++summary.attached_existing;
+        rt::log::info("attached secondary device '{}' as persisted pool id {}{}", part.name_view(),
+                      desc.device_id,
+                      desc.state == orbis::DeviceState::Offline ? " (persisted offline)" : "");
+      }
+    }
+
+    if (attached || desc.state == orbis::DeviceState::Offline) {
+      continue;
+    }
+
+    rt::log::warn("persisted secondary pool device {} is missing; marking offline", desc.device_id);
+    if (!backend.is_read_only()) {
+      if (auto st = vol.set_device_state(desc.device_id, orbis::DeviceState::Offline); st) {
+        dirty = true;
+        ++summary.marked_offline;
+      } else {
+        rt::log::warn("failed to mark pool device {} offline (fs_err={})", desc.device_id,
+                      static_cast<unsigned>(st.error()));
+      }
+    }
+  }
+
+  // Pass 2: assign fresh unused pool IDs to genuinely new secondary partitions.
+  detail::register_new_secondary_devices(backend, primary_info, secondary_parts, consumed,
+                                         /*require_nonzero_uuid=*/false, open_device, summary,
+                                         dirty);
+
+  // Pass 3: persist updated device table once.
+  if (dirty && !backend.is_read_only()) {
+    if (auto s = vol.sync(); !s) {
+      rt::log::warn("failed to sync updated pool device table (fs_err={})",
+                    static_cast<unsigned>(s.error()));
+    } else {
+      summary.synced = true;
+    }
+  }
+
+  return summary;
+}
+
+// Reconciles live hotplug device arrivals and removals against persisted DeviceDescriptors
+// strictly by dev_uuid.
+template <typename OpenFn>
+SecondaryBindSummary reconcile_secondary_pool_devices(
+    Backend& backend, const rt::blk::DeviceInfo& primary_info,
+    std::span<const rt::blk::DeviceInfo> secondary_parts, OpenFn&& open_device) noexcept {
+  SecondaryBindSummary summary{};
+  auto& vol = backend.volume();
+  auto& transport = backend.transport();
+  auto persisted = detail::collect_persisted_secondary_devices(vol);
+  auto consumed = detail::init_consumed_flags(secondary_parts.size());
+  bool dirty = false;
+
+  // Pass 1: match persisted secondary devices against currently present partitions by dev_uuid.
+  for (const orbis::DeviceDescriptor& desc : persisted) {
+    auto match_idx = detail::find_matching_part_by_uuid(secondary_parts, consumed, desc.dev_uuid);
+    bool is_open = transport.is_device_open(desc.device_id);
+    if (!match_idx) {
+      if (is_open) {
+        transport.detach_device(desc.device_id);
+        ++summary.detached_missing;
+      }
+
+      if (desc.state != orbis::DeviceState::Offline && !backend.is_read_only() &&
+          vol.set_device_state(desc.device_id, orbis::DeviceState::Offline)) {
+        dirty = true;
+        ++summary.marked_offline;
+      }
+
+      continue;
+    }
+
+    if (!is_open) {
+      is_open = detail::attach_verified_secondary_device(transport, secondary_parts[*match_idx],
+                                                         desc, open_device, "hotplug: ");
+      if (is_open) {
+        ++summary.attached_existing;
+      }
+    }
+
+    if (is_open && desc.state == orbis::DeviceState::Offline && !backend.is_read_only() &&
+        vol.set_device_state(desc.device_id, orbis::DeviceState::Online)) {
+      dirty = true;
+      ++summary.reonline_existing;
+    }
+  }
+
+  // Pass 2: register any newly arrived secondary partitions with fresh unused IDs.
+  detail::register_new_secondary_devices(backend, primary_info, secondary_parts, consumed,
+                                         /*require_nonzero_uuid=*/true, open_device, summary,
+                                         dirty);
+
+  if (dirty && !backend.is_read_only() && vol.sync()) {
+    summary.synced = true;
+  }
+
+  return summary;
+}
 }  // namespace user::orbis_srv

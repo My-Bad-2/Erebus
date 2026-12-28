@@ -14,6 +14,10 @@ BlockManagerService::BlockManagerService(sys::CapId probe_notif) noexcept
     : m_probe_notif(probe_notif) {}
 
 BlockManagerService::~BlockManagerService() noexcept {
+  while (WatchEntry* w = m_watchers.first()) {
+    erase_watcher(w);
+  }
+
   while (DeviceEntry* dev = m_devices.first()) {
     erase_device(dev);
   }
@@ -25,6 +29,44 @@ BlockManagerService::~BlockManagerService() noexcept {
     }
 
     delete drv;
+  }
+}
+
+BlockManagerService::WatchEntry* BlockManagerService::find_watcher(
+    std::uint32_t watch_id) noexcept {
+  WatchEntry* candidate = m_watchers.lower_bound(
+      watch_id,
+      [](const WatchEntry& item, std::uint32_t key) noexcept { return item.watch_id < key; });
+  return (candidate != nullptr && candidate->watch_id == watch_id) ? candidate : nullptr;
+}
+
+void BlockManagerService::erase_watcher(WatchEntry* w) noexcept {
+  m_watchers.erase(*w);
+  if (!w->notif.is_null()) {
+    (void)sys::cap::remove(sys::NULL_CAP, w->notif);
+  }
+
+  delete w;
+}
+
+void BlockManagerService::notify_watchers() noexcept {
+  ulib::Vector<sys::CapId> caps{};
+  {
+    rt::LockGuard guard{m_lock};
+    for (const WatchEntry* w = m_watchers.first(); w != nullptr; w = WatchTree::next(*w)) {
+      if (!w->notif.is_null()) {
+        if (auto dup = sys::cap::copy(sys::NULL_CAP, w->notif, sys::NULL_CAP)) {
+          if (!caps.push_back(*dup)) {
+            (void)sys::cap::remove(sys::NULL_CAP, *dup);
+          }
+        }
+      }
+    }
+  }
+
+  for (sys::CapId c : caps) {
+    (void)sys::ipc::signal(c);
+    (void)sys::cap::remove(sys::NULL_CAP, c);
   }
 }
 
@@ -308,11 +350,22 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
       }
 
       ulib::Vector<sys::CapId> active_driver_eps{};
+      bool removed_any_devices = false;
       {
         rt::LockGuard guard{m_lock};
+        for (WatchEntry* w = m_watchers.first(); w != nullptr;) {
+          WatchEntry* next = WatchTree::next(*w);
+          if (w->owner_badge == body->owner_badge) {
+            erase_watcher(w);
+          }
+
+          w = next;
+        }
+
         for (DriverEntry* drv = m_drivers.first(); drv != nullptr;) {
           DriverEntry* next = DriverTree::next(*drv);
           if (drv->owner_badge == body->owner_badge) {
+            removed_any_devices = true;
             erase_driver(drv);
           } else if (!drv->endpoint.is_null()) {
             // Duplicate cap under m_lock so a concurrent ReleaseOwner cannot remove it mid-RPC.
@@ -327,10 +380,137 @@ rt::rpc::Reply BlockManagerService::handle(const rt::rpc::Request& req) noexcept
         }
       }
 
+      if (removed_any_devices) {
+        notify_watchers();
+      }
+
       // Forward ReleaseOwner outside m_lock so a slow driver cannot stall discovery.
       for (sys::CapId ep : active_driver_eps) {
         (void)rt::blk::DriverClient{ep}.release_owner(body->owner_badge);
         (void)sys::cap::remove(sys::NULL_CAP, ep);
+      }
+
+      return Reply::ok();
+    }
+
+    case MgrOp::WatchDevices: {
+      sys::CapId notif = req.cap(0);
+      if (notif.is_null()) [[unlikely]] {
+        req.release_caps(0);
+        return Reply::error(sys::Error::InvalidArgument);
+      }
+
+      req.release_caps(1);
+      auto* w = new (std::nothrow_t{}) WatchEntry{};
+      if (w == nullptr) [[unlikely]] {
+        (void)sys::cap::remove(sys::NULL_CAP, notif);
+        return Reply::error(sys::Error::OutOfMemory);
+      }
+
+      std::uint32_t id = 0;
+      {
+        rt::LockGuard guard{m_lock};
+        do {
+          id = m_next_watch_id++;
+        } while (id == 0 || find_watcher(id) != nullptr);
+
+        w->watch_id = id;
+        w->owner_badge = req.badge();
+        w->notif = notif;
+        m_watchers.insert(*w);
+      }
+
+      return Reply::ok(rt::blk::WatchReply{.watch_id = id});
+    }
+
+    case MgrOp::UnwatchDevices: {
+      req.release_caps(0);
+      auto body = req.read<rt::blk::WatchIdReq>();
+      if (!body || body->watch_id == 0) [[unlikely]] {
+        return Reply::error(sys::Error::InvalidArgument);
+      }
+
+      rt::LockGuard guard{m_lock};
+      WatchEntry* w = find_watcher(body->watch_id);
+      if (w == nullptr) {
+        return Reply::error(sys::Error::NotFound);
+      }
+
+      if (req.badge() != 0 && w->owner_badge != req.badge()) [[unlikely]] {
+        return Reply::error(sys::Error::AccessDenied);
+      }
+
+      erase_watcher(w);
+      return Reply::ok();
+    }
+
+    case MgrOp::RemoveDriverDevices: {
+      req.release_caps(0);
+      auto body = req.read<rt::blk::RemoveDriverDevicesReq>();
+      if (!body || body->driver_id == 0 || body->count == 0 ||
+          body->count > rt::blk::MAX_REGISTER_BATCH) [[unlikely]] {
+        return Reply::error(sys::Error::InvalidArgument);
+      }
+
+      bool removed_any = false;
+      {
+        rt::LockGuard guard{m_lock};
+        const DriverEntry* drv = find_driver(body->driver_id);
+        if (drv == nullptr) {
+          return Reply::error(sys::Error::NotFound);
+        }
+
+        if (drv->owner_badge != req.badge()) [[unlikely]] {
+          return Reply::error(sys::Error::AccessDenied);
+        }
+
+        ulib::Vector<std::uint32_t> removed_globals{};
+        for (DeviceEntry *dev = m_devices_by_driver.lower_bound(
+                 body->driver_id, [](const DeviceEntry& item,
+                                     std::uint32_t key) noexcept { return item.driver_id < key; });
+             dev != nullptr && dev->driver_id == body->driver_id;) {
+          DeviceEntry* next = DeviceDriverTree::next(*dev);
+          bool match = false;
+          for (std::uint32_t i = 0; i < body->count; ++i) {
+            if (body->local_device_ids[i] != 0 && dev->local_id == body->local_device_ids[i]) {
+              match = true;
+              break;
+            }
+          }
+
+          if (match) {
+            (void)removed_globals.push_back(dev->global_id);
+            erase_device(dev);
+            removed_any = true;
+          }
+
+          dev = next;
+        }
+
+        // Also remove any child partition slices belonging to removed whole disks.
+        if (!removed_globals.empty()) {
+          for (DeviceEntry* dev = m_devices.first(); dev != nullptr;) {
+            DeviceEntry* next = DeviceGlobalTree::next(*dev);
+            bool orphan_slice = false;
+            for (std::uint32_t pgid : removed_globals) {
+              if (dev->info.parent_id == pgid) {
+                orphan_slice = true;
+                break;
+              }
+            }
+
+            if (orphan_slice) {
+              erase_device(dev);
+              removed_any = true;
+            }
+
+            dev = next;
+          }
+        }
+      }
+
+      if (removed_any) {
+        notify_watchers();
       }
 
       return Reply::ok();
@@ -589,6 +769,8 @@ void BlockManagerService::probe_pending_disks() noexcept {
       m_devices.insert(*dev);
       m_devices_by_driver.insert(*dev);
     }
+
+    notify_watchers();
   }
 }
 }  // namespace user::blk_mgr

@@ -27,11 +27,13 @@ enum class DeviceFlags : std::uint32_t {
   SupportsFlush = 1u << 3,
   SupportsDiscard = 1u << 4,
   SupportsFua = 1u << 5,
+  SupportsFdp = 1u << 6,
 };
 
 enum class IoFlags : std::uint8_t {
   None = 0,
   Fua = 1u << 0,
+  PlacementHint = 1u << 1,
 };
 }  // namespace user::rt::blk
 
@@ -45,7 +47,7 @@ export namespace user::rt::blk {
 using ulib::has_flag;
 
 [[nodiscard]] constexpr bool is_valid_io_flags(IoFlags flags) noexcept {
-  constexpr auto ALLOWED = std::to_underlying(IoFlags::Fua);
+  constexpr auto ALLOWED = std::to_underlying(IoFlags::Fua | IoFlags::PlacementHint);
   return (std::to_underlying(flags) & ~ALLOWED) == 0;
 }
 
@@ -64,7 +66,7 @@ struct alignas(8) SqEntry {
   std::uint32_t buf_offset{0};
   IoOp op{IoOp::Read};
   IoFlags flags{IoFlags::None};
-  std::uint16_t reserved{0};
+  std::uint16_t placement_handle{0};
 };
 static_assert(SharedRingMessage<SqEntry> && sizeof(SqEntry) == 32);
 
@@ -161,13 +163,16 @@ static_assert(rpc::Payload<SliceReply>);
 
 //  Block Manager Control RPC
 enum class MgrOp : std::uint32_t {
-  RegisterDriver = 1,    // RegisterDriverReq + 1 Driver Endpoint (ClientCall|Grant|Mint)
-                         //           -> DriverHandleReply
-  ListDevices = 2,       // ListReq -> ListReply
-  GetDeviceInfo = 3,     // GlobalIdReq -> DeviceInfo
-  OpenDevice = 4,        // GlobalIdReq -> OpenDeviceReply + 1 badged Driver Endpoint
-  ReleaseOwner = 5,      // rpc::OwnerReq -> ok() (supervisor badge == 0 only)
-  AddDriverDevices = 6,  // AddDriverDevicesReq -> ok() (owner badge must match driver)
+  RegisterDriver = 1,       // RegisterDriverReq + 1 Driver Endpoint (ClientCall|Grant|Mint)
+                            //           -> DriverHandleReply
+  ListDevices = 2,          // ListReq -> ListReply
+  GetDeviceInfo = 3,        // GlobalIdReq -> DeviceInfo
+  OpenDevice = 4,           // GlobalIdReq -> OpenDeviceReply + 1 badged Driver Endpoint
+  ReleaseOwner = 5,         // rpc::OwnerReq -> ok() (supervisor badge == 0 only)
+  AddDriverDevices = 6,     // AddDriverDevicesReq -> ok() (owner badge must match driver)
+  WatchDevices = 7,         // + 1 Notification cap -> WatchReply
+  UnwatchDevices = 8,       // WatchIdReq -> ok()
+  RemoveDriverDevices = 9,  // RemoveDriverDevicesReq -> ok() (owner badge must match driver)
 };
 
 struct RegisterDriverReq {
@@ -210,6 +215,23 @@ struct OpenDeviceReply {
   DeviceInfo info{};
 };
 static_assert(rpc::Payload<OpenDeviceReply>);
+
+struct WatchReply {
+  std::uint32_t watch_id{0};
+};
+static_assert(rpc::Payload<WatchReply>);
+
+struct WatchIdReq {
+  std::uint32_t watch_id{0};
+};
+static_assert(rpc::Payload<WatchIdReq>);
+
+struct RemoveDriverDevicesReq {
+  std::uint32_t driver_id{0};
+  std::uint32_t count{0};
+  std::array<std::uint32_t, MAX_REGISTER_BATCH> local_device_ids{};
+};
+static_assert(rpc::Payload<RemoveDriverDevicesReq>);
 
 class DriverClient {
   sys::CapId m_ep{sys::NULL_CAP};
@@ -562,6 +584,43 @@ class ManagerClient {
   [[nodiscard]] sys::Result<void> release_owner(std::uint64_t owner_badge) const noexcept {
     return rpc::call_void(m_ep, std::to_underlying(MgrOp::ReleaseOwner),
                           rpc::OwnerReq{.owner_badge = owner_badge});
+  }
+
+  [[nodiscard]] sys::Result<std::uint32_t> watch_devices(sys::CapId notif) const noexcept {
+    sys::CapTransfer cap{.src_cap = notif, .rights_mask = sys::CapRights::Write};
+    return rpc::call<WatchReply>(m_ep, std::to_underlying(MgrOp::WatchDevices),
+                                 std::span<const sys::CapTransfer>{&cap, 1})
+        .transform([](const WatchReply& r) { return r.watch_id; });
+  }
+
+  [[nodiscard]] sys::Result<void> unwatch_devices(std::uint32_t watch_id) const noexcept {
+    return rpc::call_void(m_ep, std::to_underlying(MgrOp::UnwatchDevices),
+                          WatchIdReq{.watch_id = watch_id});
+  }
+
+  [[nodiscard]] sys::Result<void> remove_driver_devices(
+      std::uint32_t driver_id, std::span<const std::uint32_t> local_device_ids) const noexcept {
+    if (driver_id == 0) [[unlikely]] {
+      return std::unexpected(sys::Error::InvalidArgument);
+    }
+
+    while (!local_device_ids.empty()) {
+      std::size_t batch = std::min(local_device_ids.size(), MAX_REGISTER_BATCH);
+      RemoveDriverDevicesReq req{
+          .driver_id = driver_id,
+          .count = static_cast<std::uint32_t>(batch),
+      };
+      std::ranges::copy(local_device_ids.first(batch), req.local_device_ids.begin());
+
+      if (auto res = rpc::call_void(m_ep, std::to_underlying(MgrOp::RemoveDriverDevices), req);
+          !res) [[unlikely]] {
+        return res;
+      }
+
+      local_device_ids = local_device_ids.subspan(batch);
+    }
+
+    return {};
   }
 };
 }  // namespace user::rt::blk

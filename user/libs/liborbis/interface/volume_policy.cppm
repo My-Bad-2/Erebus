@@ -515,7 +515,8 @@ Result<QuotaVal> Volume<Dev, Cache, Rt>::recompute_quota(std::uint64_t quota_id)
             }
           }
         } else if (k.record_type == RecordType::Extent && k.object_id == cur_ino && cur_matches) {
-          if (dec->second.size() != sizeof(ExtentPtr)) {
+          auto de = decode_extent_payload(dec->second);
+          if (!de) {
             scan_err = FsError::CorruptNode;
             return false;
           }
@@ -524,15 +525,14 @@ Result<QuotaVal> Volume<Dev, Cache, Rt>::recompute_quota(std::uint64_t quota_id)
             return true;
           }
 
-          ExtentPtr ext{};
-          std::memcpy(&ext, dec->second.data(), sizeof(ext));
+          const ExtentPtr& ext = de->ext;
           if (ext.physical_len == 0) {
             return true;
           }
 
+          RefcountKey rk{.device_id = ext.device_id, .physical_lba = ext.physical_lba};
           RefcountVal rc{};
-          bool shared =
-              ext.device_id == 0 && m_refcounts.get(ext.physical_lba, rc) && rc.refcount > 1;
+          bool shared = m_refcounts.get(rk, rc) && rc.refcount > 1;
           if (shared) {
             q.shared_bytes += ext.physical_len;
           } else {
@@ -725,19 +725,31 @@ Result<void> Volume<Dev, Cache, Rt>::quota_check_and_bill_inode(std::uint32_t ui
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<void> Volume<Dev, Cache, Rt>::quota_free_extent(std::uint32_t owner_uid,
-                                                       const ExtentPtr& ext,
+                                                       const DecodedExtent& de,
                                                        std::uint64_t gen) noexcept {
+  const ExtentPtr& ext = de.ext;
   if (ext.physical_len == 0 || ext.physical_lba == 0) {
     return {};
   }
 
+  RefcountKey primary_rk{.device_id = ext.device_id, .physical_lba = ext.physical_lba};
   RefcountVal before_rc{};
-  bool was_shared = quotas_enabled() && ext.device_id == 0 &&
-                    m_refcounts.get(ext.physical_lba, before_rc) && before_rc.refcount > 1;
-  if (auto r = free_blocks_on(ext.device_id, ext.physical_lba, extent_stored_blocks(ext),
-                              ext.generation);
-      !r) {
-    return r;
+  bool was_shared =
+      quotas_enabled() && m_refcounts.get(primary_rk, before_rc) && before_rc.refcount > 1;
+
+  Result<void> free_err{};
+  for_each_extent_stripe(de, [&](std::uint8_t, std::uint16_t s_dev, std::uint64_t s_lba,
+                                 std::uint32_t s_blks) noexcept {
+    if (!free_err) {
+      return;
+    }
+
+    if (auto r = free_blocks_on(s_dev, s_lba, s_blks, ext.generation); !r) {
+      free_err = r;
+    }
+  });
+  if (!free_err) {
+    return free_err;
   }
 
   if (!quotas_enabled()) {
@@ -754,12 +766,22 @@ Result<void> Volume<Dev, Cache, Rt>::quota_free_extent(std::uint32_t owner_uid,
   // If refcount just dropped 2 -> 1, transition the single surviving owner shared -> exclusive.
   if (was_shared) {
     RefcountVal after_rc{};
-    if (!m_refcounts.get(ext.physical_lba, after_rc) || after_rc.refcount <= 1) {
+    if (!m_refcounts.get(primary_rk, after_rc) || after_rc.refcount <= 1) {
       std::optional<std::uint64_t> survivor_ino{};
-      RmapKey lo{ext.physical_lba, 0, 0, 0};
-      RmapKey hi{ext.physical_lba, std::numeric_limits<std::uint64_t>::max(),
-                 std::numeric_limits<std::uint64_t>::max(),
-                 std::numeric_limits<std::uint16_t>::max()};
+      RmapKey lo{
+          .physical_lba = ext.physical_lba,
+          .object_id = 0,
+          .logical_offset = 0,
+          .disambiguator = 0,
+          .device_id = ext.device_id,
+      };
+      RmapKey hi{
+          .physical_lba = ext.physical_lba,
+          .object_id = std::numeric_limits<std::uint64_t>::max(),
+          .logical_offset = std::numeric_limits<std::uint64_t>::max(),
+          .disambiguator = std::numeric_limits<std::uint16_t>::max(),
+          .device_id = ext.device_id,
+      };
       m_rmap.range(lo, hi, [&](const RmapKey& rk, const std::uint32_t&) noexcept {
         survivor_ino = rk.object_id;
         return false;
@@ -793,34 +815,35 @@ Result<void> Volume<Dev, Cache, Rt>::quota_transfer_inode(const InodeVal& inode,
     Key hi = extent_key(inode.object_id, std::numeric_limits<std::uint64_t>::max(),
                         std::numeric_limits<std::uint16_t>::max());
     FsError scan_err = FsError::Ok;
-    if (auto sc =
-            m_tree.scan_range(m_sb.main_root, lo, hi,
-                              [&](const Key&, std::span<const std::byte> raw) noexcept {
-                                auto dec = decode_val(raw);
-                                if (!dec || dec->second.size() != sizeof(ExtentPtr)) {
-                                  scan_err = FsError::CorruptNode;
-                                  return false;
-                                }
+    if (auto sc = m_tree.scan_range(
+            m_sb.main_root, lo, hi,
+            [&](const Key&, std::span<const std::byte> raw) noexcept {
+              auto dec = decode_val(raw);
+              auto de = dec ? decode_extent_payload(dec->second) : std::nullopt;
+              if (!dec || !de) {
+                scan_err = FsError::CorruptNode;
+                return false;
+              }
 
-                                if (erebus::has_flag(dec->first.val_flags, ValFlags::Unwritten)) {
-                                  return true;
-                                }
+              if (erebus::has_flag(dec->first.val_flags, ValFlags::Unwritten)) {
+                return true;
+              }
 
-                                ExtentPtr ext{};
-                                std::memcpy(&ext, dec->second.data(), sizeof(ext));
-                                if (ext.physical_len == 0) {
-                                  return true;
-                                }
+              const ExtentPtr& ext = de->ext;
+              if (ext.physical_len == 0) {
+                return true;
+              }
 
-                                RefcountVal rc{};
-                                if (m_refcounts.get(ext.physical_lba, rc) && rc.refcount > 1) {
-                                  shared_bytes += static_cast<std::int64_t>(ext.physical_len);
-                                } else {
-                                  excl_bytes += static_cast<std::int64_t>(ext.physical_len);
-                                }
+              RefcountKey rk{.device_id = ext.device_id, .physical_lba = ext.physical_lba};
+              RefcountVal rc{};
+              if (m_refcounts.get(rk, rc) && rc.refcount > 1) {
+                shared_bytes += static_cast<std::int64_t>(ext.physical_len);
+              } else {
+                excl_bytes += static_cast<std::int64_t>(ext.physical_len);
+              }
 
-                                return true;
-                              });
+              return true;
+            });
         !sc) {
       return sc;
     }
@@ -892,6 +915,297 @@ Result<void> Volume<Dev, Cache, Rt>::quota_transfer_inode(const InodeVal& inode,
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<std::pair<std::uint32_t, std::size_t>> Volume<Dev, Cache, Rt>::collect_dedup_candidates(
+    std::uint64_t ino, std::uint32_t limit, DedupExtRec* recs) noexcept {
+  std::uint32_t rec_count = 0;
+  std::size_t max_log_len = 0;
+  Key lo = extent_key(ino, 0, 0);
+  Key hi = extent_key(ino, std::numeric_limits<std::uint64_t>::max(),
+                      std::numeric_limits<std::uint16_t>::max());
+  auto sc = m_tree.scan_range(
+      m_sb.main_root, lo, hi, [&](const Key& k, std::span<const std::byte> raw) noexcept {
+        if (rec_count >= limit) {
+          return false;
+        }
+
+        auto dec = decode_val(raw);
+        auto de = dec ? decode_extent_payload(dec->second) : std::nullopt;
+        if (!dec || !de) {
+          return true;
+        }
+
+        if (erebus::has_flag(dec->first.val_flags, ValFlags::Unwritten) ||
+            erebus::has_flag(dec->first.val_flags, ValFlags::Encrypted)) {
+          return true;
+        }
+
+        const ExtentPtr& ext = de->ext;
+        if (ext.physical_len == 0 || ext.logical_len == 0 || ext.logical_len > MAX_EXTENT_BYTES ||
+            extent_encryption(ext) != EncAlgo::None) {
+          return true;
+        }
+
+        max_log_len = std::max(max_log_len, static_cast<std::size_t>(ext.logical_len));
+        recs[rec_count++] = DedupExtRec{k, *de, dec->first.val_flags};
+        return true;
+      });
+  if (!sc) {
+    return std::unexpected(sc.error());
+  }
+
+  return std::pair{rec_count, max_log_len};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+std::optional<std::pair<std::uint64_t, std::uint64_t>>
+Volume<Dev, Cache, Rt>::find_live_dedup_owner(const DedupHintVal& hint) const noexcept {
+  if (hint.physical_lba == 0 || hint.physical_len == 0) {
+    return std::nullopt;
+  }
+
+  RmapKey rk_lo{.physical_lba = hint.physical_lba, .device_id = hint.device_id};
+  RmapKey rk_hi{
+      .physical_lba = hint.physical_lba,
+      .object_id = std::numeric_limits<std::uint64_t>::max(),
+      .logical_offset = std::numeric_limits<std::uint64_t>::max(),
+      .disambiguator = std::numeric_limits<std::uint16_t>::max(),
+      .device_id = hint.device_id,
+  };
+  std::optional<std::pair<std::uint64_t, std::uint64_t>> out{};
+  m_rmap.range(rk_lo, rk_hi, [&](const RmapKey& rk, std::uint32_t) noexcept {
+    out = std::pair{rk.object_id, rk.logical_offset};
+    return false;
+  });
+  return out;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+bool Volume<Dev, Cache, Rt>::is_dedup_shadow_safe(std::uint64_t ino, const Key& er_key,
+                                                  std::uint64_t logical_len, std::uint64_t cur_gen,
+                                                  std::uint64_t cand_gen) noexcept {
+  // Shadow-extent guard: lowering generation must never expose an older base extent.
+  if (er_key.disambiguator == 0 && cur_gen <= cand_gen) {
+    return true;
+  }
+
+  bool safe = true;
+  std::uint64_t scan_lo = er_key.offset_or_hash >= MAX_EXTENT_BYTES
+                              ? (er_key.offset_or_hash - MAX_EXTENT_BYTES + BLOCK_SIZE)
+                              : 0;
+  std::uint64_t er_end = er_key.offset_or_hash + logical_len;
+  Key ov_lo = extent_key(ino, scan_lo, 0);
+  Key ov_hi = extent_key(ino, er_end - 1, std::numeric_limits<std::uint16_t>::max());
+  (void)m_tree.scan_range(m_sb.main_root, ov_lo, ov_hi,
+                          [&](const Key& ok, std::span<const std::byte> oraw) noexcept {
+                            if (ok == er_key) {
+                              return true;
+                            }
+
+                            auto odec = decode_val(oraw);
+                            auto ode = odec ? decode_extent_payload(odec->second) : std::nullopt;
+                            if (!odec || !ode) {
+                              safe = false;
+                              return false;
+                            }
+
+                            if (ok.offset_or_hash < er_end &&
+                                ok.offset_or_hash + ode->ext.logical_len > er_key.offset_or_hash &&
+                                ode->ext.generation >= cand_gen) {
+                              safe = false;
+                              return false;
+                            }
+
+                            return true;
+                          });
+  return safe;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::merge_dedup_extent(std::uint64_t ino, std::uint32_t owner_uid,
+                                                        const DedupExtRec& er,
+                                                        std::uint64_t cand_ino,
+                                                        const DecodedExtent& cand_de,
+                                                        ValFlags cand_flags, std::uint64_t gen,
+                                                        DedupStats& stats) noexcept {
+  (void)ino;
+  const ExtentPtr& cand_ptr = cand_de.ext;
+  const ExtentPtr& cur_ext = er.de.ext;
+  RefcountKey cand_rk{.device_id = cand_ptr.device_id, .physical_lba = cand_ptr.physical_lba};
+  RefcountVal cand_rc{};
+  bool cand_was_excl = !m_refcounts.get(cand_rk, cand_rc) || cand_rc.refcount <= 1;
+
+  Result<void> inc_err{};
+  for_each_extent_stripe(cand_de, [&](std::uint8_t, std::uint16_t s_dev, std::uint64_t s_lba,
+                                      std::uint32_t s_blks) noexcept {
+    if (inc_err) {
+      if (auto b = inc_extent_refcount(s_dev, s_lba, s_blks); !b) {
+        inc_err = b;
+      }
+    }
+  });
+  if (!inc_err) {
+    return inc_err;
+  }
+
+  std::array<std::byte, MAX_EXTENT_RECORD_BYTES> enc_buf{};
+  auto cand_bytes = encode_extent_payload(cand_de, enc_buf);
+  if (auto p = put_main_record(er.key, cand_bytes, gen, AllocClass::User, cand_flags); !p) {
+    return p;
+  }
+
+  std::uint32_t old_blks = extent_stored_blocks(cur_ext);
+  if (quotas_enabled()) {
+    auto cand_len = static_cast<std::int64_t>(cand_ptr.physical_len);
+    if (cand_was_excl) {
+      auto cand_owner = read_inode(cand_ino);
+      if (!cand_owner) {
+        return std::unexpected(cand_owner.error());
+      }
+
+      if (auto q = quota_check_and_bill_bytes(cand_owner->uid, -cand_len, cand_len, gen,
+                                              AllocClass::Reclaim);
+          !q) {
+        return q;
+      }
+    }
+
+    if (auto q = quota_check_and_bill_bytes(owner_uid, 0, cand_len, gen, AllocClass::Reclaim); !q) {
+      return q;
+    }
+
+    if (auto f = quota_free_extent(owner_uid, er.de, gen); !f) {
+      return f;
+    }
+  } else {
+    Result<void> free_err{};
+    for_each_extent_stripe(er.de, [&](std::uint8_t, std::uint16_t s_dev, std::uint64_t s_lba,
+                                      std::uint32_t s_blks) noexcept {
+      if (free_err) {
+        if (auto f = free_extent_blocks(s_dev, s_lba, s_blks, cur_ext.generation); !f) {
+          free_err = f;
+        }
+      }
+    });
+    if (!free_err) {
+      return free_err;
+    }
+  }
+
+  ++stats.extents_deduped;
+  stats.blocks_saved += old_blks;
+  return {};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<bool> Volume<Dev, Cache, Rt>::try_dedup_extent_against_bucket(
+    std::uint64_t ino, std::uint32_t owner_uid, const DedupExtRec& er,
+    std::span<const std::byte> cur_plain, std::span<std::byte> scratch_b, const Checksum128& hash,
+    std::uint64_t prefix, std::uint64_t gen, std::uint16_t& target_slot_out,
+    DedupStats& stats) noexcept {
+  constexpr std::uint16_t MAX_DEDUP_SLOTS = 16;
+  std::array<std::pair<std::uint16_t, DedupHintVal>, MAX_DEDUP_SLOTS> bucket{};
+  std::array<bool, MAX_DEDUP_SLOTS> slot_used{};
+  std::size_t bucket_count = 0;
+
+  if (auto bs = m_tree.scan_range(m_sb.main_root, dedup_hint_key(prefix, 0),
+                                  dedup_hint_key(prefix, MAX_DEDUP_SLOTS - 1),
+                                  [&](const Key& hk, std::span<const std::byte> hraw) noexcept {
+                                    if (hk.disambiguator >= MAX_DEDUP_SLOTS) {
+                                      return true;
+                                    }
+
+                                    auto dec = decode_val(hraw);
+                                    if (!dec || dec->second.size() != sizeof(DedupHintVal)) {
+                                      return true;
+                                    }
+
+                                    DedupHintVal h{};
+                                    std::memcpy(&h, dec->second.data(), sizeof(h));
+                                    slot_used[hk.disambiguator] = true;
+                                    if (bucket_count < MAX_DEDUP_SLOTS) {
+                                      bucket[bucket_count++] = std::pair{hk.disambiguator, h};
+                                    }
+
+                                    return true;
+                                  });
+      !bs) {
+    return std::unexpected(bs.error());
+  }
+
+  std::optional<std::uint16_t> first_free_slot{};
+  for (std::uint16_t s = 0; s < MAX_DEDUP_SLOTS; ++s) {
+    if (!slot_used[s]) {
+      first_free_slot = s;
+      break;
+    }
+  }
+
+  std::optional<std::uint16_t> first_reusable_slot{};
+  std::optional<std::uint16_t> same_hash_slot{};
+  const ExtentPtr& cur_ext = er.de.ext;
+
+  for (std::size_t bi = 0; bi < bucket_count; ++bi) {
+    std::uint16_t slot = bucket[bi].first;
+    const DedupHintVal& hint = bucket[bi].second;
+    auto owner = find_live_dedup_owner(hint);
+    if (!owner) {
+      if (!first_reusable_slot) {
+        first_reusable_slot = slot;
+      }
+
+      continue;
+    }
+
+    if (hint.content_hash != hash || hint.logical_len != cur_ext.logical_len) {
+      continue;
+    }
+
+    if (!same_hash_slot) {
+      same_hash_slot = slot;
+    }
+
+    if (hint.device_id != cur_ext.device_id || hint.physical_lba == cur_ext.physical_lba) {
+      continue;
+    }
+
+    auto [cand_ino, cand_off] = *owner;
+    auto cov = find_covering_extent(cand_ino, cand_off);
+    if (!cov || !*cov || (*cov)->start_off != cand_off ||
+        (*cov)->decoded.ext.physical_lba != hint.physical_lba ||
+        (*cov)->decoded.ext.logical_len != cur_ext.logical_len ||
+        (*cov)->decoded.ext.device_id != cur_ext.device_id ||
+        erebus::has_flag((*cov)->flags, ValFlags::Encrypted) ||
+        extent_encryption((*cov)->decoded.ext) != EncAlgo::None) {
+      continue;
+    }
+
+    if (!is_dedup_shadow_safe(ino, er.key, cur_ext.logical_len, cur_ext.generation,
+                              (*cov)->decoded.ext.generation)) {
+      continue;
+    }
+
+    auto cand_plain = scratch_b.first((*cov)->decoded.ext.logical_len);
+    if (auto cr = read_and_verify_extent_range(cand_ino, cand_off, (*cov)->decoded, (*cov)->flags,
+                                               0, cand_plain);
+        !cr || std::memcmp(cur_plain.data(), cand_plain.data(), cur_plain.size()) != 0) {
+      continue;
+    }
+
+    if (auto m = merge_dedup_extent(ino, owner_uid, er, cand_ino, (*cov)->decoded, (*cov)->flags,
+                                    gen, stats);
+        !m) {
+      return std::unexpected(m.error());
+    }
+
+    return true;
+  }
+
+  target_slot_out =
+      same_hash_slot.value_or(first_reusable_slot.value_or(first_free_slot.value_or(0)));
+  return false;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<DedupStats> Volume<Dev, Cache, Rt>::dedup_inode(std::uint64_t ino,
                                                        std::uint32_t max_extents) noexcept {
   if (auto w = check_writable(); !w) {
@@ -907,74 +1221,28 @@ Result<DedupStats> Volume<Dev, Cache, Rt>::dedup_inode(std::uint64_t ino,
     return std::unexpected(inode.error());
   }
 
-  if (!inode->is_reg() || inode->is_immutable() || inode->blocks == 0) {
-    return DedupStats{};
-  }
-
   // Never cross-dedup encrypted volumes (preserves per-inode key/AAD isolation).
-  if (is_encrypted()) {
+  if (!inode->is_reg() || inode->is_immutable() || inode->blocks == 0 || is_encrypted()) {
     return DedupStats{};
   }
-
-  struct ExtRec {
-    Key key{};
-    ExtentPtr ptr{};
-    ValFlags flags{ValFlags::None};
-  };
 
   std::uint32_t limit = max_extents == 0 ? 64 : max_extents;
-  AlignedPage<Cache> list_page{m_cache, static_cast<std::size_t>(limit) * sizeof(ExtRec)};
+  AlignedPage<Cache> list_page{m_cache, static_cast<std::size_t>(limit) * sizeof(DedupExtRec)};
   if (!list_page.valid()) {
     return std::unexpected(FsError::OutOfMemory);
   }
 
-  auto* recs = reinterpret_cast<ExtRec*>(list_page.data());
-  std::uint32_t rec_count = 0;
-  std::size_t max_log_len = 0;
-
-  Key lo = extent_key(ino, 0, 0);
-  Key hi = extent_key(ino, std::numeric_limits<std::uint64_t>::max(),
-                      std::numeric_limits<std::uint16_t>::max());
-  if (auto sc = m_tree.scan_range(
-          m_sb.main_root, lo, hi,
-          [&](const Key& k, std::span<const std::byte> raw) noexcept {
-            if (rec_count >= limit) {
-              return false;
-            }
-
-            auto dec = decode_val(raw);
-            if (!dec || dec->second.size() != sizeof(ExtentPtr)) {
-              return true;
-            }
-
-            if (erebus::has_flag(dec->first.val_flags, ValFlags::Unwritten) ||
-                erebus::has_flag(dec->first.val_flags, ValFlags::Encrypted)) {
-              return true;
-            }
-
-            ExtentPtr ext{};
-            std::memcpy(&ext, dec->second.data(), sizeof(ext));
-            if (ext.device_id != 0 || ext.physical_len == 0 || ext.logical_len == 0 ||
-                ext.logical_len > MAX_EXTENT_BYTES || extent_encryption(ext) != EncAlgo::None) {
-              return true;
-            }
-
-            if (ext.logical_len > max_log_len) {
-              max_log_len = static_cast<std::size_t>(ext.logical_len);
-            }
-
-            recs[rec_count++] = ExtRec{k, ext, dec->first.val_flags};
-            return true;
-          });
-      !sc) {
-    return std::unexpected(sc.error());
+  auto* recs = reinterpret_cast<DedupExtRec*>(list_page.data());
+  auto collected = collect_dedup_candidates(ino, limit, recs);
+  if (!collected) {
+    return std::unexpected(collected.error());
   }
 
+  auto [rec_count, max_log_len] = *collected;
   if (rec_count == 0) {
     return DedupStats{};
   }
 
-  // Size scratch buffers to the largest candidate extent instead of always reserving 2x64 KiB.
   std::size_t buf_bytes = (max_log_len + BLOCK_SIZE - 1) & ~std::size_t{BLOCK_SIZE - 1};
   AlignedPage<Cache> plain_a{m_cache, buf_bytes};
   AlignedPage<Cache> plain_b{m_cache, buf_bytes};
@@ -992,228 +1260,38 @@ Result<DedupStats> Volume<Dev, Cache, Rt>::dedup_inode(std::uint64_t ino,
   DedupStats stats{};
 
   for (std::uint32_t i = 0; i < rec_count; ++i) {
-    const ExtRec& er = recs[i];
+    const DedupExtRec& er = recs[i];
     ++stats.extents_scanned;
 
-    auto cur_plain = plain_a.span().first(er.ptr.logical_len);
-    if (auto rd = read_and_verify_extent_range(ino, er.key.offset_or_hash, er.ptr, er.flags, 0,
-                                               cur_plain);
+    const ExtentPtr& cur_ext = er.de.ext;
+    auto cur_plain = plain_a.span().first(cur_ext.logical_len);
+    if (auto rd =
+            read_and_verify_extent_range(ino, er.key.offset_or_hash, er.de, er.flags, 0, cur_plain);
         !rd) {
       return std::unexpected(rd.error());
     }
 
     Checksum128 hash = ulib::crypto::Blake3::hash<16>(cur_plain);
     std::uint64_t prefix = ulib::endian::load_le64(std::span{hash}.first<8>());
-
-    constexpr std::uint16_t MAX_DEDUP_SLOTS = 16;
-    std::array<std::pair<std::uint16_t, DedupHintVal>, MAX_DEDUP_SLOTS> bucket{};
-    std::array<bool, MAX_DEDUP_SLOTS> slot_used{};
-    std::size_t bucket_count = 0;
-
-    // Fetch the entire hash bucket in one B+tree range scan instead of 16 point lookups.
-    if (auto bs = m_tree.scan_range(m_sb.main_root, dedup_hint_key(prefix, 0),
-                                    dedup_hint_key(prefix, MAX_DEDUP_SLOTS - 1),
-                                    [&](const Key& hk, std::span<const std::byte> hraw) noexcept {
-                                      if (hk.disambiguator >= MAX_DEDUP_SLOTS) {
-                                        return true;
-                                      }
-
-                                      auto dec = decode_val(hraw);
-                                      if (!dec || dec->second.size() != sizeof(DedupHintVal)) {
-                                        return true;
-                                      }
-
-                                      DedupHintVal h{};
-                                      std::memcpy(&h, dec->second.data(), sizeof(h));
-                                      slot_used[hk.disambiguator] = true;
-                                      if (bucket_count < MAX_DEDUP_SLOTS) {
-                                        bucket[bucket_count++] = std::pair{hk.disambiguator, h};
-                                      }
-
-                                      return true;
-                                    });
-        !bs) {
-      return std::unexpected(bs.error());
+    std::uint16_t target_slot = 0;
+    auto merged = try_dedup_extent_against_bucket(ino, inode->uid, er, cur_plain, plain_b.span(),
+                                                  hash, prefix, gen, target_slot, stats);
+    if (!merged) {
+      return std::unexpected(merged.error());
     }
 
-    std::optional<std::uint16_t> first_free_slot{};
-    for (std::uint16_t s = 0; s < MAX_DEDUP_SLOTS; ++s) {
-      if (!slot_used[s]) {
-        first_free_slot = s;
-        break;
-      }
-    }
-
-    std::optional<std::uint16_t> first_reusable_slot{};
-    std::optional<std::uint16_t> same_hash_slot{};
-    bool deduped = false;
-
-    for (std::size_t bi = 0; bi < bucket_count; ++bi) {
-      std::uint16_t slot = bucket[bi].first;
-      const DedupHintVal& hint = bucket[bi].second;
-
-      std::uint64_t cand_ino = 0;
-      std::uint64_t cand_off = 0;
-      bool cand_live = false;
-      if (hint.physical_lba != 0 && hint.physical_len != 0) {
-        RmapKey rk_lo{hint.physical_lba, 0, 0, 0};
-        RmapKey rk_hi{hint.physical_lba, std::numeric_limits<std::uint64_t>::max(),
-                      std::numeric_limits<std::uint64_t>::max(),
-                      std::numeric_limits<std::uint16_t>::max()};
-        m_rmap.range(rk_lo, rk_hi, [&](const RmapKey& rk, std::uint32_t) noexcept {
-          cand_ino = rk.object_id;
-          cand_off = rk.logical_offset;
-          cand_live = true;
-          return false;
-        });
-      }
-
-      if (!cand_live) {
-        if (!first_reusable_slot) {
-          first_reusable_slot = slot;
-        }
-
-        continue;
-      }
-
-      if (hint.content_hash != hash || hint.logical_len != er.ptr.logical_len) {
-        continue;
-      }
-
-      if (!same_hash_slot) {
-        same_hash_slot = slot;
-      }
-
-      if (hint.physical_lba == er.ptr.physical_lba || hint.device_id != er.ptr.device_id) {
-        continue;
-      }
-
-      auto cov = find_covering_extent(cand_ino, cand_off);
-      if (!cov || !*cov || (*cov)->start_off != cand_off ||
-          (*cov)->ptr.physical_lba != hint.physical_lba ||
-          (*cov)->ptr.logical_len != er.ptr.logical_len ||
-          (*cov)->ptr.device_id != er.ptr.device_id ||
-          erebus::has_flag((*cov)->flags, ValFlags::Encrypted) ||
-          extent_encryption((*cov)->ptr) != EncAlgo::None) {
-        continue;
-      }
-
-      ExtentPtr cand_ptr = (*cov)->ptr;
-
-      // Shadow-extent guard: lowering generation must never expose an older base extent.
-      bool safe_gen = (er.key.disambiguator == 0 && er.ptr.generation <= cand_ptr.generation);
-      if (!safe_gen) {
-        safe_gen = true;
-        std::uint64_t scan_lo = er.key.offset_or_hash >= MAX_EXTENT_BYTES
-                                    ? (er.key.offset_or_hash - MAX_EXTENT_BYTES + BLOCK_SIZE)
-                                    : 0;
-        Key ov_lo = extent_key(ino, scan_lo, 0);
-        Key ov_hi = extent_key(ino, er.key.offset_or_hash + er.ptr.logical_len - 1,
-                               std::numeric_limits<std::uint16_t>::max());
-        (void)m_tree.scan_range(
-            m_sb.main_root, ov_lo, ov_hi,
-            [&](const Key& ok, std::span<const std::byte> oraw) noexcept {
-              if (ok == er.key) {
-                return true;
-              }
-
-              auto odec = decode_val(oraw);
-              if (!odec || odec->second.size() != sizeof(ExtentPtr)) {
-                safe_gen = false;
-                return false;
-              }
-
-              ExtentPtr oext{};
-              std::memcpy(&oext, odec->second.data(), sizeof(oext));
-              if (ok.offset_or_hash < er.key.offset_or_hash + er.ptr.logical_len &&
-                  ok.offset_or_hash + oext.logical_len > er.key.offset_or_hash &&
-                  oext.generation >= cand_ptr.generation) {
-                safe_gen = false;
-                return false;
-              }
-
-              return true;
-            });
-      }
-
-      if (!safe_gen) {
-        continue;
-      }
-
-      auto cand_plain = plain_b.span().first(cand_ptr.logical_len);
-      if (auto cr = read_and_verify_extent_range(cand_ino, cand_off, cand_ptr, (*cov)->flags, 0,
-                                                 cand_plain);
-          !cr || std::memcmp(cur_plain.data(), cand_plain.data(), cur_plain.size()) != 0) {
-        continue;
-      }
-
-      RefcountVal cand_rc{};
-      bool cand_was_excl =
-          !m_refcounts.get(cand_ptr.physical_lba, cand_rc) || cand_rc.refcount <= 1;
-
-      std::uint32_t cand_blks = extent_stored_blocks(cand_ptr);
-      if (auto b = inc_extent_refcount(cand_ptr.physical_lba, cand_blks); !b) {
-        return std::unexpected(b.error());
-      }
-
-      ValFlags new_flags = (*cov)->flags;
-      if (auto p = put_main_record(er.key, std::as_bytes(std::span{&cand_ptr, 1}), gen,
-                                   AllocClass::User, new_flags);
-          !p) {
-        return std::unexpected(p.error());
-      }
-
-      std::uint32_t old_blks = extent_stored_blocks(er.ptr);
-      if (quotas_enabled()) {
-        auto cand_len = static_cast<std::int64_t>(cand_ptr.physical_len);
-        if (cand_was_excl) {
-          auto cand_owner = read_inode(cand_ino);
-          if (!cand_owner) {
-            return std::unexpected(cand_owner.error());
-          }
-
-          if (auto q = quota_check_and_bill_bytes(cand_owner->uid, -cand_len, cand_len, gen,
-                                                  AllocClass::Reclaim);
-              !q) {
-            return std::unexpected(q.error());
-          }
-        }
-
-        if (auto q = quota_check_and_bill_bytes(inode->uid, 0, cand_len, gen, AllocClass::Reclaim);
-            !q) {
-          return std::unexpected(q.error());
-        }
-
-        if (auto f = quota_free_extent(inode->uid, er.ptr, gen); !f) {
-          return std::unexpected(f.error());
-        }
-      } else {
-        if (auto f = free_extent_blocks(er.ptr.physical_lba, old_blks, er.ptr.generation); !f) {
-          return std::unexpected(f.error());
-        }
-      }
-
-      ++stats.extents_deduped;
-      stats.blocks_saved += old_blks;
-      deduped = true;
-      break;
-    }
-
-    if (deduped) {
+    if (*merged) {
       continue;
     }
 
-    std::uint16_t target_slot =
-        same_hash_slot.value_or(first_reusable_slot.value_or(first_free_slot.value_or(0)));
-
     DedupHintVal new_hint{};
-    new_hint.physical_lba = er.ptr.physical_lba;
-    new_hint.physical_len = er.ptr.physical_len;
-    new_hint.logical_len = static_cast<std::uint32_t>(er.ptr.logical_len);
-    new_hint.generation = er.ptr.generation;
-    new_hint.device_id = er.ptr.device_id;
-    new_hint.tier_and_profile = er.ptr.tier_and_profile;
-    new_hint.codec_and_crypto = er.ptr.codec_and_crypto;
+    new_hint.physical_lba = cur_ext.physical_lba;
+    new_hint.physical_len = cur_ext.physical_len;
+    new_hint.logical_len = static_cast<std::uint32_t>(cur_ext.logical_len);
+    new_hint.generation = cur_ext.generation;
+    new_hint.device_id = cur_ext.device_id;
+    new_hint.tier_and_profile = cur_ext.tier_and_profile;
+    new_hint.codec_and_crypto = cur_ext.codec_and_crypto;
     new_hint.content_hash = hash;
 
     if (auto p = put_main_record(dedup_hint_key(prefix, target_slot),

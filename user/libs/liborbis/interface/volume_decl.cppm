@@ -52,10 +52,67 @@ class Volume {
   using SecondaryAllocMap = ulib::BPlusTree<std::uint16_t, SecondaryAllocSlot*, 64,
                                             PageCacheAllocator<Cache>, ulib::NoLock>;
 
+  struct SecondaryExtentSets {
+    using MapTree = ulib::BPlusTree<std::uint16_t, ExtentMap<Cache>*, 64, PageCacheAllocator<Cache>,
+                                    ulib::NoLock>;
+
+    Cache& cache;
+    MapTree maps;
+
+    explicit SecondaryExtentSets(Cache& c) noexcept
+        : cache{c}, maps{PageCacheAllocator<Cache>{c}} {}
+
+    SecondaryExtentSets(const SecondaryExtentSets&) = delete;
+    SecondaryExtentSets& operator=(const SecondaryExtentSets&) = delete;
+
+    ~SecondaryExtentSets() noexcept {
+      maps.range(0, std::numeric_limits<std::uint16_t>::max(),
+                 [this](const std::uint16_t&, ExtentMap<Cache>* m) noexcept {
+                   if (m != nullptr) {
+                     m->~ExtentMap<Cache>();
+                     cache.free_aligned(reinterpret_cast<std::byte*>(m), sizeof(ExtentMap<Cache>));
+                   }
+
+                   return true;
+                 });
+      maps.clear();
+    }
+
+    [[nodiscard]] ExtentMap<Cache>* find(std::uint16_t dev_id) const noexcept {
+      ExtentMap<Cache>* m = nullptr;
+      return (maps.get(dev_id, m) && m != nullptr) ? m : nullptr;
+    }
+
+    [[nodiscard]] Result<ExtentMap<Cache>*> get_or_create(std::uint16_t dev_id) noexcept {
+      if (ExtentMap<Cache>* existing = find(dev_id); existing != nullptr) {
+        return existing;
+      }
+
+      std::byte* raw = cache.alloc_aligned(sizeof(ExtentMap<Cache>));
+      if (raw == nullptr) [[unlikely]] {
+        return std::unexpected(FsError::OutOfMemory);
+      }
+
+      auto* m = new (raw) ExtentMap<Cache>{cache};
+      if (!maps.insert(dev_id, m)) [[unlikely]] {
+        m->~ExtentMap<Cache>();
+        cache.free_aligned(raw, sizeof(ExtentMap<Cache>));
+        return std::unexpected(FsError::OutOfMemory);
+      }
+
+      return m;
+    }
+
+    template <typename Fn>
+    void for_each(Fn&& fn) const noexcept {
+      maps.range(0, std::numeric_limits<std::uint16_t>::max(), fn);
+    }
+  };
+
   using RefcountMap =
-      ulib::BPlusTree<std::uint64_t, RefcountVal, 256, PageCacheAllocator<Cache>, ulib::NoLock>;
+      ulib::BPlusTree<RefcountKey, RefcountVal, 256, PageCacheAllocator<Cache>, ulib::NoLock>;
   using DirtyRefcountSet =
-      ulib::BPlusTree<std::uint64_t, std::uint8_t, 256, PageCacheAllocator<Cache>, ulib::NoLock>;
+      ulib::BPlusTree<RefcountKey, std::uint8_t, 256, PageCacheAllocator<Cache>, ulib::NoLock>;
   using CausalMap =
       ulib::BPlusTree<std::uint64_t, CausalDep, 256, PageCacheAllocator<Cache>, ulib::NoLock>;
   using OpenRefMap =
@@ -263,8 +320,11 @@ class Volume {
 
       if (!m_vol.m_refcounts.empty()) {
         bool ok = true;
-        m_vol.m_refcounts.range(0, std::numeric_limits<std::uint64_t>::max(),
-                                [&](const std::uint64_t& k, const RefcountVal& v) noexcept {
+        RefcountKey rc_lo{.device_id = 0, .physical_lba = 0};
+        RefcountKey rc_hi{.device_id = std::numeric_limits<std::uint16_t>::max(),
+                          .physical_lba = std::numeric_limits<std::uint64_t>::max()};
+        m_vol.m_refcounts.range(rc_lo, rc_hi,
+                                [&](const RefcountKey& k, const RefcountVal& v) noexcept {
                                   if (!m_snap.refcounts_backup.insert(k, v)) {
                                     ok = false;
                                     return false;
@@ -279,8 +339,11 @@ class Volume {
 
       if (!m_vol.m_dirty_refcounts.empty()) {
         bool ok = true;
-        m_vol.m_dirty_refcounts.range(0, std::numeric_limits<std::uint64_t>::max(),
-                                      [&](const std::uint64_t& k, std::uint8_t v) noexcept {
+        RefcountKey rc_lo{.device_id = 0, .physical_lba = 0};
+        RefcountKey rc_hi{.device_id = std::numeric_limits<std::uint16_t>::max(),
+                          .physical_lba = std::numeric_limits<std::uint64_t>::max()};
+        m_vol.m_dirty_refcounts.range(rc_lo, rc_hi,
+                                      [&](const RefcountKey& k, std::uint8_t v) noexcept {
                                         if (!m_snap.dirty_refcounts_backup.insert(k, v)) {
                                           ok = false;
                                           return false;
@@ -461,27 +524,31 @@ class Volume {
     ScopedRootGuard& operator=(const ScopedRootGuard&) = delete;
   };
 
-  // Temporarily excludes [lo, hi) (and an optional single LBA such as a relocated superblock slot)
-  // from all block allocations during segment evacuation or online shrink.
+  // Temporarily excludes [lo, hi) on `device_id` (and an optional single LBA such as a relocated
+  // superblock slot on dev0) from block allocations during evacuation, GC, grow, or shrink.
   class AllocExcludeGuard {
     Volume& m_vol;
+    std::uint16_t m_prev_dev{0};
     std::uint64_t m_prev_lo{0};
     std::uint64_t m_prev_hi{0};
     std::uint64_t m_prev_single{0};
 
    public:
-    AllocExcludeGuard(Volume& vol, std::uint64_t lo, std::uint64_t hi,
-                      std::uint64_t single = 0) noexcept
+    AllocExcludeGuard(Volume& vol, std::uint64_t lo, std::uint64_t hi, std::uint64_t single = 0,
+                      std::uint16_t device_id = 0) noexcept
         : m_vol{vol},
+          m_prev_dev{vol.m_alloc_exclude_dev},
           m_prev_lo{vol.m_alloc_exclude_lo},
           m_prev_hi{vol.m_alloc_exclude_hi},
           m_prev_single{vol.m_alloc_exclude_single} {
+      m_vol.m_alloc_exclude_dev = device_id;
       m_vol.m_alloc_exclude_lo = lo;
       m_vol.m_alloc_exclude_hi = hi;
       m_vol.m_alloc_exclude_single = single;
     }
 
     ~AllocExcludeGuard() noexcept {
+      m_vol.m_alloc_exclude_dev = m_prev_dev;
       m_vol.m_alloc_exclude_lo = m_prev_lo;
       m_vol.m_alloc_exclude_hi = m_prev_hi;
       m_vol.m_alloc_exclude_single = m_prev_single;
@@ -499,7 +566,7 @@ class Volume {
 
   struct CoveringExtent {
     Key key{};
-    ExtentPtr ptr{};
+    DecodedExtent decoded{};
     ValFlags flags{ValFlags::None};
     std::uint64_t start_off{0};
     std::uint64_t end_off{0};
@@ -578,11 +645,13 @@ class Volume {
   std::array<RmapUndoEntry, RMAP_UNDO_CAPACITY> m_rmap_undo{};
   std::size_t m_rmap_undo_len{0};
   bool m_rmap_undo_overflow{false};
+  std::uint16_t m_alloc_exclude_dev{0};
   std::uint64_t m_alloc_exclude_lo{0};
   std::uint64_t m_alloc_exclude_hi{0};
   std::uint64_t m_alloc_exclude_single{0};
   std::uint64_t m_effective_segment_blocks{SMALL_FILE_SLAB_BLOCKS};
   std::uint64_t m_gc_cursor_seg{0};
+  RmapKey m_tier_cursor_key{};
 
   DeviceMap m_devices;
   SecondaryAllocMap m_sec_allocs;
@@ -591,6 +660,7 @@ class Volume {
   std::array<std::uint16_t, 4> m_tier_device_cache{0, 0, 0, 0};
   bool m_devices_dirty{false};
   bool m_dup_meta{false};
+  bool m_in_mount_recovery{false};
 
   bool m_rmap_dirty{false};
   bool m_rmap_loaded_from_disk{false};
@@ -868,47 +938,45 @@ class Volume {
     m_rmap_undo[m_rmap_undo_len++] = RmapUndoEntry{rk, prev, had_old};
   }
 
-  void rmap_insert_extent(const Key& key, const ExtentPtr& ext, ValFlags flags) noexcept {
-    if (ext.device_id != 0) {
-      return;
-    }
-
-    if (erebus::has_flag(flags, ValFlags::Unwritten) || ext.physical_lba == 0 ||
-        ext.physical_len == 0) {
+  void rmap_insert_extent(const Key& key, const DecodedExtent& de, ValFlags flags) noexcept {
+    if (erebus::has_flag(flags, ValFlags::Unwritten) || de.ext.physical_lba == 0 ||
+        de.ext.physical_len == 0) {
       return;
     }
 
     m_rmap_dirty = true;
-
-    RmapKey rk{
-        .physical_lba = ext.physical_lba,
-        .object_id = key.object_id,
-        .logical_offset = key.offset_or_hash,
-        .disambiguator = key.disambiguator,
-    };
-    record_rmap_undo(rk);
-    (void)m_rmap.insert(rk, extent_stored_blocks(ext));
+    for_each_extent_stripe(de, [&](std::uint8_t, std::uint16_t s_dev, std::uint64_t s_lba,
+                                   std::uint32_t s_blks) noexcept {
+      RmapKey rk{
+          .physical_lba = s_lba,
+          .object_id = key.object_id,
+          .logical_offset = key.offset_or_hash,
+          .disambiguator = key.disambiguator,
+          .device_id = s_dev,
+      };
+      record_rmap_undo(rk);
+      (void)m_rmap.insert(rk, s_blks);
+    });
   }
 
-  void rmap_erase_extent(const Key& key, const ExtentPtr& ext, ValFlags flags) noexcept {
-    if (ext.device_id != 0) {
-      return;
-    }
-
-    if (erebus::has_flag(flags, ValFlags::Unwritten) || ext.physical_lba == 0) {
+  void rmap_erase_extent(const Key& key, const DecodedExtent& de, ValFlags flags) noexcept {
+    if (erebus::has_flag(flags, ValFlags::Unwritten) || de.ext.physical_lba == 0) {
       return;
     }
 
     m_rmap_dirty = true;
-
-    RmapKey rk{
-        .physical_lba = ext.physical_lba,
-        .object_id = key.object_id,
-        .logical_offset = key.offset_or_hash,
-        .disambiguator = key.disambiguator,
-    };
-    record_rmap_undo(rk);
-    (void)m_rmap.erase(rk);
+    for_each_extent_stripe(
+        de, [&](std::uint8_t, std::uint16_t s_dev, std::uint64_t s_lba, std::uint32_t) noexcept {
+          RmapKey rk{
+              .physical_lba = s_lba,
+              .object_id = key.object_id,
+              .logical_offset = key.offset_or_hash,
+              .disambiguator = key.disambiguator,
+              .device_id = s_dev,
+          };
+          record_rmap_undo(rk);
+          (void)m_rmap.erase(rk);
+        });
   }
 
   [[nodiscard]] Result<void> put_main_record(const Key& key, std::span<const std::byte> payload,
@@ -929,7 +997,7 @@ class Volume {
       std::memcpy(framed.data() + sizeof(vh), payload.data(), payload.size());
     }
 
-    std::array<std::byte, sizeof(ValHeader) + sizeof(ExtentPtr)> old_raw{};
+    std::array<std::byte, sizeof(ValHeader) + MAX_EXTENT_RECORD_BYTES> old_raw{};
     typename CowBTree<Dev, Cache>::OldValueCapture old_cap{old_raw, 0, false};
     auto* cap_ptr = (key.record_type == RecordType::Extent) ? &old_cap : nullptr;
 
@@ -942,18 +1010,17 @@ class Volume {
 
     m_sb.main_root = *root;
     if (key.record_type == RecordType::Extent) {
-      if (old_cap.found && old_cap.len == sizeof(ValHeader) + sizeof(ExtentPtr)) {
-        if (auto dec = decode_val(old_raw); dec && dec->second.size() == sizeof(ExtentPtr)) {
-          ExtentPtr old_ext{};
-          std::memcpy(&old_ext, dec->second.data(), sizeof(old_ext));
-          rmap_erase_extent(key, old_ext, dec->first.val_flags);
+      if (old_cap.found && old_cap.len >= sizeof(ValHeader) + sizeof(ExtentPtr) &&
+          old_cap.len <= old_raw.size()) {
+        if (auto dec = decode_val(std::span{old_raw}.first(old_cap.len))) {
+          if (auto old_de = decode_extent_payload(dec->second)) {
+            rmap_erase_extent(key, *old_de, dec->first.val_flags);
+          }
         }
       }
 
-      if (payload.size() == sizeof(ExtentPtr)) {
-        ExtentPtr new_ext{};
-        std::memcpy(&new_ext, payload.data(), sizeof(new_ext));
-        rmap_insert_extent(key, new_ext, flags);
+      if (auto new_de = decode_extent_payload(payload)) {
+        rmap_insert_extent(key, *new_de, flags);
       }
     }
 
@@ -971,7 +1038,7 @@ class Volume {
 
   [[nodiscard]] Result<void> erase_main_record(const Key& key, std::uint64_t gen, AllocClass cls,
                                                bool stage_wal = true) noexcept {
-    std::array<std::byte, sizeof(ValHeader) + sizeof(ExtentPtr)> old_raw{};
+    std::array<std::byte, sizeof(ValHeader) + MAX_EXTENT_RECORD_BYTES> old_raw{};
     typename CowBTree<Dev, Cache>::OldValueCapture old_cap{old_raw, 0, false};
     auto* cap_ptr = (key.record_type == RecordType::Extent) ? &old_cap : nullptr;
 
@@ -982,11 +1049,12 @@ class Volume {
     }
 
     m_sb.main_root = *root;
-    if (old_cap.found && old_cap.len == sizeof(ValHeader) + sizeof(ExtentPtr)) {
-      if (auto dec = decode_val(old_raw); dec && dec->second.size() == sizeof(ExtentPtr)) {
-        ExtentPtr old_ext{};
-        std::memcpy(&old_ext, dec->second.data(), sizeof(old_ext));
-        rmap_erase_extent(key, old_ext, dec->first.val_flags);
+    if (old_cap.found && old_cap.len >= sizeof(ValHeader) + sizeof(ExtentPtr) &&
+        old_cap.len <= old_raw.size()) {
+      if (auto dec = decode_val(std::span{old_raw}.first(old_cap.len))) {
+        if (auto old_de = decode_extent_payload(dec->second)) {
+          rmap_erase_extent(key, *old_de, dec->first.val_flags);
+        }
       }
     }
 
@@ -1158,15 +1226,17 @@ class Volume {
                                                   AllocClass cls) noexcept;
   [[nodiscard]] Result<std::size_t> reclaim_orphans() noexcept;
 
-  [[nodiscard]] Result<void> inc_extent_refcount(std::uint64_t physical_lba,
+  [[nodiscard]] Result<void> inc_extent_refcount(std::uint16_t device_id,
+                                                 std::uint64_t physical_lba,
                                                  std::uint32_t block_count) noexcept;
-  [[nodiscard]] Result<void> free_extent_blocks(std::uint64_t physical_lba,
-                                                std::uint64_t block_count,
-                                                std::uint64_t ext_gen) noexcept;
+  [[nodiscard]] Result<void> free_extent_blocks(std::uint16_t device_id, std::uint64_t physical_lba,
+                                                std::uint64_t block_count, std::uint64_t ext_gen,
+                                                bool check_refcount = true) noexcept;
   [[nodiscard]] Result<void> load_refcounts_and_snapshots() noexcept;
   [[nodiscard]] Result<void> flush_refcounts_to_tree(std::uint64_t next_gen) noexcept;
   [[nodiscard]] Result<void> collect_tree_blocks(const TreePtr& root, ExtentMap<Cache>& live,
-                                                 ExtentMap<Cache>* reclaim_out) noexcept;
+                                                 ExtentMap<Cache>* reclaim_out,
+                                                 SecondaryExtentSets* sec_dst = nullptr) noexcept;
   [[nodiscard]] SessionTxSlot<Cache>* find_session_tx(std::uint64_t owner_id,
                                                       std::uint64_t tx_id) noexcept;
   [[nodiscard]] Result<void> append_session_op(SessionTxSlot<Cache>& slot,
@@ -1175,8 +1245,8 @@ class Volume {
                                                std::string_view name2 = {},
                                                std::span<const std::byte> payload = {}) noexcept;
 
-  [[nodiscard]] std::array<std::byte, 24> build_smk_wrap_aad(
-      std::uint32_t version, std::uint32_t key_epoch) const noexcept;
+  [[nodiscard]] std::array<std::byte, 28> build_smk_wrap_aad(
+      std::uint32_t version, std::uint32_t key_epoch, std::uint32_t kek_epoch) const noexcept;
   [[nodiscard]] VolumeKey derive_inode_key(std::uint64_t ino) const noexcept;
   [[nodiscard]] ulib::crypto::xchacha20_poly1305::Nonce derive_extent_nonce(
       std::uint64_t ino, std::uint64_t logical_offset, std::uint64_t ext_gen) const noexcept;
@@ -1185,23 +1255,23 @@ class Volume {
                                                            const ExtentPtr& ext,
                                                            ValFlags flags) const noexcept;
 
-  [[nodiscard]] Result<std::pair<ExtentPtr, ValFlags>> write_transformed_extent(
+  [[nodiscard]] Result<std::pair<DecodedExtent, ValFlags>> write_transformed_extent(
       std::uint64_t ino, std::uint64_t logical_offset, std::span<const std::byte> plaintext,
       AllocClass cls, std::optional<AllocStream> stream_override = std::nullopt) noexcept;
 
   [[nodiscard]] Result<void> read_and_verify_extent_range(std::uint64_t ino,
                                                           std::uint64_t ext_start_off,
-                                                          const ExtentPtr& ext, ValFlags flags,
+                                                          const DecodedExtent& de, ValFlags flags,
                                                           std::uint64_t byte_off_in_ext,
                                                           std::span<std::byte> out) noexcept;
 
   [[nodiscard]] Result<void> read_and_verify_extent_slice(
-      std::uint64_t ino, std::uint64_t ext_start_off, const ExtentPtr& ext, ValFlags flags,
+      std::uint64_t ino, std::uint64_t ext_start_off, const DecodedExtent& de, ValFlags flags,
       std::uint64_t rel_blk_idx, std::size_t in_blk, std::span<std::byte> out) noexcept;
 
   [[nodiscard]] Result<void> read_and_verify_extent_block(std::uint64_t ino,
                                                           std::uint64_t ext_start_off,
-                                                          const ExtentPtr& ext, ValFlags flags,
+                                                          const DecodedExtent& de, ValFlags flags,
                                                           std::uint64_t rel_blk_idx,
                                                           std::span<std::byte> out_block) noexcept;
 
@@ -1218,7 +1288,8 @@ class Volume {
   [[nodiscard]] Result<void> evacuate_range_locked(std::uint64_t range_lo, std::uint64_t range_hi,
                                                    std::uint64_t next_gen,
                                                    std::uint64_t max_blocks_budget,
-                                                   bool relocate_metadata, GcStats& stats) noexcept;
+                                                   bool relocate_metadata, GcStats& stats,
+                                                   std::uint16_t device_id = 0) noexcept;
 
   [[nodiscard]] bool quotas_enabled() const noexcept {
     return erebus::has_flag(static_cast<RoCompatFlags>(m_sb.ro_compat_flags),
@@ -1236,7 +1307,7 @@ class Volume {
                                                         std::uint64_t gen, AllocClass cls) noexcept;
   [[nodiscard]] Result<void> quota_check_and_bill_inode(std::uint32_t uid, std::int64_t delta,
                                                         std::uint64_t gen, AllocClass cls) noexcept;
-  [[nodiscard]] Result<void> quota_free_extent(std::uint32_t owner_uid, const ExtentPtr& ext,
+  [[nodiscard]] Result<void> quota_free_extent(std::uint32_t owner_uid, const DecodedExtent& de,
                                                std::uint64_t gen) noexcept;
   [[nodiscard]] Result<void> quota_transfer_inode(const InodeVal& inode, std::uint32_t new_uid,
                                                   std::uint64_t gen) noexcept;
@@ -1258,7 +1329,7 @@ class Volume {
   [[nodiscard]] Result<void> flush_all_devices() noexcept;
   [[nodiscard]] Result<void> read_and_heal_extent_raw(std::uint64_t ino,
                                                       std::uint64_t ext_start_off,
-                                                      const ExtentPtr& ext, ValFlags flags,
+                                                      const DecodedExtent& de, ValFlags flags,
                                                       std::span<std::byte> out_raw,
                                                       bool bypass_cache = false,
                                                       bool decrypt_output = false) noexcept;
@@ -1271,10 +1342,206 @@ class Volume {
   [[nodiscard]] Result<std::uint64_t> alloc_blocks_on(std::uint16_t device_id, std::uint64_t count,
                                                       AllocClass cls, AllocStream stream) noexcept;
   [[nodiscard]] Result<void> free_blocks_on(std::uint16_t device_id, std::uint64_t physical_lba,
-                                            std::uint64_t block_count,
-                                            std::uint64_t ext_gen) noexcept;
+                                            std::uint64_t block_count, std::uint64_t ext_gen,
+                                            bool check_refcount = true) noexcept;
   [[nodiscard]] Result<void> rebuild_secondary_allocators() noexcept;
   void commit_secondary_deferred_frees() noexcept;
+  [[nodiscard]] std::uint16_t fdp_ruh_for_device(std::uint16_t device_id,
+                                                 AllocStream stream) const noexcept;
+  [[nodiscard]] Result<std::optional<std::uint64_t>> alloc_from_existing_slab(
+      std::uint64_t group_id, std::uint32_t count) noexcept;
+  [[nodiscard]] SmallFileSlab* select_slab_victim() noexcept;
+  [[nodiscard]] Result<std::uint64_t> alloc_secondary_excluding(SecondaryAllocSlot* slot,
+                                                                std::uint64_t total_blocks,
+                                                                std::uint64_t count) noexcept;
+  void discard_secondary_frees(std::uint16_t id, SecondaryAllocSlot* slot) noexcept;
+  void reset_secondary_zns_zones(std::uint16_t id, SecondaryAllocSlot* slot) noexcept;
+
+  struct ValidatedExtent {
+    DecodedExtent de{};
+    ValFlags flags{ValFlags::None};
+    std::uint64_t end_off{0};
+  };
+  [[nodiscard]] static std::optional<ValidatedExtent> decode_validated_extent(
+      std::span<const std::byte> raw, std::uint64_t start_off) noexcept;
+  [[nodiscard]] Result<void> commit_single_block_extent(std::uint64_t ino, InodeVal& inode,
+                                                        std::uint64_t blk_off,
+                                                        const std::optional<CoveringExtent>& cov,
+                                                        const DecodedExtent& de, ValFlags ext_flags,
+                                                        std::uint64_t gen, AllocClass cls) noexcept;
+  [[nodiscard]] Result<std::size_t> write_inline_small(std::uint64_t ino, InodeVal& inode,
+                                                       std::uint64_t offset,
+                                                       std::span<const std::byte> data,
+                                                       std::uint64_t new_size,
+                                                       std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<void> prepare_write_from_inline(std::uint64_t ino, InodeVal& inode,
+                                                       std::uint64_t offset, std::size_t data_len,
+                                                       std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<std::pair<bool, bool>> check_batch_write_overlap(
+      std::uint64_t ino, std::uint64_t blk_off, std::uint64_t run_end) noexcept;
+  [[nodiscard]] Result<std::size_t> write_aligned_run(std::uint64_t ino, InodeVal& inode,
+                                                      std::uint64_t blk_off,
+                                                      std::span<const std::byte> remaining_data,
+                                                      std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<std::size_t> write_partial_block(std::uint64_t ino, InodeVal& inode,
+                                                        std::uint64_t blk_off, std::size_t in_blk,
+                                                        std::span<const std::byte> chunk_data,
+                                                        AlignedPage<Cache>& page,
+                                                        std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<void> truncate_to_zero(std::uint64_t ino, InodeVal& inode,
+                                              std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<void> truncate_shrink_inline(std::uint64_t ino, const InodeVal& inode,
+                                                    std::uint64_t new_size,
+                                                    std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<std::optional<std::pair<Key, ValidatedExtent>>> find_straddling_extent(
+      std::uint64_t ino, std::uint64_t keep_end) noexcept;
+  [[nodiscard]] Result<void> trim_straddling_extent(std::uint64_t ino, InodeVal& inode,
+                                                    const Key& key, ValidatedExtent& straddle,
+                                                    std::uint64_t keep_end, std::uint64_t new_size,
+                                                    std::size_t tail_off,
+                                                    bool& tail_zeroed_via_straddle,
+                                                    std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<void> truncate_trim_straddling_extents(
+      std::uint64_t ino, InodeVal& inode, std::uint64_t keep_end, std::uint64_t new_size,
+      std::size_t tail_off, bool& tail_zeroed_via_straddle, std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<void> truncate_zero_tail_block(std::uint64_t ino, InodeVal& inode,
+                                                      std::uint64_t new_size, std::size_t tail_off,
+                                                      bool tail_zeroed_via_straddle,
+                                                      std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<void> truncate_erase_tail_extents(std::uint64_t ino, InodeVal& inode,
+                                                         std::uint64_t keep_end,
+                                                         std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<std::optional<std::pair<AlignedPage<Cache>, std::uint32_t>>>
+  try_compress_extent_lz4(std::span<const std::byte> plaintext, bool encrypt) noexcept;
+  [[nodiscard]] std::uint8_t select_cross_device_peers(
+      RedundancyProfile red, std::uint16_t primary_dev,
+      std::array<std::uint16_t, MAX_EXTENT_REPLICAS>& peer_devs,
+      std::uint8_t& peer_count) const noexcept;
+  [[nodiscard]] Result<void> write_extent_stripes(const DecodedExtent& de, bool cross_device,
+                                                  bool encrypt, std::uint32_t phys_blocks,
+                                                  std::span<const std::byte> phys_ro,
+                                                  AllocStream stream) noexcept;
+  [[nodiscard]] Result<bool> read_extent_fast_path_dev0(std::uint64_t ino, const ExtentPtr& ext,
+                                                        std::uint32_t phys_blocks,
+                                                        std::uint64_t byte_off_in_ext,
+                                                        std::span<std::byte> out) noexcept;
+  [[nodiscard]] Result<void> decompress_extent_range_lz4(const ExtentPtr& ext,
+                                                         std::span<std::byte> phys_span,
+                                                         std::uint64_t byte_off_in_ext,
+                                                         std::span<std::byte> out,
+                                                         bool is_enc) noexcept;
+  template <typename VerifyFn>
+  [[nodiscard]] Result<bool> recover_mirror_extent(const DecodedExtent& de,
+                                                   std::uint32_t phys_blocks, bool primary_online,
+                                                   std::span<std::byte> out_raw,
+                                                   VerifyFn&& verify_raw) noexcept;
+  template <typename VerifyFn>
+  [[nodiscard]] Result<bool> recover_ecrs_extent(const DecodedExtent& de, std::uint32_t phys_blocks,
+                                                 bool primary_rd_ok, bool primary_online,
+                                                 std::span<std::byte> out_raw,
+                                                 VerifyFn&& verify_raw) noexcept;
+
+  struct WalFrameRef {
+    std::uint64_t global_lsn{0};
+    std::uint64_t block_lba{0};
+    std::uint32_t shard_id{0};
+  };
+  [[nodiscard]] static bool validate_wal_frame_records(std::span<const std::byte> payload,
+                                                       std::uint32_t expected_count) noexcept;
+  [[nodiscard]] Result<void> scan_wal_shard_frames(std::uint32_t shard_id,
+                                                   std::span<std::byte> frame_buf,
+                                                   WalFrameRef* refs, std::size_t& ref_count,
+                                                   std::uint64_t& max_lsn) noexcept;
+  [[nodiscard]] Result<void> reserve_wal_frame_blocks(
+      std::span<const std::byte> payload, std::span<const std::uint64_t, 3> slots) noexcept;
+  [[nodiscard]] Result<void> apply_wal_frame_records(std::span<const std::byte> payload,
+                                                     TreeAllocator& alloc) noexcept;
+  [[nodiscard]] Result<void> fsck_verify_and_collect_live(ExtentMap<Cache>& live,
+                                                          SecondaryExtentSets& sec_live) noexcept;
+  [[nodiscard]] Result<void> fsck_check_allocator_bounds(
+      const ExtentMap<Cache>& live, const SecondaryExtentSets& sec_live) noexcept;
+  [[nodiscard]] Result<void> fsck_verify_orphans() noexcept;
+  [[nodiscard]] Result<void> fsck_record_extent_refcounts(const DecodedExtent& de,
+                                                          RefcountMap& actual_refs,
+                                                          SecondaryExtentSets& sec_seen) noexcept;
+  [[nodiscard]] Result<void> fsck_verify_refcounts_and_sec_extents() noexcept;
+  [[nodiscard]] Result<void> fsck_verify_quotas() noexcept;
+
+  [[nodiscard]] Result<void> read_stripe_blocks(std::uint16_t dev_id, std::uint64_t lba,
+                                                std::uint32_t phys_blocks,
+                                                std::span<std::byte> dst) noexcept;
+  [[nodiscard]] Result<void> repoint_rmap_owners(std::uint16_t src_dev, std::uint64_t old_lba,
+                                                 std::uint16_t dst_dev, std::uint64_t new_lba,
+                                                 std::uint64_t next_gen,
+                                                 std::optional<DeviceTier> new_tier,
+                                                 std::uint64_t* moved_extents_out,
+                                                 bool& snap_pinned_out) noexcept;
+  [[nodiscard]] Result<void> transfer_refcount_entry(std::uint16_t src_dev, std::uint64_t old_lba,
+                                                     std::uint16_t dst_dev,
+                                                     std::uint64_t new_lba) noexcept;
+  [[nodiscard]] Result<void> evacuate_data_range_locked(
+      std::uint64_t range_lo, std::uint64_t range_hi, std::uint64_t next_gen,
+      std::uint64_t max_blocks_budget, std::uint64_t& moved_this_call, GcStats& stats,
+      std::uint16_t device_id) noexcept;
+  [[nodiscard]] Result<void> mark_aux_tree_dirty_in_range(const TreePtr& root,
+                                                          std::uint64_t range_lo,
+                                                          std::uint64_t range_hi,
+                                                          std::uint64_t nblks, bool& dirty_flag,
+                                                          GcStats& stats) noexcept;
+  [[nodiscard]] Result<void> evacuate_metadata_range_locked(
+      std::uint64_t range_lo, std::uint64_t range_hi, std::uint64_t next_gen,
+      std::uint64_t max_blocks_budget, std::uint64_t& moved_this_call, GcStats& stats) noexcept;
+  [[nodiscard]] std::optional<std::uint16_t> pick_evacuation_target(
+      std::uint16_t src_dev, const DecodedExtent& de) const noexcept;
+  [[nodiscard]] bool read_or_recover_evac_stripe(std::uint16_t device_id,
+                                                 const DeviceDescriptor& src_desc,
+                                                 std::uint64_t owner_ino, std::uint64_t owner_off,
+                                                 std::uint64_t old_lba, std::uint32_t phys_blocks,
+                                                 const DecodedExtent& de, ValFlags flags,
+                                                 bool is_parity,
+                                                 std::span<std::byte> raw_buf) noexcept;
+  void advance_tier_cursor(const RmapKey& cur) noexcept;
+  [[nodiscard]] std::optional<DeviceTier> resolve_desired_tier(std::uint64_t ino) noexcept;
+  [[nodiscard]] Result<void> check_snapshots_overlap_resize(
+      std::uint64_t new_mid_slot, std::optional<std::uint64_t> tail_limit) noexcept;
+  [[nodiscard]] Result<void> commit_volume_resize_locked(
+      std::uint64_t old_total, std::uint64_t new_total_blocks,
+      std::span<const std::uint64_t, 3> old_slots, std::span<const std::uint64_t, 3> new_slots,
+      std::uint64_t next_gen, bool is_shrink) noexcept;
+
+  struct DedupExtRec {
+    Key key{};
+    DecodedExtent de{};
+    ValFlags flags{ValFlags::None};
+  };
+  [[nodiscard]] Result<std::pair<std::uint32_t, std::size_t>> collect_dedup_candidates(
+      std::uint64_t ino, std::uint32_t limit, DedupExtRec* recs) noexcept;
+  [[nodiscard]] std::optional<std::pair<std::uint64_t, std::uint64_t>> find_live_dedup_owner(
+      const DedupHintVal& hint) const noexcept;
+  [[nodiscard]] bool is_dedup_shadow_safe(std::uint64_t ino, const Key& er_key,
+                                          std::uint64_t logical_len, std::uint64_t cur_gen,
+                                          std::uint64_t cand_gen) noexcept;
+  [[nodiscard]] Result<void> merge_dedup_extent(std::uint64_t ino, std::uint32_t owner_uid,
+                                                const DedupExtRec& er, std::uint64_t cand_ino,
+                                                const DecodedExtent& cand_de, ValFlags cand_flags,
+                                                std::uint64_t gen, DedupStats& stats) noexcept;
+  [[nodiscard]] Result<bool> try_dedup_extent_against_bucket(
+      std::uint64_t ino, std::uint32_t owner_uid, const DedupExtRec& er,
+      std::span<const std::byte> cur_plain, std::span<std::byte> scratch_b, const Checksum128& hash,
+      std::uint64_t prefix, std::uint64_t gen, std::uint16_t& target_slot_out,
+      DedupStats& stats) noexcept;
+
+  [[nodiscard]] Result<void> clear_reflink_destination(std::uint64_t dst_ino, const InodeVal& dst,
+                                                       std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<void> reflink_encrypted_extent(std::uint64_t src_ino, std::uint64_t dst_ino,
+                                                      const Key& k, const DecodedExtent& de,
+                                                      ValFlags src_flags,
+                                                      std::uint64_t gen) noexcept;
+  [[nodiscard]] Result<void> reflink_unencrypted_extent(const InodeVal& src, const InodeVal& dst,
+                                                        const Key& k, const DecodedExtent& de,
+                                                        ValFlags src_flags,
+                                                        std::span<const std::byte> raw_payload,
+                                                        std::uint64_t gen) noexcept;
 
  public:
   Volume(Dev& dev, Cache& cache, Rt& rt,
@@ -1322,8 +1589,10 @@ class Volume {
     return Key{ino, 0, 0, 0, RecordType::Acl, KeyFlags::None};
   }
 
-  [[nodiscard]] static constexpr Key refcount_key(std::uint64_t physical_lba) noexcept {
-    return Key{REFCOUNT_OBJECT_ID, physical_lba, 0, 0, RecordType::Refcount, KeyFlags::None};
+  [[nodiscard]] static constexpr Key refcount_key(std::uint16_t device_id,
+                                                  std::uint64_t physical_lba) noexcept {
+    return Key{REFCOUNT_OBJECT_ID, physical_lba,         0,
+               device_id,          RecordType::Refcount, KeyFlags::None};
   }
 
   [[nodiscard]] static constexpr Key snapshot_key(std::uint32_t snap_id) noexcept {
@@ -1476,6 +1745,7 @@ class Volume {
 
   [[nodiscard]] Result<void> unlock_volume(VolumeKeyView kek) noexcept;
   void lock_volume() noexcept;
+  [[nodiscard]] Result<void> rotate_kek(VolumeKeyView old_kek, VolumeKeyView new_kek) noexcept;
   [[nodiscard]] Result<void> set_volume_compression(CompressionCodec codec) noexcept;
   [[nodiscard]] Result<void> set_strict_confidential(bool enabled) noexcept;
 
@@ -1524,6 +1794,12 @@ class Volume {
                                                  bool checkpoint = true) noexcept;
   [[nodiscard]] Result<GcStats> gc_segments(const GcOptions& opts = {}) noexcept;
   [[nodiscard]] Result<ShrinkStats> shrink_volume(std::uint64_t new_total_blocks) noexcept;
+  [[nodiscard]] Result<GrowStats> grow_volume(std::uint64_t new_total_blocks = 0) noexcept;
+  [[nodiscard]] Result<DeviceEvacuateStats> evacuate_device(std::uint16_t device_id,
+                                                            std::uint64_t max_blocks = 0) noexcept;
+  [[nodiscard]] Result<void> remove_device(std::uint16_t device_id) noexcept;
+  [[nodiscard]] Result<TierMigrateStats> migrate_tiers(
+      const TierMigrateOptions& opts = {}) noexcept;
 
   [[nodiscard]] Result<void> set_inode_stream_hint(std::uint64_t ino, AllocStream stream) noexcept {
     if (!m_inode_stream_hint.insert(ino, stream)) [[unlikely]] {
@@ -1573,6 +1849,12 @@ class Volume {
   [[nodiscard]] Result<void> set_device_state(std::uint16_t device_id, DeviceState state) noexcept;
   [[nodiscard]] Result<DeviceDescriptor> device_descriptor(std::uint16_t device_id) const noexcept;
   [[nodiscard]] std::size_t device_count() const noexcept { return m_devices.size(); }
+  template <typename Fn>
+  void for_each_device(Fn&& visitor) const noexcept {
+    m_devices.range(
+        0, std::numeric_limits<std::uint16_t>::max(),
+        [&](const std::uint16_t&, const DeviceDescriptor& desc) noexcept { return visitor(desc); });
+  }
   [[nodiscard]] std::uint16_t select_device_for_tier(DeviceTier tier) const noexcept;
 
   [[nodiscard]] bool dup_meta_enabled() const noexcept { return m_dup_meta; }

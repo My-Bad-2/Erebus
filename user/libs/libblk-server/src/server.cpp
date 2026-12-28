@@ -197,7 +197,8 @@ rt::blk::CqEntry BlockDriverServer::process_sqe(QueueSlot& q,
     return cqe;
   }
 
-  if (sqe.op != rt::blk::IoOp::Write && rt::blk::has_flag(sqe.flags, rt::blk::IoFlags::Fua))
+  if (sqe.op != rt::blk::IoOp::Write &&
+      rt::blk::has_flag(sqe.flags, rt::blk::IoFlags::Fua | rt::blk::IoFlags::PlacementHint))
       [[unlikely]] {
     cqe.status = sys::Error::InvalidFlags;
     return cqe;
@@ -277,6 +278,9 @@ rt::blk::CqEntry BlockDriverServer::process_sqe(QueueSlot& q,
       .data = {buf->ptr + sqe.buf_offset, static_cast<std::size_t>(byte_len)},
       .vmo = buf->vmo,
       .vmo_offset = sqe.buf_offset,
+      .placement_handle = rt::blk::has_flag(sqe.flags, rt::blk::IoFlags::PlacementHint)
+                              ? sqe.placement_handle
+                              : std::uint16_t{0},
   };
 
   auto res = dev->backend->execute(req);

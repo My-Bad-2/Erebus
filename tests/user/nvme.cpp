@@ -80,6 +80,15 @@ KTEST(Nvme, registers_sqe_and_cqe_helpers) {
   KEXPECT_EQ(dsm.opcode, nvme::NVM_DSM);
   KEXPECT_EQ(dsm.cdw10, 0u);
   KEXPECT_EQ(dsm.cdw11, nvme::DSM_ATTR_DEALLOCATE);
+
+  auto fdp_wr = nvme::SqEntry::rw(true, 1, 0x20ull, 4, 0x5000, 0, true, true, 0x1234u);
+  KEXPECT_EQ(fdp_wr.cdw12,
+             3u | nvme::SqEntry::NVM_RW_FUA | nvme::SqEntry::NVM_WRITE_DTYPE_DATA_PLACEMENT);
+  KEXPECT_EQ(fdp_wr.cdw13, 0x1234u << 16);
+
+  auto fdp_rd = nvme::SqEntry::rw(false, 1, 0x20ull, 4, 0x5000, 0, false, true, 0x1234u);
+  KEXPECT_EQ(fdp_rd.cdw12, 3u);
+  KEXPECT_EQ(fdp_rd.cdw13, 0u);
 }
 
 KTEST(Nvme, parse_identify_controller_fields_and_mdts) {
@@ -92,6 +101,8 @@ KTEST(Nvme, parse_identify_controller_fields_and_mdts) {
     buf[24 + i] = static_cast<std::byte>(model[i]);
   }
 
+  write_u32_le(buf, 96, nvme::CTRATT_FDP);
+  write_u16_le(buf, 256, nvme::OACS_DIRECTIVES);
   buf[77] = std::byte{5};  // MDTS = 5 => 4096 << 5 = 128 KiB
   write_u32_le(buf, 516, 4);
   write_u16_le(buf, 520, nvme::ONCS_DSM | nvme::ONCS_WRITE_ZEROES);
@@ -104,7 +115,15 @@ KTEST(Nvme, parse_identify_controller_fields_and_mdts) {
   KEXPECT(info.supports_flush);
   KEXPECT(info.supports_dsm);
   KEXPECT(info.supports_write_zeroes);
+  KEXPECT(info.supports_fdp);
   KEXPECT_EQ(info.model_view(), "QEMU NVMe Ctrl");
+
+  // FDP requires both CTRATT.FDP and OACS.Directives.
+  write_u16_le(buf, 256, 0);
+  KEXPECT(!nvme::parse_identify_controller(buf, 0).supports_fdp);
+  write_u16_le(buf, 256, nvme::OACS_DIRECTIVES);
+  write_u32_le(buf, 96, 0);
+  KEXPECT(!nvme::parse_identify_controller(buf, 0).supports_fdp);
 
   // MDTS = 0 means unlimited (0), and huge MDTS must not shift past UB.
   buf[77] = std::byte{0};

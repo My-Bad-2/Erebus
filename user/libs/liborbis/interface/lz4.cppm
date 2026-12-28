@@ -62,6 +62,75 @@ namespace detail {
 }
 }  // namespace detail
 
+namespace detail {
+inline bool find_lz4_match(std::array<std::uint16_t, HASH_SIZE>& table, const std::byte* ibase,
+                           const std::byte* mflimit, const std::byte*& ip,
+                           const std::byte*& ref) noexcept {
+  std::size_t step = 1;
+  std::size_t search_steps = 1u << 6;
+  while (ip < mflimit) {
+    std::uint32_t h = hash4(read_u32(ip));
+    ref = ibase + table[h];
+    table[h] = static_cast<std::uint16_t>(ip - ibase);
+
+    std::size_t dist = static_cast<std::size_t>(ip - ref);
+    if (dist > 0 && dist <= MAX_DISTANCE && read_u32(ref) == read_u32(ip)) {
+      return true;
+    }
+
+    ip += step;
+    step = (++search_steps) >> 6;
+  }
+
+  return false;
+}
+
+inline bool read_ext_len(const std::byte*& ip, const std::byte* iend, std::size_t& len,
+                         std::size_t max_len) noexcept {
+  std::uint8_t s = 0;
+  do {
+    if (ip >= iend) [[unlikely]] {
+      return false;
+    }
+
+    s = static_cast<std::uint8_t>(*ip++);
+    len += s;
+    if (len > max_len) [[unlikely]] {
+      return false;
+    }
+  } while (s == 255);
+
+  return true;
+}
+
+inline std::optional<std::size_t> emit_last_literals(const std::byte* anchor, const std::byte* iend,
+                                                     std::byte* op, const std::byte* oend,
+                                                     std::byte* dst_base) noexcept {
+  std::size_t last_lit = static_cast<std::size_t>(iend - anchor);
+  if (op >= oend) {
+    return std::nullopt;
+  }
+
+  std::byte* token = op++;
+  std::uint8_t lit_code = last_lit >= 15 ? 15u : static_cast<std::uint8_t>(last_lit);
+  *token = static_cast<std::byte>(lit_code << 4);
+  if (last_lit >= 15 && !write_len(op, oend, last_lit - 15)) {
+    return std::nullopt;
+  }
+
+  if (static_cast<std::size_t>(oend - op) < last_lit) {
+    return std::nullopt;
+  }
+
+  if (last_lit > 0) {
+    std::memcpy(op, anchor, last_lit);
+    op += last_lit;
+  }
+
+  return static_cast<std::size_t>(op - dst_base);
+}
+}  // namespace detail
+
 // Compresses a single block (<= 64 KiB) in standard LZ4 block format.
 // Returns compressed byte count, or std::nullopt if it does not fit in `dst`.
 [[nodiscard]] inline std::optional<std::size_t> compress_block(std::span<const std::byte> src,
@@ -80,110 +149,69 @@ namespace detail {
   std::byte* op = dst.data();
   const std::byte* oend = dst.data() + dst.size();
 
+  if (src.size() < MFLIMIT) {
+    return detail::emit_last_literals(anchor, iend, op, oend, dst.data());
+  }
+
   std::array<std::uint16_t, HASH_SIZE> table{};
+  table[detail::hash4(detail::read_u32(ip))] = 0;
+  ++ip;
 
-  if (src.size() >= MFLIMIT) {
-    table[detail::hash4(detail::read_u32(ip))] = 0;
-    ++ip;
-
-    while (ip < mflimit) {
-      const std::byte* ref = nullptr;
-      std::size_t step = 1;
-      std::size_t search_steps = 1u << 6;
-
-      while (true) {
-        std::uint32_t h = detail::hash4(detail::read_u32(ip));
-        ref = ibase + table[h];
-        table[h] = static_cast<std::uint16_t>(ip - ibase);
-
-        std::size_t dist = static_cast<std::size_t>(ip - ref);
-        if (dist > 0 && dist <= MAX_DISTANCE && detail::read_u32(ref) == detail::read_u32(ip)) {
-          break;
-        }
-
-        ip += step;
-        step = (++search_steps) >> 6;
-        if (ip >= mflimit) {
-          goto emit_last_literals;
-        }
-      }
-
-      // Emit literal run [anchor..ip) + match.
-      {
-        std::size_t lit_len = static_cast<std::size_t>(ip - anchor);
-        if (op >= oend) {
-          return std::nullopt;
-        }
-
-        std::byte* token = op++;
-        std::uint8_t lit_code = lit_len >= 15 ? 15u : static_cast<std::uint8_t>(lit_len);
-        if (lit_len >= 15 && !detail::write_len(op, oend, lit_len - 15)) {
-          return std::nullopt;
-        }
-
-        if (static_cast<std::size_t>(oend - op) < lit_len + 2) {
-          return std::nullopt;
-        }
-
-        if (lit_len > 0) {
-          std::memcpy(op, anchor, lit_len);
-          op += lit_len;
-        }
-
-        std::uint16_t offset = static_cast<std::uint16_t>(ip - ref);
-        op[0] = static_cast<std::byte>(offset & 0xFFu);
-        op[1] = static_cast<std::byte>(offset >> 8);
-        op += 2;
-
-        ip += MIN_MATCH;
-        ref += MIN_MATCH;
-        const std::byte* match_start = ip;
-        while (ip < matchlimit && *ip == *ref) {
-          ++ip;
-          ++ref;
-        }
-
-        std::size_t match_extra = static_cast<std::size_t>(ip - match_start);
-        std::uint8_t match_code = match_extra >= 15 ? 15u : static_cast<std::uint8_t>(match_extra);
-        *token = static_cast<std::byte>((lit_code << 4) | match_code);
-        if (match_extra >= 15 && !detail::write_len(op, oend, match_extra - 15)) {
-          return std::nullopt;
-        }
-
-        anchor = ip;
-        if (ip >= mflimit) {
-          break;
-        }
-
-        table[detail::hash4(detail::read_u32(ip - 2))] =
-            static_cast<std::uint16_t>((ip - 2) - ibase);
-      }
+  while (ip < mflimit) {
+    const std::byte* ref = nullptr;
+    if (!detail::find_lz4_match(table, ibase, mflimit, ip, ref)) {
+      break;
     }
+
+    std::size_t lit_len = static_cast<std::size_t>(ip - anchor);
+    if (op >= oend) {
+      return std::nullopt;
+    }
+
+    std::byte* token = op++;
+    std::uint8_t lit_code = lit_len >= 15 ? 15u : static_cast<std::uint8_t>(lit_len);
+    if (lit_len >= 15 && !detail::write_len(op, oend, lit_len - 15)) {
+      return std::nullopt;
+    }
+
+    if (static_cast<std::size_t>(oend - op) < lit_len + 2) {
+      return std::nullopt;
+    }
+
+    if (lit_len > 0) {
+      std::memcpy(op, anchor, lit_len);
+      op += lit_len;
+    }
+
+    std::uint16_t offset = static_cast<std::uint16_t>(ip - ref);
+    op[0] = static_cast<std::byte>(offset & 0xFFu);
+    op[1] = static_cast<std::byte>(offset >> 8);
+    op += 2;
+
+    ip += MIN_MATCH;
+    ref += MIN_MATCH;
+    const std::byte* match_start = ip;
+    while (ip < matchlimit && *ip == *ref) {
+      ++ip;
+      ++ref;
+    }
+
+    std::size_t match_extra = static_cast<std::size_t>(ip - match_start);
+    std::uint8_t match_code = match_extra >= 15 ? 15u : static_cast<std::uint8_t>(match_extra);
+    *token = static_cast<std::byte>((lit_code << 4) | match_code);
+    if (match_extra >= 15 && !detail::write_len(op, oend, match_extra - 15)) {
+      return std::nullopt;
+    }
+
+    anchor = ip;
+    if (ip >= mflimit) {
+      break;
+    }
+
+    table[detail::hash4(detail::read_u32(ip - 2))] = static_cast<std::uint16_t>((ip - 2) - ibase);
   }
 
-emit_last_literals:
-  std::size_t last_lit = static_cast<std::size_t>(iend - anchor);
-  if (op >= oend) {
-    return std::nullopt;
-  }
-
-  std::byte* token = op++;
-  std::uint8_t lit_code = last_lit >= 15 ? 15u : static_cast<std::uint8_t>(last_lit);
-  *token = static_cast<std::byte>(lit_code << 4);
-  if (last_lit >= 15 && !detail::write_len(op, oend, last_lit - 15)) {
-    return std::nullopt;
-  }
-
-  if (static_cast<std::size_t>(oend - op) < last_lit) {
-    return std::nullopt;
-  }
-
-  if (last_lit > 0) {
-    std::memcpy(op, anchor, last_lit);
-    op += last_lit;
-  }
-
-  return static_cast<std::size_t>(op - dst.data());
+  return detail::emit_last_literals(anchor, iend, op, oend, dst.data());
 }
 
 // Strictly bounds-checked LZ4 block decompressor (safe on untrusted/fuzzed input).
@@ -200,20 +228,11 @@ emit_last_literals:
     std::uint8_t token = static_cast<std::uint8_t>(*ip++);
     std::size_t lit_len = token >> 4;
     if (lit_len == 15) {
-      std::size_t max_in = static_cast<std::size_t>(iend - ip);
-      std::size_t max_out = static_cast<std::size_t>(oend - op);
-      std::uint8_t s = 0;
-      do {
-        if (ip >= iend) [[unlikely]] {
-          return std::nullopt;
-        }
-
-        s = static_cast<std::uint8_t>(*ip++);
-        lit_len += s;
-        if (lit_len > max_out || lit_len > max_in) [[unlikely]] {
-          return std::nullopt;
-        }
-      } while (s == 255);
+      std::size_t max_len =
+          std::min(static_cast<std::size_t>(iend - ip), static_cast<std::size_t>(oend - op));
+      if (!detail::read_ext_len(ip, iend, lit_len, max_len)) [[unlikely]] {
+        return std::nullopt;
+      }
     }
 
     if (static_cast<std::size_t>(iend - ip) < lit_len ||
@@ -228,11 +247,9 @@ emit_last_literals:
     }
 
     if (ip == iend) {
-      if ((token & 0x0Fu) != 0) [[unlikely]] {
-        return std::nullopt;
-      }
-
-      break;
+      return ((token & 0x0Fu) == 0)
+                 ? std::optional<std::size_t>{static_cast<std::size_t>(op - obase)}
+                 : std::nullopt;
     }
 
     if (static_cast<std::size_t>(iend - ip) < 2) [[unlikely]] {
@@ -248,19 +265,8 @@ emit_last_literals:
 
     std::size_t match_len = (token & 0x0Fu) + MIN_MATCH;
     std::size_t max_out = static_cast<std::size_t>(oend - op);
-    if ((token & 0x0Fu) == 15) {
-      std::uint8_t s = 0;
-      do {
-        if (ip >= iend) [[unlikely]] {
-          return std::nullopt;
-        }
-
-        s = static_cast<std::uint8_t>(*ip++);
-        match_len += s;
-        if (match_len > max_out) [[unlikely]] {
-          return std::nullopt;
-        }
-      } while (s == 255);
+    if ((token & 0x0Fu) == 15 && !detail::read_ext_len(ip, iend, match_len, max_out)) [[unlikely]] {
+      return std::nullopt;
     }
 
     if (max_out < match_len) [[unlikely]] {
@@ -271,15 +277,15 @@ emit_last_literals:
     // Overlapping copy is valid in LZ4 (e.g. offset == 1 RLE).
     if (offset == 1) {
       std::memset(op, static_cast<int>(op[-1]), match_len);
-      op += match_len;
     } else if (offset >= match_len) {
       std::memcpy(op, match, match_len);
-      op += match_len;
     } else {
       for (std::size_t i = 0; i < match_len; ++i) {
-        *op++ = *match++;
+        op[i] = match[i];
       }
     }
+
+    op += match_len;
   }
 
   return static_cast<std::size_t>(op - obase);

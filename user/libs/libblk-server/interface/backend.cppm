@@ -13,6 +13,7 @@ struct IoRequest {
   std::span<std::byte> data{};
   sys::CapId vmo{sys::NULL_CAP};
   std::size_t vmo_offset{0};
+  std::uint16_t placement_handle{0};
 };
 
 class BlockBackend {

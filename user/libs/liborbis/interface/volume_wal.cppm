@@ -177,6 +177,170 @@ Result<void> Volume<Dev, Cache, Rt>::load_alloc_tree() noexcept {
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+bool Volume<Dev, Cache, Rt>::validate_wal_frame_records(std::span<const std::byte> payload,
+                                                        std::uint32_t expected_count) noexcept {
+  std::size_t off = 0;
+  std::uint32_t count = 0;
+  while (off < payload.size()) {
+    if (payload.size() - off < sizeof(WalRecordHeader)) {
+      return false;
+    }
+
+    WalRecordHeader rh{};
+    std::memcpy(&rh, payload.data() + off, sizeof(rh));
+    off += sizeof(rh);
+    if (rh.op == WalRecordOp::Put) {
+      if (rh.val_len > payload.size() - off ||
+          rh.val_len > CowBTree<Dev, Cache>::MAX_LEAF_VALUE_BYTES) {
+        return false;
+      }
+
+      off += rh.val_len;
+    } else if (rh.op != WalRecordOp::Erase || rh.val_len != 0) {
+      return false;
+    }
+
+    ++count;
+  }
+
+  return count == expected_count;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::scan_wal_shard_frames(std::uint32_t shard_id,
+                                                           std::span<std::byte> frame_buf,
+                                                           WalFrameRef* refs,
+                                                           std::size_t& ref_count,
+                                                           std::uint64_t& max_lsn) noexcept {
+  WalShard<Cache>& ws = m_wal_shards[shard_id];
+  Checksum128 expected_prev = compute_wal_shard_seed(m_sb.uuid, m_sb.generation, shard_id);
+  std::uint64_t shard_last_lsn = m_sb.last_global_lsn;
+
+  for (std::uint32_t slot = 0; slot < ws.slot_count; ++slot) {
+    std::uint64_t lba = m_sb.wal_ring_start_lba + ws.start_slot + slot;
+    if (!read_block_direct(lba, frame_buf)) {
+      break;
+    }
+
+    WalFrameHeader hdr{};
+    std::memcpy(&hdr, frame_buf.data(), sizeof(hdr));
+    if (hdr.magic != WAL_MAGIC || hdr.epoch_gen != m_sb.generation || hdr.shard_id != shard_id ||
+        hdr.payload_bytes > BLOCK_SIZE - sizeof(WalFrameHeader) ||
+        hdr.global_lsn <= shard_last_lsn || hdr.prev_frame_hash != expected_prev ||
+        !erebus::has_flag(hdr.tx_flags(), WalFlags::Commit)) {
+      break;
+    }
+
+    auto payload = frame_buf.subspan(sizeof(WalFrameHeader), hdr.payload_bytes);
+    if (compute_wal_frame_checksum(hdr, payload) != hdr.frame_checksum ||
+        !validate_wal_frame_records(payload, hdr.record_count())) {
+      break;
+    }
+
+    if (m_read_only) {
+      return std::unexpected(FsError::ReadOnlyVolume);
+    }
+
+    refs[ref_count++] = WalFrameRef{hdr.global_lsn, lba, shard_id};
+    shard_last_lsn = hdr.global_lsn;
+    expected_prev = hdr.frame_checksum;
+    max_lsn = std::max(max_lsn, hdr.global_lsn);
+  }
+
+  ws.last_hash = expected_prev;
+  ws.last_lsn = shard_last_lsn;
+  return {};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::reserve_wal_frame_blocks(
+    std::span<const std::byte> payload, std::span<const std::uint64_t, 3> slots) noexcept {
+  std::size_t off = 0;
+  while (off < payload.size()) {
+    WalRecordHeader rh{};
+    std::memcpy(&rh, payload.data() + off, sizeof(rh));
+    off += sizeof(rh);
+    if (rh.op != WalRecordOp::Put) {
+      continue;
+    }
+
+    auto val = payload.subspan(off, rh.val_len);
+    off += rh.val_len;
+
+    if (rh.key.record_type == RecordType::Inode) {
+      if (rh.key.object_id >= m_sb.next_object_id) {
+        m_sb.next_object_id = rh.key.object_id + 1;
+      }
+
+      continue;
+    }
+
+    if (rh.key.record_type != RecordType::Extent) {
+      continue;
+    }
+
+    auto dec = decode_val(val);
+    auto de = dec ? decode_extent_payload(dec->second) : std::nullopt;
+    if (!dec || !de) {
+      continue;
+    }
+
+    const ExtentPtr& ext = de->ext;
+    if (!erebus::has_flag(dec->first.val_flags, ValFlags::Unwritten) && ext.physical_len > 0 &&
+        ext.device_id == 0) {
+      std::uint64_t ext_blocks = de->primary_stored_blocks();
+      if (auto cr = m_reusable_frees.carve(ext.physical_lba, ext_blocks); !cr) {
+        return std::unexpected(cr.error());
+      }
+
+      std::uint64_t end = ext.physical_lba + ext_blocks;
+      if (end == slots[1]) {
+        end = slots[1] + 1;
+      }
+
+      m_sb.next_alloc_lba = std::max(m_sb.next_alloc_lba, end);
+    }
+
+    if (ext.generation >= m_sb.next_extent_gen) {
+      m_sb.next_extent_gen = ext.generation + 1;
+    }
+  }
+
+  return {};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::apply_wal_frame_records(std::span<const std::byte> payload,
+                                                             TreeAllocator& alloc) noexcept {
+  std::size_t off = 0;
+  while (off < payload.size()) {
+    WalRecordHeader rh{};
+    std::memcpy(&rh, payload.data() + off, sizeof(rh));
+    off += sizeof(rh);
+    if (rh.op == WalRecordOp::Put) {
+      auto val = payload.subspan(off, rh.val_len);
+      off += rh.val_len;
+      auto root = m_tree.put(m_sb.main_root, rh.key, val, m_sb.generation + 1, alloc);
+      if (!root) {
+        return std::unexpected(root.error());
+      }
+
+      m_sb.main_root = *root;
+      continue;
+    }
+
+    auto root = m_tree.erase(m_sb.main_root, rh.key, m_sb.generation + 1, alloc);
+    if (root) {
+      m_sb.main_root = *root;
+    } else if (root.error() != FsError::NotFound) {
+      return std::unexpected(root.error());
+    }
+  }
+
+  return {};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<bool> Volume<Dev, Cache, Rt>::replay_wal_ring() noexcept {
   if (m_sb.wal_ring_blocks == 0) {
     return false;
@@ -189,98 +353,20 @@ Result<bool> Volume<Dev, Cache, Rt>::replay_wal_ring() noexcept {
     return std::unexpected(FsError::OutOfMemory);
   }
 
-  struct ValidFrameRef {
-    std::uint64_t global_lsn{0};
-    std::uint64_t block_lba{0};
-    std::uint32_t shard_id{0};
-  };
-
   std::size_t max_frames = m_sb.wal_ring_blocks;
-  AlignedPage<Cache> refs_page{m_cache, max_frames * sizeof(ValidFrameRef)};
+  AlignedPage<Cache> refs_page{m_cache, max_frames * sizeof(WalFrameRef)};
   if (!refs_page.valid()) {
     return std::unexpected(FsError::OutOfMemory);
   }
 
-  auto* refs = reinterpret_cast<ValidFrameRef*>(refs_page.data());
+  auto* refs = reinterpret_cast<WalFrameRef*>(refs_page.data());
   std::size_t ref_count = 0;
   std::uint64_t max_lsn = m_sb.last_global_lsn;
 
-  // Pass 1: validate each shard's hash-chained prefix independently.
   for (std::uint32_t s = 0; s < m_active_wal_shards; ++s) {
-    WalShard<Cache>& ws = m_wal_shards[s];
-    Checksum128 expected_prev = compute_wal_shard_seed(m_sb.uuid, m_sb.generation, s);
-    std::uint64_t shard_last_lsn = m_sb.last_global_lsn;
-
-    for (std::uint32_t slot = 0; slot < ws.slot_count; ++slot) {
-      std::uint64_t lba = m_sb.wal_ring_start_lba + ws.start_slot + slot;
-      if (!read_block_direct(lba, frame_page.span())) {
-        break;
-      }
-
-      WalFrameHeader hdr{};
-      std::memcpy(&hdr, frame_page.data(), sizeof(hdr));
-      if (hdr.magic != WAL_MAGIC || hdr.epoch_gen != m_sb.generation || hdr.shard_id != s ||
-          hdr.payload_bytes > BLOCK_SIZE - sizeof(WalFrameHeader) ||
-          hdr.global_lsn <= shard_last_lsn || hdr.prev_frame_hash != expected_prev ||
-          !erebus::has_flag(hdr.tx_flags(), WalFlags::Commit)) {
-        break;
-      }
-
-      auto payload = frame_page.span().subspan(sizeof(WalFrameHeader), hdr.payload_bytes);
-      if (compute_wal_frame_checksum(hdr, payload) != hdr.frame_checksum) {
-        break;
-      }
-
-      std::size_t off = 0;
-      std::uint32_t count = 0;
-      bool frame_ok = true;
-      while (off < payload.size()) {
-        if (payload.size() - off < sizeof(WalRecordHeader)) {
-          frame_ok = false;
-          break;
-        }
-
-        WalRecordHeader rh{};
-        std::memcpy(&rh, payload.data() + off, sizeof(rh));
-        off += sizeof(rh);
-        if (rh.op == WalRecordOp::Put) {
-          if (rh.val_len > payload.size() - off ||
-              rh.val_len > CowBTree<Dev, Cache>::MAX_LEAF_VALUE_BYTES) {
-            frame_ok = false;
-            break;
-          }
-
-          off += rh.val_len;
-        } else if (rh.op != WalRecordOp::Erase || rh.val_len != 0) {
-          frame_ok = false;
-          break;
-        }
-
-        ++count;
-      }
-
-      if (!frame_ok || count != hdr.record_count()) {
-        break;
-      }
-
-      if (m_read_only) {
-        return std::unexpected(FsError::ReadOnlyVolume);
-      }
-
-      refs[ref_count++] = ValidFrameRef{
-          .global_lsn = hdr.global_lsn,
-          .block_lba = lba,
-          .shard_id = s,
-      };
-      shard_last_lsn = hdr.global_lsn;
-      expected_prev = hdr.frame_checksum;
-      if (hdr.global_lsn > max_lsn) {
-        max_lsn = hdr.global_lsn;
-      }
+    if (auto r = scan_wal_shard_frames(s, frame_page.span(), refs, ref_count, max_lsn); !r) {
+      return std::unexpected(r.error());
     }
-
-    ws.last_hash = expected_prev;
-    ws.last_lsn = shard_last_lsn;
   }
 
   if (ref_count == 0) {
@@ -288,7 +374,7 @@ Result<bool> Volume<Dev, Cache, Rt>::replay_wal_ring() noexcept {
     return false;
   }
 
-  std::sort(refs, refs + ref_count, [](const ValidFrameRef& a, const ValidFrameRef& b) noexcept {
+  std::sort(refs, refs + ref_count, [](const WalFrameRef& a, const WalFrameRef& b) noexcept {
     return a.global_lsn < b.global_lsn;
   });
 
@@ -302,48 +388,8 @@ Result<bool> Volume<Dev, Cache, Rt>::replay_wal_ring() noexcept {
     WalFrameHeader hdr{};
     std::memcpy(&hdr, frame_page.data(), sizeof(hdr));
     auto payload = frame_page.span().subspan(sizeof(WalFrameHeader), hdr.payload_bytes);
-
-    std::size_t off = 0;
-    while (off < payload.size()) {
-      WalRecordHeader rh{};
-      std::memcpy(&rh, payload.data() + off, sizeof(rh));
-      off += sizeof(rh);
-      if (rh.op != WalRecordOp::Put) {
-        continue;
-      }
-
-      auto val = payload.subspan(off, rh.val_len);
-      off += rh.val_len;
-
-      if (rh.key.record_type == RecordType::Extent) {
-        if (auto dec = decode_val(val); dec && dec->second.size() == sizeof(ExtentPtr)) {
-          ExtentPtr ext{};
-          std::memcpy(&ext, dec->second.data(), sizeof(ext));
-          if (!erebus::has_flag(dec->first.val_flags, ValFlags::Unwritten) &&
-              ext.physical_len > 0) {
-            std::uint64_t ext_blocks = extent_stored_blocks(ext);
-            if (auto cr = m_reusable_frees.carve(ext.physical_lba, ext_blocks); !cr) {
-              return std::unexpected(cr.error());
-            }
-
-            std::uint64_t end = ext.physical_lba + ext_blocks;
-            if (end == slots[1]) {
-              end = slots[1] + 1;
-            }
-
-            if (end > m_sb.next_alloc_lba) {
-              m_sb.next_alloc_lba = end;
-            }
-          }
-
-          if (ext.generation >= m_sb.next_extent_gen) {
-            m_sb.next_extent_gen = ext.generation + 1;
-          }
-        }
-      } else if (rh.key.record_type == RecordType::Inode &&
-                 rh.key.object_id >= m_sb.next_object_id) {
-        m_sb.next_object_id = rh.key.object_id + 1;
-      }
+    if (auto r = reserve_wal_frame_blocks(payload, slots); !r) {
+      return std::unexpected(r.error());
     }
   }
 
@@ -357,29 +403,8 @@ Result<bool> Volume<Dev, Cache, Rt>::replay_wal_ring() noexcept {
     WalFrameHeader hdr{};
     std::memcpy(&hdr, frame_page.data(), sizeof(hdr));
     auto payload = frame_page.span().subspan(sizeof(WalFrameHeader), hdr.payload_bytes);
-
-    std::size_t off = 0;
-    while (off < payload.size()) {
-      WalRecordHeader rh{};
-      std::memcpy(&rh, payload.data() + off, sizeof(rh));
-      off += sizeof(rh);
-      if (rh.op == WalRecordOp::Put) {
-        auto val = payload.subspan(off, rh.val_len);
-        off += rh.val_len;
-        auto root = m_tree.put(m_sb.main_root, rh.key, val, m_sb.generation + 1, alloc);
-        if (!root) {
-          return std::unexpected(root.error());
-        }
-
-        m_sb.main_root = *root;
-      } else {
-        auto root = m_tree.erase(m_sb.main_root, rh.key, m_sb.generation + 1, alloc);
-        if (root) {
-          m_sb.main_root = *root;
-        } else if (root.error() != FsError::NotFound) {
-          return std::unexpected(root.error());
-        }
-      }
+    if (auto r = apply_wal_frame_records(payload, alloc); !r) {
+      return std::unexpected(r.error());
     }
   }
 
@@ -516,7 +541,8 @@ Result<void> Volume<Dev, Cache, Rt>::format(const FormatOptions& opts) noexcept 
     m_rt.fill_random(m_sb.crypto.smk_wrap_nonce);
 
     m_sb.crypto.wrapped_smk = smk;
-    auto wrap_aad = build_smk_wrap_aad(m_sb.crypto.version, m_sb.crypto.key_epoch);
+    auto wrap_aad =
+        build_smk_wrap_aad(m_sb.crypto.version, m_sb.crypto.key_epoch, m_sb.crypto.kek_epoch);
     ulib::crypto::xchacha20_poly1305::seal_in_place(*opts.kek, m_sb.crypto.smk_wrap_nonce, wrap_aad,
                                                     m_sb.crypto.wrapped_smk,
                                                     m_sb.crypto.smk_wrap_tag);
@@ -842,6 +868,12 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
   }
 
   if (*replayed || reclaimed > 0) {
+    struct MountRecoveryGuard {
+      bool& flag;
+      explicit MountRecoveryGuard(bool& f) noexcept : flag{f} { flag = true; }
+      ~MountRecoveryGuard() noexcept { flag = false; }
+    } recovery_guard{m_in_mount_recovery};
+
     if (auto s = sync(); !s) {
       m_mounted = false;
       return s;
@@ -1172,51 +1204,15 @@ Result<void> Volume<Dev, Cache, Rt>::sync() noexcept {
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
-Result<void> Volume<Dev, Cache, Rt>::fsck() noexcept {
-  if (!m_mounted) {
-    return std::unexpected(FsError::InvalidArgument);
-  }
-
-  if (!m_read_only) {
-    if (auto r = m_block_cache.flush_dirty(); !r) {
-      return r;
-    }
-  }
-
-  // Structural and BLAKE3 checksum verification of all B+ trees.
-  auto r = m_tree.verify_tree(m_sb.main_root, /*bypass_cache=*/true);
-  if (!r) {
-    return r;
-  }
-
-  if (!m_sb.device_table_ptr.empty()) {
-    if (r = m_tree.verify_tree(m_sb.device_table_ptr, /*bypass_cache=*/true); !r) {
-      return r;
-    }
-  }
-
-  if (!m_sb.alloc_root.empty()) {
-    if (r = m_tree.verify_tree(m_sb.alloc_root, /*bypass_cache=*/true); !r) {
-      return r;
-    }
-  }
-
-  if (!m_sb.rmap_root.empty()) {
-    if (r = m_tree.verify_tree(m_sb.rmap_root, /*bypass_cache=*/true); !r) {
-      return r;
-    }
-  }
-
-  // Collect all live blocks (metadata nodes + data extents across main_root and snapshots)
-  // to verify allocator disjointness and volume bounds.
-  ExtentMap<Cache> live{m_cache};
-  if (r = collect_tree_blocks(m_sb.main_root, live, nullptr); !r) {
-    return r;
-  }
-
-  auto add_aux_tree = [&](const TreePtr& root) noexcept -> Result<void> {
+Result<void> Volume<Dev, Cache, Rt>::fsck_verify_and_collect_live(
+    ExtentMap<Cache>& live, SecondaryExtentSets& sec_live) noexcept {
+  auto verify_aux = [&](const TreePtr& root) noexcept -> Result<void> {
     if (root.empty()) {
       return {};
+    }
+
+    if (auto r = m_tree.verify_tree(root, /*bypass_cache=*/true); !r) {
+      return r;
     }
 
     return m_tree.for_each_node(root,
@@ -1225,69 +1221,68 @@ Result<void> Volume<Dev, Cache, Rt>::fsck() noexcept {
                                 });
   };
 
-  if (r = add_aux_tree(m_sb.device_table_ptr); !r) {
+  if (auto r = m_tree.verify_tree(m_sb.main_root, /*bypass_cache=*/true); !r) {
     return r;
   }
 
-  if (r = add_aux_tree(m_sb.alloc_root); !r) {
+  if (auto r = collect_tree_blocks(m_sb.main_root, live, nullptr, &sec_live); !r) {
     return r;
   }
 
-  if (r = add_aux_tree(m_sb.rmap_root); !r) {
+  for (const TreePtr* aux : {&m_sb.device_table_ptr, &m_sb.alloc_root, &m_sb.rmap_root}) {
+    if (auto r = verify_aux(*aux); !r) {
+      return r;
+    }
+  }
+
+  if (m_sb.snap_root.empty()) {
+    return {};
+  }
+
+  if (auto r = verify_aux(m_sb.snap_root); !r) {
     return r;
   }
 
-  if (!m_sb.snap_root.empty()) {
-    if (r = m_tree.verify_tree(m_sb.snap_root, /*bypass_cache=*/true); !r) {
-      return r;
-    }
+  FsError snap_err = FsError::Ok;
+  auto r = m_tree.scan_range(
+      m_sb.snap_root, snapshot_key(0), snapshot_key(std::numeric_limits<std::uint32_t>::max()),
+      [&](const Key& k, std::span<const std::byte> raw) noexcept {
+        auto dec = decode_val(raw);
+        if (!dec || dec->second.size() != sizeof(SnapshotVal)) {
+          snap_err = FsError::CorruptNode;
+          return false;
+        }
 
-    if (r = add_aux_tree(m_sb.snap_root); !r) {
-      return r;
-    }
+        SnapshotVal sv{};
+        std::memcpy(&sv, dec->second.data(), sizeof(sv));
+        if (sv.snap_id == 0 || sv.snap_id != k.snapshot_id || sv.name_len == 0 ||
+            sv.name_len > MAX_SNAPSHOT_NAME_LEN) {
+          snap_err = FsError::CorruptNode;
+          return false;
+        }
 
-    Key sn_lo = snapshot_key(0);
-    Key sn_hi = snapshot_key(std::numeric_limits<std::uint32_t>::max());
-    FsError snap_err = FsError::Ok;
-    r = m_tree.scan_range(
-        m_sb.snap_root, sn_lo, sn_hi, [&](const Key& k, std::span<const std::byte> raw) noexcept {
-          auto dec = decode_val(raw);
-          if (!dec || dec->second.size() != sizeof(SnapshotVal)) {
-            snap_err = FsError::CorruptNode;
-            return false;
-          }
+        if (auto vr = m_tree.verify_tree(sv.main_root, /*bypass_cache=*/true); !vr) {
+          snap_err = vr.error();
+          return false;
+        }
 
-          SnapshotVal sv{};
-          std::memcpy(&sv, dec->second.data(), sizeof(sv));
-          if (sv.snap_id == 0 || sv.snap_id != k.snapshot_id || sv.name_len == 0 ||
-              sv.name_len > MAX_SNAPSHOT_NAME_LEN) {
-            snap_err = FsError::CorruptNode;
-            return false;
-          }
+        if (auto cb = collect_tree_blocks(sv.main_root, live, nullptr, &sec_live); !cb) {
+          snap_err = cb.error();
+          return false;
+        }
 
-          if (auto vr = m_tree.verify_tree(sv.main_root, /*bypass_cache=*/true); !vr) {
-            snap_err = vr.error();
-            return false;
-          }
-
-          if (auto cb = collect_tree_blocks(sv.main_root, live, nullptr); !cb) {
-            snap_err = cb.error();
-            return false;
-          }
-
-          return true;
-        });
-    if (!r) {
-      return r;
-    }
-
-    if (snap_err != FsError::Ok) {
-      return std::unexpected(snap_err);
-    }
+        return true;
+      });
+  if (!r) {
+    return r;
   }
 
-  // Allocator disjointness & geometry bounds: no live block may lie outside [data_start, slots[2]),
-  // overlap SB slot 1, exceed next_alloc_lba, or appear in m_reusable_frees.
+  return snap_err == FsError::Ok ? Result<void>{} : std::unexpected(snap_err);
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::fsck_check_allocator_bounds(
+    const ExtentMap<Cache>& live, const SecondaryExtentSets& sec_live) noexcept {
   auto slots = superblock_slot_lbas(m_total_blocks);
   std::uint64_t data_start = first_data_lba(m_sb.wal_ring_start_lba, m_sb.wal_ring_blocks);
   FsError alloc_err = FsError::Ok;
@@ -1305,7 +1300,38 @@ Result<void> Volume<Dev, Cache, Rt>::fsck() noexcept {
     return std::unexpected(alloc_err);
   }
 
-  // Root inode & orphan consistency.
+  sec_live.for_each([&](const std::uint16_t& dev_id, ExtentMap<Cache>* dev_live) noexcept {
+    if (dev_live == nullptr) {
+      return true;
+    }
+
+    DeviceDescriptor desc{};
+    if (!m_devices.get(dev_id, desc)) {
+      alloc_err = FsError::CorruptNode;
+      return false;
+    }
+
+    SecondaryAllocSlot* slot = nullptr;
+    (void)m_sec_allocs.get(dev_id, slot);
+    dev_live->for_each([&](const std::uint64_t& lba, const std::uint64_t& count) noexcept {
+      auto end = ulib::maths::checked_add(lba, count);
+      if (!end || lba < 1 || *end > desc.total_blocks ||
+          (slot != nullptr &&
+           (*end > slot->next_alloc_lba || slot->reusable_frees.overlaps(lba, count)))) {
+        alloc_err = FsError::CorruptNode;
+        return false;
+      }
+
+      return true;
+    });
+    return alloc_err == FsError::Ok;
+  });
+
+  return alloc_err == FsError::Ok ? Result<void>{} : std::unexpected(alloc_err);
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::fsck_verify_orphans() noexcept {
   auto root_ino = read_inode(ROOT_INODE_ID);
   if (!root_ino) {
     return std::unexpected(root_ino.error());
@@ -1316,46 +1342,105 @@ Result<void> Volume<Dev, Cache, Rt>::fsck() noexcept {
   }
 
   FsError orphan_err = FsError::Ok;
-  Key lo = orphan_key(0);
-  Key hi = orphan_key(std::numeric_limits<std::uint64_t>::max());
-  r = m_tree.scan_range(m_sb.main_root, lo, hi,
-                        [&](const Key& k, std::span<const std::byte> raw) noexcept {
-                          auto dec = decode_val(raw);
-                          if (!dec || dec->second.size() != sizeof(OrphanVal)) {
-                            orphan_err = FsError::CorruptNode;
-                            return false;
-                          }
+  auto r = m_tree.scan_range(m_sb.main_root, orphan_key(0),
+                             orphan_key(std::numeric_limits<std::uint64_t>::max()),
+                             [&](const Key& k, std::span<const std::byte> raw) noexcept {
+                               auto dec = decode_val(raw);
+                               if (!dec || dec->second.size() != sizeof(OrphanVal)) {
+                                 orphan_err = FsError::CorruptNode;
+                                 return false;
+                               }
 
-                          OrphanVal ov{};
-                          std::memcpy(&ov, dec->second.data(), sizeof(ov));
-                          if (ov.inode_id != k.offset_or_hash) {
-                            orphan_err = FsError::CorruptNode;
-                            return false;
-                          }
+                               OrphanVal ov{};
+                               std::memcpy(&ov, dec->second.data(), sizeof(ov));
+                               if (ov.inode_id != k.offset_or_hash) {
+                                 orphan_err = FsError::CorruptNode;
+                                 return false;
+                               }
 
-                          auto ino = read_inode(ov.inode_id);
-                          if (!ino || ino->nlink != 0) {
-                            orphan_err = ino ? FsError::CorruptNode : ino.error();
-                            return false;
-                          }
+                               auto ino = read_inode(ov.inode_id);
+                               if (!ino || ino->nlink != 0) {
+                                 orphan_err = ino ? FsError::CorruptNode : ino.error();
+                                 return false;
+                               }
 
-                          return true;
-                        });
+                               return true;
+                             });
   if (!r) {
     return r;
   }
 
-  if (orphan_err != FsError::Ok) {
-    return std::unexpected(orphan_err);
-  }
+  return orphan_err == FsError::Ok ? Result<void>{} : std::unexpected(orphan_err);
+}
 
-  // Delayed extent refcount reconciliation against live main_root extent references.
-  RefcountMap actual_refs{PageCacheAllocator<Cache>{m_cache}};
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::fsck_record_extent_refcounts(
+    const DecodedExtent& de, RefcountMap& actual_refs, SecondaryExtentSets& sec_seen) noexcept {
   FsError rc_err = FsError::Ok;
+  for_each_extent_stripe(de, [&](std::uint8_t, std::uint16_t s_dev, std::uint64_t s_lba,
+                                 std::uint32_t s_blks) noexcept {
+    if (rc_err != FsError::Ok) {
+      return;
+    }
+
+    if (s_dev != 0) {
+      DeviceDescriptor desc{};
+      auto end = ulib::maths::checked_add(s_lba, std::uint64_t{s_blks});
+      if (!m_devices.get(s_dev, desc) || s_blks == 0 || s_lba < 1 || !end ||
+          *end > desc.total_blocks) {
+        rc_err = FsError::CorruptNode;
+        return;
+      }
+    }
+
+    RefcountKey rk{.device_id = s_dev, .physical_lba = s_lba};
+    RefcountVal cur{};
+    if (actual_refs.get(rk, cur)) {
+      if (cur.block_count != s_blks) {
+        rc_err = FsError::CorruptNode;
+        return;
+      }
+
+      ++cur.refcount;
+    } else {
+      if (s_dev != 0) {
+        auto dev_map = sec_seen.get_or_create(s_dev);
+        if (!dev_map) {
+          rc_err = dev_map.error();
+          return;
+        }
+
+        if ((*dev_map)->overlaps(s_lba, s_blks)) {
+          rc_err = FsError::CorruptNode;
+          return;
+        }
+
+        if (auto ins = (*dev_map)->insert(s_lba, s_blks); !ins) {
+          rc_err = ins.error();
+          return;
+        }
+      }
+
+      cur = RefcountVal{s_lba, s_blks, 1};
+    }
+
+    if (!actual_refs.insert(rk, cur)) {
+      rc_err = FsError::OutOfMemory;
+    }
+  });
+
+  return rc_err == FsError::Ok ? Result<void>{} : std::unexpected(rc_err);
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::fsck_verify_refcounts_and_sec_extents() noexcept {
+  RefcountMap actual_refs{PageCacheAllocator<Cache>{m_cache}};
+  SecondaryExtentSets sec_seen{m_cache};
+  FsError rc_err = FsError::Ok;
+
   Key ext_lo{};
   ext_lo.object_id = FIRST_USER_INODE_ID;
   ext_lo.record_type = RecordType::Inode;
-
   Key ext_hi{};
   ext_hi.object_id = std::numeric_limits<std::uint64_t>::max();
   ext_hi.offset_or_hash = std::numeric_limits<std::uint64_t>::max();
@@ -1363,57 +1448,36 @@ Result<void> Volume<Dev, Cache, Rt>::fsck() noexcept {
   ext_hi.snapshot_id = std::numeric_limits<std::uint32_t>::max();
   ext_hi.record_type = RecordType::FreeExtent;
 
-  r = m_tree.scan_range(m_sb.main_root, ext_lo, ext_hi,
-                        [&](const Key& k, std::span<const std::byte> raw) noexcept {
-                          if (k.record_type != RecordType::Extent) {
-                            return true;
-                          }
+  auto r = m_tree.scan_range(
+      m_sb.main_root, ext_lo, ext_hi, [&](const Key& k, std::span<const std::byte> raw) noexcept {
+        if (k.record_type != RecordType::Extent) {
+          return true;
+        }
 
-                          auto dec = decode_val(raw);
-                          if (!dec || dec->second.size() != sizeof(ExtentPtr)) {
-                            rc_err = FsError::CorruptNode;
-                            return false;
-                          }
+        auto dec = decode_val(raw);
+        auto de = dec ? decode_extent_payload(dec->second) : std::nullopt;
+        if (!dec || !de) {
+          rc_err = FsError::CorruptNode;
+          return false;
+        }
 
-                          if (erebus::has_flag(dec->first.val_flags, ValFlags::Unwritten)) {
-                            return true;
-                          }
+        if (erebus::has_flag(dec->first.val_flags, ValFlags::Unwritten) ||
+            de->ext.physical_lba == 0 || de->ext.physical_len == 0) {
+          return true;
+        }
 
-                          ExtentPtr ext{};
-                          std::memcpy(&ext, dec->second.data(), sizeof(ext));
-                          if (ext.physical_lba == 0 || ext.physical_len == 0) {
-                            return true;
-                          }
+        if ((de->ext.physical_len % BLOCK_SIZE) != 0) {
+          rc_err = FsError::CorruptNode;
+          return false;
+        }
 
-                          if ((ext.physical_len % BLOCK_SIZE) != 0) {
-                            rc_err = FsError::CorruptNode;
-                            return false;
-                          }
+        if (auto rec = fsck_record_extent_refcounts(*de, actual_refs, sec_seen); !rec) {
+          rc_err = rec.error();
+          return false;
+        }
 
-                          if (ext.device_id != 0) {
-                            return true;
-                          }
-
-                          std::uint32_t blks = extent_stored_blocks(ext);
-                          RefcountVal cur{};
-                          if (actual_refs.get(ext.physical_lba, cur)) {
-                            if (cur.block_count != blks) {
-                              rc_err = FsError::CorruptNode;
-                              return false;
-                            }
-
-                            ++cur.refcount;
-                          } else {
-                            cur = RefcountVal{ext.physical_lba, blks, 1};
-                          }
-
-                          if (!actual_refs.insert(ext.physical_lba, cur)) {
-                            rc_err = FsError::OutOfMemory;
-                            return false;
-                          }
-
-                          return true;
-                        });
+        return true;
+      });
   if (!r) {
     return r;
   }
@@ -1422,35 +1486,35 @@ Result<void> Volume<Dev, Cache, Rt>::fsck() noexcept {
     return std::unexpected(rc_err);
   }
 
-  actual_refs.range(0, std::numeric_limits<std::uint64_t>::max(),
-                    [&](const std::uint64_t& lba, const RefcountVal& actual) noexcept {
-                      RefcountVal tracked{};
-                      bool has_tracked = m_refcounts.get(lba, tracked) && tracked.refcount > 1;
-                      if (actual.refcount > 1) {
-                        if (!has_tracked || tracked.refcount != actual.refcount ||
-                            tracked.block_count != actual.block_count) {
-                          rc_err = FsError::CorruptNode;
-                          return false;
-                        }
-                      } else if (has_tracked) {
-                        rc_err = FsError::CorruptNode;
-                        return false;
-                      }
+  RefcountKey rc_all_lo{.device_id = 0, .physical_lba = 0};
+  RefcountKey rc_all_hi{.device_id = std::numeric_limits<std::uint16_t>::max(),
+                        .physical_lba = std::numeric_limits<std::uint64_t>::max()};
+  actual_refs.range(
+      rc_all_lo, rc_all_hi, [&](const RefcountKey& rk, const RefcountVal& actual) noexcept {
+        RefcountVal tracked{};
+        bool has_tracked = m_refcounts.get(rk, tracked) && tracked.refcount > 1;
+        bool match = actual.refcount > 1 ? (has_tracked && tracked.refcount == actual.refcount &&
+                                            tracked.block_count == actual.block_count)
+                                         : !has_tracked;
+        if (!match) {
+          rc_err = FsError::CorruptNode;
+          return false;
+        }
 
-                      return true;
-                    });
+        return true;
+      });
   if (rc_err != FsError::Ok) {
     return std::unexpected(rc_err);
   }
 
-  m_refcounts.range(0, std::numeric_limits<std::uint64_t>::max(),
-                    [&](const std::uint64_t& lba, const RefcountVal& tracked) noexcept {
+  m_refcounts.range(rc_all_lo, rc_all_hi,
+                    [&](const RefcountKey& rk, const RefcountVal& tracked) noexcept {
                       if (tracked.refcount <= 1) {
                         return true;
                       }
 
                       RefcountVal actual{};
-                      if (!actual_refs.get(lba, actual) || actual.refcount != tracked.refcount ||
+                      if (!actual_refs.get(rk, actual) || actual.refcount != tracked.refcount ||
                           actual.block_count != tracked.block_count) {
                         rc_err = FsError::CorruptNode;
                         return false;
@@ -1458,163 +1522,198 @@ Result<void> Volume<Dev, Cache, Rt>::fsck() noexcept {
 
                       return true;
                     });
-  if (rc_err != FsError::Ok) {
-    return std::unexpected(rc_err);
+
+  return rc_err == FsError::Ok ? Result<void>{} : std::unexpected(rc_err);
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::fsck_verify_quotas() noexcept {
+  using QuotaMap =
+      ulib::BPlusTree<std::uint64_t, QuotaVal, 256, PageCacheAllocator<Cache>, ulib::NoLock>;
+  QuotaMap stored_quotas{PageCacheAllocator<Cache>{m_cache}};
+  QuotaMap computed_quotas{PageCacheAllocator<Cache>{m_cache}};
+  FsError q_err = FsError::Ok;
+
+  Key q_lo{};
+  q_lo.record_type = RecordType::Quota;
+  Key q_hi{};
+  q_hi.object_id = std::numeric_limits<std::uint64_t>::max();
+  q_hi.record_type = RecordType::Quota;
+
+  auto r = m_tree.scan_range(m_sb.main_root, q_lo, q_hi,
+                             [&](const Key& k, std::span<const std::byte> raw) noexcept {
+                               if (k.record_type != RecordType::Quota) {
+                                 return true;
+                               }
+
+                               auto dec = decode_val(raw);
+                               if (!dec || dec->second.size() != sizeof(QuotaVal)) {
+                                 q_err = FsError::CorruptNode;
+                                 return false;
+                               }
+
+                               QuotaVal stored{};
+                               std::memcpy(&stored, dec->second.data(), sizeof(stored));
+                               QuotaVal zeroed{};
+                               if (!stored_quotas.insert(k.object_id, stored) ||
+                                   !computed_quotas.insert(k.object_id, zeroed)) {
+                                 q_err = FsError::OutOfMemory;
+                                 return false;
+                               }
+
+                               return true;
+                             });
+  if (!r) {
+    return r;
   }
 
-  // Single-pass O(N) quota reconciliation (when RoCompatFlags::Quotas is active).
-  if (quotas_enabled()) {
-    using QuotaMap =
-        ulib::BPlusTree<std::uint64_t, QuotaVal, 256, PageCacheAllocator<Cache>, ulib::NoLock>;
-    QuotaMap stored_quotas{PageCacheAllocator<Cache>{m_cache}};
-    QuotaMap computed_quotas{PageCacheAllocator<Cache>{m_cache}};
-    FsError q_err = FsError::Ok;
-    Key q_lo{};
-    q_lo.object_id = 0;
-    q_lo.record_type = RecordType::Quota;
-    Key q_hi{};
-    q_hi.object_id = std::numeric_limits<std::uint64_t>::max();
-    q_hi.record_type = RecordType::Quota;
+  if (q_err != FsError::Ok) {
+    return std::unexpected(q_err);
+  }
 
-    r = m_tree.scan_range(m_sb.main_root, q_lo, q_hi,
-                          [&](const Key& k, std::span<const std::byte> raw) noexcept {
-                            if (k.record_type != RecordType::Quota) {
-                              return true;
-                            }
+  if (stored_quotas.empty()) {
+    return {};
+  }
 
-                            auto dec = decode_val(raw);
-                            if (!dec || dec->second.size() != sizeof(QuotaVal)) {
-                              q_err = FsError::CorruptNode;
-                              return false;
-                            }
+  auto add_usage = [&](std::uint64_t qid, std::uint64_t inos, std::uint64_t excl,
+                       std::uint64_t shared) noexcept {
+    QuotaVal cur{};
+    if (!computed_quotas.get(qid, cur)) {
+      return;
+    }
 
-                            QuotaVal stored{};
-                            std::memcpy(&stored, dec->second.data(), sizeof(stored));
-                            QuotaVal zeroed{};
-                            if (!stored_quotas.insert(k.object_id, stored) ||
-                                !computed_quotas.insert(k.object_id, zeroed)) {
-                              q_err = FsError::OutOfMemory;
-                              return false;
-                            }
+    cur.inode_count += inos;
+    cur.exclusive_bytes += excl;
+    cur.shared_bytes += shared;
+    if (!computed_quotas.insert(qid, cur)) {
+      q_err = FsError::OutOfMemory;
+    }
+  };
 
-                            return true;
-                          });
-    if (!r) {
+  Key scan_lo{};
+  scan_lo.object_id = FIRST_USER_INODE_ID;
+  scan_lo.record_type = RecordType::Inode;
+  Key scan_hi{};
+  scan_hi.object_id = std::numeric_limits<std::uint64_t>::max();
+  scan_hi.offset_or_hash = std::numeric_limits<std::uint64_t>::max();
+  scan_hi.disambiguator = std::numeric_limits<std::uint16_t>::max();
+  scan_hi.snapshot_id = std::numeric_limits<std::uint32_t>::max();
+  scan_hi.record_type = static_cast<RecordType>(0xFF);
+
+  std::uint64_t cur_ino = 0;
+  std::uint32_t cur_uid = 0;
+  bool have_ino = false;
+
+  auto handle_record = [&](const Key& k, std::span<const std::byte> raw) noexcept -> bool {
+    auto dec = decode_val(raw);
+    if (!dec) {
+      q_err = FsError::CorruptNode;
+      return false;
+    }
+
+    if (k.record_type == RecordType::Inode) {
+      if (dec->second.size() != sizeof(InodeVal)) {
+        q_err = FsError::CorruptNode;
+        return false;
+      }
+
+      InodeVal ino{};
+      std::memcpy(&ino, dec->second.data(), sizeof(ino));
+      cur_ino = k.object_id;
+      cur_uid = ino.uid;
+      have_ino = true;
+      std::uint64_t inline_bytes = (ino.blocks == 0 && ino.size > 0) ? ino.size : 0;
+      add_usage(VOLUME_QUOTA_ID, 1, inline_bytes, 0);
+      if (cur_uid != 0) {
+        add_usage(cur_uid, 1, inline_bytes, 0);
+      }
+
+      return q_err == FsError::Ok;
+    }
+
+    if (k.record_type != RecordType::Extent || !have_ino || k.object_id != cur_ino) {
+      return true;
+    }
+
+    auto de = decode_extent_payload(dec->second);
+    if (!de) {
+      q_err = FsError::CorruptNode;
+      return false;
+    }
+
+    if (erebus::has_flag(dec->first.val_flags, ValFlags::Unwritten) || de->ext.physical_len == 0) {
+      return true;
+    }
+
+    RefcountKey rk{.device_id = de->ext.device_id, .physical_lba = de->ext.physical_lba};
+    RefcountVal rc{};
+    bool shared = m_refcounts.get(rk, rc) && rc.refcount > 1;
+    std::uint64_t ex = shared ? 0 : de->ext.physical_len;
+    std::uint64_t sh = shared ? de->ext.physical_len : 0;
+    add_usage(VOLUME_QUOTA_ID, 0, ex, sh);
+    if (cur_uid != 0) {
+      add_usage(cur_uid, 0, ex, sh);
+    }
+
+    return q_err == FsError::Ok;
+  };
+
+  if (auto sr = m_tree.scan_range(m_sb.main_root, scan_lo, scan_hi, handle_record); !sr) {
+    return sr;
+  }
+
+  if (q_err != FsError::Ok) {
+    return std::unexpected(q_err);
+  }
+
+  stored_quotas.range(0, std::numeric_limits<std::uint64_t>::max(),
+                      [&](const std::uint64_t& qid, const QuotaVal& stored) noexcept {
+                        QuotaVal recomputed{};
+                        if (!computed_quotas.get(qid, recomputed) ||
+                            stored.exclusive_bytes != recomputed.exclusive_bytes ||
+                            stored.shared_bytes != recomputed.shared_bytes ||
+                            stored.inode_count != recomputed.inode_count) {
+                          q_err = FsError::CorruptNode;
+                          return false;
+                        }
+
+                        return true;
+                      });
+  return q_err == FsError::Ok ? Result<void>{} : std::unexpected(q_err);
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::fsck() noexcept {
+  if (!m_mounted) {
+    return std::unexpected(FsError::InvalidArgument);
+  }
+
+  if (!m_read_only) {
+    if (auto r = m_block_cache.flush_dirty(); !r) {
       return r;
     }
+  }
 
-    if (q_err != FsError::Ok) {
-      return std::unexpected(q_err);
-    }
+  ExtentMap<Cache> live{m_cache};
+  SecondaryExtentSets sec_live{m_cache};
+  if (auto r = fsck_verify_and_collect_live(live, sec_live); !r) {
+    return r;
+  }
 
-    if (!stored_quotas.empty()) {
-      auto add_usage = [&](std::uint64_t qid, std::uint64_t inos, std::uint64_t excl,
-                           std::uint64_t shared) noexcept {
-        QuotaVal cur{};
-        if (computed_quotas.get(qid, cur)) {
-          cur.inode_count += inos;
-          cur.exclusive_bytes += excl;
-          cur.shared_bytes += shared;
-          if (!computed_quotas.insert(qid, cur)) {
-            q_err = FsError::OutOfMemory;
-          }
-        }
-      };
+  if (auto r = fsck_check_allocator_bounds(live, sec_live); !r) {
+    return r;
+  }
 
-      Key scan_lo{};
-      scan_lo.object_id = FIRST_USER_INODE_ID;
-      scan_lo.record_type = RecordType::Inode;
+  if (auto r = fsck_verify_orphans(); !r) {
+    return r;
+  }
 
-      Key scan_hi{};
-      scan_hi.object_id = std::numeric_limits<std::uint64_t>::max();
-      scan_hi.offset_or_hash = std::numeric_limits<std::uint64_t>::max();
-      scan_hi.disambiguator = std::numeric_limits<std::uint16_t>::max();
-      scan_hi.snapshot_id = std::numeric_limits<std::uint32_t>::max();
-      scan_hi.record_type = static_cast<RecordType>(0xFF);
+  if (auto r = fsck_verify_refcounts_and_sec_extents(); !r) {
+    return r;
+  }
 
-      std::uint64_t cur_ino = 0;
-      std::uint32_t cur_uid = 0;
-      bool have_ino = false;
-
-      r = m_tree.scan_range(
-          m_sb.main_root, scan_lo, scan_hi,
-          [&](const Key& k, std::span<const std::byte> raw) noexcept {
-            auto dec = decode_val(raw);
-            if (!dec) {
-              q_err = FsError::CorruptNode;
-              return false;
-            }
-
-            if (k.record_type == RecordType::Inode) {
-              if (dec->second.size() != sizeof(InodeVal)) {
-                q_err = FsError::CorruptNode;
-                return false;
-              }
-
-              InodeVal ino{};
-              std::memcpy(&ino, dec->second.data(), sizeof(ino));
-              cur_ino = k.object_id;
-              cur_uid = ino.uid;
-              have_ino = true;
-              std::uint64_t inline_bytes = (ino.blocks == 0 && ino.size > 0) ? ino.size : 0;
-              add_usage(VOLUME_QUOTA_ID, 1, inline_bytes, 0);
-              if (cur_uid != 0) {
-                add_usage(cur_uid, 1, inline_bytes, 0);
-              }
-            } else if (k.record_type == RecordType::Extent && have_ino && k.object_id == cur_ino) {
-              if (dec->second.size() != sizeof(ExtentPtr)) {
-                q_err = FsError::CorruptNode;
-                return false;
-              }
-
-              if (erebus::has_flag(dec->first.val_flags, ValFlags::Unwritten)) {
-                return true;
-              }
-
-              ExtentPtr ext{};
-              std::memcpy(&ext, dec->second.data(), sizeof(ext));
-              if (ext.physical_len == 0) {
-                return true;
-              }
-
-              RefcountVal rc{};
-              bool shared =
-                  ext.device_id == 0 && m_refcounts.get(ext.physical_lba, rc) && rc.refcount > 1;
-              std::uint64_t ex = shared ? 0 : ext.physical_len;
-              std::uint64_t sh = shared ? ext.physical_len : 0;
-              add_usage(VOLUME_QUOTA_ID, 0, ex, sh);
-              if (cur_uid != 0) {
-                add_usage(cur_uid, 0, ex, sh);
-              }
-            }
-
-            return q_err == FsError::Ok;
-          });
-      if (!r) {
-        return r;
-      }
-
-      if (q_err != FsError::Ok) {
-        return std::unexpected(q_err);
-      }
-
-      stored_quotas.range(0, std::numeric_limits<std::uint64_t>::max(),
-                          [&](const std::uint64_t& qid, const QuotaVal& stored) noexcept {
-                            QuotaVal recomputed{};
-                            if (!computed_quotas.get(qid, recomputed) ||
-                                stored.exclusive_bytes != recomputed.exclusive_bytes ||
-                                stored.shared_bytes != recomputed.shared_bytes ||
-                                stored.inode_count != recomputed.inode_count) {
-                              q_err = FsError::CorruptNode;
-                              return false;
-                            }
-
-                            return true;
-                          });
-      if (q_err != FsError::Ok) {
-        return std::unexpected(q_err);
-      }
-    }
+  if (quotas_enabled()) {
+    return fsck_verify_quotas();
   }
 
   return {};
@@ -1699,7 +1798,8 @@ Result<ScrubStats> Volume<Dev, Cache, Rt>::scrub(const ScrubOptions& opts) noexc
             }
 
             auto dec = decode_val(raw);
-            if (!dec || dec->second.size() != sizeof(ExtentPtr)) {
+            auto de = dec ? decode_extent_payload(dec->second) : std::nullopt;
+            if (!dec || !de) {
               ++stats.checksum_errors;
               return true;
             }
@@ -1708,8 +1808,7 @@ Result<ScrubStats> Volume<Dev, Cache, Rt>::scrub(const ScrubOptions& opts) noexc
               return true;
             }
 
-            ExtentPtr ext{};
-            std::memcpy(&ext, dec->second.data(), sizeof(ext));
+            const ExtentPtr& ext = de->ext;
             if (ext.physical_lba == 0 || ext.physical_len == 0) {
               return true;
             }
@@ -1720,23 +1819,30 @@ Result<ScrubStats> Volume<Dev, Cache, Rt>::scrub(const ScrubOptions& opts) noexc
               return true;
             }
 
-            std::uint32_t stored_blocks = extent_stored_blocks(ext);
-            if (ext.device_id == 0) {
-              auto end_lba =
-                  ulib::maths::checked_add(ext.physical_lba, std::uint64_t{stored_blocks});
-              if (!end_lba || ext.physical_lba < data_start || *end_lba > slots[2] ||
-                  (ext.physical_lba <= slots[1] && slots[1] < *end_lba)) {
-                ++stats.checksum_errors;
-                return true;
+            bool stripe_ok = true;
+            for_each_extent_stripe(*de, [&](std::uint8_t, std::uint16_t s_dev, std::uint64_t s_lba,
+                                            std::uint32_t s_blks) noexcept {
+              if (!stripe_ok) {
+                return;
               }
-            } else if constexpr (MultiDeviceTransport<Dev>) {
-              auto geom = validate_device_io(ext.device_id, ext.physical_lba, stored_blocks,
-                                             static_cast<std::size_t>(stored_blocks) * BLOCK_SIZE);
-              if (!geom) {
-                ++stats.checksum_errors;
-                return true;
+
+              if (s_dev == 0) {
+                auto end_lba = ulib::maths::checked_add(s_lba, std::uint64_t{s_blks});
+                if (!end_lba || s_lba < data_start || *end_lba > slots[2] ||
+                    (s_lba <= slots[1] && slots[1] < *end_lba)) {
+                  stripe_ok = false;
+                }
+              } else if constexpr (MultiDeviceTransport<Dev>) {
+                auto geom = validate_device_io(s_dev, s_lba, s_blks,
+                                               static_cast<std::size_t>(s_blks) * BLOCK_SIZE);
+                if (!geom) {
+                  stripe_ok = false;
+                }
+              } else {
+                stripe_ok = false;
               }
-            } else {
+            });
+            if (!stripe_ok) {
               ++stats.checksum_errors;
               return true;
             }
@@ -1757,7 +1863,7 @@ Result<ScrubStats> Volume<Dev, Cache, Rt>::scrub(const ScrubOptions& opts) noexc
             }
 
             auto phys_span = buf.span().first(ext.physical_len);
-            auto vr = read_and_heal_extent_raw(k.object_id, k.offset_or_hash, ext,
+            auto vr = read_and_heal_extent_raw(k.object_id, k.offset_or_hash, *de,
                                                dec->first.val_flags, phys_span, opts.bypass_cache,
                                                /*decrypt_output=*/false);
             if (!vr) {
@@ -1844,7 +1950,8 @@ Result<void> Volume<Dev, Cache, Rt>::unlock_volume(VolumeKeyView kek) noexcept {
   }
 
   VolumeKey candidate = m_sb.crypto.wrapped_smk;
-  auto wrap_aad = build_smk_wrap_aad(m_sb.crypto.version, m_sb.crypto.key_epoch);
+  auto wrap_aad =
+      build_smk_wrap_aad(m_sb.crypto.version, m_sb.crypto.key_epoch, m_sb.crypto.kek_epoch);
   bool ok = ulib::crypto::xchacha20_poly1305::open_in_place(
       kek, m_sb.crypto.smk_wrap_nonce, wrap_aad, candidate, m_sb.crypto.smk_wrap_tag);
   if (!ok) [[unlikely]] {
@@ -1862,6 +1969,89 @@ template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 void Volume<Dev, Cache, Rt>::lock_volume() noexcept {
   ulib::crypto::secure_zero(m_smk);
   m_unlocked = false;
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::rotate_kek(VolumeKeyView old_kek,
+                                                VolumeKeyView new_kek) noexcept {
+  if (auto w = check_writable(); !w) {
+    return w;
+  }
+
+  if (!is_encrypted()) [[unlikely]] {
+    return std::unexpected(FsError::Unsupported);
+  }
+
+  if (!m_unlocked) [[unlikely]] {
+    return std::unexpected(FsError::Locked);
+  }
+
+  if (m_sb.default_enc_algo != EncAlgo::XChaCha20Poly1305 ||
+      m_sb.crypto.version != CRYPTO_HEADER_VERSION) [[unlikely]] {
+    return std::unexpected(FsError::Unsupported);
+  }
+
+  if (m_sb.crypto.kek_epoch == std::numeric_limits<std::uint32_t>::max()) [[unlikely]] {
+    return std::unexpected(FsError::NoSpace);
+  }
+
+  VolumeKey candidate = m_sb.crypto.wrapped_smk;
+  auto old_aad =
+      build_smk_wrap_aad(m_sb.crypto.version, m_sb.crypto.key_epoch, m_sb.crypto.kek_epoch);
+  bool ok = ulib::crypto::xchacha20_poly1305::open_in_place(
+      old_kek, m_sb.crypto.smk_wrap_nonce, old_aad, candidate, m_sb.crypto.smk_wrap_tag);
+  std::uint8_t diff = 0;
+  for (std::size_t i = 0; i < candidate.size(); ++i) {
+    diff |= static_cast<std::uint8_t>(candidate[i] ^ m_smk[i]);
+  }
+  ulib::crypto::secure_zero(candidate);
+  if (!ok || diff != 0) [[unlikely]] {
+    return std::unexpected(FsError::AuthFailed);
+  }
+
+  TxGuard tx{*this};
+  if (auto r = tx.begin(); !r) {
+    return r;
+  }
+
+  // Only kek_epoch changes; key_epoch stays fixed so existing extent keys/AAD stay valid.
+  std::uint32_t new_kek_epoch = m_sb.crypto.kek_epoch + 1;
+  std::array<std::byte, 24> new_nonce{};
+  m_rt.fill_random(new_nonce);
+  VolumeKey wrapped = m_smk;
+  Checksum128 new_tag{};
+  auto new_aad = build_smk_wrap_aad(m_sb.crypto.version, m_sb.crypto.key_epoch, new_kek_epoch);
+  ulib::crypto::xchacha20_poly1305::seal_in_place(new_kek, new_nonce, new_aad, wrapped, new_tag);
+
+  m_sb.crypto.kek_epoch = new_kek_epoch;
+  m_sb.crypto.smk_wrap_nonce = new_nonce;
+  m_sb.crypto.wrapped_smk = wrapped;
+  m_sb.crypto.smk_wrap_tag = new_tag;
+  m_dirty = true;
+
+  if (auto r = checkpoint_epoch_locked(m_sb.generation + 1); !r) {
+    return r;
+  }
+
+  // Overwrite all 3 superblock slots so no backup retains the old KEK wrap.
+  AlignedPage<Cache> sb_page{m_cache};
+  if (!sb_page.valid()) [[unlikely]] {
+    return std::unexpected(FsError::OutOfMemory);
+  }
+
+  std::memcpy(sb_page.data(), &m_sb, sizeof(m_sb));
+  auto slots = superblock_slot_lbas(m_total_blocks);
+  for (std::size_t i = slots.size(); i > 0; --i) {
+    if (auto r = write_block(slots[i - 1], sb_page.span(), /*fua=*/true); !r) {
+      return r;
+    }
+  }
+
+  if (auto r = m_dev.flush(); !r) {
+    return r;
+  }
+
+  return tx.commit();
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>

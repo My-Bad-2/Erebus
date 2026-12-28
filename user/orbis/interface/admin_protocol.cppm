@@ -22,6 +22,8 @@ struct MaintenanceStats {
   std::uint64_t gc_runs{0};
   std::uint64_t dedup_runs{0};
   std::uint64_t scrub_runs{0};
+  std::uint64_t tier_migrate_runs{0};
+  std::uint64_t hotplug_events{0};
 };
 
 struct DispatcherStats {
@@ -30,19 +32,24 @@ struct DispatcherStats {
   std::uint64_t admin_ops{0};
   std::uint64_t doorbell_ops{0};
   std::uint64_t high_priority_grants{0};
+  std::uint64_t general_lane_ios{0};
+  std::uint64_t pager_lane_ios{0};
   MaintenanceStats maint{};
 };
 
 struct MaintenanceConfig {
-  std::uint64_t tick_ns{1'000'000'000};        // 1 s wake cadence
-  std::uint64_t sleep_slice_ns{250'000'000};   // 250 ms interruptible slice
-  std::uint64_t checkpoint_interval_ticks{5};  // 5 s idle dirty-epoch flush
-  std::uint64_t gc_interval_ticks{15};         // 15 s incremental GC
-  std::uint64_t dedup_interval_ticks{30};      // 30 s incremental dedup
-  std::uint64_t scrub_interval_ticks{60};      // 60 s incremental scrub
+  std::uint64_t tick_ns{1'000'000'000};           // 1 s wake cadence
+  std::uint64_t sleep_slice_ns{250'000'000};      // 250 ms interruptible slice
+  std::uint64_t checkpoint_interval_ticks{5};     // 5 s idle dirty-epoch flush
+  std::uint64_t gc_interval_ticks{15};            // 15 s incremental GC
+  std::uint64_t dedup_interval_ticks{30};         // 30 s incremental dedup
+  std::uint64_t scrub_interval_ticks{60};         // 60 s incremental scrub
+  std::uint64_t tier_migrate_interval_ticks{20};  // 20 s incremental hot/cold tier migration
   std::uint32_t gc_max_relocate_blocks{64};
   std::uint32_t dedup_max_extents{32};
   std::uint64_t scrub_max_extents{64};
+  std::uint32_t tier_migrate_max_extents{16};
+  std::uint32_t tier_migrate_max_blocks{128};
   bool auto_mem_pressure{false};  // Poll sys::mem::info() when enabled in production
 };
 
@@ -91,6 +98,11 @@ enum class AdminOp : std::uint32_t {
   ConfigureTransport = 42,
   OpenSnapshotMount = 43,
   CloseSnapshotMount = 44,
+  EvacuateDevice = 45,
+  RemoveDevice = 46,
+  MigrateTiers = 47,
+  GrowVolume = 48,
+  RotateKek = 49,
 };
 
 struct InodeReq {
@@ -185,8 +197,51 @@ struct GcReq {
   std::uint8_t relocate_metadata{1};
   std::uint8_t checkpoint{1};
   std::uint8_t reserved{0};
+  std::uint16_t device_id{0};
+  std::array<std::uint8_t, 6> reserved1{};
 };
 static_assert(rt::rpc::Payload<GcReq>);
+
+struct EvacuateDeviceReq {
+  std::uint16_t device_id{0};
+  std::array<std::uint8_t, 6> reserved{};
+  std::uint64_t max_blocks{0};
+};
+static_assert(rt::rpc::Payload<EvacuateDeviceReq>);
+
+struct EvacuateDeviceReply {
+  orbis::DeviceEvacuateStats stats{};
+};
+static_assert(rt::rpc::Payload<EvacuateDeviceReply>);
+
+struct MigrateTiersReq {
+  std::uint32_t max_extents{32};
+  std::uint32_t max_blocks{256};
+  std::uint8_t checkpoint{1};
+  std::array<std::uint8_t, 7> reserved{};
+};
+static_assert(rt::rpc::Payload<MigrateTiersReq>);
+
+struct MigrateTiersReply {
+  orbis::TierMigrateStats stats{};
+};
+static_assert(rt::rpc::Payload<MigrateTiersReply>);
+
+struct GrowReq {
+  std::uint64_t new_total_blocks{0};
+};
+static_assert(rt::rpc::Payload<GrowReq>);
+
+struct GrowReply {
+  orbis::GrowStats stats{};
+};
+static_assert(rt::rpc::Payload<GrowReply>);
+
+struct RotateKekReq {
+  orbis::VolumeKey old_kek{};
+  orbis::VolumeKey new_kek{};
+};
+static_assert(rt::rpc::Payload<RotateKekReq>);
 
 struct GcReply {
   orbis::GcStats stats{};
@@ -656,6 +711,45 @@ class AdminClient {
   [[nodiscard]] sys::Result<void> close_snapshot_mount(std::uint32_t snap_id) const noexcept {
     return rt::rpc::call_void(m_ep, std::to_underlying(AdminOp::CloseSnapshotMount),
                               SnapshotMountReq{.snap_id = snap_id});
+  }
+
+  [[nodiscard]] sys::Result<orbis::DeviceEvacuateStats> evacuate_device(
+      std::uint16_t device_id, std::uint64_t max_blocks = 0) const noexcept {
+    return rt::rpc::call<EvacuateDeviceReply>(
+               m_ep, std::to_underlying(AdminOp::EvacuateDevice),
+               EvacuateDeviceReq{.device_id = device_id, .max_blocks = max_blocks})
+        .transform([](const EvacuateDeviceReply& r) { return r.stats; });
+  }
+
+  [[nodiscard]] sys::Result<void> remove_device(std::uint16_t device_id) const noexcept {
+    return rt::rpc::call_void(m_ep, std::to_underlying(AdminOp::RemoveDevice),
+                              DeviceIdReq{.device_id = device_id});
+  }
+
+  [[nodiscard]] sys::Result<orbis::TierMigrateStats> migrate_tiers(
+      const MigrateTiersReq& req = {}) const noexcept {
+    return rt::rpc::call<MigrateTiersReply>(m_ep, std::to_underlying(AdminOp::MigrateTiers), req)
+        .transform([](const MigrateTiersReply& r) { return r.stats; });
+  }
+
+  [[nodiscard]] sys::Result<orbis::GrowStats> grow_volume(
+      std::uint64_t new_total_blocks = 0) const noexcept {
+    return rt::rpc::call<GrowReply>(m_ep, std::to_underlying(AdminOp::GrowVolume),
+                                    GrowReq{.new_total_blocks = new_total_blocks})
+        .transform([](const GrowReply& r) { return r.stats; });
+  }
+
+  [[nodiscard]] sys::Result<void> rotate_kek(const orbis::VolumeKey& old_kek,
+                                             const orbis::VolumeKey& new_kek) const noexcept {
+    RotateKekReq req{.old_kek = old_kek, .new_kek = new_kek};
+    auto r = rt::rpc::call_void(m_ep, std::to_underlying(AdminOp::RotateKek), req);
+    ulib::crypto::secure_zero(req.old_kek);
+    ulib::crypto::secure_zero(req.new_kek);
+    if (auto* buf = sys::ipc::default_buffer(); buf != nullptr) {
+      ulib::crypto::secure_zero(std::as_writable_bytes(std::span{buf->overflow_words}));
+    }
+
+    return r;
   }
 
   [[nodiscard]] sys::Result<AdminStatsReply> get_stats() const noexcept {

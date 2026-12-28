@@ -1725,4 +1725,441 @@ KTEST(OrbisServer, unbounded_pool_high_device_ids_and_untrusted_ipc) {
   (*srv_res)->stop_and_sync();
   KEXPECT((*srv_res)->backend.volume().fsck().has_value());
 }
+
+KTEST(OrbisServer, secondary_pool_uuid_binding_and_offline_handling) {
+  auto make_guid = [](std::uint8_t tag) noexcept {
+    std::array<std::uint8_t, 16> g{};
+    g[0] = 0xAA;
+    g[1] = 0x55;
+    g[15] = tag;
+    return g;
+  };
+
+  auto open_from = [](BlkHarness& blk) noexcept -> sys::Result<rt::blk::OpenedDevice> {
+    auto ep = sys::cap::mint(sys::NULL_CAP, blk.ep, sys::NULL_CAP,
+                             sys::CapRights::ClientCall | sys::CapRights::Grant, 77);
+    if (!ep) {
+      return std::unexpected(ep.error());
+    }
+
+    return rt::blk::OpenedDevice{
+        .driver_ep = *ep,
+        .local_device_id = blk.dev_id,
+        .info = blk.info,
+    };
+  };
+
+  auto ram0 = ramdisk::RamDiskBackend::create("uuid_p0", 512, 4096);
+  auto ramA = ramdisk::RamDiskBackend::create("uuid_pA", 512, 2048);
+  auto ramB = ramdisk::RamDiskBackend::create("uuid_pB", 512, 2048);
+  auto ramC = ramdisk::RamDiskBackend::create("uuid_pC", 512, 2048);
+  KREQUIRE_OK(ram0);
+  KREQUIRE_OK(ramA);
+  KREQUIRE_OK(ramB);
+  KREQUIRE_OK(ramC);
+
+  auto blk0 = BlkHarness::start(*ram0, "orbis-uuid-p0");
+  auto blkA = BlkHarness::start(*ramA, "orbis-uuid-pA");
+  auto blkB = BlkHarness::start(*ramB, "orbis-uuid-pB");
+  auto blkC = BlkHarness::start(*ramC, "orbis-uuid-pC");
+  KREQUIRE_OK(blk0);
+  KREQUIRE_OK(blkA);
+  KREQUIRE_OK(blkB);
+  KREQUIRE_OK(blkC);
+  DeleteGuard<BlkHarness> g0{*blk0};
+  DeleteGuard<BlkHarness> gA{*blkA};
+  DeleteGuard<BlkHarness> gB{*blkB};
+  DeleteGuard<BlkHarness> gC{*blkC};
+
+  rt::blk::DeviceInfo info0 = (*blk0)->info;
+  info0.unique_guid = make_guid(0x10);
+  rt::blk::DeviceInfo infoA = (*blkA)->info;
+  infoA.unique_guid = make_guid(0xA1);
+  rt::blk::DeviceInfo infoB = (*blkB)->info;
+  infoB.unique_guid = make_guid(0xB2);
+  rt::blk::DeviceInfo infoC = (*blkC)->info;
+  infoC.unique_guid = make_guid(0xC3);
+
+  auto dispatch_open = [&](std::uint32_t blk_id) noexcept -> sys::Result<rt::blk::OpenedDevice> {
+    if (blk_id == infoA.device_id) return open_from(**blkA);
+    if (blk_id == infoB.device_id) return open_from(**blkB);
+    if (blk_id == infoC.device_id) return open_from(**blkC);
+    return std::unexpected(sys::Error::NotFound);
+  };
+  infoA.device_id = 101;
+  infoB.device_id = 102;
+  infoC.device_id = 103;
+
+  // Boot 1: format primary, register [A, B] -> pool IDs 1 and 2.
+  std::array<std::byte, 4096> payload{};
+  for (std::size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<std::byte>(i & 0xFFu);
+  }
+  std::uint64_t cold_ino = 0;
+  {
+    auto t0 = (*blk0)->open_transport();
+    KREQUIRE_OK(t0);
+    orbis_srv::PageCache cache{};
+    orbis_srv::Runtime rt{};
+    orbis_srv::Backend backend{*t0, cache, rt};
+    KREQUIRE(backend.format().has_value());
+    KREQUIRE(backend.mount().has_value());
+
+    std::array<rt::blk::DeviceInfo, 2> secs{infoA, infoB};
+    auto res = orbis_srv::bind_secondary_pool_devices(backend, info0, secs, dispatch_open);
+    KEXPECT_EQ(res.attached_existing, 0u);
+    KEXPECT_EQ(res.registered_new, 2u);
+    KEXPECT_EQ(res.marked_offline, 0u);
+    KEXPECT(res.synced);
+
+    auto d1 = backend.volume().device_descriptor(1);
+    auto d2 = backend.volume().device_descriptor(2);
+    KREQUIRE(d1.has_value() && d2.has_value());
+    KEXPECT(d1->dev_uuid == std::bit_cast<orbis::Uuid>(infoA.unique_guid));
+    KEXPECT(d2->dev_uuid == std::bit_cast<orbis::Uuid>(infoB.unique_guid));
+
+    auto f = backend.volume().create_file(orbis::ROOT_INODE_ID, "sec_data.bin", 0644);
+    KREQUIRE(f.has_value());
+    cold_ino = *f;
+    orbis::StoragePolicyVal pol{};
+    pol.mask = orbis::PolicyFieldMask::Tier;
+    pol.target_tier = orbis::DeviceTier::CapacityHdd;
+    KREQUIRE(backend.volume().set_storage_policy(cold_ino, pol).has_value());
+    KREQUIRE_EQ(*backend.volume().write(cold_ino, 0, payload), payload.size());
+    KREQUIRE(backend.shutdown_sync().has_value());
+  }
+
+  // Boot 2: reverse enumeration order [B, A]; UUID matching must preserve pool IDs 1=A, 2=B.
+  {
+    auto t0 = (*blk0)->open_transport();
+    KREQUIRE_OK(t0);
+    orbis_srv::PageCache cache{};
+    orbis_srv::Runtime rt{};
+    orbis_srv::Backend backend{*t0, cache, rt};
+    KREQUIRE(backend.mount().has_value());
+
+    std::array<rt::blk::DeviceInfo, 2> secs{infoB, infoA};
+    auto res = orbis_srv::bind_secondary_pool_devices(backend, info0, secs, dispatch_open);
+    KEXPECT_EQ(res.attached_existing, 2u);
+    KEXPECT_EQ(res.registered_new, 0u);
+    KEXPECT_EQ(res.marked_offline, 0u);
+
+    auto d1 = backend.volume().device_descriptor(1);
+    auto d2 = backend.volume().device_descriptor(2);
+    KREQUIRE(d1.has_value() && d2.has_value());
+    KEXPECT(d1->dev_uuid == std::bit_cast<orbis::Uuid>(infoA.unique_guid));
+    KEXPECT(d2->dev_uuid == std::bit_cast<orbis::Uuid>(infoB.unique_guid));
+
+    std::array<std::byte, 4096> out{};
+    KREQUIRE_EQ(*backend.volume().read(cold_ino, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(payload.data(), out.data(), payload.size()), 0);
+    KREQUIRE(backend.shutdown_sync().has_value());
+  }
+
+  // Boot 3: detach A, keep B, add C -> A marked Offline, B re-bound to 2, C gets fresh id 3.
+  {
+    auto t0 = (*blk0)->open_transport();
+    KREQUIRE_OK(t0);
+    orbis_srv::PageCache cache{};
+    orbis_srv::Runtime rt{};
+    orbis_srv::Backend backend{*t0, cache, rt};
+    KREQUIRE(backend.mount().has_value());
+
+    std::array<rt::blk::DeviceInfo, 2> secs{infoB, infoC};
+    auto res = orbis_srv::bind_secondary_pool_devices(backend, info0, secs, dispatch_open);
+    KEXPECT_EQ(res.attached_existing, 1u);
+    KEXPECT_EQ(res.registered_new, 1u);
+    KEXPECT_EQ(res.marked_offline, 1u);
+    KEXPECT(res.synced);
+
+    auto d1 = backend.volume().device_descriptor(1);
+    auto d2 = backend.volume().device_descriptor(2);
+    auto d3 = backend.volume().device_descriptor(3);
+    KREQUIRE(d1.has_value() && d2.has_value() && d3.has_value());
+    KEXPECT_EQ(d1->state, orbis::DeviceState::Offline);
+    KEXPECT_EQ(d2->state, orbis::DeviceState::Online);
+    KEXPECT_EQ(d3->state, orbis::DeviceState::Online);
+    KEXPECT(d3->dev_uuid == std::bit_cast<orbis::Uuid>(infoC.unique_guid));
+    KREQUIRE(backend.shutdown_sync().has_value());
+  }
+}
+
+KTEST(OrbisServer, fdp_placement_hints_and_secondary_zns_reset) {
+  class RecordingDisk final : public blk_server::BlockBackend {
+    blk_server::BlockBackend& m_inner;
+
+   public:
+    std::uint32_t hinted_writes{0};
+    std::uint32_t unhinted_writes{0};
+    std::uint16_t last_handle{0};
+    std::uint32_t discards{0};
+    std::uint64_t last_discard_lba{0};
+    std::uint32_t last_discard_count{0};
+
+    explicit RecordingDisk(blk_server::BlockBackend& inner) noexcept : m_inner(inner) {}
+
+    [[nodiscard]] rt::blk::DeviceInfo info() const noexcept override {
+      rt::blk::DeviceInfo inf = m_inner.info();
+      inf.flags =
+          inf.flags | rt::blk::DeviceFlags::SupportsFdp | rt::blk::DeviceFlags::SupportsDiscard;
+      return inf;
+    }
+
+    [[nodiscard]] sys::Result<std::uint32_t> execute(
+        const blk_server::IoRequest& req) noexcept override {
+      if (req.op == rt::blk::IoOp::Write) {
+        if (rt::blk::has_flag(req.flags, rt::blk::IoFlags::PlacementHint)) {
+          ++hinted_writes;
+          last_handle = req.placement_handle;
+        } else {
+          ++unhinted_writes;
+          last_handle = 0;
+        }
+      } else if (req.op == rt::blk::IoOp::Discard) {
+        ++discards;
+        last_discard_lba = req.lba;
+        last_discard_count = req.block_count;
+        return req.block_count;
+      }
+
+      return m_inner.execute(req);
+    }
+  };
+
+  auto ram0 = ramdisk::RamDiskBackend::create("fdp_p0", 512, 1024);
+  auto ram1 = ramdisk::RamDiskBackend::create("fdp_p1", 512, 1024);
+  KREQUIRE_OK(ram0);
+  KREQUIRE_OK(ram1);
+  RecordingDisk rec0{*ram0};
+  RecordingDisk rec1{*ram1};
+
+  auto blk0 = BlkHarness::start(rec0, "orbis-fdp-0");
+  auto blk1 = BlkHarness::start(rec1, "orbis-fdp-1");
+  KREQUIRE_OK(blk0);
+  KREQUIRE_OK(blk1);
+  DeleteGuard<BlkHarness> g0{*blk0};
+  DeleteGuard<BlkHarness> g1{*blk1};
+
+  auto t = (*blk0)->open_transport();
+  KREQUIRE_OK(t);
+  KEXPECT(t->fdp_enabled(0));
+
+  std::array<std::byte, 4096> buf{};
+  buf.fill(std::byte{0x5A});
+
+  KREQUIRE(t->write_sectors_hinted(0, 8, buf, false, 0x0042).has_value());
+  KEXPECT_EQ(rec0.hinted_writes, 1u);
+  KEXPECT_EQ(rec0.last_handle, 0x0042u);
+
+  t->set_fdp_enabled(false, 0);
+  KREQUIRE(t->write_sectors_hinted(0, 8, buf, false, 0x0099).has_value());
+  KEXPECT_EQ(rec0.unhinted_writes, 1u);
+  KEXPECT_EQ(rec0.last_handle, 0u);
+
+  // Attach secondary device 1, test FDP hint propagation and ZNS zone reset routing.
+  auto sec_ep = sys::cap::mint(sys::NULL_CAP, (*blk1)->ep, sys::NULL_CAP,
+                               sys::CapRights::ClientCall | sys::CapRights::Grant, 88);
+  KREQUIRE_OK(sec_ep);
+  KREQUIRE_OK(t->attach_device(1, rt::blk::OpenedDevice{
+                                      .driver_ep = *sec_ep,
+                                      .local_device_id = (*blk1)->dev_id,
+                                      .info = (*blk1)->info,
+                                  }));
+  KEXPECT(t->fdp_enabled(1));
+  KREQUIRE(t->write_device_sectors_hinted(1, 0, 8, buf, false, 0x0123).has_value());
+  KEXPECT_EQ(rec1.hinted_writes, 1u);
+  KEXPECT_EQ(rec1.last_handle, 0x0123u);
+
+  t->set_zns_zone_sectors(64, 1);
+  KREQUIRE(t->zone_reset_device(1, 128).has_value());
+  KEXPECT_EQ(rec1.discards, 1u);
+  KEXPECT_EQ(rec1.last_discard_lba, 128u);
+  KEXPECT_EQ(rec1.last_discard_count, 64u);
+
+  KEXPECT_EQ(t->zone_reset_device(1, 100).error(), orbis::FsError::InvalidArgument);
+  KEXPECT_EQ(t->zone_reset_device(1, 1024).error(), orbis::FsError::InvalidArgument);
+  KEXPECT_EQ(t->zone_reset_device(9, 0).error(), orbis::FsError::NotFound);
+}
+
+KTEST(OrbisServer, dual_queue_parallel_io_and_hotplug_reconcile) {
+  auto make_guid = [](std::uint8_t tag) noexcept {
+    std::array<std::uint8_t, 16> g{};
+    g[0] = 0x55;
+    g[1] = 0xAA;
+    g[15] = tag;
+    return g;
+  };
+
+  auto ram0 = ramdisk::RamDiskBackend::create("dq_p0", 512, 4096);
+  auto ram1 = ramdisk::RamDiskBackend::create("dq_p1", 512, 2048);
+  KREQUIRE_OK(ram0);
+  KREQUIRE_OK(ram1);
+  auto blk0 = BlkHarness::start(*ram0, "orbis-dq-0");
+  auto blk1 = BlkHarness::start(*ram1, "orbis-dq-1");
+  KREQUIRE_OK(blk0);
+  KREQUIRE_OK(blk1);
+  DeleteGuard<BlkHarness> g0{*blk0};
+  DeleteGuard<BlkHarness> g1{*blk1};
+
+  auto t0 = (*blk0)->open_transport();
+  KREQUIRE_OK(t0);
+  KEXPECT(t0->has_dedicated_pager_queue(0));
+
+  // Populate blocks via General lane, then read concurrently from General + Pager lanes.
+  std::array<std::byte, 4096> pat{};
+  for (std::size_t i = 0; i < pat.size(); ++i) {
+    pat[i] = static_cast<std::byte>((i * 7 + 3) & 0xFFu);
+  }
+  KREQUIRE(t0->write_sectors(0, 8, pat, true).has_value());
+
+  struct IoTask {
+    orbis_srv::BlkTransport* t;
+    const std::array<std::byte, 4096>* expected;
+    orbis_srv::IoLane lane;
+    bool ok{true};
+  };
+  IoTask task_g{&*t0, &pat, orbis_srv::IoLane::General};
+  IoTask task_p{&*t0, &pat, orbis_srv::IoLane::Pager};
+  auto run_io = [](void* raw) noexcept {
+    auto* task = static_cast<IoTask*>(raw);
+    orbis_srv::BlkTransport::ScopedLane guard{task->lane};
+    std::array<std::byte, 4096> out{};
+    for (int i = 0; i < 64; ++i) {
+      if (!task->t->read_sectors(0, 8, out) ||
+          std::memcmp(out.data(), task->expected->data(), out.size()) != 0) {
+        task->ok = false;
+        return;
+      }
+    }
+  };
+  auto th_g = rt::Thread::spawn("orbis-dq-gen", run_io, &task_g);
+  auto th_p = rt::Thread::spawn("orbis-dq-pgr", run_io, &task_p);
+  KREQUIRE_OK(th_g);
+  KREQUIRE_OK(th_p);
+  KEXPECT_OK(th_g->join());
+  KEXPECT_OK(th_p->join());
+  KEXPECT(task_g.ok);
+  KEXPECT(task_p.ok);
+  KEXPECT(t0->general_lane_ios() >= 64u);
+  KEXPECT(t0->pager_lane_ios() >= 64u);
+
+  // Hotplug reconcile: arrival -> removal (Offline + detach) -> re-arrival (Online).
+  orbis_srv::PageCache cache{};
+  orbis_srv::Runtime rt{};
+  orbis_srv::Backend backend{*t0, cache, rt};
+  KREQUIRE(backend.format().has_value());
+  KREQUIRE(backend.mount().has_value());
+
+  rt::blk::DeviceInfo info0 = (*blk0)->info;
+  info0.unique_guid = make_guid(0x01);
+  rt::blk::DeviceInfo info1 = (*blk1)->info;
+  info1.unique_guid = make_guid(0x11);
+  info1.device_id = 201;
+
+  auto opener = [&](std::uint32_t id) noexcept -> sys::Result<rt::blk::OpenedDevice> {
+    if (id != info1.device_id) {
+      return std::unexpected(sys::Error::NotFound);
+    }
+
+    auto ep = sys::cap::mint(sys::NULL_CAP, (*blk1)->ep, sys::NULL_CAP,
+                             sys::CapRights::ClientCall | sys::CapRights::Grant, 55);
+    if (!ep) {
+      return std::unexpected(ep.error());
+    }
+
+    return rt::blk::OpenedDevice{
+        .driver_ep = *ep,
+        .local_device_id = (*blk1)->dev_id,
+        .info = (*blk1)->info,
+    };
+  };
+
+  std::array<rt::blk::DeviceInfo, 1> present{info1};
+  auto r_add = orbis_srv::reconcile_secondary_pool_devices(backend, info0, present, opener);
+  KEXPECT_EQ(r_add.registered_new, 1u);
+  KEXPECT(t0->is_device_open(1));
+  KEXPECT_EQ(backend.volume().device_descriptor(1)->state, orbis::DeviceState::Online);
+
+  auto r_rm = orbis_srv::reconcile_secondary_pool_devices(backend, info0, {}, opener);
+  KEXPECT_EQ(r_rm.detached_missing, 1u);
+  KEXPECT_EQ(r_rm.marked_offline, 1u);
+  KEXPECT(!t0->is_device_open(1));
+  KEXPECT_EQ(backend.volume().device_descriptor(1)->state, orbis::DeviceState::Offline);
+
+  auto r_re = orbis_srv::reconcile_secondary_pool_devices(backend, info0, present, opener);
+  KEXPECT_EQ(r_re.attached_existing, 1u);
+  KEXPECT_EQ(r_re.reonline_existing, 1u);
+  KEXPECT(t0->is_device_open(1));
+  KEXPECT_EQ(backend.volume().device_descriptor(1)->state, orbis::DeviceState::Online);
+  KREQUIRE(backend.shutdown_sync().has_value());
+}
+
+KTEST(OrbisServer, admin_evacuate_remove_grow_and_rotate_kek) {
+  auto ram0 = ramdisk::RamDiskBackend::create("adm_p0", 512, 4096);
+  auto ram1 = ramdisk::RamDiskBackend::create("adm_p1", 512, 2048);
+  KREQUIRE_OK(ram0);
+  KREQUIRE_OK(ram1);
+  auto blk0 = BlkHarness::start(*ram0, "orbis-adm-0");
+  auto blk1 = BlkHarness::start(*ram1, "orbis-adm-1");
+  KREQUIRE_OK(blk0);
+  KREQUIRE_OK(blk1);
+  DeleteGuard<BlkHarness> g0{*blk0};
+  DeleteGuard<BlkHarness> g1{*blk1};
+
+  orbis::VolumeKey kek1{}, kek2{};
+  kek1.fill(std::byte{0x12});
+  kek2.fill(std::byte{0x34});
+
+  auto srv_res = FullServerHarness::start(**blk0,
+                                          orbis::FormatOptions{
+                                              .label = "orbis-adm-enc",
+                                              .enc_algo = orbis::EncAlgo::XChaCha20Poly1305,
+                                              .kek = kek1,
+                                          },
+                                          /*format_fresh=*/true);
+  KREQUIRE_OK(srv_res);
+  DeleteGuard<FullServerHarness> srv_guard{*srv_res};
+  orbis_srv::AdminClient adm{(*srv_res)->admin_ep};
+
+  // Rotate KEK without re-encrypting extents.
+  KREQUIRE_OK(adm.unlock_volume(kek1));
+  KREQUIRE_OK(adm.rotate_kek(kek1, kek2));
+  KREQUIRE_OK(adm.lock_volume());
+  KEXPECT_ERROR(adm.unlock_volume(kek1), sys::Error::IoError);
+  KREQUIRE_OK(adm.unlock_volume(kek2));
+
+  // Attach, register, evacuate, and remove secondary device via admin RPCs.
+  auto sec_ep = sys::cap::mint(sys::NULL_CAP, (*blk1)->ep, sys::NULL_CAP,
+                               sys::CapRights::ClientCall | sys::CapRights::Grant, 66);
+  KREQUIRE_OK(sec_ep);
+  KREQUIRE_OK(adm.attach_device(1, rt::blk::OpenedDevice{
+                                       .driver_ep = *sec_ep,
+                                       .local_device_id = (*blk1)->dev_id,
+                                       .info = (*blk1)->info,
+                                   }));
+  (void)sys::cap::remove(sys::NULL_CAP, *sec_ep);
+
+  orbis::DeviceDescriptor desc{};
+  desc.device_id = 1;
+  desc.tier = orbis::DeviceTier::CapacityHdd;
+  desc.state = orbis::DeviceState::Online;
+  desc.sector_size = (*blk1)->info.block_size;
+  desc.total_blocks = (*blk1)->info.block_count / (orbis::BLOCK_SIZE / desc.sector_size);
+  KREQUIRE_OK(adm.register_device(desc));
+
+  auto ev = adm.evacuate_device(1);
+  KREQUIRE_OK(ev);
+  KEXPECT(ev->completed);
+  KREQUIRE_OK(adm.remove_device(1));
+  KEXPECT_EQ(adm.device_count().value(), 1u);
+
+  auto ms = adm.migrate_tiers();
+  KREQUIRE_OK(ms);
+
+  // Grow volume check rejects non-growing size cleanly.
+  KEXPECT_ERROR(adm.grow_volume(128), sys::Error::InvalidArgument);
+
+  (*srv_res)->stop_and_sync();
+  KEXPECT((*srv_res)->backend.volume().fsck().has_value());
+}
 }  // namespace user::testing

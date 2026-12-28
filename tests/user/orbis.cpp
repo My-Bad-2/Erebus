@@ -3842,4 +3842,641 @@ KTEST(Orbis, crash_disk_power_loss_matrix) {
 
   KEXPECT(total_crash_images >= 1000u);
 }
+
+KTEST(Orbis, reflink_secondary_device_no_refcount_collision_or_double_free) {
+  MultiDevTestDisk disk{1024, 1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  Volume<MultiDevTestDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  KREQUIRE(vol.set_quota(VOLUME_QUOTA_ID, 512 * 1024, 1024 * 1024, 64).has_value());
+
+  DeviceDescriptor cold{};
+  cold.device_id = 1;
+  cold.tier = DeviceTier::CapacityHdd;
+  cold.state = DeviceState::Online;
+  cold.total_blocks = 1024;
+  cold.sector_size = BLOCK_SIZE;
+  KREQUIRE(vol.register_device(cold).has_value());
+
+  StoragePolicyVal cold_pol{};
+  cold_pol.mask = PolicyFieldMask::Tier;
+  cold_pol.target_tier = DeviceTier::CapacityHdd;
+
+  auto src = vol.create_file(ROOT_INODE_ID, "src_cold.bin", 0644);
+  auto dst = vol.create_file(ROOT_INODE_ID, "dst_clone.bin", 0644);
+  auto d0_a = vol.create_file(ROOT_INODE_ID, "d0_a.bin", 0644);
+  auto d0_b = vol.create_file(ROOT_INODE_ID, "d0_b.bin", 0644);
+  KREQUIRE(src.has_value() && dst.has_value() && d0_a.has_value() && d0_b.has_value());
+
+  KREQUIRE(vol.set_storage_policy(*src, cold_pol).has_value());
+
+  std::array<std::byte, 2 * BLOCK_SIZE> orig{};
+  std::array<std::byte, 2 * BLOCK_SIZE> updated{};
+  fill_pattern(orig, 0x3A);
+  fill_pattern(updated, 0xC5);
+
+  KREQUIRE_EQ(*vol.write(*src, 0, orig), orig.size());
+  KREQUIRE_EQ(*vol.write(*d0_a, 0, orig), orig.size());
+  KREQUIRE(vol.reflink(*d0_a, *d0_b).has_value());
+  KREQUIRE(vol.reflink(*src, *dst).has_value());
+  KREQUIRE(vol.sync().has_value());
+  KREQUIRE(vol.fsck().has_value());
+
+  // Overwrite and unlink the secondary-device source; clone must retain intact data.
+  KREQUIRE_EQ(*vol.write(*src, 0, updated), updated.size());
+  std::array<std::byte, 2 * BLOCK_SIZE> out{};
+  KREQUIRE_EQ(*vol.read(*dst, 0, out), out.size());
+  KEXPECT_EQ(std::memcmp(orig.data(), out.data(), orig.size()), 0);
+
+  KREQUIRE(vol.unlink(ROOT_INODE_ID, "src_cold.bin").has_value());
+  KREQUIRE(vol.sync().has_value());
+  KREQUIRE_EQ(*vol.read(*dst, 0, out), out.size());
+  KEXPECT_EQ(std::memcmp(orig.data(), out.data(), orig.size()), 0);
+  KEXPECT(vol.fsck().has_value());
+}
+
+KTEST(Orbis, chown_secondary_device_lba_collision_quota) {
+  MultiDevTestDisk disk{1024, 1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  Volume<MultiDevTestDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  constexpr std::uint32_t UID_A = 1000;
+  constexpr std::uint32_t UID_B = 2000;
+  KREQUIRE(vol.set_quota(UID_A, 1024 * 1024, 2048 * 1024, 128).has_value());
+  KREQUIRE(vol.set_quota(UID_B, 1024 * 1024, 2048 * 1024, 128).has_value());
+
+  DeviceDescriptor cold{};
+  cold.device_id = 1;
+  cold.tier = DeviceTier::CapacityHdd;
+  cold.state = DeviceState::Online;
+  cold.total_blocks = 1024;
+  cold.sector_size = BLOCK_SIZE;
+  KREQUIRE(vol.register_device(cold).has_value());
+
+  // Create shared (refcount > 1) dev0 extents occupying low LBAs.
+  auto d0_a = vol.create_file(ROOT_INODE_ID, "shared_a.bin", 0644);
+  auto d0_b = vol.create_file(ROOT_INODE_ID, "shared_b.bin", 0644);
+  KREQUIRE(d0_a.has_value() && d0_b.has_value());
+  std::array<std::byte, 4 * BLOCK_SIZE> buf4{};
+  fill_pattern(buf4, 0x55);
+  KREQUIRE_EQ(*vol.write(*d0_a, 0, buf4), buf4.size());
+  KREQUIRE(vol.reflink(*d0_a, *d0_b).has_value());
+
+  StoragePolicyVal cold_pol{};
+  cold_pol.mask = PolicyFieldMask::Tier;
+  cold_pol.target_tier = DeviceTier::CapacityHdd;
+
+  // Fill dev1 LBAs 1..320 so secondary extents numerically collide with shared dev0 LBAs.
+  std::array<std::byte, 16 * BLOCK_SIZE> chunk{};
+  fill_pattern(chunk, 0x77);
+  std::array<std::uint64_t, 20> cold_inos{};
+  for (std::size_t i = 0; i < cold_inos.size(); ++i) {
+    std::array<char, 16> name{};
+    name[0] = 'c';
+    name[1] = static_cast<char>('0' + (i / 10));
+    name[2] = static_cast<char>('0' + (i % 10));
+    auto f = vol.create_file(ROOT_INODE_ID, std::string_view{name.data(), 3}, 0644);
+    KREQUIRE(f.has_value());
+    cold_inos[i] = *f;
+    KREQUIRE(vol.set_storage_policy(*f, cold_pol).has_value());
+    KREQUIRE(vol.chown(*f, UID_A, UID_A).has_value());
+    KREQUIRE_EQ(*vol.write(*f, 0, chunk), chunk.size());
+  }
+
+  for (std::uint64_t ino : cold_inos) {
+    KREQUIRE(vol.chown(ino, UID_B, UID_B).has_value());
+  }
+
+  KREQUIRE(vol.sync().has_value());
+  KEXPECT(vol.fsck().has_value());
+}
+
+KTEST(Orbis, delete_snapshot_reclaims_secondary_device_blocks) {
+  MultiDevTestDisk disk{1024, 1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  Volume<MultiDevTestDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  DeviceDescriptor cold{};
+  cold.device_id = 1;
+  cold.tier = DeviceTier::CapacityHdd;
+  cold.state = DeviceState::Online;
+  cold.total_blocks = 64;
+  cold.sector_size = BLOCK_SIZE;
+  KREQUIRE(vol.register_device(cold).has_value());
+
+  StoragePolicyVal cold_pol{};
+  cold_pol.mask = PolicyFieldMask::Tier;
+  cold_pol.target_tier = DeviceTier::CapacityHdd;
+
+  auto f1 = vol.create_file(ROOT_INODE_ID, "snap_c1.bin", 0644);
+  auto f2 = vol.create_file(ROOT_INODE_ID, "snap_c2.bin", 0644);
+  KREQUIRE(f1.has_value() && f2.has_value());
+  KREQUIRE(vol.set_storage_policy(*f1, cold_pol).has_value());
+  KREQUIRE(vol.set_storage_policy(*f2, cold_pol).has_value());
+
+  std::array<std::byte, 2 * BLOCK_SIZE> buf{};
+  fill_pattern(buf, 0x42);
+  KREQUIRE_EQ(*vol.write(*f1, 0, buf), buf.size());
+  KREQUIRE_EQ(*vol.write(*f2, 0, buf), buf.size());
+  KREQUIRE(vol.sync().has_value());
+
+  auto d_init = vol.device_descriptor(1);
+  KREQUIRE(d_init.has_value());
+  KEXPECT_EQ(d_init->allocated_blocks, 4u);
+
+  auto s1 = vol.create_snapshot("s1");
+  KREQUIRE(s1.has_value());
+
+  // Unlink f1 while s1 is alive; blocks must stay pinned.
+  KREQUIRE(vol.unlink(ROOT_INODE_ID, "snap_c1.bin").has_value());
+  KREQUIRE(vol.sync().has_value());
+  auto d_pinned = vol.device_descriptor(1);
+  KREQUIRE(d_pinned.has_value());
+  KEXPECT_EQ(d_pinned->allocated_blocks, 4u);
+
+  auto s2 = vol.create_snapshot("s2");
+  KREQUIRE(s2.has_value());
+
+  // Deleting s1 frees f1's exclusive secondary blocks immediately without remount,
+  // while f2 remains pinned by live main_root and s2.
+  KREQUIRE(vol.delete_snapshot(*s1).has_value());
+  auto d_after_s1 = vol.device_descriptor(1);
+  KREQUIRE(d_after_s1.has_value());
+  KEXPECT_EQ(d_after_s1->allocated_blocks, 2u);
+  KEXPECT(vol.fsck().has_value());
+
+  KREQUIRE(vol.unlink(ROOT_INODE_ID, "snap_c2.bin").has_value());
+  KREQUIRE(vol.sync().has_value());
+  auto d_f2_pinned = vol.device_descriptor(1);
+  KREQUIRE(d_f2_pinned.has_value());
+  KEXPECT_EQ(d_f2_pinned->allocated_blocks, 2u);
+
+  KREQUIRE(vol.delete_snapshot(*s2).has_value());
+  auto d_empty = vol.device_descriptor(1);
+  KREQUIRE(d_empty.has_value());
+  KEXPECT_EQ(d_empty->allocated_blocks, 0u);
+  KEXPECT(vol.fsck().has_value());
+}
+
+KTEST(Orbis, fsck_detects_secondary_extent_out_of_bounds) {
+  MultiDevTestDisk disk{1024, 128};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  Volume<MultiDevTestDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  DeviceDescriptor cold{};
+  cold.device_id = 1;
+  cold.tier = DeviceTier::CapacityHdd;
+  cold.state = DeviceState::Online;
+  cold.total_blocks = 128;
+  cold.sector_size = BLOCK_SIZE;
+  KREQUIRE(vol.register_device(cold).has_value());
+
+  StoragePolicyVal cold_pol{};
+  cold_pol.mask = PolicyFieldMask::Tier;
+  cold_pol.target_tier = DeviceTier::CapacityHdd;
+
+  auto f = vol.create_file(ROOT_INODE_ID, "oob.bin", 0644);
+  KREQUIRE(f.has_value());
+  KREQUIRE(vol.set_storage_policy(*f, cold_pol).has_value());
+
+  std::array<std::byte, 8 * BLOCK_SIZE> buf{};
+  fill_pattern(buf, 0x99);
+  KREQUIRE_EQ(*vol.write(*f, 0, buf), buf.size());
+  KREQUIRE(vol.sync().has_value());
+  KREQUIRE(vol.fsck().has_value());
+
+  // Shrink reported capacity below the live secondary extent's end; fsck must reject it.
+  cold.total_blocks = 4;
+  KREQUIRE(vol.register_device(cold).has_value());
+  auto bad = vol.fsck();
+  KEXPECT(!bad.has_value());
+  KEXPECT_EQ(bad.error(), FsError::CorruptNode);
+}
+
+namespace {
+struct Pool3TestDisk {
+  std::array<TestDisk, 3> devs;
+  std::array<std::uint64_t, 3> writes{};
+  std::array<std::uint64_t, 3> reads{};
+
+  Pool3TestDisk(std::uint64_t b0, std::uint64_t b1, std::uint64_t b2) noexcept
+      : devs{{TestDisk{b0}, TestDisk{b1}, TestDisk{b2}}} {}
+
+  [[nodiscard]] std::uint32_t sector_size() const noexcept { return devs[0].sector_size(); }
+  [[nodiscard]] std::uint64_t total_sectors() const noexcept { return devs[0].total_sectors(); }
+  [[nodiscard]] Result<void> read_sectors(std::uint64_t lba, std::uint32_t count,
+                                          std::span<std::byte> out) noexcept {
+    ++reads[0];
+    return devs[0].read_sectors(lba, count, out);
+  }
+  [[nodiscard]] Result<void> write_sectors(std::uint64_t lba, std::uint32_t count,
+                                           std::span<const std::byte> in, bool fua) noexcept {
+    ++writes[0];
+    return devs[0].write_sectors(lba, count, in, fua);
+  }
+  [[nodiscard]] Result<void> flush() noexcept { return devs[0].flush(); }
+  [[nodiscard]] Result<void> discard(std::uint64_t lba, std::uint32_t count) noexcept {
+    return devs[0].discard(lba, count);
+  }
+
+  [[nodiscard]] std::uint32_t device_sector_size(std::uint16_t id) const noexcept {
+    return id < devs.size() ? devs[id].sector_size() : 0;
+  }
+  [[nodiscard]] std::uint64_t device_total_sectors(std::uint16_t id) const noexcept {
+    return id < devs.size() ? devs[id].total_sectors() : 0;
+  }
+  [[nodiscard]] Result<void> read_device_sectors(std::uint16_t id, std::uint64_t lba,
+                                                 std::uint32_t count,
+                                                 std::span<std::byte> out) noexcept {
+    if (id >= devs.size()) return std::unexpected(FsError::NotFound);
+    ++reads[id];
+    return devs[id].read_sectors(lba, count, out);
+  }
+  [[nodiscard]] Result<void> write_device_sectors(std::uint16_t id, std::uint64_t lba,
+                                                  std::uint32_t count,
+                                                  std::span<const std::byte> in,
+                                                  bool fua) noexcept {
+    if (id >= devs.size()) return std::unexpected(FsError::NotFound);
+    ++writes[id];
+    return devs[id].write_sectors(lba, count, in, fua);
+  }
+  [[nodiscard]] Result<void> flush_device(std::uint16_t id) noexcept {
+    return id < devs.size() ? devs[id].flush() : std::unexpected(FsError::NotFound);
+  }
+  [[nodiscard]] Result<void> discard_device(std::uint16_t id, std::uint64_t lba,
+                                            std::uint32_t count) noexcept {
+    return id < devs.size() ? devs[id].discard(lba, count) : std::unexpected(FsError::NotFound);
+  }
+};
+static_assert(MultiDeviceTransport<Pool3TestDisk>);
+}  // namespace
+
+KTEST(Orbis, secondary_device_reflink_dedup_and_gc) {
+  MultiDevTestDisk disk{1024, 512};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  Volume<MultiDevTestDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+  KREQUIRE(vol.set_quota(VOLUME_QUOTA_ID, 1024 * 1024, 2048 * 1024, 128).has_value());
+
+  DeviceDescriptor cold{};
+  cold.device_id = 1;
+  cold.tier = DeviceTier::CapacityHdd;
+  cold.state = DeviceState::Online;
+  cold.total_blocks = 512;
+  cold.sector_size = BLOCK_SIZE;
+  KREQUIRE(vol.register_device(cold).has_value());
+
+  StoragePolicyVal cold_pol{};
+  cold_pol.mask = PolicyFieldMask::Tier | PolicyFieldMask::DedupOptIn;
+  cold_pol.target_tier = DeviceTier::CapacityHdd;
+  cold_pol.dedup_opt_in = 1;
+
+  auto a = vol.create_file(ROOT_INODE_ID, "d1_a.bin", 0644);
+  auto b = vol.create_file(ROOT_INODE_ID, "d1_b.bin", 0644);
+  auto c = vol.create_file(ROOT_INODE_ID, "d1_c.bin", 0644);
+  KREQUIRE(a.has_value() && b.has_value() && c.has_value());
+  KREQUIRE(vol.set_storage_policy(*a, cold_pol).has_value());
+  KREQUIRE(vol.set_storage_policy(*c, cold_pol).has_value());
+
+  std::array<std::byte, 4 * BLOCK_SIZE> data{};
+  fill_pattern(data, 0x61);
+  KREQUIRE_EQ(*vol.write(*a, 0, data), data.size());
+  KREQUIRE_EQ(*vol.write(*c, 0, data), data.size());
+
+  auto d_before = vol.device_descriptor(1);
+  KREQUIRE(d_before.has_value());
+  std::uint64_t alloc_before = d_before->allocated_blocks;
+  KEXPECT_EQ(alloc_before, 8u);
+
+  // O(1) zero-copy reflink on dev1 must not allocate new dev1 blocks.
+  KREQUIRE(vol.reflink(*a, *b).has_value());
+  auto d_after_ref = vol.device_descriptor(1);
+  KREQUIRE(d_after_ref.has_value());
+  KEXPECT_EQ(d_after_ref->allocated_blocks, alloc_before);
+  KREQUIRE(vol.sync().has_value());
+  KREQUIRE(vol.fsck().has_value());
+
+  // Opt-in dedup merges identical dev1 extents and saves 4 blocks.
+  auto ds = vol.dedup_scan_and_merge(64);
+  KREQUIRE(ds.has_value());
+  KEXPECT(ds->extents_deduped >= 1u);
+  KEXPECT(ds->blocks_saved >= 4u);
+  KREQUIRE(vol.sync().has_value());
+  KREQUIRE(vol.fsck().has_value());
+
+  // Fragment dev1 and run secondary-device segment GC.
+  for (int i = 0; i < 6; ++i) {
+    std::array<char, 16> nm{};
+    nm[0] = 'g';
+    nm[1] = static_cast<char>('0' + i);
+    auto f = vol.create_file(ROOT_INODE_ID, std::string_view{nm.data(), 2}, 0644);
+    KREQUIRE(f.has_value());
+    KREQUIRE(vol.set_storage_policy(*f, cold_pol).has_value());
+    KREQUIRE_EQ(*vol.write(*f, 0, data), data.size());
+  }
+  for (int i = 0; i < 6; i += 2) {
+    std::array<char, 16> nm{};
+    nm[0] = 'g';
+    nm[1] = static_cast<char>('0' + i);
+    KREQUIRE(vol.unlink(ROOT_INODE_ID, std::string_view{nm.data(), 2}).has_value());
+  }
+  KREQUIRE(vol.sync().has_value());
+
+  auto gc = vol.gc_segments(GcOptions{
+      .max_segments = 2,
+      .max_relocate_blocks = 128,
+      .min_free_percent = 10,
+      .relocate_metadata = false,
+      .checkpoint = true,
+      .device_id = 1,
+  });
+  KREQUIRE(gc.has_value());
+  KEXPECT(gc->segments_scanned >= 1u);
+  KREQUIRE(vol.fsck().has_value());
+
+  std::array<std::byte, 4 * BLOCK_SIZE> out{};
+  KREQUIRE_EQ(*vol.read(*b, 0, out), out.size());
+  KEXPECT_EQ(std::memcmp(data.data(), out.data(), data.size()), 0);
+}
+
+KTEST(Orbis, cross_device_mirror_and_ecrs_whole_device_failure) {
+  Pool3TestDisk disk{1024, 512, 512};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  Volume<Pool3TestDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  for (std::uint16_t id = 1; id <= 2; ++id) {
+    DeviceDescriptor desc{};
+    desc.device_id = id;
+    desc.tier = DeviceTier::CapacityHdd;
+    desc.state = DeviceState::Online;
+    desc.total_blocks = 512;
+    desc.sector_size = BLOCK_SIZE;
+    KREQUIRE(vol.register_device(desc).has_value());
+  }
+
+  auto fm2 = vol.create_file(ROOT_INODE_ID, "mir2.bin", 0644);
+  auto fm3 = vol.create_file(ROOT_INODE_ID, "mir3.bin", 0644);
+  auto fe = vol.create_file(ROOT_INODE_ID, "ecrs.bin", 0644);
+  KREQUIRE(fm2.has_value() && fm3.has_value() && fe.has_value());
+
+  StoragePolicyVal p2{.mask = PolicyFieldMask::Redundancy,
+                      .redundancy = RedundancyProfile::Mirror2};
+  StoragePolicyVal p3{.mask = PolicyFieldMask::Redundancy,
+                      .redundancy = RedundancyProfile::Mirror3};
+  StoragePolicyVal pe{.mask = PolicyFieldMask::Redundancy, .redundancy = RedundancyProfile::EcRs};
+  KREQUIRE(vol.set_storage_policy(*fm2, p2).has_value());
+  KREQUIRE(vol.set_storage_policy(*fm3, p3).has_value());
+  KREQUIRE(vol.set_storage_policy(*fe, pe).has_value());
+
+  std::array<std::byte, 4096> b2{}, b3{}, be{};
+  fill_pattern(b2, 0x22);
+  fill_pattern(b3, 0x33);
+  fill_pattern(be, 0xEE);
+
+  KREQUIRE_EQ(*vol.write(*fm2, 0, b2), b2.size());
+  KREQUIRE_EQ(*vol.write(*fm3, 0, b3), b3.size());
+  KREQUIRE_EQ(*vol.write(*fe, 0, be), be.size());
+  KREQUIRE(vol.sync().has_value());
+  KREQUIRE(vol.fsck().has_value());
+
+  // Replicas must have been placed across distinct devices.
+  KEXPECT(disk.writes[1] > 0u);
+  KEXPECT(disk.writes[2] > 0u);
+
+  // Simulate whole-device loss of dev1 (primary mirror/parity peer remains on dev2).
+  KREQUIRE(vol.set_device_state(1, DeviceState::Offline).has_value());
+  std::array<std::byte, 4096> out{};
+  KREQUIRE_EQ(*vol.read(*fm2, 0, out), out.size());
+  KEXPECT_EQ(std::memcmp(b2.data(), out.data(), b2.size()), 0);
+  KREQUIRE_EQ(*vol.read(*fm3, 0, out), out.size());
+  KEXPECT_EQ(std::memcmp(b3.data(), out.data(), b3.size()), 0);
+  KREQUIRE_EQ(*vol.read(*fe, 0, out), out.size());
+  KEXPECT_EQ(std::memcmp(be.data(), out.data(), be.size()), 0);
+
+  // Bring dev1 back online; remount and fsck must succeed.
+  KREQUIRE(vol.set_device_state(1, DeviceState::Online).has_value());
+  KREQUIRE(vol.sync().has_value());
+  KREQUIRE(vol.mount().has_value());
+  KEXPECT(vol.fsck().has_value());
+}
+
+KTEST(Orbis, evacuate_and_remove_secondary_device) {
+  Pool3TestDisk disk{1024, 512, 512};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  Volume<Pool3TestDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  DeviceDescriptor d1{};
+  d1.device_id = 1;
+  d1.tier = DeviceTier::CapacityHdd;
+  d1.state = DeviceState::Online;
+  d1.total_blocks = 512;
+  d1.sector_size = BLOCK_SIZE;
+  KREQUIRE(vol.register_device(d1).has_value());
+
+  StoragePolicyVal cold_pol{};
+  cold_pol.mask = PolicyFieldMask::Tier;
+  cold_pol.target_tier = DeviceTier::CapacityHdd;
+
+  auto f1 = vol.create_file(ROOT_INODE_ID, "ev1.bin", 0644);
+  auto f2 = vol.create_file(ROOT_INODE_ID, "ev2.bin", 0644);
+  KREQUIRE(f1.has_value() && f2.has_value());
+  KREQUIRE(vol.set_storage_policy(*f1, cold_pol).has_value());
+
+  std::array<std::byte, 2 * BLOCK_SIZE> data{};
+  fill_pattern(data, 0x7E);
+  KREQUIRE_EQ(*vol.write(*f1, 0, data), data.size());
+  KREQUIRE(vol.reflink(*f1, *f2).has_value());
+  KREQUIRE(vol.sync().has_value());
+
+  // Cannot remove while live extents remain.
+  KEXPECT_EQ(vol.remove_device(1).error(), FsError::DirectoryNotEmpty);
+
+  auto ev = vol.evacuate_device(1);
+  KREQUIRE(ev.has_value());
+  KEXPECT(ev->completed);
+  KEXPECT_EQ(ev->remaining_extents, 0u);
+  KEXPECT(ev->blocks_relocated >= 2u);
+
+  KREQUIRE(vol.remove_device(1).has_value());
+  KEXPECT_EQ(vol.device_count(), 1u);
+
+  std::array<std::byte, 2 * BLOCK_SIZE> out{};
+  KREQUIRE_EQ(*vol.read(*f1, 0, out), out.size());
+  KEXPECT_EQ(std::memcmp(data.data(), out.data(), data.size()), 0);
+  KREQUIRE_EQ(*vol.read(*f2, 0, out), out.size());
+  KEXPECT_EQ(std::memcmp(data.data(), out.data(), data.size()), 0);
+
+  KREQUIRE(vol.mount().has_value());
+  KEXPECT_EQ(vol.device_count(), 1u);
+  KEXPECT(vol.fsck().has_value());
+}
+
+KTEST(Orbis, hot_cold_tier_migration) {
+  MultiDevTestDisk disk{1024, 512};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  Volume<MultiDevTestDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+  KREQUIRE(vol.format().has_value());
+
+  DeviceDescriptor cold{};
+  cold.device_id = 1;
+  cold.tier = DeviceTier::CapacityHdd;
+  cold.state = DeviceState::Online;
+  cold.total_blocks = 512;
+  cold.sector_size = BLOCK_SIZE;
+  KREQUIRE(vol.register_device(cold).has_value());
+
+  StoragePolicyVal hot_pol{.mask = PolicyFieldMask::Tier, .target_tier = DeviceTier::NvmeFast};
+  StoragePolicyVal cold_pol{.mask = PolicyFieldMask::Tier, .target_tier = DeviceTier::CapacityHdd};
+
+  auto f_promote = vol.create_file(ROOT_INODE_ID, "promote.bin", 0644);
+  auto f_demote = vol.create_file(ROOT_INODE_ID, "demote.bin", 0644);
+  KREQUIRE(f_promote.has_value() && f_demote.has_value());
+
+  // Place f_promote on cold dev1, f_demote on fast dev0.
+  KREQUIRE(vol.set_storage_policy(*f_promote, cold_pol).has_value());
+  KREQUIRE(vol.set_storage_policy(*f_demote, hot_pol).has_value());
+
+  std::array<std::byte, 2 * BLOCK_SIZE> pdata{}, ddata{};
+  fill_pattern(pdata, 0xA1);
+  fill_pattern(ddata, 0xB2);
+  KREQUIRE_EQ(*vol.write(*f_promote, 0, pdata), pdata.size());
+  KREQUIRE_EQ(*vol.write(*f_demote, 0, ddata), ddata.size());
+
+  // Flip policies so migrate_tiers must promote one and demote the other.
+  KREQUIRE(vol.set_storage_policy(*f_promote, hot_pol).has_value());
+  KREQUIRE(vol.set_storage_policy(*f_demote, cold_pol).has_value());
+  KREQUIRE(vol.sync().has_value());
+
+  auto ms = vol.migrate_tiers(TierMigrateOptions{.max_extents = 64, .max_blocks = 256});
+  KREQUIRE(ms.has_value());
+  KEXPECT_EQ(ms->extents_promoted, 1u);
+  KEXPECT_EQ(ms->extents_demoted, 1u);
+  KEXPECT(ms->blocks_migrated >= 4u);
+
+  std::array<std::byte, 2 * BLOCK_SIZE> out{};
+  KREQUIRE_EQ(*vol.read(*f_promote, 0, out), out.size());
+  KEXPECT_EQ(std::memcmp(pdata.data(), out.data(), pdata.size()), 0);
+  KREQUIRE_EQ(*vol.read(*f_demote, 0, out), out.size());
+  KEXPECT_EQ(std::memcmp(ddata.data(), out.data(), ddata.size()), 0);
+  KEXPECT(vol.fsck().has_value());
+}
+
+KTEST(Orbis, grow_volume_partial_and_full_with_remount) {
+  TestDisk disk{1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  std::uint64_t saved_total_secs = disk.total_secs;
+  disk.total_secs = 512 * (BLOCK_SIZE / TEST_SECTOR_SIZE);
+
+  std::array<std::byte, 4096> payload{};
+  fill_pattern(payload, 0x5E);
+  std::uint64_t ino = 0;
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.format().has_value());
+    auto f = vol.create_file(ROOT_INODE_ID, "grow.bin", 0644);
+    KREQUIRE(f.has_value());
+    ino = *f;
+    KREQUIRE_EQ(*vol.write(ino, 0, payload), payload.size());
+    KREQUIRE(vol.sync().has_value());
+
+    // Partial grow from 512 -> 768 blocks (relocates midpoint SB slot).
+    disk.total_secs = 768 * (BLOCK_SIZE / TEST_SECTOR_SIZE);
+    auto g1 = vol.grow_volume(768);
+    KREQUIRE(g1.has_value());
+    KEXPECT_EQ(g1->old_total_blocks, 512u);
+    KEXPECT_EQ(g1->new_total_blocks, 768u);
+    KEXPECT_EQ(g1->blocks_added, 256u);
+    KEXPECT(vol.fsck().has_value());
+  }
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KEXPECT_EQ(vol.statfs()->total_blocks, 768u);
+
+    // Auto-fill grow from 768 -> 1024 blocks.
+    disk.total_secs = saved_total_secs;
+    auto g2 = vol.grow_volume(0);
+    KREQUIRE(g2.has_value());
+    KEXPECT_EQ(g2->old_total_blocks, 768u);
+    KEXPECT_EQ(g2->new_total_blocks, 1024u);
+    KEXPECT(vol.fsck().has_value());
+
+    std::array<std::byte, 4096> out{};
+    KREQUIRE_EQ(*vol.read(ino, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(payload.data(), out.data(), payload.size()), 0);
+  }
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KEXPECT_EQ(vol.statfs()->total_blocks, 1024u);
+    KEXPECT(vol.fsck().has_value());
+  }
+}
+
+KTEST(Orbis, rotate_kek_preserves_data_and_invalidates_old_kek) {
+  TestDisk disk{512};
+  TrackingCache cache{};
+  TestRuntime rt{};
+  VolumeKey kek1{}, kek2{};
+  kek1.fill(std::byte{0x11});
+  kek2.fill(std::byte{0x22});
+
+  std::array<std::byte, 4096> secret{};
+  fill_pattern(secret, 0xD4);
+  std::uint64_t ino = 0;
+
+  {
+    TestVol vol{disk, cache, rt};
+    FormatOptions opts{};
+    opts.enc_algo = EncAlgo::XChaCha20Poly1305;
+    opts.kek = kek1;
+    KREQUIRE(vol.format(opts).has_value());
+
+    auto f = vol.create_file(ROOT_INODE_ID, "secret.bin", 0644);
+    KREQUIRE(f.has_value());
+    ino = *f;
+    KREQUIRE_EQ(*vol.write(ino, 0, secret), secret.size());
+    KREQUIRE(vol.sync().has_value());
+
+    // Wrong old KEK must fail without altering volume state.
+    KEXPECT_EQ(vol.rotate_kek(kek2, kek2).error(), FsError::AuthFailed);
+    KREQUIRE(vol.rotate_kek(kek1, kek2).has_value());
+    KEXPECT_EQ(vol.superblock().crypto.kek_epoch, 1u);
+
+    // Existing encrypted data reads cleanly without re-encryption.
+    std::array<std::byte, 4096> out{};
+    KREQUIRE_EQ(*vol.read(ino, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(secret.data(), out.data(), secret.size()), 0);
+  }
+
+  {
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KEXPECT_EQ(vol.unlock_volume(kek1).error(), FsError::AuthFailed);
+    KREQUIRE(vol.unlock_volume(kek2).has_value());
+
+    std::array<std::byte, 4096> out{};
+    KREQUIRE_EQ(*vol.read(ino, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(secret.data(), out.data(), secret.size()), 0);
+    KEXPECT(vol.fsck().has_value());
+  }
+}
 }  // namespace user::testing

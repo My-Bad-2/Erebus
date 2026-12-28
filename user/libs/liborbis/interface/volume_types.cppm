@@ -252,18 +252,38 @@ struct SegmentAllocStats {
   std::uint64_t fallback_allocs{0};
 };
 
-// Composite RMAP key ordered by physical_lba first so per-segment range scans run in
-// O(log N + live extents in segment) and naturally group all reflinked owners of a shared extent.
+struct RefcountKey {
+  std::uint16_t device_id{0};
+  std::uint16_t reserved0{0};
+  std::uint32_t reserved1{0};
+  std::uint64_t physical_lba{0};
+
+  [[nodiscard]] constexpr std::strong_ordering operator<=>(const RefcountKey&) const noexcept =
+      default;
+};
+static_assert(sizeof(RefcountKey) == 16);
+
+// Composite RMAP key ordered by (device_id, physical_lba) first so per-device / per-segment range
+// scans run in O(log N + live extents) and group all reflinked owners of a shared extent.
 struct RmapKey {
   std::uint64_t physical_lba{0};
   std::uint64_t object_id{0};
   std::uint64_t logical_offset{0};
   std::uint16_t disambiguator{0};
-  std::uint16_t reserved0{0};
+  std::uint16_t device_id{0};
   std::uint32_t reserved1{0};
 
-  [[nodiscard]] constexpr std::strong_ordering operator<=>(const RmapKey& rhs) const noexcept =
-      default;
+  [[nodiscard]] constexpr std::strong_ordering operator<=>(const RmapKey& rhs) const noexcept {
+    if (auto c = device_id <=> rhs.device_id; c != 0) return c;
+    if (auto c = physical_lba <=> rhs.physical_lba; c != 0) return c;
+    if (auto c = object_id <=> rhs.object_id; c != 0) return c;
+    if (auto c = logical_offset <=> rhs.logical_offset; c != 0) return c;
+    return disambiguator <=> rhs.disambiguator;
+  }
+
+  [[nodiscard]] constexpr bool operator==(const RmapKey& rhs) const noexcept {
+    return (*this <=> rhs) == 0;
+  }
 };
 static_assert(sizeof(RmapKey) == 32);
 
@@ -273,6 +293,7 @@ struct GcOptions {
   std::uint8_t min_free_percent{25};       // Only pick segments with >= this % free
   bool relocate_metadata{true};
   bool checkpoint{true};
+  std::uint16_t device_id{0};
 };
 
 struct GcStats {
@@ -284,12 +305,41 @@ struct GcStats {
   bool budget_exhausted{false};
 };
 
+struct DeviceEvacuateStats {
+  std::uint16_t device_id{0};
+  std::uint64_t extents_relocated{0};
+  std::uint64_t blocks_relocated{0};
+  std::uint64_t remaining_extents{0};
+  bool completed{false};
+};
+
+struct TierMigrateOptions {
+  std::uint32_t max_extents{32};
+  std::uint32_t max_blocks{256};
+  bool checkpoint{true};
+};
+
+struct TierMigrateStats {
+  std::uint64_t extents_scanned{0};
+  std::uint64_t extents_promoted{0};
+  std::uint64_t extents_demoted{0};
+  std::uint64_t blocks_migrated{0};
+};
+
 struct ShrinkStats {
   std::uint64_t old_total_blocks{0};
   std::uint64_t new_total_blocks{0};
   std::uint64_t extents_relocated{0};
   std::uint64_t blocks_relocated{0};
   std::uint64_t metadata_nodes_relocated{0};
+};
+
+struct GrowStats {
+  std::uint64_t old_total_blocks{0};
+  std::uint64_t new_total_blocks{0};
+  std::uint64_t blocks_added{0};
+  std::uint64_t metadata_nodes_relocated{0};
+  std::uint64_t extents_relocated{0};
 };
 
 struct DedupStats {

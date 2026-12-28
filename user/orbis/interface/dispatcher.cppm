@@ -116,6 +116,12 @@ class OrbisDispatcher {
   std::atomic<std::uint64_t> m_maint_gc_runs{0};
   std::atomic<std::uint64_t> m_maint_dedup_runs{0};
   std::atomic<std::uint64_t> m_maint_scrub_runs{0};
+  std::atomic<std::uint64_t> m_maint_tier_runs{0};
+  std::atomic<std::uint64_t> m_maint_hotplug_events{0};
+
+  sys::CapId m_blk_mgr_ep{sys::NULL_CAP};
+  rt::blk::DeviceInfo m_primary_info{};
+  sys::CapId m_hotplug_notif{sys::NULL_CAP};
 
   // Lock ordering: NEVER hold m_snap_mounts_lock while acquiring m_gate or joining a thread.
   alignas(64) rt::Mutex m_snap_mounts_lock{};
@@ -154,6 +160,20 @@ class OrbisDispatcher {
   [[nodiscard]] rt::rpc::Reply open_snapshot_mount_locked(std::uint32_t snap_id) noexcept;
   [[nodiscard]] rt::rpc::Reply close_snapshot_mount(std::uint32_t snap_id) noexcept;
   [[nodiscard]] rt::rpc::Reply handle_attach_device(const rt::rpc::Request& req) noexcept;
+  [[nodiscard]] std::optional<rt::rpc::Reply> handle_policy_quota_admin(
+      AdminOp op, const rt::rpc::Request& req) noexcept;
+  [[nodiscard]] std::optional<rt::rpc::Reply> handle_verity_extent_admin(
+      AdminOp op, const rt::rpc::Request& req) noexcept;
+  [[nodiscard]] std::optional<rt::rpc::Reply> handle_maintenance_gc_admin(
+      AdminOp op, const rt::rpc::Request& req) noexcept;
+  [[nodiscard]] std::optional<rt::rpc::Reply> handle_device_transport_admin(
+      AdminOp op, const rt::rpc::Request& req) noexcept;
+  [[nodiscard]] std::optional<rt::rpc::Reply> handle_crypto_config_admin(
+      AdminOp op, const rt::rpc::Request& req) noexcept;
+  void poll_memory_pressure_tick() noexcept;
+  void maybe_checkpoint_dirty_epoch() noexcept;
+  void run_background_maintenance_passes(std::uint64_t tick) noexcept;
+  [[nodiscard]] bool wait_for_tick_or_hotplug(std::uint64_t slice) noexcept;
 
  public:
   OrbisDispatcher(vfs_server::FsServer& server, Backend& backend, PageCache& cache,
@@ -180,7 +200,21 @@ class OrbisDispatcher {
   void run_maintenance_loop() noexcept;
   void close_all_snapshot_mounts() noexcept;
 
-  void stop_maintenance() noexcept { m_stop_maint.store(true, std::memory_order_release); }
+  void stop_maintenance() noexcept {
+    m_stop_maint.store(true, std::memory_order_release);
+    if (!m_hotplug_notif.is_null()) {
+      (void)sys::ipc::signal(m_hotplug_notif);
+    }
+  }
+
+  void set_hotplug_source(sys::CapId blk_mgr_ep, const rt::blk::DeviceInfo& primary_info,
+                          sys::CapId hotplug_notif) noexcept {
+    m_blk_mgr_ep = blk_mgr_ep;
+    m_primary_info = primary_info;
+    m_hotplug_notif = hotplug_notif;
+  }
+
+  void handle_hotplug_event() noexcept;
   [[nodiscard]] bool has_high_waiters() const noexcept { return m_gate.has_high_waiters(); }
   [[nodiscard]] DispatcherStats stats() const noexcept;
 };

@@ -152,7 +152,9 @@ inline constexpr std::uint8_t NVM_READ = 0x02;
 inline constexpr std::uint8_t NVM_WRITE_ZEROES = 0x08;
 inline constexpr std::uint8_t NVM_DSM = 0x09;
 
-// Identify Controller ONCS bits & Dataset Management attributes.
+// Identify Controller CTRATT / OACS / ONCS bits & Dataset Management attributes.
+inline constexpr std::uint32_t CTRATT_FDP = 1u << 19;
+inline constexpr std::uint16_t OACS_DIRECTIVES = 1u << 5;
 inline constexpr std::uint16_t ONCS_DSM = 1u << 2;
 inline constexpr std::uint16_t ONCS_WRITE_ZEROES = 1u << 3;
 inline constexpr std::uint32_t DSM_ATTR_DEALLOCATE = 1u << 2;
@@ -251,10 +253,14 @@ struct alignas(64) SqEntry {
   }
 
   static constexpr std::uint32_t NVM_RW_FUA = 1u << 30;
+  static constexpr std::uint32_t NVM_WRITE_DTYPE_DATA_PLACEMENT = 2u << 20;
 
   [[nodiscard]] static constexpr SqEntry rw(bool is_write, std::uint32_t nsid, std::uint64_t lba,
                                             std::uint32_t block_count, std::uint64_t prp1,
-                                            std::uint64_t prp2, bool fua = false) noexcept {
+                                            std::uint64_t prp2, bool fua = false,
+                                            bool has_placement_hint = false,
+                                            std::uint16_t placement_handle = 0) noexcept {
+    bool use_fdp = is_write && has_placement_hint;
     return SqEntry{
         .opcode = is_write ? NVM_WRITE : NVM_READ,
         .nsid = nsid,
@@ -262,7 +268,9 @@ struct alignas(64) SqEntry {
         .prp2 = prp2,
         .cdw10 = static_cast<std::uint32_t>(lba),
         .cdw11 = static_cast<std::uint32_t>(lba >> 32),
-        .cdw12 = (block_count - 1u) | (fua ? NVM_RW_FUA : 0u),
+        .cdw12 = (block_count - 1u) | (fua ? NVM_RW_FUA : 0u) |
+                 (use_fdp ? NVM_WRITE_DTYPE_DATA_PLACEMENT : 0u),
+        .cdw13 = use_fdp ? (static_cast<std::uint32_t>(placement_handle) << 16) : 0u,
     };
   }
 
@@ -314,6 +322,7 @@ struct IdentifyControllerInfo {
   bool supports_flush{false};
   bool supports_dsm{false};
   bool supports_write_zeroes{false};
+  bool supports_fdp{false};
   std::array<char, 41> model{};
 
   [[nodiscard]] constexpr std::string_view model_view() const noexcept {
@@ -339,11 +348,14 @@ struct IdentifyControllerInfo {
         static_cast<std::size_t>(4096ull << std::min<std::uint32_t>(shift, 30u));
   }
 
+  std::uint32_t ctratt = ulib::endian::load_le32(raw, 96);
+  std::uint16_t oacs = ulib::endian::load_le16(raw, 256);
   std::uint16_t oncs = ulib::endian::load_le16(raw, 520);
   std::uint8_t vwc = std::to_integer<std::uint8_t>(raw[525]);
   info.supports_flush = (vwc & 1u) != 0;
   info.supports_dsm = (oncs & ONCS_DSM) != 0;
   info.supports_write_zeroes = (oncs & ONCS_WRITE_ZEROES) != 0;
+  info.supports_fdp = ((ctratt & CTRATT_FDP) != 0) && ((oacs & OACS_DIRECTIVES) != 0);
 
   std::array<char, 40> raw_model{};
   for (std::size_t i = 0; i < 40; ++i) {
@@ -513,6 +525,7 @@ class NvmeController {
   std::uint64_t m_timeout_ns{5'000'000'000};  // 5 seconds
   bool m_supports_flush{false};
   bool m_supports_dsm{false};
+  bool m_supports_fdp{false};
   VsReg m_version{};
   std::array<char, 41> m_model{};
   ulib::Vector<NamespaceInfo> m_namespaces{};

@@ -93,22 +93,40 @@ class BlockManagerService {
     }
   };
 
+  struct WatchEntry : ulib::AvlNode {
+    std::uint32_t watch_id{0};
+    std::uint64_t owner_badge{0};
+    sys::CapId notif{sys::NULL_CAP};
+  };
+
+  struct WatchTraits {
+    [[nodiscard]] static bool less(const WatchEntry& a, const WatchEntry& b) noexcept {
+      return a.watch_id < b.watch_id;
+    }
+  };
+
   using DriverTree = ulib::AvlTree<DriverEntry, DriverTraits>;
   using DeviceGlobalTree = ulib::AvlTree<DeviceEntry, DeviceGlobalTraits>;
   using DeviceDriverTree = ulib::AvlTree<DeviceEntry, DeviceDriverTraits>;
+  using WatchTree = ulib::AvlTree<WatchEntry, WatchTraits>;
 
   sys::CapId m_probe_notif{sys::NULL_CAP};
   rt::Mutex m_lock{};
   std::uint32_t m_next_driver_id{1};
   std::uint32_t m_next_global_id{1};
+  std::uint32_t m_next_watch_id{1};
   DriverTree m_drivers{};
   DeviceGlobalTree m_devices{};
   DeviceDriverTree m_devices_by_driver{};
+  WatchTree m_watchers{};
 
   [[nodiscard]] DriverEntry* find_driver(std::uint32_t driver_id) noexcept;
   [[nodiscard]] DeviceEntry* find_device(std::uint32_t global_id) noexcept;
+  [[nodiscard]] WatchEntry* find_watcher(std::uint32_t watch_id) noexcept;
   void erase_device(DeviceEntry* dev) noexcept;
   void erase_driver(DriverEntry* drv) noexcept;
+  void erase_watcher(WatchEntry* w) noexcept;
+  void notify_watchers() noexcept;
 
  public:
   explicit BlockManagerService(sys::CapId probe_notif) noexcept;
