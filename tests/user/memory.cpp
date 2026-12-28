@@ -223,6 +223,53 @@ KTEST(Memory, a_shared_object_shows_the_same_pages_wherever_it_is_mapped) {
   KEXPECT_OK(sys::cap::remove(sys::NULL_CAP, *object));
 }
 
+KTEST(Memory, unmap_object_range_shoots_down_and_discards_pages) {
+  auto object = sys::cap::create_vmo(2 * PAGE);
+  KREQUIRE_OK(object);
+
+  auto slice = sys::mem::derive_object(*object, 0, 2, sys::CapRights::Read);
+  KREQUIRE_OK(slice);
+
+  auto rw_map = sys::mem::map_object(*object);
+  auto ro_map = sys::mem::map_object(*slice, sys::AccessFlags::Read);
+  KREQUIRE_OK(rw_map);
+  KREQUIRE_OK(ro_map);
+
+  auto* rw = static_cast<volatile std::uint64_t*>(*rw_map);
+  auto* ro = static_cast<const volatile std::uint64_t*>(*ro_map);
+  constexpr std::size_t STRIDE = PAGE / sizeof(std::uint64_t);
+  rw[0] = 0xDEADBEEF12345678ul;
+  rw[STRIDE] = 0xCAFEBABE87654321ul;
+  KEXPECT_EQ(ro[0], 0xDEADBEEF12345678ul);
+  KEXPECT_EQ(ro[STRIDE], 0xCAFEBABE87654321ul);
+
+  // Read-only slice cannot shoot down; invalid flags and out-of-bounds fail cleanly.
+  KEXPECT_ERROR(sys::mem::unmap_object_range(*slice, 0, 1, sys::VmoUnmapFlags::None),
+                sys::Error::AccessDenied);
+  KEXPECT_ERROR(sys::mem::unmap_object_range(*object, 0, 1, static_cast<sys::VmoUnmapFlags>(0x80u)),
+                sys::Error::InvalidFlags);
+  KEXPECT_ERROR(sys::mem::unmap_object_range(*object, 1, 2, sys::VmoUnmapFlags::None),
+                sys::Error::OutOfBounds);
+
+  // Shootdown-only preserves contents across both mappings.
+  KEXPECT_OK(sys::mem::unmap_object_range(*object, 0, 1, sys::VmoUnmapFlags::None));
+  KEXPECT_EQ(rw[0], 0xDEADBEEF12345678ul);
+  KEXPECT_EQ(ro[0], 0xDEADBEEF12345678ul);
+  KEXPECT_EQ(rw[STRIDE], 0xCAFEBABE87654321ul);
+
+  // DiscardPages releases page 1 so both mappings fault fresh zeroes while page 0 stays intact.
+  KEXPECT_OK(sys::mem::unmap_object_range(*object, 1, 1, sys::VmoUnmapFlags::DiscardPages));
+  KEXPECT_EQ(rw[0], 0xDEADBEEF12345678ul);
+  KEXPECT_EQ(ro[0], 0xDEADBEEF12345678ul);
+  KEXPECT_EQ(rw[STRIDE], 0u);
+  KEXPECT_EQ(ro[STRIDE], 0u);
+
+  KEXPECT_OK(sys::mem::unmap(*ro_map));
+  KEXPECT_OK(sys::mem::unmap(*rw_map));
+  KEXPECT_OK(sys::cap::remove(sys::NULL_CAP, *slice));
+  KEXPECT_OK(sys::cap::remove(sys::NULL_CAP, *object));
+}
+
 // The kernel copies a call's results to user memory while other threads of the process may
 // unmap it. A page freed under a copy that had already found it would get the copy after it went
 // back to the allocator: here, a page this thread got since, somewhere else, would not be zero.

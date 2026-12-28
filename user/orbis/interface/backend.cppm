@@ -64,6 +64,9 @@ class Backend final : public vfs_server::FsBackend {
   void reclaim_backing_vmos() noexcept { clear_backing_vmos(/*secure_zero=*/false); }
   void reclaim_backing_vmos_secure() noexcept { clear_backing_vmos(/*secure_zero=*/true); }
   void invalidate_backing_vmo_for(std::uint64_t ino) noexcept { invalidate_backing_vmo(ino); }
+  [[nodiscard]] std::uint64_t backing_vmo_shootdowns() const noexcept {
+    return m_backing_vmo_shootdowns.load(std::memory_order_relaxed);
+  }
 
   // Scrubs cached plaintext VMOs, drops block cache pages, zeroes SMK, and wipes pooled pages.
   void lock_volume_and_scrub_caches() noexcept;
@@ -334,6 +337,18 @@ class Backend final : public vfs_server::FsBackend {
   [[nodiscard]] sys::Result<std::pair<std::uint64_t, std::string_view>> resolve_parent(
       std::uint64_t dir_node_id, std::string_view rel_path) noexcept;
 
+  [[nodiscard]] static std::optional<std::size_t> pages_for_size(std::uint64_t file_size) noexcept;
+  void shootdown_vmo_range(sys::CapId vmo, std::size_t first_page, std::size_t pages,
+                           sys::VmoUnmapFlags flags) noexcept;
+  [[nodiscard]] sys::Result<void> populate_vmo_pages(std::uint64_t ino, sys::CapId vmo,
+                                                     std::uint64_t file_size,
+                                                     std::size_t first_page,
+                                                     std::size_t page_count) noexcept;
+  void sync_backing_vmo_range(std::uint64_t ino, std::uint64_t offset, std::uint64_t len) noexcept;
+  void sync_backing_vmo_truncate(std::uint64_t ino, std::uint64_t new_size) noexcept;
+  void refresh_backing_vmo_full(std::uint64_t ino) noexcept;
+  void sync_all_backing_vmos() noexcept;
+
   [[nodiscard]] BackingVmoEntry* find_backing_vmo(std::uint64_t ino) noexcept;
   void invalidate_backing_vmo(std::uint64_t ino) noexcept;
   void clear_backing_vmos(bool secure_zero = false) noexcept;
@@ -372,6 +387,7 @@ class Backend final : public vfs_server::FsBackend {
   VolumeType m_vol;
   BackingVmoTree m_backing_vmos{};
   SnapRefTree m_snap_refs{};
+  std::atomic<std::uint64_t> m_backing_vmo_shootdowns{0};
 };
 
 // Strictly read-only VFS view pinned to a single Orbis snapshot ID.

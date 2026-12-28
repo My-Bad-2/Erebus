@@ -154,17 +154,10 @@ class Volume {
     bool track_frees{true};
     bool snapshot_aware{true};
 
-    [[nodiscard]] Result<std::uint64_t> alloc_block() noexcept {
-      return vol.alloc_blocks(vol.node_block_count(), cls, AllocStream::Hot);
-    }
+    [[nodiscard]] Result<MetaNodeAlloc> alloc_node() noexcept { return vol.alloc_meta_node(cls); }
 
-    [[nodiscard]] Result<void> free_block(std::uint64_t lba, std::uint64_t gen) noexcept {
-      if (track_frees) {
-        return vol.free_blocks(lba, vol.node_block_count(), gen, /*committed_data=*/false,
-                               snapshot_aware);
-      }
-
-      return {};
+    [[nodiscard]] Result<void> free_node(const TreePtr& ptr) noexcept {
+      return vol.free_meta_node(ptr, track_frees, snapshot_aware);
     }
   };
 
@@ -658,8 +651,10 @@ class Volume {
 
   std::array<std::uint16_t, ALLOC_STREAM_COUNT> m_fdp_ruhs{0, 1, 2};
   std::array<std::uint16_t, 4> m_tier_device_cache{0, 0, 0, 0};
+  std::uint16_t m_dup_meta_rr_cursor{0};
   bool m_devices_dirty{false};
   bool m_dup_meta{false};
+  bool m_dup_meta_upgrade_pending{false};
   bool m_in_mount_recovery{false};
 
   bool m_rmap_dirty{false};
@@ -667,6 +662,14 @@ class Volume {
   std::uint64_t m_data_self_heal_count{0};
 
   [[nodiscard]] std::uint64_t node_block_count() const noexcept { return m_dup_meta ? 2 : 1; }
+  [[nodiscard]] std::optional<std::uint16_t> select_dup_meta_mirror_device() noexcept;
+  [[nodiscard]] Result<MetaNodeAlloc> alloc_meta_node(AllocClass cls) noexcept;
+  [[nodiscard]] Result<void> free_meta_node(const TreePtr& ptr, bool track_frees,
+                                            bool snapshot_aware) noexcept;
+  void write_secondary_superblocks(std::span<const std::byte> sb_page) noexcept;
+  [[nodiscard]] Result<void> upgrade_live_dup_meta_locked(std::uint64_t next_gen) noexcept;
+  [[nodiscard]] Result<void> relocate_device_meta_mirrors_locked(std::uint16_t device_id,
+                                                                 std::uint64_t next_gen) noexcept;
 
   [[nodiscard]] Result<std::uint32_t> sectors_per_block() const noexcept {
     std::uint32_t sec_sz = m_dev.sector_size();

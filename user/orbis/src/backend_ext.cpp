@@ -207,7 +207,7 @@ sys::Result<void> Backend::fallocate(std::uint64_t node_id, std::uint64_t offset
     return std::unexpected(to_sys_error(r.error()));
   }
 
-  invalidate_backing_vmo(ino);
+  sync_backing_vmo_range(ino, offset, len);
   return {};
 }
 
@@ -218,7 +218,7 @@ sys::Result<void> Backend::reflink(std::uint64_t src_node_id, std::uint64_t dst_
     return std::unexpected(to_sys_error(r.error()));
   }
 
-  invalidate_backing_vmo(dst);
+  refresh_backing_vmo_full(dst);
   return {};
 }
 
@@ -789,8 +789,8 @@ sys::Result<void> Backend::tx_commit(std::uint64_t owner_badge, std::uint64_t tx
     return std::unexpected(to_sys_error(r.error()));
   }
 
-  // A committed transaction may have written to any open file; drop cached RO VMOs cleanly.
-  clear_backing_vmos();
+  // A committed transaction may have modified or unlinked any open file; refresh and shoot down.
+  sync_all_backing_vmos();
   return {};
 }
 

@@ -249,6 +249,10 @@ class alignas(16) SharedVmObject final : public TypedCapObject<SharedVmObject, C
 
   [[nodiscard]] std::expected<void, Error> resize(CapRights rights, std::size_t pages) noexcept;
 
+  [[nodiscard]] std::expected<void, Error> unmap_range(CapRights rights, std::size_t first_page,
+                                                       std::size_t pages,
+                                                       bool discard_pages) noexcept;
+
   [[nodiscard]] std::expected<memory::VirtualAddress, Error> map_into(
       memory::vmm::AddressSpace& space, CapRights rights, memory::vmm::AccessFlags access,
       std::size_t first_page = 0, std::size_t pages = 0,

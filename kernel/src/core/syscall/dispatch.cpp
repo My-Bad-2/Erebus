@@ -74,6 +74,7 @@ constexpr Route ROUTES[] = {
     route<Syscall::MemResizeObject, &handlers::mem_resize_object>(),
     route<Syscall::MemTranslateObject, &handlers::mem_translate_object>(),
     route<Syscall::MemInfo, &handlers::mem_info>(),
+    route<Syscall::MemUnmapObjectRange, &handlers::mem_unmap_object_range>(),
 
     route<Syscall::DevIrqBind, &handlers::dev_irq_bind>(),
     route<Syscall::DevIrqAck, &handlers::dev_irq_ack>(),

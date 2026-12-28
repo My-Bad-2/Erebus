@@ -34,6 +34,7 @@ struct DispatcherStats {
   std::uint64_t high_priority_grants{0};
   std::uint64_t general_lane_ios{0};
   std::uint64_t pager_lane_ios{0};
+  std::uint64_t backing_vmo_shootdowns{0};
   MaintenanceStats maint{};
 };
 

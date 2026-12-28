@@ -10,10 +10,18 @@ export import :concepts;
 export import :format;
 
 export namespace orbis {
+struct MetaNodeAlloc {
+  std::uint64_t lba{0};
+  std::uint64_t mirror_lba{0};
+  std::uint16_t mirror_device_id{0};
+  bool cross_dev{false};
+  bool same_dev_dup{false};
+};
+
 template <typename T>
-concept BlockAllocator = requires(T& alloc, std::uint64_t lba, std::uint64_t gen) {
-  { alloc.alloc_block() } noexcept -> std::same_as<Result<std::uint64_t>>;
-  { alloc.free_block(lba, gen) } noexcept -> std::same_as<Result<void>>;
+concept BlockAllocator = requires(T& alloc, const TreePtr& ptr) {
+  { alloc.alloc_node() } noexcept -> std::same_as<Result<MetaNodeAlloc>>;
+  { alloc.free_node(ptr) } noexcept -> std::same_as<Result<void>>;
 };
 
 template <BlockTransport Dev, PageCacheBackend Cache>
@@ -154,11 +162,112 @@ class CowBTree {
     return hdr;
   }
 
+  [[nodiscard]] Result<std::pair<std::uint64_t, std::uint32_t>> dev_block_sector(
+      std::uint16_t device_id, std::uint64_t lba) const noexcept {
+    if (device_id == 0) {
+      auto spb = sectors_per_block();
+      if (!spb) [[unlikely]] {
+        return std::unexpected(spb.error());
+      }
+
+      auto sec = ulib::maths::checked_mul(lba, std::uint64_t{*spb});
+      auto end = sec ? ulib::maths::checked_add(*sec, std::uint64_t{*spb}) : std::nullopt;
+      if (!end || *end > m_dev.total_sectors()) [[unlikely]] {
+        return std::unexpected(FsError::OutOfBounds);
+      }
+
+      return std::pair{*sec, *spb};
+    }
+
+    if constexpr (MultiDeviceTransport<Dev>) {
+      std::uint32_t sec_sz = m_dev.device_sector_size(device_id);
+      if (sec_sz == 0 || sec_sz > BLOCK_SIZE || !ulib::maths::is_pow2(sec_sz)) [[unlikely]] {
+        return std::unexpected(FsError::InvalidArgument);
+      }
+
+      std::uint32_t spb = BLOCK_SIZE / sec_sz;
+      auto sec = ulib::maths::checked_mul(lba, std::uint64_t{spb});
+      auto end = sec ? ulib::maths::checked_add(*sec, std::uint64_t{spb}) : std::nullopt;
+      if (!end || *end > m_dev.device_total_sectors(device_id)) [[unlikely]] {
+        return std::unexpected(FsError::OutOfBounds);
+      }
+
+      return std::pair{*sec, spb};
+    }
+
+    return std::unexpected(FsError::CorruptNode);
+  }
+
+  [[nodiscard]] Result<void> read_device_block(std::uint16_t device_id, std::uint64_t lba,
+                                               std::span<std::byte> out) noexcept {
+    auto loc = dev_block_sector(device_id, lba);
+    if (!loc) {
+      return std::unexpected(loc.error());
+    }
+
+    if (device_id == 0) {
+      return m_dev.read_sectors(loc->first, loc->second, out);
+    }
+
+    if constexpr (MultiDeviceTransport<Dev>) {
+      return m_dev.read_device_sectors(device_id, loc->first, loc->second, out);
+    }
+
+    return std::unexpected(FsError::CorruptNode);
+  }
+
+  [[nodiscard]] Result<void> write_device_block(std::uint16_t device_id, std::uint64_t lba,
+                                                std::span<const std::byte> in, bool fua) noexcept {
+    auto loc = dev_block_sector(device_id, lba);
+    if (!loc) {
+      return std::unexpected(loc.error());
+    }
+
+    if (device_id == 0) {
+      return m_dev.write_sectors(loc->first, loc->second, in, fua);
+    }
+
+    if constexpr (MultiDeviceTransport<Dev>) {
+      return m_dev.write_device_sectors(device_id, loc->first, loc->second, in, fua);
+    }
+
+    return std::unexpected(FsError::CorruptNode);
+  }
+
+  [[nodiscard]] Result<NodeHeader> try_heal_cross_dev_node(
+      const TreePtr& ptr, std::span<std::byte> node_span,
+      std::optional<std::uint8_t> expected_level) noexcept {
+    auto r = read_device_block(ptr.mirror_device_id, ptr.mirror_lba, node_span);
+    if (!r) {
+      return std::unexpected(r.error());
+    }
+
+    auto hdr = validate_node_page(ptr, node_span, expected_level);
+    if (!hdr) {
+      return std::unexpected(hdr.error());
+    }
+
+    // Best-effort heal of primary on dev0; ignore error if dev0 is completely offline/failed.
+    if (ptr.device_id == 0 && m_block_cache != nullptr) {
+      (void)m_block_cache->write_block(ptr.lba, node_span, /*fua=*/true);
+    } else {
+      (void)write_device_block(ptr.device_id, ptr.lba, node_span, /*fua=*/true);
+    }
+
+    ++m_self_heal_count;
+    return *hdr;
+  }
+
   [[nodiscard]] Result<NodeHeader> try_heal_dup_node(const TreePtr& ptr, std::span<std::byte> out,
                                                      std::optional<std::uint8_t> expected_level,
                                                      bool bypass_cache = false) noexcept {
-    if ((ptr.flags & TREE_PTR_FLAG_DUP_META) == 0 || out.size() < BLOCK_SIZE) {
+    if (!ptr.is_dup_meta() || out.size() < BLOCK_SIZE) {
       return std::unexpected(FsError::ChecksumMismatch);
+    }
+
+    auto node_span = out.first(BLOCK_SIZE);
+    if (ptr.is_cross_dev_dup()) {
+      return try_heal_cross_dev_node(ptr, node_span, expected_level);
     }
 
     auto mirror_lba = ulib::maths::checked_add(ptr.lba, std::uint64_t{1});
@@ -166,47 +275,30 @@ class CowBTree {
       return std::unexpected(FsError::OutOfBounds);
     }
 
-    auto node_span = out.first(BLOCK_SIZE);
     std::optional<NodeHeader> valid_hdr{};
     FsError mirror_err = FsError::ChecksumMismatch;
 
-    if constexpr (MultiDeviceTransport<Dev>) {
-      if (ptr.device_id != 0) {
-        std::uint32_t sec_sz = m_dev.device_sector_size(ptr.device_id);
-        if (sec_sz == 0 || sec_sz > BLOCK_SIZE || !ulib::maths::is_pow2(sec_sz)) [[unlikely]] {
-          return std::unexpected(FsError::InvalidArgument);
-        }
-
-        std::uint32_t spb = BLOCK_SIZE / sec_sz;
-        auto mirror_sec = ulib::maths::checked_mul(*mirror_lba, std::uint64_t{spb});
-        auto mirror_end =
-            mirror_sec ? ulib::maths::checked_add(*mirror_sec, std::uint64_t{spb}) : std::nullopt;
-        if (!mirror_end || *mirror_end > m_dev.device_total_sectors(ptr.device_id)) [[unlikely]] {
-          return std::unexpected(FsError::OutOfBounds);
-        }
-
-        auto r = m_dev.read_device_sectors(ptr.device_id, *mirror_sec, spb, node_span);
-        if (!r) {
-          return std::unexpected(r.error());
-        }
-
-        auto hdr = validate_node_page(ptr, node_span, expected_level);
-        if (!hdr) {
-          return std::unexpected(hdr.error());
-        }
-
-        if (auto prim_sec = ulib::maths::checked_mul(ptr.lba, std::uint64_t{spb}); prim_sec) {
-          (void)m_dev.write_device_sectors(ptr.device_id, *prim_sec, spb, node_span, /*fua=*/true);
-        }
-
-        ++m_self_heal_count;
-        return *hdr;
+    if (ptr.device_id != 0) {
+      auto r = read_device_block(ptr.device_id, *mirror_lba, node_span);
+      if (!r) {
+        return std::unexpected(r.error());
       }
+
+      auto hdr = validate_node_page(ptr, node_span, expected_level);
+      if (!hdr) {
+        return std::unexpected(hdr.error());
+      }
+
+      (void)write_device_block(ptr.device_id, ptr.lba, node_span, /*fua=*/true);
+      ++m_self_heal_count;
+      return *hdr;
     }
 
     if (!bypass_cache && m_block_cache != nullptr) {
-      if (auto pinned = m_block_cache->get_or_read(*mirror_lba); pinned) {
-        if (auto hdr = validate_node_page(ptr, pinned->span(), expected_level); hdr) {
+      auto pinned = m_block_cache->get_or_read(*mirror_lba);
+      if (pinned) {
+        auto hdr = validate_node_page(ptr, pinned->span(), expected_level);
+        if (hdr) {
           std::memcpy(node_span.data(), pinned->data(), BLOCK_SIZE);
           valid_hdr = *hdr;
         } else {
@@ -218,38 +310,14 @@ class CowBTree {
     }
 
     if (!valid_hdr) {
-      if (m_block_cache != nullptr) {
-        if (auto r = m_block_cache->read_direct(*mirror_lba, node_span); r) {
-          if (auto hdr = validate_node_page(ptr, node_span, expected_level); hdr) {
-            valid_hdr = *hdr;
-          } else {
-            mirror_err = hdr.error();
-          }
-        } else {
-          mirror_err = r.error();
-        }
+      auto r = (m_block_cache != nullptr) ? m_block_cache->read_direct(*mirror_lba, node_span)
+                                          : read_device_block(0, *mirror_lba, node_span);
+      if (!r) {
+        mirror_err = r.error();
+      } else if (auto hdr = validate_node_page(ptr, node_span, expected_level); hdr) {
+        valid_hdr = *hdr;
       } else {
-        auto spb = sectors_per_block();
-        if (!spb) [[unlikely]] {
-          return std::unexpected(spb.error());
-        }
-
-        auto sector_lba = ulib::maths::checked_mul(*mirror_lba, std::uint64_t{*spb});
-        auto sector_end =
-            sector_lba ? ulib::maths::checked_add(*sector_lba, std::uint64_t{*spb}) : std::nullopt;
-        if (!sector_end || *sector_end > m_dev.total_sectors()) [[unlikely]] {
-          return std::unexpected(FsError::OutOfBounds);
-        }
-
-        if (auto r = m_dev.read_sectors(*sector_lba, *spb, node_span); r) {
-          if (auto hdr = validate_node_page(ptr, node_span, expected_level); hdr) {
-            valid_hdr = *hdr;
-          } else {
-            mirror_err = hdr.error();
-          }
-        } else {
-          mirror_err = r.error();
-        }
+        mirror_err = hdr.error();
       }
     }
 
@@ -260,10 +328,8 @@ class CowBTree {
     // Best-effort durable self-heal of primary block (and cache slot).
     if (m_block_cache != nullptr) {
       (void)m_block_cache->write_block(ptr.lba, node_span, /*fua=*/true);
-    } else if (auto spb = sectors_per_block(); spb) {
-      if (auto sector_lba = ulib::maths::checked_mul(ptr.lba, std::uint64_t{*spb}); sector_lba) {
-        (void)m_dev.write_sectors(*sector_lba, *spb, node_span, /*fua=*/true);
-      }
+    } else {
+      (void)write_device_block(0, ptr.lba, node_span, /*fua=*/true);
     }
 
     ++m_self_heal_count;
@@ -363,7 +429,7 @@ class CowBTree {
       }
     }
 
-    if ((ptr.flags & TREE_PTR_FLAG_DUP_META) != 0) {
+    if (ptr.is_dup_meta()) {
       if (auto healed = try_heal_dup_node(ptr, node_span, expected_level, bypass_cache); healed) {
         return *healed;
       }
@@ -372,74 +438,58 @@ class CowBTree {
     return std::unexpected(primary_err);
   }
 
-  [[nodiscard]] Result<TreePtr> write_node(std::uint64_t lba, std::uint64_t generation,
+  [[nodiscard]] Result<TreePtr> write_node(const MetaNodeAlloc& na, std::uint64_t generation,
                                            std::span<std::byte> buf) noexcept {
     auto node_span = buf.first(BLOCK_SIZE);
     NodeHeader hdr = load_header(node_span);
     hdr.magic = NODE_MAGIC;
-    hdr.self_lba = lba;
+    hdr.self_lba = na.lba;
     hdr.generation = generation;
     store_header(node_span, hdr);
 
-    if (m_block_cache != nullptr) {
-      if (auto r = m_block_cache->write_block(lba, node_span, false); !r) {
-        return std::unexpected(r.error());
-      }
-    } else {
-      auto spb = sectors_per_block();
-      if (!spb) [[unlikely]] {
-        return std::unexpected(spb.error());
-      }
-
-      auto sector_lba = ulib::maths::checked_mul(lba, std::uint64_t{*spb});
-      auto sector_end =
-          sector_lba ? ulib::maths::checked_add(*sector_lba, std::uint64_t{*spb}) : std::nullopt;
-      if (!sector_end || *sector_end > m_dev.total_sectors()) [[unlikely]] {
-        return std::unexpected(FsError::OutOfBounds);
-      }
-
-      if (auto r = m_dev.write_sectors(*sector_lba, *spb, node_span, false); !r) {
-        return std::unexpected(r.error());
-      }
+    auto wr = (m_block_cache != nullptr) ? m_block_cache->write_block(na.lba, node_span, false)
+                                         : write_device_block(0, na.lba, node_span, false);
+    if (!wr) {
+      return std::unexpected(wr.error());
     }
 
-    if (m_dup_meta) {
-      auto mirror_lba = ulib::maths::checked_add(lba, std::uint64_t{1});
-      if (!mirror_lba) [[unlikely]] {
+    std::uint8_t flags = 0;
+    std::uint16_t mirror_dev = 0;
+    std::uint64_t mirror_lba = 0;
+
+    if (na.cross_dev) {
+      if (auto mr = write_device_block(na.mirror_device_id, na.mirror_lba, node_span, false); !mr) {
+        return std::unexpected(mr.error());
+      }
+
+      flags = TREE_PTR_FLAG_DUP_META | TREE_PTR_FLAG_CROSS_DEV_DUP;
+      mirror_dev = na.mirror_device_id;
+      mirror_lba = na.mirror_lba;
+    } else if (na.same_dev_dup) {
+      auto mlba = ulib::maths::checked_add(na.lba, std::uint64_t{1});
+      if (!mlba) [[unlikely]] {
         return std::unexpected(FsError::OutOfBounds);
       }
 
-      if (m_block_cache != nullptr) {
-        if (auto r = m_block_cache->write_block(*mirror_lba, node_span, false); !r) {
-          return std::unexpected(r.error());
-        }
-      } else {
-        auto spb = sectors_per_block();
-        if (!spb) [[unlikely]] {
-          return std::unexpected(spb.error());
-        }
-
-        auto sector_lba = ulib::maths::checked_mul(*mirror_lba, std::uint64_t{*spb});
-        auto sector_end =
-            sector_lba ? ulib::maths::checked_add(*sector_lba, std::uint64_t{*spb}) : std::nullopt;
-        if (!sector_end || *sector_end > m_dev.total_sectors()) [[unlikely]] {
-          return std::unexpected(FsError::OutOfBounds);
-        }
-
-        if (auto r = m_dev.write_sectors(*sector_lba, *spb, node_span, false); !r) {
-          return std::unexpected(r.error());
-        }
+      auto mr = (m_block_cache != nullptr) ? m_block_cache->write_block(*mlba, node_span, false)
+                                           : write_device_block(0, *mlba, node_span, false);
+      if (!mr) {
+        return std::unexpected(mr.error());
       }
+
+      flags = TREE_PTR_FLAG_DUP_META;
     }
 
     TreePtr ptr{};
     ptr.device_id = 0;
     ptr.level = static_cast<std::uint8_t>(hdr.level);
-    ptr.flags = m_dup_meta ? TREE_PTR_FLAG_DUP_META : 0;
+    ptr.flags = flags;
     ptr.byte_len = BLOCK_SIZE;
-    ptr.lba = lba;
+    ptr.lba = na.lba;
     ptr.generation = generation;
     ptr.checksum = ulib::crypto::Blake3::hash<16>(node_span);
+    ptr.mirror_device_id = mirror_dev;
+    ptr.mirror_lba = mirror_lba;
     return ptr;
   }
 
@@ -577,12 +627,12 @@ class CowBTree {
   [[nodiscard]] Result<TreePtr> flush_new_node(std::span<std::byte> page, const NodeHeader& hdr,
                                                std::uint64_t generation, Alloc& alloc) noexcept {
     store_header(page, hdr);
-    auto lba = alloc.alloc_block();
-    if (!lba) {
-      return std::unexpected(lba.error());
+    auto na = alloc.alloc_node();
+    if (!na) {
+      return std::unexpected(na.error());
     }
 
-    return write_node(*lba, generation, page);
+    return write_node(*na, generation, page);
   }
 
   template <BlockAllocator Alloc>
@@ -714,12 +764,12 @@ class CowBTree {
 
     bool changed = false;
     if (rebuild_leaf(cur_span, out_page.span(), key, val, changed)) {
-      auto new_lba = alloc.alloc_block();
-      if (!new_lba) {
-        return std::unexpected(new_lba.error());
+      auto na = alloc.alloc_node();
+      if (!na) {
+        return std::unexpected(na.error());
       }
 
-      auto written = write_node(*new_lba, generation, out_page.span());
+      auto written = write_node(*na, generation, out_page.span());
       if (!written) {
         return std::unexpected(written.error());
       }
@@ -740,8 +790,7 @@ class CowBTree {
                                                   std::span<const std::byte> val,
                                                   std::uint64_t generation, Alloc& alloc,
                                                   OldValueCapture* old_out = nullptr) noexcept {
-    if (expected_level == 0 && m_block_cache != nullptr &&
-        (node_ptr.flags & TREE_PTR_FLAG_DUP_META) == 0) {
+    if (expected_level == 0 && m_block_cache != nullptr && !node_ptr.is_dup_meta()) {
       SplitResult res{};
       {
         auto pinned = m_block_cache->get_or_read(node_ptr.lba);
@@ -762,7 +811,7 @@ class CowBTree {
         res = *r;
       }
 
-      if (auto r = alloc.free_block(node_ptr.lba, node_ptr.generation); !r) {
+      if (auto r = alloc.free_node(node_ptr); !r) {
         return std::unexpected(r.error());
       }
 
@@ -785,7 +834,7 @@ class CowBTree {
         return res;
       }
 
-      if (auto r = alloc.free_block(node_ptr.lba, node_ptr.generation); !r) {
+      if (auto r = alloc.free_node(node_ptr); !r) {
         return std::unexpected(r.error());
       }
 
@@ -850,7 +899,7 @@ class CowBTree {
         return std::unexpected(updated.error());
       }
 
-      if (auto r = alloc.free_block(node_ptr.lba, node_ptr.generation); !r) {
+      if (auto r = alloc.free_node(node_ptr); !r) {
         return std::unexpected(r.error());
       }
 
@@ -872,7 +921,7 @@ class CowBTree {
       return std::unexpected(right.error());
     }
 
-    if (auto r = alloc.free_block(node_ptr.lba, node_ptr.generation); !r) {
+    if (auto r = alloc.free_node(node_ptr); !r) {
       return std::unexpected(r.error());
     }
 
@@ -942,8 +991,7 @@ class CowBTree {
       const TreePtr& node_ptr, std::uint8_t expected_level, const Key& key,
       std::uint64_t generation, Alloc& alloc, bool& erased,
       OldValueCapture* old_out = nullptr) noexcept {
-    if (expected_level == 0 && m_block_cache != nullptr &&
-        (node_ptr.flags & TREE_PTR_FLAG_DUP_META) == 0) {
+    if (expected_level == 0 && m_block_cache != nullptr && !node_ptr.is_dup_meta()) {
       std::optional<InternalSlot> res{};
       {
         auto pinned = m_block_cache->get_or_read(node_ptr.lba);
@@ -966,7 +1014,7 @@ class CowBTree {
       }
 
       if (erased) {
-        if (auto r = alloc.free_block(node_ptr.lba, node_ptr.generation); !r) {
+        if (auto r = alloc.free_node(node_ptr); !r) {
           return std::unexpected(r.error());
         }
       }
@@ -992,7 +1040,7 @@ class CowBTree {
       }
 
       if (erased) {
-        if (auto r = alloc.free_block(node_ptr.lba, node_ptr.generation); !r) {
+        if (auto r = alloc.free_node(node_ptr); !r) {
           return std::unexpected(r.error());
         }
       }
@@ -1032,7 +1080,7 @@ class CowBTree {
     }
 
     if (nh.item_count == 0) {
-      if (auto r = alloc.free_block(node_ptr.lba, node_ptr.generation); !r) {
+      if (auto r = alloc.free_node(node_ptr); !r) {
         return std::unexpected(r.error());
       }
 
@@ -1045,7 +1093,7 @@ class CowBTree {
       return std::unexpected(ptr.error());
     }
 
-    if (auto r = alloc.free_block(node_ptr.lba, node_ptr.generation); !r) {
+    if (auto r = alloc.free_node(node_ptr); !r) {
       return std::unexpected(r.error());
     }
 
@@ -1056,8 +1104,7 @@ class CowBTree {
   [[nodiscard]] Result<bool> scan_recursive(const TreePtr& node_ptr, std::uint8_t expected_level,
                                             const Key& min_key, const Key& max_key,
                                             Fn&& visitor) noexcept {
-    if (expected_level == 0 && m_block_cache != nullptr &&
-        (node_ptr.flags & TREE_PTR_FLAG_DUP_META) == 0) {
+    if (expected_level == 0 && m_block_cache != nullptr && !node_ptr.is_dup_meta()) {
       auto pinned = m_block_cache->get_or_read(node_ptr.lba);
       if (!pinned) {
         return std::unexpected(pinned.error());
@@ -1136,8 +1183,7 @@ class CowBTree {
   [[nodiscard]] Result<void> for_each_node_recursive(const TreePtr& node_ptr,
                                                      std::uint8_t expected_level,
                                                      Fn&& visitor) noexcept {
-    if (expected_level == 0 && m_block_cache != nullptr &&
-        (node_ptr.flags & TREE_PTR_FLAG_DUP_META) == 0) {
+    if (expected_level == 0 && m_block_cache != nullptr && !node_ptr.is_dup_meta()) {
       {
         auto pinned = m_block_cache->get_or_read(node_ptr.lba);
         if (!pinned) {
@@ -1150,7 +1196,7 @@ class CowBTree {
         }
       }
 
-      return visitor(node_ptr.lba, node_ptr.generation);
+      return visitor(node_ptr);
     }
 
     AlignedPage<Cache> page{m_cache};
@@ -1174,7 +1220,7 @@ class CowBTree {
       }
     }
 
-    return visitor(node_ptr.lba, node_ptr.generation);
+    return visitor(node_ptr);
   }
 
   template <typename OnNode, typename OnLeafItem>
@@ -1191,7 +1237,7 @@ class CowBTree {
     }
 
     if (expected_level == 0) {
-      if (m_block_cache != nullptr && (node_ptr.flags & TREE_PTR_FLAG_DUP_META) == 0) {
+      if (m_block_cache != nullptr && !node_ptr.is_dup_meta()) {
         auto pinned = m_block_cache->get_or_read(node_ptr.lba);
         if (!pinned) {
           return std::unexpected(pinned.error());
@@ -1276,7 +1322,7 @@ class CowBTree {
                                               bool bypass_cache,
                                               std::uint64_t* nodes_checked = nullptr) noexcept {
     if (expected_level == 0 && !bypass_cache && m_block_cache != nullptr &&
-        (node_ptr.flags & TREE_PTR_FLAG_DUP_META) == 0) {
+        !node_ptr.is_dup_meta()) {
       auto pinned = m_block_cache->get_or_read(node_ptr.lba);
       if (!pinned) {
         return std::unexpected(pinned.error());
@@ -1320,41 +1366,9 @@ class CowBTree {
     }
 
     // On full bypass_cache verification (fsck), also scrub and heal DUP_META mirrors.
-    if (bypass_cache && (node_ptr.flags & TREE_PTR_FLAG_DUP_META) != 0) {
-      if (auto mirror_lba = ulib::maths::checked_add(node_ptr.lba, std::uint64_t{1}); mirror_lba) {
-        AlignedPage<Cache> mirror_page{m_cache};
-        if (!mirror_page.valid()) {
-          return std::unexpected(FsError::OutOfMemory);
-        }
-
-        bool mirror_ok = false;
-        if (m_block_cache != nullptr) {
-          if (auto r = m_block_cache->read_direct(*mirror_lba, mirror_page.span()); r) {
-            mirror_ok =
-                validate_node_page(node_ptr, mirror_page.span(), expected_level).has_value();
-          }
-        } else if (auto spb = sectors_per_block(); spb) {
-          if (auto sector_lba = ulib::maths::checked_mul(*mirror_lba, std::uint64_t{*spb});
-              sector_lba) {
-            if (auto r = m_dev.read_sectors(*sector_lba, *spb, mirror_page.span()); r) {
-              mirror_ok =
-                  validate_node_page(node_ptr, mirror_page.span(), expected_level).has_value();
-            }
-          }
-        }
-
-        if (!mirror_ok) {
-          if (m_block_cache != nullptr) {
-            (void)m_block_cache->write_block(*mirror_lba, page.span(), /*fua=*/true);
-          } else if (auto spb = sectors_per_block(); spb) {
-            if (auto sector_lba = ulib::maths::checked_mul(*mirror_lba, std::uint64_t{*spb});
-                sector_lba) {
-              (void)m_dev.write_sectors(*sector_lba, *spb, page.span(), /*fua=*/true);
-            }
-          }
-
-          ++m_self_heal_count;
-        }
+    if (bypass_cache && node_ptr.is_dup_meta()) {
+      if (auto sr = scrub_dup_mirror(node_ptr, page.span(), expected_level); !sr) {
+        return sr;
       }
     }
 
@@ -1398,15 +1412,56 @@ class CowBTree {
     return {};
   }
 
-  [[nodiscard]] Result<bool> has_node_in_range_impl(const TreePtr& ptr, std::uint8_t expected_level,
-                                                    std::uint64_t range_lo,
-                                                    std::uint64_t range_hi) noexcept {
-    std::uint64_t nblks = (ptr.flags & TREE_PTR_FLAG_DUP_META) != 0 ? 2 : 1;
-    if (ptr.lba < range_hi && ptr.lba + nblks > range_lo) {
+  [[nodiscard]] Result<void> scrub_dup_mirror(const TreePtr& node_ptr,
+                                              std::span<const std::byte> primary_page,
+                                              std::uint8_t expected_level) noexcept {
+    AlignedPage<Cache> mirror_page{m_cache};
+    if (!mirror_page.valid()) {
+      return std::unexpected(FsError::OutOfMemory);
+    }
+
+    if (node_ptr.is_cross_dev_dup()) {
+      auto r =
+          read_device_block(node_ptr.mirror_device_id, node_ptr.mirror_lba, mirror_page.span());
+      bool ok = r && validate_node_page(node_ptr, mirror_page.span(), expected_level).has_value();
+      if (!ok) {
+        (void)write_device_block(node_ptr.mirror_device_id, node_ptr.mirror_lba, primary_page,
+                                 /*fua=*/true);
+        ++m_self_heal_count;
+      }
+
+      return {};
+    }
+
+    auto mirror_lba = ulib::maths::checked_add(node_ptr.lba, std::uint64_t{1});
+    if (!mirror_lba) {
+      return {};
+    }
+
+    auto r = (m_block_cache != nullptr)
+                 ? m_block_cache->read_direct(*mirror_lba, mirror_page.span())
+                 : read_device_block(0, *mirror_lba, mirror_page.span());
+    bool ok = r && validate_node_page(node_ptr, mirror_page.span(), expected_level).has_value();
+    if (!ok) {
+      if (m_block_cache != nullptr) {
+        (void)m_block_cache->write_block(*mirror_lba, primary_page, /*fua=*/true);
+      } else {
+        (void)write_device_block(0, *mirror_lba, primary_page, /*fua=*/true);
+      }
+
+      ++m_self_heal_count;
+    }
+
+    return {};
+  }
+
+  template <typename Pred>
+  [[nodiscard]] Result<bool> has_node_matching_impl(const TreePtr& ptr, std::uint8_t expected_level,
+                                                    Pred&& pred) noexcept {
+    if (pred(ptr)) {
       return true;
     }
 
-    // Never read leaf blocks; their LBAs are already checked via parent InternalSlots.
     if (ptr.level == 0) {
       return false;
     }
@@ -1421,11 +1476,9 @@ class CowBTree {
       return std::unexpected(hdr.error());
     }
 
-    // Check every child LBA before descending so leaf hits return immediately.
     for (std::uint16_t i = 0; i < hdr->item_count; ++i) {
       InternalSlot s = load_internal_slot(page.span(), i);
-      std::uint64_t cblks = (s.child.flags & TREE_PTR_FLAG_DUP_META) != 0 ? 2 : 1;
-      if (s.child.lba < range_hi && s.child.lba + cblks > range_lo) {
+      if (pred(s.child)) {
         return true;
       }
     }
@@ -1436,8 +1489,7 @@ class CowBTree {
         continue;
       }
 
-      auto hit = has_node_in_range_impl(s.child, static_cast<std::uint8_t>(hdr->level - 1),
-                                        range_lo, range_hi);
+      auto hit = has_node_matching_impl(s.child, static_cast<std::uint8_t>(hdr->level - 1), pred);
       if (!hit || *hit) {
         return hit;
       }
@@ -1446,20 +1498,14 @@ class CowBTree {
     return false;
   }
 
-  template <BlockAllocator Alloc>
-  [[nodiscard]] Result<std::pair<TreePtr, bool>> relocate_range_impl(
-      const TreePtr& ptr, std::uint64_t range_lo, std::uint64_t range_hi, std::uint64_t new_gen,
-      Alloc& alloc, std::uint64_t& relocated_count, std::uint64_t max_nodes,
-      std::uint8_t expected_level) noexcept {
-    std::uint64_t node_blocks = (ptr.flags & TREE_PTR_FLAG_DUP_META) != 0 ? 2 : 1;
-    bool self_in_range = (ptr.lba < range_hi && (ptr.lba + node_blocks) > range_lo);
+  template <BlockAllocator Alloc, typename Pred>
+  [[nodiscard]] Result<std::pair<TreePtr, bool>> relocate_if_impl(
+      const TreePtr& ptr, std::uint64_t new_gen, Alloc& alloc, std::uint64_t& relocated_count,
+      std::uint64_t max_nodes, std::uint8_t expected_level, Pred&& pred) noexcept {
+    bool self_match = pred(ptr);
 
-    // Fast path: leaf outside [range_lo, range_hi) needs zero I/O.
-    if (ptr.level == 0 && !self_in_range) {
-      return std::pair{ptr, false};
-    }
-
-    if (ptr.level == 0 && relocated_count >= max_nodes) {
+    // Fast path: non-matching leaf needs zero I/O.
+    if (ptr.level == 0 && (!self_match || relocated_count >= max_nodes)) {
       return std::pair{ptr, false};
     }
 
@@ -1477,15 +1523,12 @@ class CowBTree {
     if (hdr->level > 0) {
       for (std::uint16_t i = 0; i < hdr->item_count; ++i) {
         InternalSlot slot = load_internal_slot(page.span(), i);
-        std::uint64_t cblks = (slot.child.flags & TREE_PTR_FLAG_DUP_META) != 0 ? 2 : 1;
-        if (slot.child.level == 0 &&
-            (slot.child.lba >= range_hi || slot.child.lba + cblks <= range_lo)) {
+        if (slot.child.level == 0 && !pred(slot.child)) {
           continue;
         }
 
-        auto child_res =
-            relocate_range_impl(slot.child, range_lo, range_hi, new_gen, alloc, relocated_count,
-                                max_nodes, static_cast<std::uint8_t>(hdr->level - 1));
+        auto child_res = relocate_if_impl(slot.child, new_gen, alloc, relocated_count, max_nodes,
+                                          static_cast<std::uint8_t>(hdr->level - 1), pred);
         if (!child_res) {
           return std::unexpected(child_res.error());
         }
@@ -1499,21 +1542,21 @@ class CowBTree {
     }
 
     // Must rewrite parent whenever a child moved so updated pointers are never dropped.
-    if (!child_changed && (!self_in_range || relocated_count >= max_nodes)) {
+    if (!child_changed && (!self_match || relocated_count >= max_nodes)) {
       return std::pair{ptr, false};
     }
 
-    auto new_lba = alloc.alloc_block();
-    if (!new_lba) {
-      return std::unexpected(new_lba.error());
+    auto na = alloc.alloc_node();
+    if (!na) {
+      return std::unexpected(na.error());
     }
 
-    auto new_ptr = write_node(*new_lba, new_gen, page.span());
+    auto new_ptr = write_node(*na, new_gen, page.span());
     if (!new_ptr) {
       return std::unexpected(new_ptr.error());
     }
 
-    if (auto fr = alloc.free_block(ptr.lba, ptr.generation); !fr) {
+    if (auto fr = alloc.free_node(ptr); !fr) {
       return std::unexpected(fr.error());
     }
 
@@ -1535,12 +1578,12 @@ class CowBTree {
     }
 
     init_empty_node(page.span(), 0);
-    auto lba = alloc.alloc_block();
-    if (!lba) {
-      return std::unexpected(lba.error());
+    auto na = alloc.alloc_node();
+    if (!na) {
+      return std::unexpected(na.error());
     }
 
-    return write_node(*lba, generation, page.span());
+    return write_node(*na, generation, page.span());
   }
 
   // Packs a strictly ascending stream of (Key, value) entries directly into leaves and builds
@@ -1698,7 +1741,21 @@ class CowBTree {
       return false;
     }
 
-    return has_node_in_range_impl(root, root.level, range_lo, range_hi);
+    return has_node_matching_impl(root, root.level, [range_lo, range_hi](const TreePtr& p) {
+      std::uint64_t nblks = p.primary_block_count();
+      return p.lba < range_hi && p.lba + nblks > range_lo;
+    });
+  }
+
+  [[nodiscard]] Result<bool> has_mirror_on_device(const TreePtr& root,
+                                                  std::uint16_t device_id) noexcept {
+    if (root.empty() || device_id == 0) {
+      return false;
+    }
+
+    return has_node_matching_impl(root, root.level, [device_id](const TreePtr& p) {
+      return p.is_cross_dev_dup() && p.mirror_device_id == device_id;
+    });
   }
 
   template <typename Fn>
@@ -1737,8 +1794,48 @@ class CowBTree {
       return root;
     }
 
-    auto res = relocate_range_impl(root, range_lo, range_hi, new_gen, alloc, relocated_count,
-                                   max_nodes, root.level);
+    auto res = relocate_if_impl(root, new_gen, alloc, relocated_count, max_nodes, root.level,
+                                [range_lo, range_hi](const TreePtr& p) noexcept {
+                                  std::uint64_t nblks = p.primary_block_count();
+                                  return p.lba < range_hi && (p.lba + nblks) > range_lo;
+                                });
+    if (!res) {
+      return std::unexpected(res.error());
+    }
+
+    return res->first;
+  }
+
+  template <BlockAllocator Alloc>
+  [[nodiscard]] Result<TreePtr> relocate_mirror_device(
+      const TreePtr& root, std::uint16_t device_id, std::uint64_t new_gen, Alloc& alloc,
+      std::uint64_t& relocated_count,
+      std::uint64_t max_nodes = std::numeric_limits<std::uint64_t>::max()) noexcept {
+    if (root.empty() || device_id == 0) {
+      return root;
+    }
+
+    auto res = relocate_if_impl(root, new_gen, alloc, relocated_count, max_nodes, root.level,
+                                [device_id](const TreePtr& p) noexcept {
+                                  return p.is_cross_dev_dup() && p.mirror_device_id == device_id;
+                                });
+    if (!res) {
+      return std::unexpected(res.error());
+    }
+
+    return res->first;
+  }
+
+  template <BlockAllocator Alloc>
+  [[nodiscard]] Result<TreePtr> upgrade_dup_meta(
+      const TreePtr& root, std::uint64_t new_gen, Alloc& alloc, std::uint64_t& upgraded_count,
+      std::uint64_t max_nodes = std::numeric_limits<std::uint64_t>::max()) noexcept {
+    if (root.empty()) {
+      return root;
+    }
+
+    auto res = relocate_if_impl(root, new_gen, alloc, upgraded_count, max_nodes, root.level,
+                                [](const TreePtr& p) noexcept { return !p.is_cross_dev_dup(); });
     if (!res) {
       return std::unexpected(res.error());
     }
@@ -1778,13 +1875,13 @@ class CowBTree {
     need_heal = false;
     auto pinned = m_block_cache->get_or_read(cur.lba);
     if (!pinned) {
-      need_heal = (cur.flags & TREE_PTR_FLAG_DUP_META) != 0;
+      need_heal = cur.is_dup_meta();
       return std::unexpected(pinned.error());
     }
 
     auto hdr = validate_node_page(cur, pinned->span(), expected_level);
     if (!hdr) {
-      need_heal = (cur.flags & TREE_PTR_FLAG_DUP_META) != 0;
+      need_heal = cur.is_dup_meta();
       return std::unexpected(hdr.error());
     }
 
@@ -1981,7 +2078,7 @@ class CowBTree {
       }
 
       TreePtr sole_child = load_internal_slot(page.span(), 0).child;
-      if (auto r = alloc.free_block(cur_root.lba, cur_root.generation); !r) {
+      if (auto r = alloc.free_node(cur_root); !r) {
         return std::unexpected(r.error());
       }
 

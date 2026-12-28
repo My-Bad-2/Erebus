@@ -37,6 +37,7 @@ std::int64_t mem_derive_object(const Frame& frame) noexcept;
 std::int64_t mem_resize_object(const Frame& frame) noexcept;
 std::int64_t mem_translate_object(const Frame& frame) noexcept;
 std::int64_t mem_info(const Frame& frame) noexcept;
+std::int64_t mem_unmap_object_range(const Frame& frame) noexcept;
 
 // device.cpp
 std::int64_t dev_irq_bind(const Frame& frame) noexcept;

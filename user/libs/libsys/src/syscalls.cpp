@@ -195,6 +195,12 @@ Result<void> resize_object(CapId object, std::size_t pages) noexcept {
   return SyscallInvoker::invoke_as<void>(Syscall::MemResizeObject, object, pages);
 }
 
+Result<void> unmap_object_range(CapId object, std::size_t first_page, std::size_t pages,
+                                VmoUnmapFlags flags) noexcept {
+  return SyscallInvoker::invoke_as<void>(Syscall::MemUnmapObjectRange, object, first_page, pages,
+                                         flags);
+}
+
 Result<std::uint64_t> translate_object(CapId object, std::size_t page) noexcept {
   return SyscallInvoker::invoke_as<std::uint64_t>(Syscall::MemTranslateObject, object, page);
 }

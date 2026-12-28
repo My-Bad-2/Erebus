@@ -217,6 +217,14 @@ a sparse array of physical pages. Anonymous memory gets a zeroed page the first 
 touched. Wired VMAs (device memory, aliases) have no object: their page tables are filled in when
 they're created, and they never fault.
 
+`MemUnmapObjectRange` (`sys::mem::unmap_object_range`) lets a holder of a `SharedVmObject` with
+both `CapRights::Write` and `CapRights::Manage` synchronously clear client PTEs and shoot down TLBs
+for a page range across the object and its non-shadowed children (via `rmap::unmap_object_range`).
+With `VmoUnmapFlags::None`, backing frames stay resident so the next fault sees updated bytes. With
+`VmoUnmapFlags::DiscardPages`, unpinned pages (`get_ref() == 1`) are marked `migrating()`, drained
+past an RCU grace period, unmapped, erased from `m_pages`, and freed so subsequent reads fault fresh
+zeroes while keeping the object's reserved capacity quota intact.
+
 Copy-on-write uses shadow objects. Forking a private mapping gives both sides a fresh, empty shadow
 whose parent is the original. Reads fall through the chain to the first object that has the page,
 and the first write copies the page into the writer's own shadow. The original is never written

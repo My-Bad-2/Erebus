@@ -639,7 +639,7 @@ KTEST(OrbisServer, security_share_modes_orphans_and_client_disconnect) {
   KEXPECT((*srv_res)->backend.volume().fsck().has_value());
 }
 
-KTEST(OrbisServer, r4_metadata_links_xattr_acl_and_backing_vmo) {
+KTEST(OrbisServer, metadata_links_xattr_acl_and_backing_vmo) {
   auto ram = ramdisk::RamDiskBackend::create("orbis_r4a", 512, 8192);  // 4 MiB
   KREQUIRE_OK(ram);
   auto blk_res = BlkHarness::start(*ram, "orbis-blk-r4a");
@@ -654,7 +654,7 @@ KTEST(OrbisServer, r4_metadata_links_xattr_acl_and_backing_vmo) {
   KREQUIRE_OK(cap);
   rt::vfs::FsClient cli{cap->get()};
 
-  // Verify advertised R4 FsCaps.
+  // Verify advertised FsCaps.
   auto info = cli.fs_info();
   KREQUIRE_OK(info);
   const auto expected_caps =
@@ -809,7 +809,7 @@ KTEST(OrbisServer, r4_metadata_links_xattr_acl_and_backing_vmo) {
   KEXPECT((*srv_res)->backend.volume().fsck().has_value());
 }
 
-KTEST(OrbisServer, r4_fallocate_reflink_snapshots_and_session_tx) {
+KTEST(OrbisServer, fallocate_reflink_snapshots_and_session_tx) {
   auto ram = ramdisk::RamDiskBackend::create("orbis_r4b", 512, 8192);  // 4 MiB
   KREQUIRE_OK(ram);
   auto blk_res = BlkHarness::start(*ram, "orbis-blk-r4b");
@@ -2159,6 +2159,99 @@ KTEST(OrbisServer, admin_evacuate_remove_grow_and_rotate_kek) {
   // Grow volume check rejects non-growing size cleanly.
   KEXPECT_ERROR(adm.grow_volume(128), sys::Error::InvalidArgument);
 
+  (*srv_res)->stop_and_sync();
+  KEXPECT((*srv_res)->backend.volume().fsck().has_value());
+}
+
+KTEST(OrbisServer, backing_vmo_pager_lease_shootdown_coherence) {
+  auto disk_res = ramdisk::RamDiskBackend::create("orbis-vmo-coh", 512, 4096);
+  KREQUIRE_OK(disk_res);
+  auto blk_res = BlkHarness::start(*disk_res, "blk-vmo-coh");
+  KREQUIRE_OK(blk_res);
+  DeleteGuard<BlkHarness> blk_guard{*blk_res};
+
+  auto srv_res = FullServerHarness::start(**blk_res, orbis::FormatOptions{.label = "vmo-coh"},
+                                          /*format_fresh=*/true);
+  KREQUIRE_OK(srv_res);
+  DeleteGuard<FullServerHarness> srv_guard{*srv_res};
+
+  rt::vfs::FsClient cli{(*srv_res)->fs_ep};
+  orbis_srv::AdminClient adm{(*srv_res)->admin_ep};
+
+  auto f = cli.open("/coh.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                    rt::vfs::OpenDisposition::CreateNew);
+  KREQUIRE_OK(f);
+  auto src = cli.open("/src.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                      rt::vfs::OpenDisposition::CreateNew);
+  KREQUIRE_OK(src);
+
+  // Populate 2 full pages with pattern A.
+  constexpr std::size_t PG = sys::PAGE_SIZE;
+  std::array<std::byte, 2 * PG> buf{};
+  buf.fill(std::byte{0x41});
+  for (std::size_t off = 0; off < buf.size(); off += 256) {
+    std::size_t chunk = std::min<std::size_t>(256, buf.size() - off);
+    KREQUIRE_EQ(cli.write_inline(f->handle_id, off, std::span{buf}.subspan(off, chunk)).value(),
+                chunk);
+  }
+
+  // Client maps backing VMO read-only and keeps mapping live across mutations.
+  auto bv = cli.get_backing_vmo(f->handle_id, rt::vfs::Rights::Read);
+  KREQUIRE_OK(bv);
+  rt::UniqueCap bv_guard{bv->vmo};
+  KREQUIRE_EQ(bv->vmo_pages, 2u);
+  auto mapped = sys::mem::map_object(bv->vmo, sys::AccessFlags::Read, 0, bv->vmo_pages);
+  KREQUIRE_OK(mapped);
+  const volatile auto* view = static_cast<const volatile std::byte*>(*mapped);
+  KEXPECT_EQ(view[0], std::byte{0x41});
+  KEXPECT_EQ(view[PG], std::byte{0x41});
+
+  // Direct write refreshes affected pages and shoots down client PTEs.
+  std::array<std::byte, 64> pat_b{};
+  pat_b.fill(std::byte{0x52});
+  KREQUIRE_EQ(cli.write_inline(f->handle_id, 0, pat_b).value(), pat_b.size());
+  KEXPECT_EQ(view[0], std::byte{0x52});
+  KEXPECT_EQ(view[63], std::byte{0x52});
+  KEXPECT_EQ(view[64], std::byte{0x41});
+
+  std::array<std::byte, 64> pat_c{};
+  pat_c.fill(std::byte{0x63});
+  KREQUIRE_EQ(cli.write_inline(f->handle_id, PG, pat_c).value(), pat_c.size());
+  KEXPECT_EQ(view[PG], std::byte{0x63});
+
+  // Truncate shrink to partial page 0 (128 bytes): zeroes tail of page 0 and discards page 1.
+  KREQUIRE_OK(cli.truncate(f->handle_id, 128));
+  KEXPECT_EQ(view[0], std::byte{0x52});
+  KEXPECT_EQ(view[127], std::byte{0x41});
+  KEXPECT_EQ(view[128], std::byte{0x00});
+  KEXPECT_EQ(view[PG], std::byte{0x00});
+
+  // Reflink updates the mapped file coherently.
+  std::array<std::byte, 128> pat_r{};
+  pat_r.fill(std::byte{0x74});
+  KREQUIRE_EQ(cli.write_inline(src->handle_id, 0, pat_r).value(), pat_r.size());
+  KREQUIRE_OK(cli.reflink(src->handle_id, f->handle_id));
+  KEXPECT_EQ(view[0], std::byte{0x74});
+  KEXPECT_EQ(view[127], std::byte{0x74});
+
+  // Transactional write + commit refreshes and shoots down mapped client view.
+  std::array<std::byte, 64> pat_tx{};
+  pat_tx.fill(std::byte{0x85});
+  auto tx = cli.tx_begin();
+  KREQUIRE_OK(tx);
+  KREQUIRE_OK(cli.tx_stage_write_inline(*tx, f->handle_id, 0, pat_tx));
+  KREQUIRE_OK(cli.tx_commit(*tx));
+  KEXPECT_EQ(view[0], std::byte{0x85});
+  KEXPECT_EQ(view[63], std::byte{0x85});
+  KEXPECT_EQ(view[64], std::byte{0x74});
+
+  auto stats = adm.get_stats();
+  KREQUIRE_OK(stats);
+  KEXPECT(stats->dispatcher.backing_vmo_shootdowns > 0u);
+
+  (void)sys::mem::unmap(*mapped);
+  KREQUIRE_OK(cli.close(src->handle_id));
+  KREQUIRE_OK(cli.close(f->handle_id));
   (*srv_res)->stop_and_sync();
   KEXPECT((*srv_res)->backend.volume().fsck().has_value());
 }

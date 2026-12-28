@@ -65,6 +65,9 @@ namespace mem {
 [[nodiscard]] Result<CapId> derive_object(CapId object, std::size_t first_page, std::size_t pages,
                                           CapRights rights = CapRights::All) noexcept;
 [[nodiscard]] Result<void> resize_object(CapId object, std::size_t pages) noexcept;
+[[nodiscard]] Result<void> unmap_object_range(CapId object, std::size_t first_page,
+                                              std::size_t pages = 0,
+                                              VmoUnmapFlags flags = VmoUnmapFlags::None) noexcept;
 [[nodiscard]] Result<std::uint64_t> translate_object(CapId object, std::size_t page) noexcept;
 [[nodiscard]] Result<MemoryInfo> info() noexcept;
 }  // namespace mem

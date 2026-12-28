@@ -141,6 +141,35 @@ std::expected<void, Error> SharedVmObject::resize(CapRights rights, std::size_t 
   }
 }
 
+std::expected<void, Error> SharedVmObject::unmap_range(CapRights rights, std::size_t first_page,
+                                                       std::size_t pages,
+                                                       bool discard_pages) noexcept {
+  if (!has_rights(rights, CapRights::Write | CapRights::Manage)) [[unlikely]] {
+    return std::unexpected(Error::AccessDenied);
+  }
+
+  std::size_t window = this->pages();
+  if (first_page > window) [[unlikely]] {
+    return std::unexpected(Error::OutOfBounds);
+  }
+
+  std::size_t count = pages == 0 ? window - first_page : pages;
+  if (count > window - first_page) [[unlikely]] {
+    return std::unexpected(Error::OutOfBounds);
+  }
+
+  if (count == 0) {
+    return {};
+  }
+
+  if (m_first_page > ~std::size_t{0} - first_page) [[unlikely]] {
+    return std::unexpected(Error::OutOfBounds);
+  }
+
+  return memory::vmm::rmap::unmap_object_range(m_object, m_first_page + first_page, count,
+                                               discard_pages);
+}
+
 std::expected<memory::VirtualAddress, Error> SharedVmObject::map_into(
     memory::vmm::AddressSpace& space, CapRights rights, memory::vmm::AccessFlags access,
     std::size_t first_page, std::size_t pages, memory::VirtualAddress hint) const noexcept {

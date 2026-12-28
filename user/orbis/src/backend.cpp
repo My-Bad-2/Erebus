@@ -17,6 +17,252 @@ using rt::vfs::OpenStatus;
 using rt::vfs::Rights;
 using rt::vfs::Stat;
 
+std::optional<std::size_t> Backend::pages_for_size(std::uint64_t file_size) noexcept {
+  std::uint64_t min_bytes = std::max<std::uint64_t>(file_size, sys::PAGE_SIZE);
+  auto aligned = ulib::maths::align_up_checked(min_bytes, std::uint64_t{sys::PAGE_SIZE});
+  if (!aligned || *aligned == 0) [[unlikely]] {
+    return std::nullopt;
+  }
+
+  return static_cast<std::size_t>(*aligned / sys::PAGE_SIZE);
+}
+
+void Backend::shootdown_vmo_range(sys::CapId vmo, std::size_t first_page, std::size_t pages,
+                                  sys::VmoUnmapFlags flags) noexcept {
+  if (vmo.is_null() || pages == 0) {
+    return;
+  }
+
+  auto res = sys::mem::unmap_object_range(vmo, first_page, pages, flags);
+  if (res) {
+    m_backing_vmo_shootdowns.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+
+  rt::log::warn("unmap_object_range({}, {}, {}) failed: {}", first_page, pages,
+                std::to_underlying(flags), sys::to_string(res.error()));
+}
+
+sys::Result<void> Backend::populate_vmo_pages(std::uint64_t ino, sys::CapId vmo,
+                                              std::uint64_t file_size, std::size_t first_page,
+                                              std::size_t page_count) noexcept {
+  if (page_count == 0) {
+    return {};
+  }
+
+  auto mapped = sys::mem::map_object(vmo, sys::AccessFlags::ReadWrite, first_page, page_count);
+  if (!mapped) {
+    rt::log::warn("populate_vmo_pages map_object(ino={}, first={}, count={}) failed: {}", ino,
+                  first_page, page_count, sys::to_string(mapped.error()));
+    return std::unexpected(mapped.error());
+  }
+
+  auto* base = static_cast<std::byte*>(*mapped);
+  std::size_t total_bytes = page_count * sys::PAGE_SIZE;
+  std::uint64_t start_off = static_cast<std::uint64_t>(first_page) * sys::PAGE_SIZE;
+  std::uint64_t off = start_off;
+  std::uint64_t limit = (start_off <= std::numeric_limits<std::uint64_t>::max() - total_bytes)
+                            ? std::min<std::uint64_t>(file_size, start_off + total_bytes)
+                            : file_size;
+  sys::Result<void> status{};
+
+  while (off < limit) {
+    auto* dst = base + static_cast<std::size_t>(off - start_off);
+    std::size_t want = static_cast<std::size_t>(limit - off);
+    auto n = m_vol.read(ino, off, std::span<std::byte>{dst, want});
+    if (!n) {
+      status = std::unexpected(to_sys_error(n.error()));
+      break;
+    }
+
+    if (*n == 0) {
+      break;
+    }
+
+    off += *n;
+  }
+
+  std::size_t filled = static_cast<std::size_t>(off - start_off);
+  if (filled < total_bytes) {
+    std::memset(base + filled, 0, total_bytes - filled);
+  }
+
+  (void)sys::mem::unmap(base);
+  return status;
+}
+
+void Backend::sync_backing_vmo_range(std::uint64_t ino, std::uint64_t offset,
+                                     std::uint64_t len) noexcept {
+  BackingVmoEntry* e = find_backing_vmo(ino);
+  if (e == nullptr) {
+    return;
+  }
+
+  auto st = m_vol.stat(ino);
+  if (!st || !st->is_reg()) {
+    invalidate_backing_vmo(ino);
+    return;
+  }
+
+  auto needed = pages_for_size(st->size);
+  if (!needed) {
+    invalidate_backing_vmo(ino);
+    return;
+  }
+
+  if (*needed > e->vmo_pages) {
+    if (!sys::mem::resize_object(e->vmo, *needed)) {
+      invalidate_backing_vmo(ino);
+      return;
+    }
+
+    e->vmo_pages = *needed;
+  }
+
+  e->file_size = st->size;
+  if (len == 0) {
+    return;
+  }
+
+  std::size_t first_page = static_cast<std::size_t>(offset / sys::PAGE_SIZE);
+  if (first_page >= e->vmo_pages) {
+    return;
+  }
+
+  std::uint64_t end_byte = (offset <= std::numeric_limits<std::uint64_t>::max() - len)
+                               ? (offset + len)
+                               : std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t end_page_u64 = (end_byte - 1) / sys::PAGE_SIZE + 1;
+  std::size_t end_page =
+      static_cast<std::size_t>(std::min<std::uint64_t>(end_page_u64, e->vmo_pages));
+  if (end_page <= first_page) {
+    return;
+  }
+
+  std::size_t count = end_page - first_page;
+  if (!populate_vmo_pages(ino, e->vmo, st->size, first_page, count)) {
+    invalidate_backing_vmo(ino);
+    return;
+  }
+
+  shootdown_vmo_range(e->vmo, first_page, count, sys::VmoUnmapFlags::None);
+}
+
+void Backend::sync_backing_vmo_truncate(std::uint64_t ino, std::uint64_t new_size) noexcept {
+  BackingVmoEntry* e = find_backing_vmo(ino);
+  if (e == nullptr) {
+    return;
+  }
+
+  auto new_slice_pages = pages_for_size(new_size);
+  if (!new_slice_pages) {
+    invalidate_backing_vmo(ino);
+    return;
+  }
+
+  std::uint64_t old_size = e->file_size;
+  std::size_t old_cap = e->vmo_pages;
+  if (*new_slice_pages > old_cap) {
+    if (!sys::mem::resize_object(e->vmo, *new_slice_pages)) {
+      invalidate_backing_vmo(ino);
+      return;
+    }
+
+    e->vmo_pages = *new_slice_pages;
+  }
+
+  e->file_size = new_size;
+  if (new_size >= old_size) {
+    std::size_t tail_page = static_cast<std::size_t>(old_size / sys::PAGE_SIZE);
+    if (tail_page < e->vmo_pages && (old_size % sys::PAGE_SIZE) != 0) {
+      if (!populate_vmo_pages(ino, e->vmo, new_size, tail_page, 1)) {
+        invalidate_backing_vmo(ino);
+        return;
+      }
+
+      shootdown_vmo_range(e->vmo, tail_page, 1, sys::VmoUnmapFlags::None);
+    }
+
+    return;
+  }
+
+  if (new_size == 0 || (new_size % sys::PAGE_SIZE) != 0) {
+    std::size_t last_page = static_cast<std::size_t>(new_size / sys::PAGE_SIZE);
+    if (!populate_vmo_pages(ino, e->vmo, new_size, last_page, 1)) {
+      invalidate_backing_vmo(ino);
+      return;
+    }
+
+    shootdown_vmo_range(e->vmo, last_page, 1, sys::VmoUnmapFlags::None);
+  }
+
+  if (old_cap > *new_slice_pages) {
+    shootdown_vmo_range(e->vmo, *new_slice_pages, old_cap - *new_slice_pages,
+                        sys::VmoUnmapFlags::DiscardPages);
+  }
+}
+
+void Backend::refresh_backing_vmo_full(std::uint64_t ino) noexcept {
+  BackingVmoEntry* e = find_backing_vmo(ino);
+  if (e == nullptr) {
+    return;
+  }
+
+  auto st = m_vol.stat(ino);
+  if (!st || !st->is_reg()) {
+    shootdown_vmo_range(e->vmo, 0, e->vmo_pages, sys::VmoUnmapFlags::DiscardPages);
+    m_backing_vmos.erase(*e);
+    if (!e->vmo.is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, e->vmo);
+    }
+
+    delete e;
+    return;
+  }
+
+  auto new_slice_pages = pages_for_size(st->size);
+  if (!new_slice_pages) {
+    invalidate_backing_vmo(ino);
+    return;
+  }
+
+  std::size_t old_cap = e->vmo_pages;
+  if (*new_slice_pages > old_cap) {
+    if (!sys::mem::resize_object(e->vmo, *new_slice_pages)) {
+      invalidate_backing_vmo(ino);
+      return;
+    }
+
+    e->vmo_pages = *new_slice_pages;
+  }
+
+  e->file_size = st->size;
+  if (!populate_vmo_pages(ino, e->vmo, st->size, 0, *new_slice_pages)) {
+    invalidate_backing_vmo(ino);
+    return;
+  }
+
+  shootdown_vmo_range(e->vmo, 0, *new_slice_pages, sys::VmoUnmapFlags::None);
+  if (old_cap > *new_slice_pages) {
+    shootdown_vmo_range(e->vmo, *new_slice_pages, old_cap - *new_slice_pages,
+                        sys::VmoUnmapFlags::DiscardPages);
+  }
+}
+
+void Backend::sync_all_backing_vmos() noexcept {
+  ulib::Vector<std::uint64_t> inos{};
+  for (BackingVmoEntry* e = m_backing_vmos.first(); e != nullptr; e = m_backing_vmos.next(*e)) {
+    if (!inos.push_back(e->ino)) {
+      clear_backing_vmos(/*secure_zero=*/false);
+      return;
+    }
+  }
+
+  for (std::uint64_t ino : inos) {
+    refresh_backing_vmo_full(ino);
+  }
+}
+
 Backend::BackingVmoEntry* Backend::find_backing_vmo(std::uint64_t ino) noexcept {
   BackingVmoEntry* e = m_backing_vmos.lower_bound(
       ino, [](const BackingVmoEntry& entry, std::uint64_t k) noexcept { return entry.ino < k; });
@@ -26,6 +272,7 @@ Backend::BackingVmoEntry* Backend::find_backing_vmo(std::uint64_t ino) noexcept 
 void Backend::invalidate_backing_vmo(std::uint64_t ino) noexcept {
   if (BackingVmoEntry* e = find_backing_vmo(ino); e != nullptr) {
     m_backing_vmos.erase(*e);
+    shootdown_vmo_range(e->vmo, 0, e->vmo_pages, sys::VmoUnmapFlags::None);
     if (!e->vmo.is_null()) {
       (void)sys::cap::remove(sys::NULL_CAP, e->vmo);
     }
@@ -50,6 +297,10 @@ void Backend::clear_backing_vmos(bool secure_zero) noexcept {
             std::span<std::byte>{static_cast<std::byte*>(*mapped), pages * sys::PAGE_SIZE});
         (void)sys::mem::unmap(*mapped);
       }
+
+      shootdown_vmo_range(vmo, 0, pages, sys::VmoUnmapFlags::DiscardPages);
+    } else {
+      shootdown_vmo_range(vmo, 0, pages, sys::VmoUnmapFlags::None);
     }
 
     (void)sys::cap::remove(sys::NULL_CAP, vmo);
@@ -348,7 +599,7 @@ sys::Result<vfs_server::BackendOpenResult> Backend::open(std::uint64_t dir_node_
       return std::unexpected(to_sys_error(tr.error()));
     }
 
-    invalidate_backing_vmo(target_ino);
+    sync_backing_vmo_truncate(target_ino, 0);
   }
 
   auto st = m_vol.stat(target_ino);
@@ -447,7 +698,7 @@ sys::Result<std::size_t> Backend::write(std::uint64_t node_id, std::uint64_t off
     return std::unexpected(to_sys_error(written.error()));
   }
 
-  invalidate_backing_vmo(ino);
+  sync_backing_vmo_range(ino, offset, *written);
 
   if (rt::vfs::has_flag(flags, IoFlags::Sync)) {
     if (auto synced = m_vol.fsync_inode(ino); !synced) {
@@ -464,7 +715,7 @@ sys::Result<void> Backend::truncate(std::uint64_t node_id, std::uint64_t new_siz
     return std::unexpected(to_sys_error(r.error()));
   }
 
-  invalidate_backing_vmo(to_ino(node_id));
+  sync_backing_vmo_truncate(to_ino(node_id), new_size);
   return {};
 }
 
@@ -607,8 +858,13 @@ sys::Result<rt::vfs::BackingVmo> Backend::get_backing_vmo(std::uint64_t node_id,
     return std::unexpected(sys::Error::InvalidArgument);
   }
 
+  auto slice_pages = pages_for_size(st->size);
+  if (!slice_pages) [[unlikely]] {
+    return std::unexpected(sys::Error::OutOfBounds);
+  }
+
   BackingVmoEntry* entry = find_backing_vmo(ino);
-  if (entry != nullptr && entry->file_size != st->size) {
+  if (entry != nullptr && (entry->file_size != st->size || entry->vmo_pages < *slice_pages)) {
     invalidate_backing_vmo(ino);
     entry = nullptr;
   }
@@ -620,47 +876,16 @@ sys::Result<rt::vfs::BackingVmo> Backend::get_backing_vmo(std::uint64_t node_id,
       }
     }
 
-    std::uint64_t min_bytes = std::max<std::uint64_t>(st->size, sys::PAGE_SIZE);
-    auto aligned = ulib::maths::align_up_checked(min_bytes, std::uint64_t{sys::PAGE_SIZE});
-    if (!aligned || *aligned == 0) [[unlikely]] {
-      return std::unexpected(sys::Error::OutOfBounds);
-    }
-
-    std::size_t pages = static_cast<std::size_t>(*aligned / sys::PAGE_SIZE);
+    std::size_t pages = *slice_pages;
     auto vmo = sys::cap::create_vmo(pages * sys::PAGE_SIZE);
     if (!vmo) {
       return std::unexpected(vmo.error());
     }
 
     rt::UniqueCap vmo_guard{*vmo};
-    auto mapped = sys::mem::map_object(*vmo, sys::AccessFlags::ReadWrite, 0, pages);
-    if (!mapped) {
-      return std::unexpected(mapped.error());
+    if (auto pop = populate_vmo_pages(ino, *vmo, st->size, 0, pages); !pop) {
+      return std::unexpected(pop.error());
     }
-
-    auto* base = static_cast<std::byte*>(*mapped);
-    std::uint64_t off = 0;
-    while (off < st->size) {
-      auto n = m_vol.read(
-          ino, off, std::span<std::byte>{base + off, static_cast<std::size_t>(st->size - off)});
-      if (!n) {
-        (void)sys::mem::unmap(base);
-        return std::unexpected(to_sys_error(n.error()));
-      }
-
-      if (*n == 0) {
-        break;
-      }
-
-      off += *n;
-    }
-
-    std::size_t total_bytes = pages * sys::PAGE_SIZE;
-    if (off < total_bytes) {
-      std::memset(base + off, 0, total_bytes - static_cast<std::size_t>(off));
-    }
-
-    (void)sys::mem::unmap(base);
 
     auto* slot = new BackingVmoEntry{};
     if (slot == nullptr) [[unlikely]] {
@@ -684,7 +909,7 @@ sys::Result<rt::vfs::BackingVmo> Backend::get_backing_vmo(std::uint64_t node_id,
     cap_rights = cap_rights | sys::CapRights::Execute;
   }
 
-  auto derived = sys::mem::derive_object(entry->vmo, 0, entry->vmo_pages, cap_rights);
+  auto derived = sys::mem::derive_object(entry->vmo, 0, *slice_pages, cap_rights);
   if (!derived) {
     return std::unexpected(derived.error());
   }
@@ -692,7 +917,7 @@ sys::Result<rt::vfs::BackingVmo> Backend::get_backing_vmo(std::uint64_t node_id,
   return rt::vfs::BackingVmo{
       .vmo = *derived,
       .file_size = entry->file_size,
-      .vmo_pages = entry->vmo_pages,
+      .vmo_pages = *slice_pages,
   };
 }
 }  // namespace user::orbis_srv

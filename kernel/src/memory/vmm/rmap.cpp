@@ -420,6 +420,199 @@ class Walker {
     owner->m_pinned.store(true, std::memory_order_release);
     return {};
   }
+
+  static void insert_smallest(std::array<Item, 64>& items, std::size_t& count, std::size_t& max_pos,
+                              const Item& candidate) noexcept {
+    if (count < items.size()) {
+      items[count] = candidate;
+      if (count == 0 || candidate.index > items[max_pos].index) {
+        max_pos = count;
+      }
+
+      ++count;
+      return;
+    }
+
+    if (candidate.index >= items[max_pos].index) {
+      return;
+    }
+
+    items[max_pos] = candidate;
+    max_pos = 0;
+    for (std::size_t i = 1; i < items.size(); ++i) {
+      if (items[i].index > items[max_pos].index) {
+        max_pos = i;
+      }
+    }
+  }
+
+  [[nodiscard]] static std::size_t collect_range_batch(VMObject* owner, std::size_t min_idx,
+                                                       std::size_t end, std::array<Item, 64>& items,
+                                                       std::size_t& max_pos,
+                                                       bool& seen_migrating) noexcept {
+    std::size_t count = 0;
+    max_pos = 0;
+    owner->m_pages.for_each([&](std::uint64_t key, const VMObject::PhysToken* token) noexcept {
+      if (key < min_idx || key >= end) {
+        return;
+      }
+
+      if (token == VMObject::migrating()) {
+        seen_migrating = true;
+        return;
+      }
+
+      insert_smallest(
+          items, count, max_pos,
+          Item{.index = static_cast<std::size_t>(key), .frame = VMObject::unpack(token)});
+    });
+    return count;
+  }
+
+  [[nodiscard]] static std::expected<void, Error> discard_batch(
+      VMObject* owner, std::span<const Item> items) noexcept {
+    NoPreemption no_preemption;
+    std::array<bool, 64> can_free{};
+    bool any_free = false;
+    {
+      Guard guard{owner->m_lock};
+      if (owner->pinned()) {
+        return std::unexpected(Error::InvalidState);
+      }
+
+      for (std::size_t i = 0; i < items.size(); ++i) {
+        Slot slot = owner->lookup_local(items[i].index);
+        if (slot.state != Slot::State::Present || slot.page != items[i].frame) {
+          continue;
+        }
+
+        pmm::Page* page = pmm::phys_to_page(items[i].frame);
+        if (page == nullptr || page->get_ref() != 1) {
+          continue;
+        }
+
+        if (owner->m_pages.replace(items[i].index, VMObject::pack(items[i].frame),
+                                   VMObject::migrating())) {
+          can_free[i] = true;
+          any_free = true;
+        }
+      }
+    }
+
+    if (any_free) {
+      utils::rcu::synchronize();
+    }
+
+    if (auto unmapped = unmap_batch(owner, items); !unmapped) [[unlikely]] {
+      if (any_free) {
+        Guard guard{owner->m_lock};
+        for (std::size_t i = 0; i < items.size(); ++i) {
+          if (can_free[i]) {
+            (void)owner->m_pages.replace(items[i].index, VMObject::migrating(),
+                                         VMObject::pack(items[i].frame));
+          }
+        }
+      }
+
+      return unmapped;
+    }
+
+    if (!any_free) {
+      return {};
+    }
+
+    utils::rcu::synchronize();
+    std::uint8_t order = owner->page_order();
+    std::array<PhysicalAddress, 64> to_free{};
+    std::size_t free_count = 0;
+    {
+      Guard guard{owner->m_lock};
+      for (std::size_t i = 0; i < items.size(); ++i) {
+        if (!can_free[i]) {
+          continue;
+        }
+
+        if (owner->m_pages.erase(items[i].index) != nullptr) {
+          pmm::phys_to_page(items[i].frame)->clear_object();
+          to_free[free_count++] = items[i].frame;
+        }
+      }
+    }
+
+    for (std::size_t i = 0; i < free_count; ++i) {
+      pmm::free_pages(to_free[i], order);
+    }
+
+    return {};
+  }
+
+  [[nodiscard]] static std::expected<void, Error> unmap_range(VMObject* owner,
+                                                              std::size_t first_page,
+                                                              std::size_t pages,
+                                                              bool discard_pages) noexcept {
+    if (owner == nullptr) [[unlikely]] {
+      return std::unexpected(Error::InvalidArgument);
+    }
+
+    if (pages == 0) {
+      return {};
+    }
+
+    if (first_page > ~std::size_t{0} - pages) [[unlikely]] {
+      return std::unexpected(Error::OutOfBounds);
+    }
+
+    std::size_t end = first_page + pages;
+    if (end > owner->m_max_pages.load(std::memory_order_acquire)) [[unlikely]] {
+      return std::unexpected(Error::OutOfBounds);
+    }
+
+    if (discard_pages && owner->pinned()) {
+      return std::unexpected(Error::InvalidState);
+    }
+
+    while (true) {
+      std::size_t cursor = first_page;
+      bool seen_migrating = false;
+
+      while (cursor < end) {
+        std::array<Item, 64> items{};
+        std::size_t max_pos = 0;
+        std::size_t count = 0;
+        {
+          Guard guard{owner->m_lock};
+          count = collect_range_batch(owner, cursor, end, items, max_pos, seen_migrating);
+        }
+
+        if (count == 0) {
+          break;
+        }
+
+        std::span<const Item> batch{items.data(), count};
+        auto res = discard_pages ? discard_batch(owner, batch) : unmap_batch(owner, batch);
+        if (!res) {
+          return res;
+        }
+
+        std::size_t last = items[max_pos].index;
+        if (last >= end - 1) {
+          break;
+        }
+
+        cursor = last + 1;
+      }
+
+      if (!discard_pages || !seen_migrating) {
+        return {};
+      }
+
+      if (owner->pinned()) {
+        return std::unexpected(Error::InvalidState);
+      }
+
+      hw::pause();
+    }
+  }
 };
 
 namespace {
@@ -554,6 +747,11 @@ std::expected<std::size_t, Error> count_mappings(PhysicalAddress frame) noexcept
 
   ObjectRef object_ref{owner->first};
   return Walker::count(owner->first, owner->second, frame);
+}
+
+std::expected<void, Error> unmap_object_range(VMObject* owner, std::size_t first_page,
+                                              std::size_t pages, bool discard_pages) noexcept {
+  return Walker::unmap_range(owner, first_page, pages, discard_pages);
 }
 
 void initialize() noexcept {

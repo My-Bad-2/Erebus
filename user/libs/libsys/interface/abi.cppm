@@ -49,6 +49,7 @@ using ::erebus::abi::SELF_CAP;
 using ::erebus::abi::Syscall;
 using ::erebus::abi::ThreadId;
 using ::erebus::abi::ThreadStats;
+using ::erebus::abi::VmoUnmapFlags;
 
 // Memory & Device Flags (user-restricted subsets kept distinct from kernel internals)
 

@@ -72,6 +72,7 @@ enum class Syscall : std::uint32_t {
   MemResizeObject = make_number(Family::Memory, 0x05),
   MemTranslateObject = make_number(Family::Memory, 0x06),
   MemInfo = make_number(Family::Memory, 0x07),
+  MemUnmapObjectRange = make_number(Family::Memory, 0x08),
 
   DevIrqBind = make_number(Family::Device, 0x00),
   DevIrqAck = make_number(Family::Device, 0x01),
@@ -202,6 +203,11 @@ enum class MsgFlags : std::uint8_t {
   KernelError = 1 << 2,          // Something went wrong on the way; `status` says what.
   ReplyRequired = 1 << 3,        // From call(): the sender waits for a reply.
 };
+
+enum class VmoUnmapFlags : std::uint32_t {
+  None = 0,
+  DiscardPages = 1u << 0,
+};
 }  // namespace erebus::abi
 
 template <>
@@ -212,6 +218,9 @@ struct erebus::enable_bitmask_ops<erebus::abi::CapFlags> : std::true_type {};
 
 template <>
 struct erebus::enable_bitmask_ops<erebus::abi::MsgFlags> : std::true_type {};
+
+template <>
+struct erebus::enable_bitmask_ops<erebus::abi::VmoUnmapFlags> : std::true_type {};
 
 export namespace erebus::abi {
 [[nodiscard]] constexpr bool has_rights(CapRights held, CapRights required) noexcept {

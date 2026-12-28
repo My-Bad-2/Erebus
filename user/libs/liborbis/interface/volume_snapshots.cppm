@@ -223,25 +223,25 @@ Result<void> Volume<Dev, Cache, Rt>::collect_tree_blocks(const TreePtr& root,
   return m_tree.walk_tree(
       root,
       [&](const TreePtr& ptr) noexcept -> Result<bool> {
-        std::uint64_t nblks = (ptr.flags & TREE_PTR_FLAG_DUP_META) != 0 ? 2 : 1;
-        if (reclaim_out != nullptr) {
-          if (live.contains(ptr.lba, nblks)) {
-            return false;
-          }
-
-          if (auto r = reclaim_out->insert(ptr.lba, nblks); !r) {
-            return std::unexpected(r.error());
-          }
-
-          return true;
-        }
-
+        std::uint64_t nblks = ptr.primary_block_count();
+        ExtentMap<Cache>& dst = (reclaim_out != nullptr) ? *reclaim_out : live;
         if (live.contains(ptr.lba, nblks)) {
           return false;
         }
 
-        if (auto r = live.insert(ptr.lba, nblks); !r) {
+        if (auto r = dst.insert(ptr.lba, nblks); !r) {
           return std::unexpected(r.error());
+        }
+
+        if (ptr.is_cross_dev_dup() && sec_dst != nullptr) {
+          auto smap = sec_dst->get_or_create(ptr.mirror_device_id);
+          if (!smap) {
+            return std::unexpected(smap.error());
+          }
+
+          if (auto r = (*smap)->insert(ptr.mirror_lba, 1); !r) {
+            return std::unexpected(r.error());
+          }
         }
 
         return true;

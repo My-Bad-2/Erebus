@@ -206,6 +206,24 @@ std::int64_t mem_translate_object(const Frame& frame) noexcept {
       [&](const auto& held) { return held.object->translate(held.rights, frame.arg<1>()); }));
 }
 
+std::int64_t mem_unmap_object_range(const Frame& frame) noexcept {
+  auto obj_id = frame.cap_arg<0>();
+  if (!obj_id) [[unlikely]] {
+    return encode_error(obj_id.error());
+  }
+
+  constexpr std::uint64_t ALLOWED = std::to_underlying(erebus::abi::VmoUnmapFlags::DiscardPages);
+  std::uint64_t raw_flags = frame.arg<3>();
+  if ((raw_flags & ~ALLOWED) != 0) [[unlikely]] {
+    return encode_error(Error::InvalidFlags);
+  }
+
+  bool discard = (raw_flags & std::to_underlying(erebus::abi::VmoUnmapFlags::DiscardPages)) != 0;
+  return to_rax(acquire_cap<ipc::SharedVmObject>(*obj_id).and_then([&](const auto& held) {
+    return held.object->unmap_range(held.rights, frame.arg<1>(), frame.arg<2>(), discard);
+  }));
+}
+
 std::int64_t mem_info(const Frame& frame) noexcept {
   memory::pmm::MemoryInfo machine = memory::pmm::memory_info();
   MemoryInfo info{

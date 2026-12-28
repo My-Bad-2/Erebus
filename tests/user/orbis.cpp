@@ -171,14 +171,15 @@ struct SimpleBumpAlloc {
   std::uint64_t next{16};
   std::uint64_t freed{0};
 
-  [[nodiscard]] Result<std::uint64_t> alloc_block() noexcept {
+  [[nodiscard]] Result<MetaNodeAlloc> alloc_node() noexcept {
     if (next >= disk.total_sectors() / (BLOCK_SIZE / TEST_SECTOR_SIZE)) {
       return std::unexpected(FsError::NoSpace);
     }
-    return next++;
+
+    return MetaNodeAlloc{.lba = next++};
   }
 
-  [[nodiscard]] Result<void> free_block(std::uint64_t, std::uint64_t) noexcept {
+  [[nodiscard]] Result<void> free_node(const TreePtr&) noexcept {
     ++freed;
     return {};
   }
@@ -1739,7 +1740,7 @@ KTEST(Orbis, multi_temperature_stream_separation) {
   KEXPECT(vol.fsck().has_value());
 }
 
-KTEST(Orbis, r7a_small_file_64k_slab_coalescing) {
+KTEST(Orbis, small_file_64k_slab_coalescing) {
   TestDisk disk{1024};
   TrackingCache cache{};
   TestRuntime rt{};
@@ -1820,7 +1821,7 @@ KTEST(Orbis, stream_and_slab_rollback_and_remount) {
   KEXPECT(vol.fsck().has_value());
 }
 
-KTEST(Orbis, r7b_rmap_and_zero_knowledge_locked_gc) {
+KTEST(Orbis, rmap_and_zero_knowledge_locked_gc) {
   TestDisk disk{1024};
   TrackingCache cache{};
   TestRuntime rt{};
@@ -1880,7 +1881,7 @@ KTEST(Orbis, r7b_rmap_and_zero_knowledge_locked_gc) {
   }
 }
 
-KTEST(Orbis, r7b_gc_qos_budget_and_reflink_relocation) {
+KTEST(Orbis, gc_qos_budget_and_reflink_relocation) {
   TestDisk disk{1024};
   TrackingCache cache{};
   TestRuntime rt{};
@@ -4478,5 +4479,277 @@ KTEST(Orbis, rotate_kek_preserves_data_and_invalidates_old_kek) {
     KEXPECT_EQ(std::memcmp(secret.data(), out.data(), secret.size()), 0);
     KEXPECT(vol.fsck().has_value());
   }
+}
+
+namespace {
+struct KillableMultiDevDisk {
+  TestDisk dev0;
+  TestDisk dev1;
+  bool dev0_dead{false};
+
+  KillableMultiDevDisk(std::uint64_t b0 = 1024, std::uint64_t b1 = 1024) noexcept
+      : dev0{b0}, dev1{b1} {}
+
+  void wipe_dev0() noexcept {
+    std::memset(dev0.volatile_img, 0, dev0.byte_size());
+    std::memset(dev0.durable_img, 0, dev0.byte_size());
+    dev0_dead = true;
+  }
+
+  [[nodiscard]] std::uint32_t sector_size() const noexcept { return dev0.sector_size(); }
+  [[nodiscard]] std::uint64_t total_sectors() const noexcept { return dev0.total_sectors(); }
+  [[nodiscard]] Result<void> read_sectors(std::uint64_t lba, std::uint32_t count,
+                                          std::span<std::byte> out) noexcept {
+    if (dev0_dead) {
+      return std::unexpected(FsError::IoError);
+    }
+
+    return dev0.read_sectors(lba, count, out);
+  }
+
+  [[nodiscard]] Result<void> write_sectors(std::uint64_t lba, std::uint32_t count,
+                                           std::span<const std::byte> in, bool fua) noexcept {
+    if (dev0_dead) {
+      return std::unexpected(FsError::IoError);
+    }
+
+    return dev0.write_sectors(lba, count, in, fua);
+  }
+
+  [[nodiscard]] Result<void> flush() noexcept {
+    if (dev0_dead) {
+      return std::unexpected(FsError::IoError);
+    }
+
+    return dev0.flush();
+  }
+
+  [[nodiscard]] Result<void> discard(std::uint64_t lba, std::uint32_t count) noexcept {
+    if (dev0_dead) {
+      return std::unexpected(FsError::IoError);
+    }
+
+    return dev0.discard(lba, count);
+  }
+
+  [[nodiscard]] std::uint32_t device_sector_size(std::uint16_t id) const noexcept {
+    return id == 1 ? dev1.sector_size() : dev0.sector_size();
+  }
+
+  [[nodiscard]] std::uint64_t device_total_sectors(std::uint16_t id) const noexcept {
+    return id == 1 ? dev1.total_sectors() : dev0.total_sectors();
+  }
+
+  [[nodiscard]] Result<void> read_device_sectors(std::uint16_t id, std::uint64_t lba,
+                                                 std::uint32_t count,
+                                                 std::span<std::byte> out) noexcept {
+    if (id == 1) {
+      return dev1.read_sectors(lba, count, out);
+    }
+
+    return read_sectors(lba, count, out);
+  }
+
+  [[nodiscard]] Result<void> write_device_sectors(std::uint16_t id, std::uint64_t lba,
+                                                  std::uint32_t count,
+                                                  std::span<const std::byte> in,
+                                                  bool fua) noexcept {
+    if (id == 1) {
+      return dev1.write_sectors(lba, count, in, fua);
+    }
+
+    return write_sectors(lba, count, in, fua);
+  }
+
+  [[nodiscard]] Result<void> flush_device(std::uint16_t id) noexcept {
+    return id == 1 ? dev1.flush() : flush();
+  }
+
+  [[nodiscard]] Result<void> discard_device(std::uint16_t id, std::uint64_t lba,
+                                            std::uint32_t count) noexcept {
+    return id == 1 ? dev1.discard(lba, count) : discard(lba, count);
+  }
+};
+static_assert(MultiDeviceTransport<KillableMultiDevDisk>);
+
+[[nodiscard]] DeviceDescriptor make_sec_desc(std::uint16_t id, std::uint64_t blocks) noexcept {
+  DeviceDescriptor desc{};
+  desc.device_id = id;
+  desc.tier = DeviceTier::CapacityHdd;
+  desc.state = DeviceState::Online;
+  desc.sector_size = TEST_SECTOR_SIZE;
+  desc.total_blocks = blocks;
+  return desc;
+}
+}  // namespace
+
+KTEST(Orbis, cross_dev_dup_meta_upgrade_and_full_dev0_loss_recovery) {
+  KillableMultiDevDisk disk{1024, 1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+
+  std::array<std::byte, 4096> data{};
+  fill_pattern(data, 0x5A);
+  std::array<std::byte, 4096> snap_data{};
+  fill_pattern(snap_data, 0xA5);
+  std::uint64_t file_ino = 0;
+  std::uint32_t snap_id = 0;
+
+  {
+    Volume<KillableMultiDevDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+    FormatOptions opts{};
+    opts.label = "cross-dup";
+    opts.meta_redundancy = RedundancyProfile::DupMeta;
+    KREQUIRE(vol.format(opts).has_value());
+
+    // Create a file before dev1 exists; initial root uses same-device DUP_META.
+    auto pre = vol.create_file(ROOT_INODE_ID, "pre.bin", 0644);
+    KREQUIRE(pre.has_value());
+    KREQUIRE(vol.sync().has_value());
+    KEXPECT(!vol.superblock().main_root.is_cross_dev_dup());
+
+    // Register dev1 and sync; live trees must upgrade to cross-device DUP_META.
+    KREQUIRE(vol.register_device(make_sec_desc(1, 1024)).has_value());
+    KREQUIRE(vol.sync().has_value());
+    KEXPECT(vol.superblock().main_root.is_cross_dev_dup());
+    KEXPECT_EQ(vol.superblock().main_root.mirror_device_id, 1u);
+
+    // Enable Mirror2 data policy so file data also survives full dev0 loss.
+    StoragePolicyVal pol{};
+    pol.mask = PolicyFieldMask::Redundancy;
+    pol.redundancy = RedundancyProfile::Mirror2;
+    KREQUIRE(vol.set_storage_policy(ROOT_INODE_ID, pol).has_value());
+
+    auto dir = vol.mkdir(ROOT_INODE_ID, "sub", 0755);
+    KREQUIRE(dir.has_value());
+    auto f = vol.create_file(*dir, "mirror.bin", 0644);
+    KREQUIRE(f.has_value());
+    file_ino = *f;
+    KREQUIRE_EQ(*vol.write(file_ino, 0, snap_data), snap_data.size());
+    const std::string_view tag = "survives-dev0-loss";
+    KREQUIRE(vol.setxattr(file_ino, "user.tag", std::as_bytes(std::span{tag.data(), tag.size()}))
+                 .has_value());
+    KREQUIRE(vol.sync().has_value());
+
+    auto s = vol.create_snapshot("snap-before-loss");
+    KREQUIRE(s.has_value());
+    snap_id = *s;
+
+    // Overwrite live file after snapshot, then sync.
+    KREQUIRE_EQ(*vol.write(file_ino, 0, data), data.size());
+    KREQUIRE(vol.sync().has_value());
+    KEXPECT(vol.superblock().main_root.is_cross_dev_dup());
+    KEXPECT(vol.superblock().snap_root.is_cross_dev_dup());
+    KEXPECT(vol.fsck().has_value());
+
+    // Destroy every block of device 0 and make all dev0 I/O fail.
+    disk.wipe_dev0();
+    vol.drop_caches();
+
+    // Live volume must still read directories, xattrs, snapshot data, and Mirror2 file data.
+    std::uint64_t healed_before = vol.meta_self_heal_count();
+    auto sub_ino = vol.lookup(ROOT_INODE_ID, "sub");
+    KREQUIRE(sub_ino.has_value());
+    auto looked = vol.lookup(*sub_ino, "mirror.bin");
+    KREQUIRE(looked.has_value());
+    KEXPECT_EQ(*looked, file_ino);
+    KEXPECT(vol.meta_self_heal_count() > healed_before);
+
+    std::array<std::byte, 64> xbuf{};
+    auto xlen = vol.getxattr(file_ino, "user.tag", xbuf);
+    KREQUIRE(xlen.has_value());
+    KEXPECT_EQ(*xlen, tag.size());
+    KEXPECT_EQ(std::memcmp(xbuf.data(), tag.data(), tag.size()), 0);
+
+    std::array<std::byte, 4096> out{};
+    KREQUIRE_EQ(*vol.read(file_ino, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(out.data(), data.data(), data.size()), 0);
+
+    auto s_out = std::array<std::byte, 4096>{};
+    auto s_rd = vol.read_in_snapshot(snap_id, file_ino, 0, s_out);
+    KREQUIRE(s_rd.has_value());
+    KEXPECT_EQ(*s_rd, s_out.size());
+    KEXPECT_EQ(std::memcmp(s_out.data(), snap_data.data(), snap_data.size()), 0);
+  }
+
+  // Cold mount recovery with dev0 completely wiped and returning IoError.
+  {
+    Volume<KillableMultiDevDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+    auto m = vol.mount();
+    KREQUIRE(m.has_value());
+    KEXPECT(vol.is_read_only());
+
+    auto sub_ino = vol.lookup(ROOT_INODE_ID, "sub");
+    KREQUIRE(sub_ino.has_value());
+    auto looked = vol.lookup(*sub_ino, "mirror.bin");
+    KREQUIRE(looked.has_value());
+    KEXPECT_EQ(*looked, file_ino);
+
+    std::array<std::byte, 4096> out{};
+    KREQUIRE_EQ(*vol.read(file_ino, 0, out), out.size());
+    KEXPECT_EQ(std::memcmp(out.data(), data.data(), data.size()), 0);
+
+    std::array<std::byte, 4096> s_out{};
+    auto s_rd = vol.read_in_snapshot(snap_id, file_ino, 0, s_out);
+    KREQUIRE(s_rd.has_value());
+    KEXPECT_EQ(*s_rd, s_out.size());
+    KEXPECT_EQ(std::memcmp(s_out.data(), snap_data.data(), snap_data.size()), 0);
+
+    std::array<std::byte, 64> xbuf{};
+    auto xlen = vol.getxattr(file_ino, "user.tag", xbuf);
+    KREQUIRE(xlen.has_value());
+    KEXPECT_EQ(std::string_view(reinterpret_cast<const char*>(xbuf.data()), *xlen),
+               std::string_view("survives-dev0-loss"));
+  }
+}
+
+KTEST(Orbis, cross_dev_dup_meta_fsck_scrub_and_evacuate_remove) {
+  MultiDevTestDisk disk{1024, 1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+
+  Volume<MultiDevTestDisk, TrackingCache, TestRuntime> vol{disk, cache, rt};
+  FormatOptions opts{};
+  opts.label = "cross-scrub";
+  opts.meta_redundancy = RedundancyProfile::DupMeta;
+  KREQUIRE(vol.format(opts).has_value());
+  KREQUIRE(vol.register_device(make_sec_desc(1, 1024)).has_value());
+
+  auto f = vol.create_file(ROOT_INODE_ID, "data.bin", 0644);
+  KREQUIRE(f.has_value());
+  std::array<std::byte, 4096> payload{};
+  fill_pattern(payload, 0x3C);
+  KREQUIRE_EQ(*vol.write(*f, 0, payload), payload.size());
+  KREQUIRE(vol.sync().has_value());
+
+  auto snap = vol.create_snapshot("s1");
+  KREQUIRE(snap.has_value());
+  KREQUIRE(vol.sync().has_value());
+
+  TreePtr root_ptr = vol.superblock().main_root;
+  KREQUIRE(root_ptr.is_cross_dev_dup());
+  KEXPECT_EQ(root_ptr.mirror_device_id, 1u);
+
+  // Corrupt the cross-device mirror block on dev1; fsck() must scrub and heal it.
+  std::uint64_t mirror_byte_off = root_ptr.mirror_lba * BLOCK_SIZE;
+  disk.dev1.volatile_img[mirror_byte_off] ^= std::byte{0xFF};
+  disk.dev1.durable_img[mirror_byte_off] ^= std::byte{0xFF};
+  std::uint64_t healed_before = vol.meta_self_heal_count();
+  KREQUIRE(vol.fsck().has_value());
+  KEXPECT(vol.meta_self_heal_count() > healed_before);
+
+  // Evacuate and remove dev1 while snapshot s1 is active; mirrors migrate off dev1 cleanly.
+  auto ev = vol.evacuate_device(1);
+  KREQUIRE(ev.has_value());
+  KEXPECT(ev->completed);
+  KEXPECT(!vol.superblock().main_root.is_cross_dev_dup());
+  KREQUIRE(vol.remove_device(1).has_value());
+
+  std::array<std::byte, 4096> s_out{};
+  auto s_rd = vol.read_in_snapshot(*snap, *f, 0, s_out);
+  KREQUIRE(s_rd.has_value());
+  KEXPECT_EQ(*s_rd, s_out.size());
+  KEXPECT_EQ(std::memcmp(s_out.data(), payload.data(), payload.size()), 0);
+  KEXPECT(vol.fsck().has_value());
 }
 }  // namespace user::testing

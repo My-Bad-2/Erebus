@@ -438,6 +438,45 @@ KTEST(SharedVmObject, mappings_share_and_a_part_stays_within_its_window) {
   KEXPECT(kernel.free(*in_slice).has_value());
 }
 
+KTEST(SharedVmObject, unmap_range_enforces_rights_bounds_and_discards_pages) {
+  auto shared = made(ipc::SharedVmObject::create(2 * PAGE_SIZE));
+  KREQUIRE(shared);
+
+  memory::vmm::AddressSpace& kernel = *memory::vmm::kernel_space();
+  AccessFlags rw = AccessFlags::Read | AccessFlags::Write;
+  auto view = shared->map_into(kernel, CapRights::ReadWrite, rw);
+  KREQUIRE(view);
+
+  auto* p0 = view->as<volatile std::uint64_t>();
+  auto* p1 = (*view + PAGE_SIZE).as<volatile std::uint64_t>();
+  p0[0] = 0x1122334455667788ul;
+  p1[0] = 0xAABBCCDDEEFF0011ul;
+
+  // Shootdown/discard requires both Write and Manage rights.
+  KEXPECT(shared->unmap_range(CapRights::Read, 0, 1, false).error() == Error::AccessDenied);
+  KEXPECT(shared->unmap_range(CapRights::Write, 0, 1, false).error() == Error::AccessDenied);
+  KEXPECT(shared->unmap_range(CapRights::Read | CapRights::Manage, 0, 1, true).error() ==
+          Error::AccessDenied);
+
+  // Bounds validation including overflow.
+  constexpr CapRights FULL = CapRights::Write | CapRights::Manage;
+  KEXPECT(shared->unmap_range(FULL, 3, 0, false).error() == Error::OutOfBounds);
+  KEXPECT(shared->unmap_range(FULL, 1, 2, false).error() == Error::OutOfBounds);
+  KEXPECT(shared->unmap_range(FULL, 0, 3, true).error() == Error::OutOfBounds);
+
+  // Shootdown-only clears PTEs while keeping backing frames intact on re-fault.
+  KEXPECT(shared->unmap_range(FULL, 0, 1, false).has_value());
+  KEXPECT_EQ(p0[0], 0x1122334455667788ul);
+  KEXPECT_EQ(p1[0], 0xAABBCCDDEEFF0011ul);
+
+  // Discard clears PTEs and frees unpinned frames so re-fault returns zeroes.
+  KEXPECT(shared->unmap_range(FULL, 1, 1, true).has_value());
+  KEXPECT_EQ(p0[0], 0x1122334455667788ul);
+  KEXPECT_EQ(p1[0], 0u);
+
+  KEXPECT(kernel.free(*view).has_value());
+}
+
 // DMA buffers come out of a quota, stay where the device was told they are, and only the pool's
 // own buffers can be freed through it.
 KTEST(DmaPool, buffers_come_from_a_quota_and_stay_put) {

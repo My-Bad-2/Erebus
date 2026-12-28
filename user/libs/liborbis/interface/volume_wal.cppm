@@ -142,35 +142,26 @@ Result<void> Volume<Dev, Cache, Rt>::load_alloc_tree() noexcept {
     return std::unexpected(load_err);
   }
 
-  if (auto r =
-          m_tree.for_each_node(m_sb.alloc_root,
-                               [this](std::uint64_t lba, std::uint64_t) noexcept -> Result<void> {
-                                 return m_reusable_frees.carve(lba, node_block_count());
-                               });
-      !r) {
+  auto carve_aux = [&](const TreePtr& root) noexcept -> Result<void> {
+    if (root.empty()) {
+      return {};
+    }
+
+    return m_tree.for_each_node(root, [this](const TreePtr& ptr) noexcept -> Result<void> {
+      return m_reusable_frees.carve(ptr.lba, ptr.primary_block_count());
+    });
+  };
+
+  if (auto r = carve_aux(m_sb.alloc_root); !r) {
     return r;
   }
 
-  if (!m_sb.device_table_ptr.empty()) {
-    if (auto r =
-            m_tree.for_each_node(m_sb.device_table_ptr,
-                                 [this](std::uint64_t lba, std::uint64_t) noexcept -> Result<void> {
-                                   return m_reusable_frees.carve(lba, node_block_count());
-                                 });
-        !r) {
-      return r;
-    }
+  if (auto r = carve_aux(m_sb.device_table_ptr); !r) {
+    return r;
   }
 
-  if (!m_sb.rmap_root.empty()) {
-    if (auto r =
-            m_tree.for_each_node(m_sb.rmap_root,
-                                 [this](std::uint64_t lba, std::uint64_t) noexcept -> Result<void> {
-                                   return m_reusable_frees.carve(lba, node_block_count());
-                                 });
-        !r) {
-      return r;
-    }
+  if (auto r = carve_aux(m_sb.rmap_root); !r) {
+    return r;
   }
 
   return {};
@@ -665,15 +656,76 @@ Result<void> Volume<Dev, Cache, Rt>::format(const FormatOptions& opts) noexcept 
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
-Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
-  auto spb = sectors_per_block();
-  if (!spb) [[unlikely]] {
-    return std::unexpected(spb.error());
+void Volume<Dev, Cache, Rt>::write_secondary_superblocks(
+    std::span<const std::byte> sb_page) noexcept {
+  if (!m_dup_meta || sb_page.size() < BLOCK_SIZE) {
+    return;
   }
 
-  const std::uint64_t dev_blocks = m_dev.total_sectors() / *spb;
-  if (dev_blocks < MIN_VOLUME_BLOCKS) {
-    return std::unexpected(FsError::CorruptSuperblock);
+  if constexpr (MultiDeviceTransport<Dev>) {
+    m_devices.range(1, std::numeric_limits<std::uint16_t>::max(),
+                    [&](const std::uint16_t& id, const DeviceDescriptor& desc) noexcept {
+                      if (desc.state != DeviceState::Online) {
+                        return true;
+                      }
+
+                      std::uint32_t sec_sz = m_dev.device_sector_size(id);
+                      if (sec_sz == 0 || sec_sz > BLOCK_SIZE || !ulib::maths::is_pow2(sec_sz)) {
+                        return true;
+                      }
+
+                      std::uint32_t spb = BLOCK_SIZE / sec_sz;
+                      if (m_dev.device_total_sectors(id) < spb) {
+                        return true;
+                      }
+
+                      (void)m_dev.write_device_sectors(id, 0, spb, sb_page.first(BLOCK_SIZE),
+                                                       /*fua=*/true);
+                      (void)m_dev.flush_device(id);
+                      return true;
+                    });
+  } else {
+    (void)sb_page;
+  }
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::upgrade_live_dup_meta_locked(std::uint64_t next_gen) noexcept {
+  if (!m_dup_meta || !select_dup_meta_mirror_device().has_value()) {
+    return {};
+  }
+
+  std::uint64_t upgraded = 0;
+  TreeAllocator main_alloc{*this, AllocClass::Reclaim, true, /*snapshot_aware=*/true};
+  auto new_main = m_tree.upgrade_dup_meta(m_sb.main_root, next_gen, main_alloc, upgraded);
+  if (!new_main) {
+    return std::unexpected(new_main.error());
+  }
+
+  m_sb.main_root = *new_main;
+  if (!m_sb.snap_root.empty()) {
+    TreeAllocator snap_alloc{*this, AllocClass::Reclaim, true, /*snapshot_aware=*/false};
+    auto new_snap = m_tree.upgrade_dup_meta(m_sb.snap_root, next_gen, snap_alloc, upgraded);
+    if (!new_snap) {
+      return std::unexpected(new_snap.error());
+    }
+
+    m_sb.snap_root = *new_snap;
+  }
+
+  m_devices_dirty = true;
+  m_rmap_dirty = true;
+  return {};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
+  auto spb = sectors_per_block();
+  const std::uint64_t dev_blocks = spb ? (m_dev.total_sectors() / *spb) : 0;
+  if constexpr (!MultiDeviceTransport<Dev>) {
+    if (!spb || dev_blocks < MIN_VOLUME_BLOCKS) {
+      return std::unexpected(spb ? FsError::CorruptSuperblock : spb.error());
+    }
   }
 
   m_total_blocks = dev_blocks;
@@ -702,6 +754,7 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
   m_devices.clear();
   clear_sec_allocs();
   m_devices_dirty = false;
+  m_dup_meta_upgrade_pending = false;
 
   if (!init_wal_shards()) {
     return std::unexpected(FsError::OutOfMemory);
@@ -712,75 +765,116 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
     return std::unexpected(FsError::OutOfMemory);
   }
 
-  std::array<std::uint64_t, 5> probe_lbas{};
-  std::size_t probe_count = 0;
-  auto add_probe_lba = [&](std::uint64_t lba) noexcept {
-    if (lba >= dev_blocks) {
-      return;
+  struct SbCandidate {
+    SuperBlock sb{};
+    bool from_secondary{false};
+  };
+
+  ulib::Vector<SbCandidate> candidates{};
+  if (spb && dev_blocks >= MIN_VOLUME_BLOCKS) {
+    std::array<std::uint64_t, 5> probe_lbas{};
+    std::size_t probe_count = 0;
+    auto add_probe_lba = [&](std::uint64_t lba) noexcept {
+      if (lba >= dev_blocks) {
+        return;
+      }
+
+      for (std::size_t i = 0; i < probe_count; ++i) {
+        if (probe_lbas[i] == lba) {
+          return;
+        }
+      }
+
+      if (probe_count < probe_lbas.size()) {
+        probe_lbas[probe_count++] = lba;
+      }
+    };
+
+    for (std::uint64_t slot_lba : superblock_slot_lbas(dev_blocks)) {
+      add_probe_lba(slot_lba);
+    }
+
+    // If primary slot 0 indicates a shrunk volume, also probe its backup superblock slots.
+    if (read_block_direct(SB_SLOT0_LBA, page.span())) {
+      SuperBlock primary{};
+      std::memcpy(&primary, page.data(), sizeof(primary));
+      if (verify_superblock_checksum(primary) && primary.total_sectors >= MIN_VOLUME_BLOCKS &&
+          primary.total_sectors < dev_blocks) {
+        for (std::uint64_t slot_lba : superblock_slot_lbas(primary.total_sectors)) {
+          add_probe_lba(slot_lba);
+        }
+      }
     }
 
     for (std::size_t i = 0; i < probe_count; ++i) {
-      if (probe_lbas[i] == lba) {
-        return;
+      if (!read_block_direct(probe_lbas[i], page.span())) {
+        continue;
       }
-    }
 
-    if (probe_count < probe_lbas.size()) {
-      probe_lbas[probe_count++] = lba;
-    }
-  };
-
-  for (std::uint64_t slot_lba : superblock_slot_lbas(dev_blocks)) {
-    add_probe_lba(slot_lba);
-  }
-
-  // If primary slot 0 indicates a shrunk volume, also probe its backup superblock slots.
-  if (read_block_direct(SB_SLOT0_LBA, page.span())) {
-    SuperBlock primary{};
-    std::memcpy(&primary, page.data(), sizeof(primary));
-    if (verify_superblock_checksum(primary) && primary.total_sectors >= MIN_VOLUME_BLOCKS &&
-        primary.total_sectors < dev_blocks) {
-      for (std::uint64_t slot_lba : superblock_slot_lbas(primary.total_sectors)) {
-        add_probe_lba(slot_lba);
+      SuperBlock cand{};
+      std::memcpy(&cand, page.data(), sizeof(cand));
+      if (!verify_superblock_checksum(cand)) {
+        continue;
       }
+
+      auto geom_ok = validate_superblock_geometry(cand, dev_blocks);
+      if (!geom_ok || !*geom_ok) {
+        continue;
+      }
+
+      (void)candidates.push_back(SbCandidate{.sb = cand, .from_secondary = false});
     }
   }
 
-  std::array<SuperBlock, 5> candidates;
-  std::size_t cand_count = 0;
-  for (std::size_t i = 0; i < probe_count; ++i) {
-    if (!read_block_direct(probe_lbas[i], page.span())) {
-      continue;
-    }
+  if constexpr (MultiDeviceTransport<Dev>) {
+    for (std::uint16_t id = 1; id <= 64; ++id) {
+      std::uint32_t sec_sz = m_dev.device_sector_size(id);
+      if (sec_sz == 0 || sec_sz > BLOCK_SIZE || !ulib::maths::is_pow2(sec_sz)) {
+        continue;
+      }
 
-    SuperBlock cand{};
-    std::memcpy(&cand, page.data(), sizeof(cand));
-    if (!verify_superblock_checksum(cand)) {
-      continue;
-    }
+      std::uint32_t sec_spb = BLOCK_SIZE / sec_sz;
+      if (m_dev.device_total_sectors(id) < sec_spb) {
+        continue;
+      }
 
-    auto geom_ok = validate_superblock_geometry(cand, dev_blocks);
-    if (!geom_ok || !*geom_ok) {
-      continue;
-    }
+      if (!m_dev.read_device_sectors(id, 0, sec_spb, page.span())) {
+        continue;
+      }
 
-    candidates[cand_count++] = cand;
+      SuperBlock cand{};
+      std::memcpy(&cand, page.data(), sizeof(cand));
+      if (!verify_superblock_checksum(cand) || cand.total_sectors < MIN_VOLUME_BLOCKS) {
+        continue;
+      }
+
+      if (!erebus::has_flag(cand.crypto.policy_flags, VolumePolicyFlags::DupMeta)) {
+        continue;
+      }
+
+      (void)candidates.push_back(SbCandidate{.sb = cand, .from_secondary = true});
+    }
   }
 
-  if (cand_count == 0) {
+  if (candidates.empty()) {
     return std::unexpected(FsError::CorruptSuperblock);
   }
 
-  std::sort(candidates.begin(), candidates.begin() + cand_count,
-            [](const SuperBlock& a, const SuperBlock& b) noexcept {
-              return a.generation > b.generation;
+  std::sort(candidates.begin(), candidates.end(),
+            [](const SbCandidate& a, const SbCandidate& b) noexcept {
+              if (a.sb.generation != b.sb.generation) {
+                return a.sb.generation > b.sb.generation;
+              }
+
+              return !a.from_secondary && b.from_secondary;
             });
 
   bool mounted_ok = false;
+  bool recovered_from_secondary = false;
   FsError last_err = FsError::CorruptSuperblock;
 
-  for (std::size_t i = 0; i < cand_count; ++i) {
-    SuperBlock& cand = candidates[i];
+  for (const SbCandidate& entry : candidates) {
+    const SuperBlock& cand = entry.sb;
     auto incompat = static_cast<IncompatFlags>(cand.incompat_flags);
     if ((incompat & ~SUPPORTED_INCOMPAT_FLAGS) != IncompatFlags::None) {
       return std::unexpected(FsError::IncompatibleFeature);
@@ -791,8 +885,8 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
     m_total_blocks = cand.total_sectors;
     m_dup_meta = erebus::has_flag(m_sb.crypto.policy_flags, VolumePolicyFlags::DupMeta);
     m_tree.set_dup_meta(m_dup_meta);
-    m_read_only = (static_cast<RoCompatFlags>(cand.ro_compat_flags) & ~SUPPORTED_RO_COMPAT_FLAGS) !=
-                  RoCompatFlags::None;
+    m_read_only = entry.from_secondary || (static_cast<RoCompatFlags>(cand.ro_compat_flags) &
+                                           ~SUPPORTED_RO_COMPAT_FLAGS) != RoCompatFlags::None;
     m_reserved_blocks = compute_reserved_blocks(m_total_blocks, 4);
 
     auto root_ino = read_inode(ROOT_INODE_ID);
@@ -802,7 +896,7 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
     }
 
     auto al = load_alloc_tree();
-    if (!al) {
+    if (!al && !entry.from_secondary) {
       last_err = al.error();
       continue;
     }
@@ -818,12 +912,26 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
       continue;
     }
 
+    if (entry.from_secondary) {
+      DeviceDescriptor dev0{};
+      if (!m_devices.get(0, dev0)) {
+        dev0.device_id = 0;
+        dev0.total_blocks = m_total_blocks;
+        dev0.sector_size = BLOCK_SIZE;
+      }
+
+      dev0.state = DeviceState::Offline;
+      (void)m_devices.insert(0, dev0);
+      refresh_device_caches();
+    }
+
     if (auto sa = rebuild_secondary_allocators(); !sa) {
       last_err = sa.error();
       continue;
     }
 
     mounted_ok = true;
+    recovered_from_secondary = entry.from_secondary;
     break;
   }
 
@@ -838,21 +946,25 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
   m_dirty_since_ns = 0;
   m_dirty_timer_armed = false;
 
-  auto replayed = replay_wal_ring();
-  if (!replayed) {
-    m_mounted = false;
-    return std::unexpected(replayed.error());
-  }
-
-  if (*replayed) {
-    if (auto rs = load_refcounts_and_snapshots(); !rs) {
+  bool did_replay = false;
+  if (!recovered_from_secondary) {
+    auto replayed = replay_wal_ring();
+    if (!replayed) {
       m_mounted = false;
-      return rs;
+      return std::unexpected(replayed.error());
     }
 
-    if (auto sa = rebuild_secondary_allocators(); !sa) {
-      m_mounted = false;
-      return sa;
+    did_replay = *replayed;
+    if (did_replay) {
+      if (auto rs = load_refcounts_and_snapshots(); !rs) {
+        m_mounted = false;
+        return rs;
+      }
+
+      if (auto sa = rebuild_secondary_allocators(); !sa) {
+        m_mounted = false;
+        return sa;
+      }
     }
   }
 
@@ -867,7 +979,7 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
     reclaimed = *rec;
   }
 
-  if (*replayed || reclaimed > 0) {
+  if (did_replay || reclaimed > 0) {
     struct MountRecoveryGuard {
       bool& flag;
       explicit MountRecoveryGuard(bool& f) noexcept : flag{f} { flag = true; }
@@ -880,12 +992,12 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
     }
   }
 
-  if (!m_sb.rmap_root.empty() && !*replayed && reclaimed == 0) {
+  if (!m_sb.rmap_root.empty() && !did_replay && reclaimed == 0) {
     if (auto rm = load_rmap_tree(); !rm) {
       m_mounted = false;
       return rm;
     }
-  } else {
+  } else if (!recovered_from_secondary) {
     if (auto rm = rebuild_rmap(); !rm) {
       m_mounted = false;
       return rm;
@@ -1028,35 +1140,48 @@ Result<void> Volume<Dev, Cache, Rt>::fsync() noexcept {
 // superblock with FUA, and only then invalidates/discards deferred blocks.
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<void> Volume<Dev, Cache, Rt>::checkpoint_epoch_locked(std::uint64_t next_gen) noexcept {
+  if (m_dup_meta && m_dup_meta_upgrade_pending && select_dup_meta_mirror_device().has_value()) {
+    m_dup_meta_upgrade_pending = false;
+    if (auto ur = upgrade_live_dup_meta_locked(next_gen); !ur) {
+      return ur;
+    }
+  }
+
   if (auto r = flush_refcounts_to_tree(next_gen); !r) {
     return r;
   }
 
-  // Quarantine old alloc_root nodes as non-snapshot-shared so they recycle after SB FUA.
-  if (!m_sb.alloc_root.empty()) {
-    auto walked = m_tree.for_each_node(
-        m_sb.alloc_root, [this](std::uint64_t lba, std::uint64_t gen) noexcept -> Result<void> {
-          return free_blocks(lba, node_block_count(), gen, /*committed_data=*/true,
-                             /*snapshot_aware=*/false);
-        });
-    if (!walked) {
-      return walked;
+  auto free_aux_tree_with_mirrors = [this](const TreePtr& root) noexcept -> Result<void> {
+    if (root.empty()) {
+      return {};
     }
+
+    return m_tree.for_each_node(root, [this](const TreePtr& ptr) noexcept -> Result<void> {
+      if (auto r = free_blocks(ptr.lba, ptr.primary_block_count(), ptr.generation,
+                               /*committed_data=*/true, /*snapshot_aware=*/false);
+          !r) {
+        return r;
+      }
+
+      if (ptr.is_cross_dev_dup()) {
+        return free_blocks_on(ptr.mirror_device_id, ptr.mirror_lba, 1, /*ext_gen=*/0,
+                              /*check_refcount=*/false);
+      }
+
+      return {};
+    });
+  };
+
+  // Quarantine old alloc_root nodes as non-snapshot-shared so they recycle after SB FUA.
+  if (auto walked = free_aux_tree_with_mirrors(m_sb.alloc_root); !walked) {
+    return walked;
   }
 
   // Rebuild device_table_ptr if dirty, quarantining its old nodes until SB FUA.
   TreePtr new_device_root = m_sb.device_table_ptr;
   if (m_devices_dirty) {
-    if (!m_sb.device_table_ptr.empty()) {
-      auto walked = m_tree.for_each_node(
-          m_sb.device_table_ptr,
-          [this](std::uint64_t lba, std::uint64_t gen) noexcept -> Result<void> {
-            return free_blocks(lba, node_block_count(), gen, /*committed_data=*/true,
-                               /*snapshot_aware=*/false);
-          });
-      if (!walked) {
-        return walked;
-      }
+    if (auto walked = free_aux_tree_with_mirrors(m_sb.device_table_ptr); !walked) {
+      return walked;
     }
 
     auto rebuilt = build_device_table_tree(next_gen);
@@ -1069,15 +1194,8 @@ Result<void> Volume<Dev, Cache, Rt>::checkpoint_epoch_locked(std::uint64_t next_
 
   TreePtr new_rmap_root = m_sb.rmap_root;
   if (m_rmap_dirty || (m_sb.rmap_root.empty() && !m_rmap.empty())) {
-    if (!m_sb.rmap_root.empty()) {
-      auto walked = m_tree.for_each_node(
-          m_sb.rmap_root, [this](std::uint64_t lba, std::uint64_t gen) noexcept -> Result<void> {
-            return free_blocks(lba, node_block_count(), gen, /*committed_data=*/true,
-                               /*snapshot_aware=*/false);
-          });
-      if (!walked) {
-        return walked;
-      }
+    if (auto walked = free_aux_tree_with_mirrors(m_sb.rmap_root); !walked) {
+      return walked;
     }
 
     auto rebuilt = build_rmap_tree(next_gen);
@@ -1155,6 +1273,8 @@ Result<void> Volume<Dev, Cache, Rt>::checkpoint_epoch_locked(std::uint64_t next_
     return r;
   }
 
+  write_secondary_superblocks(page.span());
+
   m_sb = next_sb;
   m_devices_dirty = false;
   m_rmap_dirty = false;
@@ -1215,10 +1335,22 @@ Result<void> Volume<Dev, Cache, Rt>::fsck_verify_and_collect_live(
       return r;
     }
 
-    return m_tree.for_each_node(root,
-                                [&](std::uint64_t lba, std::uint64_t) noexcept -> Result<void> {
-                                  return live.insert(lba, node_block_count());
-                                });
+    return m_tree.for_each_node(root, [&](const TreePtr& ptr) noexcept -> Result<void> {
+      if (auto r = live.insert(ptr.lba, ptr.primary_block_count()); !r) {
+        return r;
+      }
+
+      if (ptr.is_cross_dev_dup()) {
+        auto smap = sec_live.get_or_create(ptr.mirror_device_id);
+        if (!smap) {
+          return std::unexpected(smap.error());
+        }
+
+        return (*smap)->insert(ptr.mirror_lba, 1);
+      }
+
+      return {};
+    });
   };
 
   if (auto r = m_tree.verify_tree(m_sb.main_root, /*bypass_cache=*/true); !r) {
@@ -2050,6 +2182,8 @@ Result<void> Volume<Dev, Cache, Rt>::rotate_kek(VolumeKeyView old_kek,
   if (auto r = m_dev.flush(); !r) {
     return r;
   }
+
+  write_secondary_superblocks(sb_page.span());
 
   return tx.commit();
 }

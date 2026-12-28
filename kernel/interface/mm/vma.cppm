@@ -216,6 +216,12 @@ class VMObject {
   void split_mapping(VMArea* lower, VMArea* upper, VirtualAddress split_point) noexcept;
   void hand_mapping_to_shadow(VMArea* vma, VMObject* shadow) noexcept;
 };
+
+namespace rmap {
+[[nodiscard]] std::expected<void, Error> unmap_object_range(VMObject* owner, std::size_t first_page,
+                                                            std::size_t pages,
+                                                            bool discard_pages) noexcept;
+}  // namespace rmap
 }  // namespace kernel::memory::vmm
 
 export namespace kernel::memory::vmm {

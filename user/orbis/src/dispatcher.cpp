@@ -319,6 +319,7 @@ DispatcherStats OrbisDispatcher::stats() const noexcept {
       .high_priority_grants = m_high_priority_grants.load(std::memory_order_relaxed),
       .general_lane_ios = m_backend.transport().general_lane_ios(),
       .pager_lane_ios = m_backend.transport().pager_lane_ios(),
+      .backing_vmo_shootdowns = m_backend.backing_vmo_shootdowns(),
       .maint =
           MaintenanceStats{
               .ticks = m_maint_ticks.load(std::memory_order_relaxed),

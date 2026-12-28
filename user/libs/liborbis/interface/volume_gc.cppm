@@ -341,12 +341,13 @@ Result<void> Volume<Dev, Cache, Rt>::mark_aux_tree_dirty_in_range(
     return {};
   }
 
-  return m_tree.for_each_node(root, [&](std::uint64_t lba, std::uint64_t) noexcept -> Result<void> {
-    if (lba < range_hi && lba + nblks > range_lo) {
+  return m_tree.for_each_node(root, [&](const TreePtr& ptr) noexcept -> Result<void> {
+    std::uint64_t pnblks = ptr.primary_block_count();
+    if (ptr.lba < range_hi && ptr.lba + pnblks > range_lo) {
       dirty_flag = true;
       m_dirty = true;
       ++stats.metadata_nodes_relocated;
-      stats.blocks_relocated += nblks;
+      stats.blocks_relocated += pnblks;
     }
 
     return {};
@@ -833,14 +834,25 @@ Result<void> Volume<Dev, Cache, Rt>::commit_volume_resize_locked(
       continue;
     }
 
-    auto walked = m_tree.for_each_node(
-        *root, [this, nblks](std::uint64_t lba, std::uint64_t gen) noexcept -> Result<void> {
-          return free_blocks(lba, nblks, gen, /*committed_data=*/true, /*snapshot_aware=*/false);
-        });
+    auto walked = m_tree.for_each_node(*root, [this](const TreePtr& ptr) noexcept -> Result<void> {
+      if (auto r = free_blocks(ptr.lba, ptr.primary_block_count(), ptr.generation,
+                               /*committed_data=*/true, /*snapshot_aware=*/false);
+          !r) {
+        return r;
+      }
+
+      if (ptr.is_cross_dev_dup()) {
+        return free_blocks_on(ptr.mirror_device_id, ptr.mirror_lba, 1, /*ext_gen=*/0,
+                              /*check_refcount=*/false);
+      }
+
+      return {};
+    });
     if (!walked) {
       return walked;
     }
   }
+  (void)nblks;
 
   auto new_rmap_root = build_rmap_tree(next_gen);
   if (!new_rmap_root) {
@@ -966,6 +978,8 @@ Result<void> Volume<Dev, Cache, Rt>::commit_volume_resize_locked(
   if (auto r = m_dev.flush(); !r) {
     return r;
   }
+
+  write_secondary_superblocks(page.span());
 
   m_total_blocks = new_total_blocks;
   m_reserved_blocks = compute_reserved_blocks(new_total_blocks, 4);
@@ -1217,6 +1231,105 @@ bool Volume<Dev, Cache, Rt>::read_or_recover_evac_stripe(
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::relocate_device_meta_mirrors_locked(
+    std::uint16_t device_id, std::uint64_t next_gen) noexcept {
+  if (!m_dup_meta || device_id == 0) {
+    return {};
+  }
+
+  std::uint64_t moved = 0;
+  TreeAllocator main_alloc{*this, AllocClass::Reclaim, true, /*snapshot_aware=*/true};
+  auto new_main =
+      m_tree.relocate_mirror_device(m_sb.main_root, device_id, next_gen, main_alloc, moved);
+  if (!new_main) {
+    return std::unexpected(new_main.error());
+  }
+
+  m_sb.main_root = *new_main;
+  if (moved > 0) {
+    m_dirty = true;
+  }
+
+  if (!m_sb.snap_root.empty()) {
+    ulib::Vector<SnapshotVal> snaps_to_update{};
+    FsError scan_err = FsError::Ok;
+    auto sc = m_tree.scan_range(m_sb.snap_root, snapshot_key(0),
+                                snapshot_key(std::numeric_limits<std::uint32_t>::max()),
+                                [&](const Key&, std::span<const std::byte> raw) noexcept {
+                                  auto dec = decode_val(raw);
+                                  if (!dec || dec->second.size() != sizeof(SnapshotVal)) {
+                                    scan_err = FsError::CorruptNode;
+                                    return false;
+                                  }
+
+                                  SnapshotVal sv{};
+                                  std::memcpy(&sv, dec->second.data(), sizeof(sv));
+                                  auto hit = m_tree.has_mirror_on_device(sv.main_root, device_id);
+                                  if (!hit) {
+                                    scan_err = hit.error();
+                                    return false;
+                                  }
+
+                                  if (*hit && !snaps_to_update.push_back(sv)) {
+                                    scan_err = FsError::OutOfMemory;
+                                    return false;
+                                  }
+
+                                  return true;
+                                });
+    if (!sc) {
+      return sc;
+    }
+
+    if (scan_err != FsError::Ok) {
+      return std::unexpected(scan_err);
+    }
+
+    TreeAllocator snap_alloc{*this, AllocClass::Reclaim, true, /*snapshot_aware=*/false};
+    for (SnapshotVal& sv : snaps_to_update) {
+      std::uint64_t smoved = 0;
+      auto updated =
+          m_tree.relocate_mirror_device(sv.main_root, device_id, next_gen, snap_alloc, smoved);
+      if (!updated) {
+        return std::unexpected(updated.error());
+      }
+
+      sv.main_root = *updated;
+      std::array<std::byte, sizeof(ValHeader) + sizeof(SnapshotVal)> encoded{};
+      ValHeader vh{.record_version = RECORD_VERSION,
+                   .val_flags = ValFlags::None,
+                   .payload_len = sizeof(SnapshotVal)};
+      std::memcpy(encoded.data(), &vh, sizeof(vh));
+      std::memcpy(encoded.data() + sizeof(vh), &sv, sizeof(sv));
+      auto new_snap_root =
+          m_tree.put(m_sb.snap_root, snapshot_key(sv.snap_id), encoded, next_gen, snap_alloc);
+      if (!new_snap_root) {
+        return std::unexpected(new_snap_root.error());
+      }
+
+      m_sb.snap_root = *new_snap_root;
+      m_dirty = true;
+    }
+
+    std::uint64_t sr_moved = 0;
+    auto new_snap_root =
+        m_tree.relocate_mirror_device(m_sb.snap_root, device_id, next_gen, snap_alloc, sr_moved);
+    if (!new_snap_root) {
+      return std::unexpected(new_snap_root.error());
+    }
+
+    m_sb.snap_root = *new_snap_root;
+    if (sr_moved > 0) {
+      m_dirty = true;
+    }
+  }
+
+  m_devices_dirty = true;
+  m_rmap_dirty = true;
+  return {};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
 Result<DeviceEvacuateStats> Volume<Dev, Cache, Rt>::evacuate_device(
     std::uint16_t device_id, std::uint64_t max_blocks) noexcept {
   if (auto w = check_writable(); !w) {
@@ -1351,6 +1464,23 @@ Result<DeviceEvacuateStats> Volume<Dev, Cache, Rt>::evacuate_device(
   });
   stats.completed = (stats.remaining_extents == 0);
 
+  if (stats.completed && m_dup_meta) {
+    AllocExcludeGuard excl{*this, 0, 0, 0, device_id};
+    if (auto mr = relocate_device_meta_mirrors_locked(device_id, next_gen); !mr) {
+      return std::unexpected(mr.error());
+    }
+
+    if (auto r = checkpoint_epoch_locked(next_gen); !r) {
+      return std::unexpected(r.error());
+    }
+
+    if (auto r = tx.commit(); !r) {
+      return std::unexpected(r.error());
+    }
+
+    return stats;
+  }
+
   if (auto r = checkpoint_epoch_locked(next_gen); !r) {
     return std::unexpected(r.error());
   }
@@ -1430,6 +1560,18 @@ Result<void> Volume<Dev, Cache, Rt>::remove_device(std::uint16_t device_id) noex
     }
 
     if (ExtentMap<Cache>* sm = sec_live.find(device_id); sm != nullptr && sm->total_blocks() > 0) {
+      return std::unexpected(FsError::DirectoryNotEmpty);
+    }
+  }
+
+  for (const TreePtr* root : {&m_sb.main_root, &m_sb.alloc_root, &m_sb.snap_root,
+                              &m_sb.device_table_ptr, &m_sb.rmap_root}) {
+    auto hit = m_tree.has_mirror_on_device(*root, device_id);
+    if (!hit) {
+      return std::unexpected(hit.error());
+    }
+
+    if (*hit) {
       return std::unexpected(FsError::DirectoryNotEmpty);
     }
   }

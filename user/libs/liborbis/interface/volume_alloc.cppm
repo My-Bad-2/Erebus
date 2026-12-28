@@ -1002,6 +1002,23 @@ Result<void> Volume<Dev, Cache, Rt>::rebuild_secondary_allocators() noexcept {
       return {};
     }
 
+    auto carve_mirrors =
+        m_tree.for_each_node(root, [&](const TreePtr& ptr) noexcept -> Result<void> {
+          if (!ptr.is_cross_dev_dup()) {
+            return {};
+          }
+
+          SecondaryAllocSlot* slot = nullptr;
+          if (m_sec_allocs.get(ptr.mirror_device_id, slot) && slot != nullptr) {
+            return slot->reusable_frees.carve(ptr.mirror_lba, 1);
+          }
+
+          return {};
+        });
+    if (!carve_mirrors) {
+      return carve_mirrors;
+    }
+
     Key lo{};
     lo.object_id = FIRST_USER_INODE_ID;
     lo.record_type = RecordType::Extent;
@@ -1054,8 +1071,34 @@ Result<void> Volume<Dev, Cache, Rt>::rebuild_secondary_allocators() noexcept {
     return scan_err == FsError::Ok ? Result<void>{} : std::unexpected(scan_err);
   };
 
+  auto carve_aux_mirrors = [&](const TreePtr& root) noexcept -> Result<void> {
+    if (root.empty()) {
+      return {};
+    }
+
+    return m_tree.for_each_node(root, [&](const TreePtr& ptr) noexcept -> Result<void> {
+      if (!ptr.is_cross_dev_dup()) {
+        return {};
+      }
+
+      SecondaryAllocSlot* slot = nullptr;
+      if (m_sec_allocs.get(ptr.mirror_device_id, slot) && slot != nullptr) {
+        return slot->reusable_frees.carve(ptr.mirror_lba, 1);
+      }
+
+      return {};
+    });
+  };
+
   if (auto r = carve_tree(m_sb.main_root); !r) {
     return r;
+  }
+
+  for (const TreePtr* aux :
+       {&m_sb.alloc_root, &m_sb.device_table_ptr, &m_sb.rmap_root, &m_sb.snap_root}) {
+    if (auto r = carve_aux_mirrors(*aux); !r) {
+      return r;
+    }
   }
 
   if (!m_sb.snap_root.empty()) {
@@ -1197,6 +1240,128 @@ void Volume<Dev, Cache, Rt>::reset_secondary_zns_zones(std::uint16_t id,
     (void)id;
     (void)slot;
   }
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+std::optional<std::uint16_t> Volume<Dev, Cache, Rt>::select_dup_meta_mirror_device() noexcept {
+  if (!m_dup_meta) {
+    return std::nullopt;
+  }
+
+  if constexpr (MultiDeviceTransport<Dev>) {
+    std::optional<std::uint16_t> nvme_best{};
+    std::optional<std::uint16_t> any_after{};
+    std::optional<std::uint16_t> any_first{};
+
+    m_devices.range(
+        1, std::numeric_limits<std::uint16_t>::max(),
+        [&](const std::uint16_t& id, const DeviceDescriptor& desc) noexcept {
+          if (desc.state != DeviceState::Online || id == m_alloc_exclude_dev) {
+            return true;
+          }
+
+          if (m_dev.device_sector_size(id) == 0 || m_dev.device_total_sectors(id) == 0) {
+            return true;
+          }
+
+          SecondaryAllocSlot* slot = nullptr;
+          bool has_space = true;
+          if (m_sec_allocs.get(id, slot) && slot != nullptr) {
+            has_space =
+                slot->reusable_frees.total_blocks() > 0 || slot->next_alloc_lba < desc.total_blocks;
+          }
+
+          if (!has_space) {
+            return true;
+          }
+
+          if (!any_first) {
+            any_first = id;
+          }
+
+          if (!any_after && id > m_dup_meta_rr_cursor) {
+            any_after = id;
+          }
+
+          if (desc.tier == DeviceTier::NvmeFast && !nvme_best) {
+            nvme_best = id;
+          }
+
+          return true;
+        });
+
+    auto chosen = nvme_best ? nvme_best : (any_after ? any_after : any_first);
+    if (chosen) {
+      m_dup_meta_rr_cursor = *chosen;
+    }
+
+    return chosen;
+  } else {
+    return std::nullopt;
+  }
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<MetaNodeAlloc> Volume<Dev, Cache, Rt>::alloc_meta_node(AllocClass cls) noexcept {
+  if (!m_dup_meta) {
+    auto lba = alloc_blocks(1, cls, AllocStream::Hot);
+    if (!lba) {
+      return std::unexpected(lba.error());
+    }
+
+    return MetaNodeAlloc{.lba = *lba};
+  }
+
+  if (auto mirror_dev = select_dup_meta_mirror_device()) {
+    auto mirror_lba = alloc_blocks_on(*mirror_dev, 1, cls, AllocStream::Hot);
+    if (mirror_lba) {
+      auto primary_lba = alloc_blocks(1, cls, AllocStream::Hot);
+      if (!primary_lba) {
+        (void)free_blocks_on(*mirror_dev, *mirror_lba, 1, /*ext_gen=*/0, /*check_refcount=*/false);
+        return std::unexpected(primary_lba.error());
+      }
+
+      return MetaNodeAlloc{
+          .lba = *primary_lba,
+          .mirror_lba = *mirror_lba,
+          .mirror_device_id = *mirror_dev,
+          .cross_dev = true,
+          .same_dev_dup = false,
+      };
+    }
+  }
+
+  auto lba = alloc_blocks(2, cls, AllocStream::Hot);
+  if (!lba) {
+    return std::unexpected(lba.error());
+  }
+
+  return MetaNodeAlloc{.lba = *lba, .same_dev_dup = true};
+}
+
+template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
+Result<void> Volume<Dev, Cache, Rt>::free_meta_node(const TreePtr& ptr, bool track_frees,
+                                                    bool snapshot_aware) noexcept {
+  if (!track_frees || ptr.empty()) {
+    return {};
+  }
+
+  if (auto r = free_blocks(ptr.lba, ptr.primary_block_count(), ptr.generation,
+                           /*committed_data=*/false, snapshot_aware);
+      !r) {
+    return r;
+  }
+
+  if (ptr.is_cross_dev_dup()) {
+    bool pinned_by_snap =
+        snapshot_aware && m_active_snap_count > 0 && ptr.generation <= m_max_snap_gen;
+    if (!pinned_by_snap) {
+      return free_blocks_on(ptr.mirror_device_id, ptr.mirror_lba, 1, /*ext_gen=*/0,
+                            /*check_refcount=*/false);
+    }
+  }
+
+  return {};
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>

@@ -76,6 +76,7 @@ inline constexpr std::uint64_t VERITY_POLICY_OFFSET = 1;
 inline constexpr std::uint64_t STORAGE_POLICY_OFFSET = 0;
 inline constexpr std::uint64_t VOLUME_QUOTA_ID = 0;
 inline constexpr std::uint8_t TREE_PTR_FLAG_DUP_META = 1u << 0;
+inline constexpr std::uint8_t TREE_PTR_FLAG_CROSS_DEV_DUP = 1u << 1;
 
 // 64 KiB directory-grouped read-ahead slab
 inline constexpr std::uint32_t SMALL_FILE_SLAB_BLOCKS = 16;
@@ -349,10 +350,25 @@ struct TreePtr {
   std::uint64_t lba{0};
   std::uint64_t generation{0};
   Checksum128 checksum{};
+  std::uint16_t mirror_device_id{0};
+  std::uint16_t mirror_reserved0{0};
+  std::uint32_t mirror_reserved1{0};
+  std::uint64_t mirror_lba{0};
 
   [[nodiscard]] constexpr bool empty() const noexcept { return lba == 0; }
+  [[nodiscard]] constexpr bool is_dup_meta() const noexcept {
+    return (flags & (TREE_PTR_FLAG_DUP_META | TREE_PTR_FLAG_CROSS_DEV_DUP)) != 0;
+  }
+
+  [[nodiscard]] constexpr bool is_cross_dev_dup() const noexcept {
+    return (flags & TREE_PTR_FLAG_CROSS_DEV_DUP) != 0 && mirror_device_id != 0;
+  }
+
+  [[nodiscard]] constexpr std::uint64_t primary_block_count() const noexcept {
+    return ((flags & TREE_PTR_FLAG_DUP_META) != 0 && !is_cross_dev_dup()) ? 2u : 1u;
+  }
 };
-static_assert(sizeof(TreePtr) == 40);
+static_assert(sizeof(TreePtr) == 56);
 static_assert(std::is_trivially_copyable_v<TreePtr>);
 static_assert(std::has_unique_object_representations_v<TreePtr>);
 
@@ -414,7 +430,7 @@ struct SuperBlock {
   std::array<char, 64> label{};
   VolumeCryptoHeader crypto{};
   TreePtr rmap_root{};
-  std::array<std::uint8_t, 3520> reserved{};
+  std::array<std::uint8_t, 3440> reserved{};
   Checksum256 sb_checksum{};
 };
 static_assert(sizeof(SuperBlock) == 4096);
@@ -502,7 +518,7 @@ struct InternalSlot {
   Key min_key{};
   TreePtr child{};
 };
-static_assert(sizeof(InternalSlot) == 64);
+static_assert(sizeof(InternalSlot) == 80);
 static_assert(std::is_trivially_copyable_v<InternalSlot>);
 static_assert(std::has_unique_object_representations_v<InternalSlot>);
 
@@ -717,7 +733,7 @@ struct SnapshotVal {
     return {name.data(), n};
   }
 };
-static_assert(sizeof(SnapshotVal) == 144);
+static_assert(sizeof(SnapshotVal) == 160);
 static_assert(std::is_trivially_copyable_v<SnapshotVal>);
 static_assert(std::has_unique_object_representations_v<SnapshotVal>);
 

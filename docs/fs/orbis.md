@@ -45,14 +45,18 @@ All on-disk integers are strictly little-endian, explicitly padded, 4 KiB-sector
 ### 3.2 Superblock Structure (4096 bytes)
 
 ```cpp
-struct TreePtr {            // 40 bytes
+struct TreePtr {            // 56 bytes
   uint16_t device_id;       // Target device index in DeviceTable
   uint8_t  level;           // Tree height (0 = leaf)
-  uint8_t  flags;           // Redundancy / encryption / tier flags
+  uint8_t  flags;           // Redundancy flags (bit 0 = DUP_META, bit 1 = CROSS_DEV_DUP)
   uint32_t byte_len;        // Node size in bytes (4096 in v1)
   uint64_t lba;             // Starting 4 KiB LBA
   uint64_t generation;      // Expected creation epoch
   uint8_t  checksum[16];    // Truncated 128-bit BLAKE3 over full node block
+  uint16_t mirror_device_id;// Secondary fault-domain device ID when CROSS_DEV_DUP is set
+  uint16_t mirror_reserved0;
+  uint32_t mirror_reserved1;
+  uint64_t mirror_lba;      // Mirror 4 KiB LBA on mirror_device_id
 };
 
 struct SuperBlock {         // 4096 bytes (v1)
@@ -86,7 +90,8 @@ struct SuperBlock {         // 4096 bytes (v1)
   uint16_t default_csum_algo;     // 1=CRC32C, 2=xxHash3-128, 3=BLAKE3
   uint16_t default_enc_algo;      // 0=None, 1=AES-256-GCM-SIV, 2=XChaCha20-Poly1305
   char     label[64];             // UTF-8 volume label (NUL-padded)
-  uint8_t  reserved[3656];        // Zeroed for future compat extensions
+  TreePtr  rmap_root;             // Persisted reverse-map B-tree root
+  uint8_t  reserved[3440];        // Zeroed for future compat extensions
   uint8_t  sb_checksum[32];       // BLAKE3-256 over bytes [0..4063]
 };
 ```
@@ -207,9 +212,9 @@ struct LeafSlot {           // 32 bytes
   uint32_t reserved;
 };
 
-struct InternalSlot {       // 64 bytes (max 63 slots per 4 KiB internal node)
+struct InternalSlot {       // 80 bytes
   Key     min_key;          // 24 bytes
-  TreePtr child;            // 40 bytes
+  TreePtr child;            // 56 bytes
 };
 ```
 
@@ -312,7 +317,8 @@ Each segment stores a compact trailing Reverse Map listing `(extent_lba -> objec
   - `TIER_ZNS_ZONE`: hardware-zoned NVMe storage.
   - `TIER_CAPACITY_HDD`: bulk cold capacity.
   - `TIER_OBJECT_S3` (async): immutable AEAD-encrypted, compressed, BLAKE3-verified cold segments uploaded to S3/GCS/MinIO; evicted extents retain `OFFLINE` stub flags.
-- **Zero RAID-5/6 Write Hole**: `DUP_META` (single-disk metadata self-healing), `MIRROR_2`, `MIRROR_3`, and Reed-Solomon `EC_RS` operate per extent on fresh CoW segments before flipping parent pointers atomically.
+- **Zero RAID-5/6 Write Hole**: `DUP_META`, `MIRROR_2`, `MIRROR_3`, and Reed-Solomon `EC_RS` operate per extent on fresh CoW segments before flipping parent pointers atomically.
+- **Cross-Device `DUP_META`**: When `DUP_META` is enabled and an online secondary pool device exists, B-tree nodes allocate 1 block on device 0 and 1 mirror block on a distinct online secondary device (encoded with `TREE_PTR_FLAG_CROSS_DEV_DUP` in the 56-byte `TreePtr`), falling back to 2 contiguous blocks on device 0 only when no secondary device has free space. Committed superblocks are also replicated to LBA 0 of every online secondary device (secondary allocators reserve LBA 0). Registering or bringing a secondary device online schedules an upgrade of live trees (`main_root`, `snap_root`, and rebuilt auxiliary trees) on the next checkpoint. If device 0 fails completely, live reads heal from the cross-device mirrors and cold `mount()` recovers the superblock from secondary LBA 0 in degraded read-only mode with device 0 marked `Offline`, skipping WAL replay and orphan reclaim. `evacuate_device()` migrates both data extents and cross-device metadata mirrors (including active snapshots) off the draining device before `remove_device()` allows removal.
 
 ## 6. Encryption, Compression & Core Transformation Pipeline
 
@@ -374,7 +380,7 @@ The Ring 3 Orbis service (`orbis.elf`, module `erebus.svc.orbis`) is split into 
   - `PageCache`: 4 KiB page pool stored as an intrusive singly-linked free-page stack inside free pages (no fixed pool cap, bounded by `m_max_bytes`). `purge_pool_secure()` zeroes pooled pages before unmapping.
   - `Runtime`: spinlock-protected ChaCha CSPRNG seeded from time, TSC, PID/TID, and optional out-of-line `rdrand` gated by CPUID (safe on `x86-64-v2`).
 - `backend` (`interface/backend.cppm`, `src/backend.cpp`, `src/backend_ext.cpp`):
-  - `Backend`: implements `vfs_server::FsBackend` over `orbis::Volume`. Tracks backing VMOs in an AVL tree, enforces `FsVerity` verification before serving `GetBackingVmo`, follows symlinks on `open()` and `lookup_node()`, uses `lookup_link_node()` for `unlink`/`rename` ShareMode checks, enforces `XattrFlags::Create`/`Replace`, and uses stack buffers for ACLs up to `MAX_ACL_ENTRIES`. Tracks open snapshot references in an AVL tree and blocks `delete_snapshot()` while referenced. `lock_volume_and_scrub_caches()` zeroes cached plaintext backing VMOs, drops block cache pages, zeroes the SMK, and securely purges pooled pages.
+  - `Backend`: implements `vfs_server::FsBackend` over `orbis::Volume`. Tracks backing VMOs in an AVL tree, enforces `FsVerity` verification before serving `GetBackingVmo`, derives tight `[0, slice_pages)` slices, and keeps mapped clients coherent via `sys::mem::unmap_object_range` (`MemUnmapObjectRange`): `write` and `fallocate` refresh affected pages and shoot down PTEs, `truncate` zeroes the partial new EOF page and frees tail pages with `VmoUnmapFlags::DiscardPages`, `reflink` and `tx_commit` refresh and shoot down live mappings, and `lock_volume_and_scrub_caches()` zeroes plaintext VMOs and discards their pages. Shootdown counts are exposed in `DispatcherStats::backing_vmo_shootdowns`. Follows symlinks on `open()` and `lookup_node()`, uses `lookup_link_node()` for `unlink`/`rename` ShareMode checks, enforces `XattrFlags::Create`/`Replace`, and uses stack buffers for ACLs up to `MAX_ACL_ENTRIES`. Tracks open snapshot references in an AVL tree and blocks `delete_snapshot()` while referenced.
   - `SnapshotBackend`: strictly read-only `FsBackend` pinned to a single `snap_id` for mounting snapshots on the VFS.
 - `admin_protocol` (`interface/admin_protocol.cppm`): defines `orbis_admin` (`erebus.orbis.admin.v1`), `orbis_pager` (`erebus.orbis.pager.v1`), `AdminOp` (1..49, including `EvacuateDevice`, `RemoveDevice`, `MigrateTiers`, `GrowVolume`, and `RotateKek`), typed `rpc::Payload` messages, `MaintenanceConfig`, and `AdminClient`. `AdminClient::unlock_volume()` and `AdminClient::rotate_kek()` wipe KEK bytes from both local buffers and `IpcBuffer::overflow_words` after RPC completion.
 - `dispatcher` (`interface/dispatcher.cppm`, `src/dispatcher.cpp`, `src/admin.cpp`):

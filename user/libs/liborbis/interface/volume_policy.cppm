@@ -228,6 +228,10 @@ Result<void> Volume<Dev, Cache, Rt>::register_device(const DeviceDescriptor& des
   }
 
   refresh_device_caches();
+  if (m_dup_meta && desc.device_id != 0 && desc.state == DeviceState::Online) {
+    m_dup_meta_upgrade_pending = true;
+  }
+
   m_devices_dirty = true;
   m_dirty = true;
   return {};
@@ -259,6 +263,10 @@ Result<void> Volume<Dev, Cache, Rt>::set_device_state(std::uint16_t device_id,
   }
 
   refresh_device_caches();
+  if (m_dup_meta && device_id != 0 && state == DeviceState::Online) {
+    m_dup_meta_upgrade_pending = true;
+  }
+
   m_devices_dirty = true;
   m_dirty = true;
   return {};
