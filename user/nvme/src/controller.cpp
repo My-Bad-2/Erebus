@@ -60,6 +60,7 @@ NvmeController::NvmeController(NvmeController&& other) noexcept
       m_timeout_ns(std::exchange(other.m_timeout_ns, 5'000'000'000)),
       m_supports_flush(std::exchange(other.m_supports_flush, false)),
       m_supports_dsm(std::exchange(other.m_supports_dsm, false)),
+      m_supports_fdp(std::exchange(other.m_supports_fdp, false)),
       m_version(std::exchange(other.m_version, VsReg{})),
       m_model(other.m_model),
       m_namespaces(std::move(other.m_namespaces)) {
@@ -88,6 +89,7 @@ NvmeController& NvmeController::operator=(NvmeController&& other) noexcept {
     m_timeout_ns = std::exchange(other.m_timeout_ns, 5'000'000'000);
     m_supports_flush = std::exchange(other.m_supports_flush, false);
     m_supports_dsm = std::exchange(other.m_supports_dsm, false);
+    m_supports_fdp = std::exchange(other.m_supports_fdp, false);
     m_version = std::exchange(other.m_version, VsReg{});
     m_model = other.m_model;
     other.m_model.fill('\0');
@@ -140,6 +142,7 @@ void NvmeController::release() noexcept {
   m_max_transfer_bytes = BOUNCE_BYTES;
   m_supports_flush = false;
   m_supports_dsm = false;
+  m_supports_fdp = false;
   m_version = VsReg{};
   m_model.fill('\0');
   m_namespaces.clear();

@@ -12,8 +12,12 @@ import erebus.rt;
 import erebus.blk_server;
 import erebus.vfs_server;
 import erebus.orbis;
+import erebus.proc;
+import erebus.svc.blk_mgr;
+import erebus.svc.nvme;
 import erebus.svc.orbis;
 import erebus.svc.ramdisk;
+import erebus.svc.root;
 import erebus.svc.vfs;
 import erebus.utest.support;
 
@@ -2254,5 +2258,930 @@ KTEST(OrbisServer, backing_vmo_pager_lease_shootdown_coherence) {
   KREQUIRE_OK(cli.close(f->handle_id));
   (*srv_res)->stop_and_sync();
   KEXPECT((*srv_res)->backend.volume().fsck().has_value());
+}
+
+namespace {
+class NvmePciHarness {
+  sys::CapId m_reg_ep{sys::NULL_CAP};
+  sys::CapId m_fault_ep{sys::NULL_CAP};
+  root::ServiceRegistry* m_registry{nullptr};
+  rt::Thread m_reg_thread{};
+  rt::Thread m_fault_thread{};
+  rt::elf::Spawned m_pci_proc{};
+  sys::CapId m_pci_ep{sys::NULL_CAP};
+
+ public:
+  ulib::Vector<nvme::NvmeController*> controllers{};
+  ulib::Vector<nvme::NvmeNamespaceBackend*> backends{};
+
+  NvmePciHarness() noexcept = default;
+  NvmePciHarness(const NvmePciHarness&) = delete;
+  NvmePciHarness& operator=(const NvmePciHarness&) = delete;
+  ~NvmePciHarness() noexcept { shutdown(); }
+
+  [[nodiscard]] sys::Result<void> start(const sys::BootInfo& bi, std::size_t min_disks) noexcept {
+    if (bi.initrd.is_null() || bi.initrd_size == 0 || bi.pci_config_count == 0) {
+      return std::unexpected(sys::Error::NotFound);
+    }
+
+    auto mapped = sys::mem::map_object(bi.initrd, sys::AccessFlags::Read);
+    if (!mapped) {
+      return std::unexpected(mapped.error());
+    }
+
+    std::span archive{static_cast<const std::byte*>(*mapped), bi.initrd_size};
+    auto elf_bytes = rt::tar::find(archive, "pci.elf");
+    if (!elf_bytes) {
+      (void)sys::mem::unmap(*mapped);
+      return std::unexpected(elf_bytes.error());
+    }
+
+    auto reg_ep = sys::cap::create_endpoint();
+    auto fault_ep = sys::cap::create_endpoint();
+    if (!reg_ep || !fault_ep) {
+      (void)sys::mem::unmap(*mapped);
+      if (reg_ep) (void)sys::cap::remove(sys::NULL_CAP, *reg_ep);
+      if (fault_ep) (void)sys::cap::remove(sys::NULL_CAP, *fault_ep);
+      return std::unexpected(sys::Error::OutOfMemory);
+    }
+    m_reg_ep = *reg_ep;
+    m_fault_ep = *fault_ep;
+
+    m_registry = new (std::nothrow_t{}) root::ServiceRegistry{m_reg_ep};
+    if (m_registry == nullptr) {
+      (void)sys::mem::unmap(*mapped);
+      return std::unexpected(sys::Error::OutOfMemory);
+    }
+
+    auto rt_th = rt::Thread::spawn(
+        "nv-test-reg", [](void* raw) noexcept { static_cast<root::ServiceRegistry*>(raw)->run(); },
+        m_registry);
+    if (!rt_th) {
+      (void)sys::mem::unmap(*mapped);
+      return std::unexpected(rt_th.error());
+    }
+    m_reg_thread = std::move(*rt_th);
+
+    auto ft_th = rt::Thread::spawn(
+        "nv-test-flt",
+        [](void* raw) noexcept {
+          auto ep = sys::CapId{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(raw))};
+          root::run_fault_monitor(ep);
+        },
+        reinterpret_cast<void*>(static_cast<std::uintptr_t>(m_fault_ep.raw())));
+    if (!ft_th) {
+      (void)sys::mem::unmap(*mapped);
+      return std::unexpected(ft_th.error());
+    }
+    m_fault_thread = std::move(*ft_th);
+
+    auto spawned =
+        rt::ProcessBuilder::create("pci", *elf_bytes).and_then([&](rt::ProcessBuilder&& b) {
+          return std::move(b.with_fault_endpoint(m_fault_ep, 1)
+                               .with_registry(m_reg_ep,
+                                              sys::CapRights::ClientCall | sys::CapRights::Grant, 1)
+                               .grant_cap("iommu", bi.iommu)
+                               .grant_cap("irq_control", bi.irq_control)
+                               .grant_cap("device_memory", bi.device_memory)
+                               .grant_pci_configs(bi))
+              .spawn();
+        });
+    (void)sys::mem::unmap(*mapped);
+    if (!spawned) {
+      return std::unexpected(spawned.error());
+    }
+    m_pci_proc = *spawned;
+
+    auto ep = rt::registry::wait_for("pci", m_reg_ep);
+    if (!ep) {
+      return std::unexpected(ep.error());
+    }
+    m_pci_ep = *ep;
+
+    rt::pci::Client pci{m_pci_ep};
+    auto count = pci.count();
+    if (!count) {
+      return std::unexpected(count.error());
+    }
+
+    for (std::uint32_t i = 0; i < *count && backends.size() < min_disks; ++i) {
+      auto info = pci.get(i);
+      if (!info || info->claimed != 0 || info->class_code != nvme::PCI_CLASS_STORAGE ||
+          info->subclass != nvme::PCI_SUBCLASS_NVME || info->prog_if != nvme::PCI_PROGIF_NVME) {
+        continue;
+      }
+
+      auto claimed = pci.claim(info->bdf);
+      if (!claimed) {
+        continue;
+      }
+
+      auto ctrl = nvme::NvmeController::create(std::move(*claimed), *info,
+                                               static_cast<std::uint32_t>(controllers.size()));
+      if (!ctrl) {
+        continue;
+      }
+
+      auto* ctrl_ptr = new (std::nothrow_t{}) nvme::NvmeController(std::move(*ctrl));
+      if (ctrl_ptr == nullptr || !controllers.push_back(ctrl_ptr)) {
+        delete ctrl_ptr;
+        return std::unexpected(sys::Error::OutOfMemory);
+      }
+
+      auto nss = ctrl_ptr->namespaces();
+      if (nss.empty()) {
+        continue;
+      }
+
+      auto* ns_be = new (std::nothrow_t{}) nvme::NvmeNamespaceBackend{ctrl_ptr, nss[0]};
+      if (ns_be == nullptr || !backends.push_back(ns_be)) {
+        delete ns_be;
+        return std::unexpected(sys::Error::OutOfMemory);
+      }
+    }
+
+    if (backends.size() < min_disks) {
+      return std::unexpected(sys::Error::NotFound);
+    }
+
+    return {};
+  }
+
+  void shutdown() noexcept {
+    // Destroy NVMe backends and controllers before pci.elf exits so IRQ/bus-master teardown works.
+    for (auto* b : backends) {
+      delete b;
+    }
+    backends.clear();
+
+    for (auto* c : controllers) {
+      delete c;
+    }
+    controllers.clear();
+
+    if (!m_pci_ep.is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, m_pci_ep);
+      m_pci_ep = sys::NULL_CAP;
+    }
+
+    if (!m_pci_proc.process.is_null()) {
+      auto pid = sys::proc::id(m_pci_proc.process);
+      (void)sys::proc::exit(0, m_pci_proc.process);
+      if (pid) {
+        (void)sys::proc::wait(*pid);
+      }
+      (void)sys::cap::remove(sys::NULL_CAP, m_pci_proc.thread);
+      (void)sys::cap::remove(sys::NULL_CAP, m_pci_proc.process);
+      m_pci_proc = {};
+    }
+
+    if (!m_reg_ep.is_null()) {
+      (void)sys::cap::revoke(sys::NULL_CAP, m_reg_ep);
+      (void)sys::cap::remove(sys::NULL_CAP, m_reg_ep);
+      m_reg_ep = sys::NULL_CAP;
+    }
+    if (!m_fault_ep.is_null()) {
+      (void)sys::cap::revoke(sys::NULL_CAP, m_fault_ep);
+      (void)sys::cap::remove(sys::NULL_CAP, m_fault_ep);
+      m_fault_ep = sys::NULL_CAP;
+    }
+
+    if (m_reg_thread.joinable()) {
+      (void)m_reg_thread.join();
+    }
+    if (m_fault_thread.joinable()) {
+      (void)m_fault_thread.join();
+    }
+
+    delete m_registry;
+    m_registry = nullptr;
+  }
+};
+
+class BlkMgrHarness {
+  sys::CapId m_probe_notif{sys::NULL_CAP};
+  blk_mgr::BlockManagerService* m_svc{nullptr};
+  std::atomic<bool> m_stop{false};
+  rt::Thread m_rpc_thread{};
+  rt::Thread m_probe_thread{};
+
+ public:
+  sys::CapId ep{sys::NULL_CAP};
+
+  BlkMgrHarness() noexcept = default;
+  BlkMgrHarness(const BlkMgrHarness&) = delete;
+  BlkMgrHarness& operator=(const BlkMgrHarness&) = delete;
+  ~BlkMgrHarness() noexcept { shutdown(); }
+
+  [[nodiscard]] sys::Result<void> start() noexcept {
+    auto ep_r = sys::cap::create_endpoint();
+    auto notif_r = sys::cap::create_notification();
+    if (!ep_r || !notif_r) {
+      if (ep_r) (void)sys::cap::remove(sys::NULL_CAP, *ep_r);
+      if (notif_r) (void)sys::cap::remove(sys::NULL_CAP, *notif_r);
+      return std::unexpected(sys::Error::OutOfMemory);
+    }
+    ep = *ep_r;
+    m_probe_notif = *notif_r;
+
+    m_svc = new (std::nothrow_t{}) blk_mgr::BlockManagerService{m_probe_notif};
+    if (m_svc == nullptr) {
+      return std::unexpected(sys::Error::OutOfMemory);
+    }
+
+    auto rpc_th = rt::Thread::spawn(
+        "nv-bm-rpc",
+        [](void* raw) noexcept {
+          auto* self = static_cast<BlkMgrHarness*>(raw);
+          rt::rpc::Server srv{self->ep};
+          (void)srv.run(
+              [self](const rt::rpc::Request& r) noexcept { return self->m_svc->handle(r); });
+        },
+        this);
+    auto prb_th = rt::Thread::spawn(
+        "nv-bm-prb",
+        [](void* raw) noexcept {
+          auto* self = static_cast<BlkMgrHarness*>(raw);
+          while (!self->m_stop.load(std::memory_order_acquire)) {
+            (void)sys::ipc::wait(self->m_probe_notif, 50'000'000ull);
+            if (self->m_stop.load(std::memory_order_acquire)) {
+              break;
+            }
+            self->m_svc->probe_pending_disks();
+          }
+        },
+        this);
+    if (!rpc_th || !prb_th) {
+      m_stop.store(true, std::memory_order_release);
+      if (!m_probe_notif.is_null()) (void)sys::ipc::signal(m_probe_notif);
+      if (rpc_th) (void)rpc_th->join();
+      if (prb_th) (void)prb_th->join();
+      return std::unexpected(sys::Error::OutOfMemory);
+    }
+
+    m_rpc_thread = std::move(*rpc_th);
+    m_probe_thread = std::move(*prb_th);
+    return {};
+  }
+
+  void shutdown() noexcept {
+    m_stop.store(true, std::memory_order_release);
+    if (!m_probe_notif.is_null()) {
+      (void)sys::ipc::signal(m_probe_notif);
+    }
+    if (!ep.is_null()) {
+      (void)sys::cap::revoke(sys::NULL_CAP, ep);
+      (void)sys::cap::remove(sys::NULL_CAP, ep);
+      ep = sys::NULL_CAP;
+    }
+    if (m_rpc_thread.joinable()) {
+      (void)m_rpc_thread.join();
+    }
+    if (m_probe_thread.joinable()) {
+      (void)m_probe_thread.join();
+    }
+    if (!m_probe_notif.is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, m_probe_notif);
+      m_probe_notif = sys::NULL_CAP;
+    }
+    delete m_svc;
+    m_svc = nullptr;
+  }
+};
+
+struct NvmeSoakServer {
+  orbis_srv::BlkTransport transport;
+  orbis_srv::PageCache cache{};
+  orbis_srv::Runtime runtime{};
+  orbis_srv::Backend backend;
+  sys::CapId fs_ep{sys::NULL_CAP};
+  sys::CapId pager_ep{sys::NULL_CAP};
+  sys::CapId admin_ep{sys::NULL_CAP};
+  sys::CapId bell{sys::NULL_CAP};
+  sys::CapId hotplug_notif{sys::NULL_CAP};
+  vfs_server::FsServer* fs_server{nullptr};
+  orbis_srv::OrbisDispatcher* dispatcher{nullptr};
+  rt::Thread w0{};
+  rt::Thread w1{};
+  rt::Thread wp{};
+  rt::Thread wa{};
+  rt::Thread wm{};
+
+  NvmeSoakServer(orbis_srv::BlkTransport&& t, sys::CapId fep, sys::CapId pep, sys::CapId aep,
+                 sys::CapId bl, sys::CapId hp) noexcept
+      : transport(std::move(t)),
+        backend(transport, cache, runtime),
+        fs_ep(fep),
+        pager_ep(pep),
+        admin_ep(aep),
+        bell(bl),
+        hotplug_notif(hp) {}
+
+  void stop_and_sync() noexcept {
+    if (dispatcher != nullptr) {
+      dispatcher->stop_maintenance();
+    }
+    if (wm.joinable()) {
+      (void)wm.join();
+    }
+    if (dispatcher != nullptr) {
+      dispatcher->close_all_snapshot_mounts();
+    }
+
+    for (sys::CapId* c : {&fs_ep, &pager_ep, &admin_ep}) {
+      if (!c->is_null()) {
+        (void)sys::cap::revoke(sys::NULL_CAP, *c);
+        (void)sys::cap::remove(sys::NULL_CAP, *c);
+        *c = sys::NULL_CAP;
+      }
+    }
+
+    for (rt::Thread* th : {&w0, &w1, &wp, &wa}) {
+      if (th->joinable()) {
+        (void)th->join();
+      }
+    }
+
+    delete dispatcher;
+    dispatcher = nullptr;
+    delete fs_server;
+    fs_server = nullptr;
+    (void)backend.shutdown_sync();
+
+    if (!bell.is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, bell);
+      bell = sys::NULL_CAP;
+    }
+    if (!hotplug_notif.is_null()) {
+      (void)sys::cap::remove(sys::NULL_CAP, hotplug_notif);
+      hotplug_notif = sys::NULL_CAP;
+    }
+  }
+
+  ~NvmeSoakServer() noexcept { stop_and_sync(); }
+};
+
+[[nodiscard]] std::optional<rt::blk::DeviceInfo> wait_for_orbis_partition(
+    rt::blk::ManagerClient mgr, std::uint64_t timeout_ns,
+    const std::array<std::uint8_t, 16>* exclude_guid = nullptr) noexcept {
+  std::uint64_t deadline = sys::time::now() + timeout_ns;
+  while (sys::time::now() < deadline) {
+    std::uint32_t cursor = 0;
+    while (true) {
+      auto page = mgr.list_devices(cursor);
+      if (!page || page->count == 0) {
+        break;
+      }
+      for (std::uint32_t i = 0; i < page->count; ++i) {
+        const auto& d = page->entries[i];
+        if (!orbis_srv::is_orbis_partition(d)) {
+          continue;
+        }
+        if (exclude_guid != nullptr && d.unique_guid == *exclude_guid) {
+          continue;
+        }
+        return d;
+      }
+      cursor += page->count;
+      if (cursor >= page->total) {
+        break;
+      }
+    }
+    (void)sys::time::sleep_for(5'000'000ull);
+  }
+  return std::nullopt;
+}
+}  // namespace
+
+KTEST(OrbisServer, nvme_multidisk_end_to_end_soak) {
+  const auto* bi = rt::boot_info();
+  if (bi == nullptr || bi->pci_config_count == 0 || bi->initrd.is_null()) {
+    KTEST_SKIP("no ECAM or initrd on this machine");
+  }
+
+  NvmePciHarness nvme_pci;
+  auto nv_start = nvme_pci.start(*bi, 2);
+  if (!nv_start) {
+    KTEST_SKIP("fewer than 2 NVMe disks attached");
+  }
+
+  auto drv0 = BlkHarness::start(*nvme_pci.backends[0], "nv-drv-0");
+  auto drv1 = BlkHarness::start(*nvme_pci.backends[1], "nv-drv-1");
+  KREQUIRE_OK(drv0);
+  KREQUIRE_OK(drv1);
+  DeleteGuard<BlkHarness> drv0_guard{*drv0};
+  DeleteGuard<BlkHarness> drv1_guard{*drv1};
+
+  BlkMgrHarness mgr_h;
+  KREQUIRE_OK(mgr_h.start());
+  rt::blk::ManagerClient mgr_admin{mgr_h.ep};
+
+  constexpr std::uint64_t DRV0_BADGE = 701;
+  constexpr std::uint64_t DRV1_BADGE = 702;
+  auto mgr_cap0 = sys::cap::mint(sys::NULL_CAP, mgr_h.ep, sys::NULL_CAP,
+                                 sys::CapRights::ClientCall | sys::CapRights::Grant, DRV0_BADGE);
+  auto mgr_cap1 = sys::cap::mint(sys::NULL_CAP, mgr_h.ep, sys::NULL_CAP,
+                                 sys::CapRights::ClientCall | sys::CapRights::Grant, DRV1_BADGE);
+  KREQUIRE_OK(mgr_cap0);
+  KREQUIRE_OK(mgr_cap1);
+  rt::UniqueCap mgr_c0{*mgr_cap0};
+  rt::UniqueCap mgr_c1{*mgr_cap1};
+
+  // Register primary NVMe disk and wait for its Orbis GPT partition to appear.
+  std::array<std::uint32_t, 1> local0{(*drv0)->dev_id};
+  auto reg0 = rt::blk::ManagerClient{mgr_c0.get()}.register_driver((*drv0)->ep, local0);
+  KREQUIRE_OK(reg0);
+  auto part0 = wait_for_orbis_partition(mgr_admin, 5'000'000'000ull);
+  KREQUIRE(part0.has_value());
+
+  auto opened0 = mgr_admin.open_device(part0->device_id);
+  KREQUIRE_OK(opened0);
+  auto tr0 = orbis_srv::BlkTransport::open(*opened0);
+  KREQUIRE_OK(tr0);
+
+  auto fep = sys::cap::create_endpoint();
+  auto pep = sys::cap::create_endpoint();
+  auto aep = sys::cap::create_endpoint();
+  auto bl = sys::cap::create_notification();
+  auto hp = sys::cap::create_notification();
+  KREQUIRE(fep && pep && aep && bl && hp);
+
+  auto* srv = new (std::nothrow_t{}) NvmeSoakServer(std::move(*tr0), *fep, *pep, *aep, *bl, *hp);
+  KREQUIRE(srv != nullptr);
+  DeleteGuard<NvmeSoakServer> srv_guard{srv};
+
+  orbis::FormatOptions fmt{
+      .label = "orbis-nvme-soak",
+      .segment_bytes = orbis::MIN_SEGMENT_BYTES,
+      .compression = orbis::CompressionCodec::Lz4,
+      .meta_redundancy = orbis::RedundancyProfile::DupMeta,
+  };
+  KREQUIRE(srv->backend.format(fmt).has_value());
+  KREQUIRE(srv->backend.mount().has_value());
+
+  orbis_srv::MaintenanceConfig mcfg{
+      .tick_ns = 15'000'000ull,
+      .sleep_slice_ns = 5'000'000ull,
+      .checkpoint_interval_ticks = 2,
+      .gc_interval_ticks = 2,
+      .dedup_interval_ticks = 2,
+      .scrub_interval_ticks = 3,
+      .tier_migrate_interval_ticks = 4,
+      .gc_max_relocate_blocks = 32,
+      .dedup_max_extents = 32,
+      .scrub_max_extents = 64,
+      .tier_migrate_max_extents = 16,
+      .tier_migrate_max_blocks = 64,
+      .auto_mem_pressure = false,
+  };
+
+  srv->fs_server = new (std::nothrow_t{}) vfs_server::FsServer(srv->backend, srv->bell);
+  srv->dispatcher = new (std::nothrow_t{})
+      orbis_srv::OrbisDispatcher(*srv->fs_server, srv->backend, srv->cache, srv->runtime, mcfg);
+  KREQUIRE(srv->fs_server != nullptr && srv->dispatcher != nullptr);
+
+  auto watch_id = mgr_admin.watch_devices(srv->hotplug_notif);
+  KREQUIRE_OK(watch_id);
+  srv->dispatcher->set_hotplug_source(mgr_h.ep, *part0, srv->hotplug_notif);
+
+  auto g0 = rt::Thread::spawn(
+      "ofs-nv-g0",
+      [](void* raw) noexcept {
+        auto* s = static_cast<NvmeSoakServer*>(raw);
+        rt::rpc::Server r{s->fs_ep, s->bell};
+        (void)r.run(
+            [s](const rt::rpc::Request& req) noexcept {
+              return s->dispatcher->handle_general_rpc(req);
+            },
+            [s](std::uint64_t b) noexcept { s->dispatcher->handle_doorbell(b); });
+      },
+      srv);
+  auto g1 = rt::Thread::spawn(
+      "ofs-nv-g1",
+      [](void* raw) noexcept {
+        auto* s = static_cast<NvmeSoakServer*>(raw);
+        rt::rpc::Server r{s->fs_ep, sys::NULL_CAP};
+        (void)r.run(
+            [s](const rt::rpc::Request& req) noexcept {
+              return s->dispatcher->handle_general_rpc(req);
+            },
+            [](std::uint64_t) noexcept {});
+      },
+      srv);
+  auto pg = rt::Thread::spawn(
+      "ofs-nv-pg",
+      [](void* raw) noexcept {
+        auto* s = static_cast<NvmeSoakServer*>(raw);
+        rt::rpc::Server r{s->pager_ep, sys::NULL_CAP};
+        (void)r.run(
+            [s](const rt::rpc::Request& req) noexcept {
+              return s->dispatcher->handle_pager_rpc(req);
+            },
+            [](std::uint64_t) noexcept {});
+      },
+      srv);
+  auto ad = rt::Thread::spawn(
+      "ofs-nv-ad",
+      [](void* raw) noexcept {
+        auto* s = static_cast<NvmeSoakServer*>(raw);
+        rt::rpc::Server r{s->admin_ep, sys::NULL_CAP};
+        (void)r.run(
+            [s](const rt::rpc::Request& req) noexcept {
+              return s->dispatcher->handle_admin_rpc(req);
+            },
+            [](std::uint64_t) noexcept {});
+      },
+      srv);
+  auto mt = rt::Thread::spawn(
+      "ofs-nv-mt",
+      [](void* raw) noexcept {
+        static_cast<NvmeSoakServer*>(raw)->dispatcher->run_maintenance_loop();
+      },
+      srv);
+  KREQUIRE(g0 && g1 && pg && ad && mt);
+  srv->w0 = std::move(*g0);
+  srv->w1 = std::move(*g1);
+  srv->wp = std::move(*pg);
+  srv->wa = std::move(*ad);
+  srv->wm = std::move(*mt);
+
+  orbis_srv::AdminClient adm{srv->admin_ep};
+
+  // Phase 1: Live NVMe secondary disk hotplug attach via blk_mgr notification.
+  std::array<std::uint32_t, 1> local1{(*drv1)->dev_id};
+  auto reg1 = rt::blk::ManagerClient{mgr_c1.get()}.register_driver((*drv1)->ep, local1);
+  KREQUIRE_OK(reg1);
+
+  auto wait_dev_state = [&](orbis::DeviceState expected, std::uint64_t timeout_ns) noexcept {
+    std::uint64_t deadline = sys::time::now() + timeout_ns;
+    while (sys::time::now() < deadline) {
+      auto di = adm.get_device_info(1);
+      if (di && di->state == expected) {
+        return true;
+      }
+      (void)sys::time::sleep_for(5'000'000ull);
+    }
+    return false;
+  };
+
+  KREQUIRE(wait_dev_state(orbis::DeviceState::Online, 5'000'000'000ull));
+  KEXPECT_EQ(adm.device_count().value(), 2u);
+  auto st_hp = adm.get_stats();
+  KREQUIRE_OK(st_hp);
+  KEXPECT(st_hp->dispatcher.maint.hotplug_events >= 1u);
+
+  // Phase 2: Prepare dedup targets, mapped backing_vmo target, and pager target.
+  auto setup_cap = mint_client(srv->fs_ep, 801);
+  auto io_cap = mint_client(srv->fs_ep, 802);
+  auto vmo_cap = mint_client(srv->fs_ep, 803);
+  auto pager_cap = mint_client(srv->pager_ep, 804);
+  KREQUIRE(setup_cap && io_cap && vmo_cap && pager_cap);
+  rt::vfs::FsClient setup_cli{setup_cap->get()};
+
+  KREQUIRE_OK(setup_cli.mkdir("/dedup"));
+  auto dd = setup_cli.open("/dedup", rt::vfs::Rights::Read | rt::vfs::Rights::Stat);
+  KREQUIRE_OK(dd);
+  orbis::StoragePolicyVal dpol{};
+  dpol.mask = orbis::PolicyFieldMask::DedupOptIn | orbis::PolicyFieldMask::Compression;
+  dpol.dedup_opt_in = 1;
+  dpol.compression = orbis::CompressionCodec::Lz4;
+  KREQUIRE_OK(adm.set_storage_policy(dd->stat.node_id, dpol));
+  KREQUIRE_OK(setup_cli.close(dd->handle_id));
+
+  {
+    auto sh = rt::vfs::SharedBuffer::create(setup_cap->get(), 32 * 1024, /*writable=*/true);
+    KREQUIRE_OK(sh);
+    fill_seq(sh->bytes(), 0x33);
+    auto da = setup_cli.open("/dedup/a.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                             rt::vfs::OpenDisposition::CreateNew);
+    auto db = setup_cli.open("/dedup/b.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                             rt::vfs::OpenDisposition::CreateNew);
+    KREQUIRE_OK(da);
+    KREQUIRE_OK(db);
+    KREQUIRE_EQ(setup_cli.write_vmo(da->handle_id, sh->buf_id(), 0, 0, 32 * 1024).value(),
+                32 * 1024);
+    KREQUIRE_EQ(setup_cli.write_vmo(db->handle_id, sh->buf_id(), 0, 0, 32 * 1024).value(),
+                32 * 1024);
+    KREQUIRE_OK(setup_cli.close(da->handle_id));
+    KREQUIRE_OK(setup_cli.close(db->handle_id));
+    sh->close();
+  }
+
+  constexpr std::size_t PG = sys::PAGE_SIZE;
+  auto coh_f = setup_cli.open("/soak_vmo.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                              rt::vfs::OpenDisposition::CreateNew);
+  KREQUIRE_OK(coh_f);
+  std::array<std::byte, 3 * PG> coh_init{};
+  coh_init.fill(std::byte{0x41});
+  for (std::size_t off = 0; off < coh_init.size(); off += 256) {
+    std::size_t chunk = std::min<std::size_t>(256, coh_init.size() - off);
+    KREQUIRE_EQ(
+        setup_cli.write_inline(coh_f->handle_id, off, std::span{coh_init}.subspan(off, chunk))
+            .value(),
+        chunk);
+  }
+  auto bv = setup_cli.get_backing_vmo(coh_f->handle_id, rt::vfs::Rights::Read);
+  KREQUIRE_OK(bv);
+  rt::UniqueCap bv_guard{bv->vmo};
+  KREQUIRE_EQ(bv->vmo_pages, 3u);
+  auto mapped = sys::mem::map_object(bv->vmo, sys::AccessFlags::Read, 0, bv->vmo_pages);
+  KREQUIRE_OK(mapped);
+  const volatile auto* view = static_cast<const volatile std::byte*>(*mapped);
+  KREQUIRE_EQ(view[0], std::byte{0x41});
+  KREQUIRE_EQ(view[PG], std::byte{0x41});
+
+  std::array<std::byte, 16 * 1024> pager_pat{};
+  fill_seq(pager_pat, 0x5A);
+  {
+    auto pf =
+        setup_cli.open("/pager_target.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                       rt::vfs::OpenDisposition::CreateNew);
+    KREQUIRE_OK(pf);
+    auto sh = rt::vfs::SharedBuffer::create(setup_cap->get(), pager_pat.size(), /*writable=*/true);
+    KREQUIRE_OK(sh);
+    std::memcpy(sh->bytes().data(), pager_pat.data(), pager_pat.size());
+    KREQUIRE_EQ(setup_cli.write_vmo(pf->handle_id, sh->buf_id(), 0, 0, pager_pat.size()).value(),
+                pager_pat.size());
+    KREQUIRE_OK(setup_cli.close(pf->handle_id));
+    sh->close();
+  }
+  KREQUIRE_OK(setup_cli.sync(0));
+
+  // Verify isolated pager lane rejects mutating operations.
+  rt::vfs::FsClient pager_check{pager_cap->get()};
+  KEXPECT_ERROR(pager_check.mkdir("/pager_denied"), sys::Error::PermissionDenied);
+
+  // Concurrent soak: VFS I/O + mapped backing_vmo shootdowns + Pager lane +
+  // Admin/Pressure/GC/Scrub.
+  struct IoCtx {
+    sys::CapId ep;
+    std::atomic<bool> ok{true};
+    std::uint32_t iters{0};
+  };
+  struct VmoCtx {
+    sys::CapId ep;
+    const volatile std::byte* view;
+    std::atomic<bool> ok{true};
+    std::uint32_t iters{0};
+  };
+  struct PagerCtx {
+    sys::CapId ep;
+    const std::array<std::byte, 16 * 1024>* expected;
+    std::atomic<bool>* stop;
+    std::atomic<bool> ok{true};
+    std::uint32_t ops{0};
+    std::uint64_t max_op_ns{0};
+  };
+  struct AdminCtx {
+    sys::CapId ep;
+    std::atomic<bool>* stop;
+    std::atomic<bool> ok{true};
+    std::uint32_t scrub_errors{0};
+  };
+
+  std::atomic<bool> stop_soak{false};
+  IoCtx io_ctx{io_cap->get()};
+  VmoCtx vmo_ctx{vmo_cap->get(), view};
+  PagerCtx pgr_ctx{pager_cap->get(), &pager_pat, &stop_soak};
+  AdminCtx adm_ctx{srv->admin_ep, &stop_soak};
+
+  auto io_th = rt::Thread::spawn(
+      "nv-vfs-io",
+      [](void* raw) noexcept {
+        auto* ctx = static_cast<IoCtx*>(raw);
+        rt::vfs::FsClient cli{ctx->ep};
+        auto sh = rt::vfs::SharedBuffer::create(ctx->ep, 8192, /*writable=*/true);
+        if (!sh) {
+          ctx->ok.store(false, std::memory_order_release);
+          return;
+        }
+        std::array<std::byte, 256> inl{};
+        std::array<std::byte, 256> rd{};
+        for (std::uint32_t i = 0; i < 16; ++i) {
+          const char* path = (i & 1u) ? "/soak_b.bin" : "/soak_a.bin";
+          auto f = cli.open(path, rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                            rt::vfs::OpenDisposition::OpenOrCreate);
+          if (!f) {
+            ctx->ok.store(false, std::memory_order_release);
+            break;
+          }
+          std::uint8_t seed = static_cast<std::uint8_t>(0x10u + i * 7u);
+          fill_seq(sh->bytes(), seed);
+          auto wv = cli.write_vmo(f->handle_id, sh->buf_id(), 0, 0, sh->bytes().size());
+          fill_seq(inl, static_cast<std::uint8_t>(seed ^ 0xFFu));
+          auto wi = cli.write_inline(f->handle_id, 4096, inl);
+          auto ri = cli.read_inline(f->handle_id, 4096, rd);
+          auto tr = cli.truncate(f->handle_id, 4096 + inl.size());
+          auto rv = cli.read_vmo(f->handle_id, sh->buf_id(), 0, 0, 4096);
+          if (!wv || *wv != sh->bytes().size() || !wi || *wi != inl.size() || !ri ||
+              *ri != inl.size() || std::memcmp(rd.data(), inl.data(), inl.size()) != 0 || !tr ||
+              !rv || *rv != 4096) {
+            ctx->ok.store(false, std::memory_order_release);
+            (void)cli.close(f->handle_id);
+            break;
+          }
+          std::array<std::byte, 4096> chk{};
+          fill_seq(chk, seed);
+          if (std::memcmp(sh->bytes().data(), chk.data(), 4096) != 0) {
+            ctx->ok.store(false, std::memory_order_release);
+            (void)cli.close(f->handle_id);
+            break;
+          }
+          if (!cli.close(f->handle_id)) {
+            ctx->ok.store(false, std::memory_order_release);
+            break;
+          }
+          if ((i % 4u) == 3u) {
+            if (!cli.unlink(path)) {
+              ctx->ok.store(false, std::memory_order_release);
+              break;
+            }
+          }
+          ++ctx->iters;
+        }
+        sh->close();
+      },
+      &io_ctx);
+
+  auto vmo_th = rt::Thread::spawn(
+      "nv-vmo-sd",
+      [](void* raw) noexcept {
+        auto* ctx = static_cast<VmoCtx*>(raw);
+        rt::vfs::FsClient cli{ctx->ep};
+        auto f = cli.open("/soak_vmo.bin", rt::vfs::Rights::ReadWrite | rt::vfs::Rights::Stat,
+                          rt::vfs::OpenDisposition::OpenExisting);
+        if (!f) {
+          ctx->ok.store(false, std::memory_order_release);
+          return;
+        }
+        std::array<std::byte, 64> pat{};
+        for (std::uint32_t i = 0; i < 24; ++i) {
+          std::byte b{static_cast<std::uint8_t>(0x60u + (i & 0x3Fu))};
+          pat.fill(b);
+          if ((i & 1u) == 0u) {
+            if (!cli.write_inline(f->handle_id, 0, pat) || ctx->view[0] != b ||
+                ctx->view[63] != b) {
+              ctx->ok.store(false, std::memory_order_release);
+              break;
+            }
+          } else {
+            auto tx = cli.tx_begin();
+            if (!tx || !cli.tx_stage_write_inline(*tx, f->handle_id, PG, pat) ||
+                !cli.tx_commit(*tx) || ctx->view[PG] != b || ctx->view[PG + 63] != b) {
+              ctx->ok.store(false, std::memory_order_release);
+              break;
+            }
+          }
+          ++ctx->iters;
+        }
+        (void)cli.close(f->handle_id);
+      },
+      &vmo_ctx);
+
+  auto pgr_th = rt::Thread::spawn(
+      "nv-pager",
+      [](void* raw) noexcept {
+        auto* ctx = static_cast<PagerCtx*>(raw);
+        rt::vfs::FsClient cli{ctx->ep};
+        auto f = cli.open("/pager_target.bin", rt::vfs::Rights::Read | rt::vfs::Rights::Stat,
+                          rt::vfs::OpenDisposition::OpenExisting);
+        if (!f) {
+          ctx->ok.store(false, std::memory_order_release);
+          return;
+        }
+        std::array<std::byte, 256> rd{};
+        while (ctx->ops < 32 || !ctx->stop->load(std::memory_order_acquire)) {
+          std::size_t off = (static_cast<std::size_t>(ctx->ops) * 256u) % ctx->expected->size();
+          std::uint64_t t0 = sys::time::now();
+          auto r = cli.read_inline(f->handle_id, off, rd);
+          std::uint64_t dt = sys::time::now() - t0;
+          if (dt > ctx->max_op_ns) {
+            ctx->max_op_ns = dt;
+          }
+          if (!r || *r != rd.size() ||
+              std::memcmp(rd.data(), ctx->expected->data() + off, rd.size()) != 0) {
+            ctx->ok.store(false, std::memory_order_release);
+            break;
+          }
+          if ((ctx->ops % 8u) == 0u) {
+            if (!cli.stat_handle(f->handle_id)) {
+              ctx->ok.store(false, std::memory_order_release);
+              break;
+            }
+          }
+          ++ctx->ops;
+        }
+        (void)cli.close(f->handle_id);
+      },
+      &pgr_ctx);
+
+  auto adm_th = rt::Thread::spawn(
+      "nv-admin",
+      [](void* raw) noexcept {
+        auto* ctx = static_cast<AdminCtx*>(raw);
+        orbis_srv::AdminClient a{ctx->ep};
+        constexpr std::array<orbis::MemoryPressure, 4> levels{
+            orbis::MemoryPressure::Low,
+            orbis::MemoryPressure::Medium,
+            orbis::MemoryPressure::Critical,
+            orbis::MemoryPressure::None,
+        };
+        for (int round = 0; round < 2; ++round) {
+          for (auto lvl : levels) {
+            if (!a.memory_pressure(lvl)) {
+              ctx->ok.store(false, std::memory_order_release);
+              ctx->stop->store(true, std::memory_order_release);
+              return;
+            }
+          }
+          auto gc = a.gc_segments(orbis_srv::GcReq{
+              .max_segments = 1,
+              .max_relocate_blocks = 32,
+              .min_free_percent = 0,
+              .relocate_metadata = 1,
+              .checkpoint = 1,
+          });
+          auto dd = a.dedup_scan(32);
+          auto sc = a.scrub(orbis_srv::ScrubReq{
+              .max_extents = 64,
+              .verify_data_checksums = 1,
+              .verify_snapshots = 0,
+              .bypass_cache = 1,
+          });
+          if (!gc || !dd || !sc) {
+            ctx->ok.store(false, std::memory_order_release);
+            ctx->stop->store(true, std::memory_order_release);
+            return;
+          }
+          ctx->scrub_errors += static_cast<std::uint32_t>(sc->checksum_errors);
+        }
+        ctx->stop->store(true, std::memory_order_release);
+      },
+      &adm_ctx);
+
+  KREQUIRE(io_th && vmo_th && pgr_th && adm_th);
+  KEXPECT_OK(io_th->join());
+  KEXPECT_OK(vmo_th->join());
+  KEXPECT_OK(adm_th->join());
+  stop_soak.store(true, std::memory_order_release);
+  KEXPECT_OK(pgr_th->join());
+
+  KEXPECT(io_ctx.ok.load());
+  KEXPECT_EQ(io_ctx.iters, 16u);
+  KEXPECT(vmo_ctx.ok.load());
+  KEXPECT_EQ(vmo_ctx.iters, 24u);
+  KEXPECT(pgr_ctx.ok.load());
+  KEXPECT(pgr_ctx.ops >= 32u);
+  KEXPECT(pgr_ctx.max_op_ns < 5'000'000'000ull);
+  KEXPECT(adm_ctx.ok.load());
+  KEXPECT_EQ(adm_ctx.scrub_errors, 0u);
+
+  auto st_mid = adm.get_stats();
+  KREQUIRE_OK(st_mid);
+  KEXPECT(st_mid->dispatcher.pager_ops >= 32u);
+  KEXPECT(st_mid->dispatcher.high_priority_grants >= 32u);
+  KEXPECT(st_mid->dispatcher.backing_vmo_shootdowns > 0u);
+  KEXPECT(st_mid->dispatcher.maint.ticks >= 1u);
+
+  // Phase 3: Live NVMe hot-unplug -> primary stays readable -> re-arrival -> evacuate -> remove.
+  KREQUIRE_OK(mgr_admin.release_owner(DRV1_BADGE));
+  KREQUIRE(wait_dev_state(orbis::DeviceState::Offline, 5'000'000'000ull));
+
+  // Verify primary data remains intact while secondary NVMe disk is offline.
+  {
+    auto pf = setup_cli.open("/pager_target.bin", rt::vfs::Rights::Read | rt::vfs::Rights::Stat,
+                             rt::vfs::OpenDisposition::OpenExisting);
+    KREQUIRE_OK(pf);
+    std::array<std::byte, 256> rd{};
+    KREQUIRE_EQ(setup_cli.read_inline(pf->handle_id, 0, rd).value(), rd.size());
+    KEXPECT(std::memcmp(rd.data(), pager_pat.data(), rd.size()) == 0);
+    KREQUIRE_OK(setup_cli.close(pf->handle_id));
+  }
+
+  // Hot-reinsert secondary NVMe disk and verify auto-reonline.
+  auto reg1_re = rt::blk::ManagerClient{mgr_c1.get()}.register_driver((*drv1)->ep, local1);
+  KREQUIRE_OK(reg1_re);
+  KREQUIRE(wait_dev_state(orbis::DeviceState::Online, 5'000'000'000ull));
+
+  // Evacuate a segment and then evacuate + remove the secondary NVMe device.
+  auto ev_seg = adm.evacuate_segment(0, /*relocate_metadata=*/true, /*checkpoint=*/true);
+  KREQUIRE_OK(ev_seg);
+  auto ev_dev = adm.evacuate_device(1);
+  KREQUIRE_OK(ev_dev);
+  KEXPECT(ev_dev->completed);
+  KREQUIRE_OK(adm.remove_device(1));
+  KEXPECT_EQ(adm.device_count().value(), 1u);
+
+  // Phase 4: Clean teardown and full fsck().
+  (void)sys::mem::unmap(*mapped);
+  KREQUIRE_OK(setup_cli.close(coh_f->handle_id));
+  bv_guard.reset();
+  pager_cap->reset();
+  vmo_cap->reset();
+  io_cap->reset();
+  setup_cap->reset();
+  KREQUIRE_OK(mgr_admin.unwatch_devices(*watch_id));
+  srv->stop_and_sync();
+  KEXPECT(srv->backend.volume().fsck().has_value());
 }
 }  // namespace user::testing

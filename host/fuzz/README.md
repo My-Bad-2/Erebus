@@ -1,6 +1,7 @@
 # Host Fuzzing Suite (libFuzzer + ASan + UBSan)
 
-Standalone host build for fuzzing Orbis (`liborbis`), `common/crypto`, LZ4, `FsVerity`, `libvfs-server`, `user/vfs`, and `user/orbis`.
+Host build for fuzzing Orbis (`liborbis`), `common/crypto`, LZ4, `FsVerity`, `libvfs-server`, `user/vfs`, and `user/orbis`.
+Sanitizer and libFuzzer flags are scoped strictly to `host/fuzz/` and never leak to non-fuzz host or bare-metal targets.
 
 ## Targets
 
@@ -15,9 +16,25 @@ Standalone host build for fuzzing Orbis (`liborbis`), `common/crypto`, LZ4, `FsV
 
 ## Configure and Build
 
+Standalone (`build-fuzz/`):
+
 ```bash
-cmake -S host -B build-fuzz -G Ninja -DCMAKE_CXX_COMPILER=clang++
+cmake -S host/fuzz -B build-fuzz -G Ninja -DCMAKE_CXX_COMPILER=clang++
 ninja -C build-fuzz
+```
+
+Via `host/` (binaries in `build-host/fuzz/`):
+
+```bash
+cmake -S host -B build-host -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DHOST_FUZZ=ON
+ninja -C build-host
+```
+
+Via the root build (binaries in `build/host/fuzz/`):
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/ToolchainClang.cmake -DHOST_FUZZ=ON
+ninja -C build
 ```
 
 Optional cached flags:
@@ -31,6 +48,8 @@ Optional cached flags:
 ./build-fuzz/seed_gen host/fuzz/corpus
 MAX_TIME=15 ./host/fuzz/run_all.sh
 ```
+
+If built via `host/` or root with `-DHOST_FUZZ=ON`, pass `BUILD_DIR=build-host/fuzz` or `BUILD_DIR=build/host/fuzz` to `host/fuzz/run_all.sh`.
 
 Run a single target:
 

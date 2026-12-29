@@ -2,6 +2,9 @@
 set -euo pipefail
 
 BUILD_DIR="${BUILD_DIR:-build-fuzz}"
+if [[ ! -x "${BUILD_DIR}/seed_gen" && -x "${BUILD_DIR}/fuzz/seed_gen" ]]; then
+  BUILD_DIR="${BUILD_DIR}/fuzz"
+fi
 CORPUS_DIR="${CORPUS_DIR:-host/fuzz/corpus}"
 MAX_TIME="${MAX_TIME:-10}"
 CRASH_DIR="${CRASH_DIR:-${BUILD_DIR}/crashes}"

@@ -2,8 +2,7 @@ cmake_minimum_required(VERSION 4.5)
 
 project(ErebusScalarCrypto LANGUAGES CXX)
 
-set(EREBUS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
-set(HOST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set(EREBUS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -69,8 +68,8 @@ target_sources(
   simd_scalar
   PUBLIC
     FILE_SET CXX_MODULES
-      BASE_DIRS "${HOST_DIR}/shims/simd_scalar"
-      FILES "${HOST_DIR}/shims/simd_scalar/simd.cppm"
+      BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
+      FILES "${CMAKE_CURRENT_SOURCE_DIR}/simd.cppm"
 )
 target_link_libraries(simd_scalar PRIVATE scalar_san PUBLIC kbase)
 
@@ -92,8 +91,8 @@ target_sources(
 )
 target_link_libraries(crypto_scalar PRIVATE scalar_san simd_scalar PUBLIC klibc)
 
-add_library(scalar_crypto_bridge SHARED "${HOST_DIR}/shims/simd_scalar/scalar_bridge.cpp")
-target_include_directories(scalar_crypto_bridge PUBLIC "${HOST_DIR}/shims/simd_scalar")
+add_library(scalar_crypto_bridge SHARED "${CMAKE_CURRENT_SOURCE_DIR}/scalar_bridge.cpp")
+target_include_directories(scalar_crypto_bridge PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(scalar_crypto_bridge PRIVATE crypto_scalar scalar_san)
 target_link_options(
   scalar_crypto_bridge

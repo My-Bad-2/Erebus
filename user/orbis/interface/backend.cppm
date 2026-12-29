@@ -61,7 +61,7 @@ class Backend final : public vfs_server::FsBackend {
   [[nodiscard]] BlkTransport& transport() noexcept { return m_transport; }
   [[nodiscard]] const BlkTransport& transport() const noexcept { return m_transport; }
 
-  void reclaim_backing_vmos() noexcept { clear_backing_vmos(/*secure_zero=*/false); }
+  void reclaim_backing_vmos() noexcept;
   void reclaim_backing_vmos_secure() noexcept { clear_backing_vmos(/*secure_zero=*/true); }
   void invalidate_backing_vmo_for(std::uint64_t ino) noexcept { invalidate_backing_vmo(ino); }
   [[nodiscard]] std::uint64_t backing_vmo_shootdowns() const noexcept {

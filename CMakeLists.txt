@@ -34,6 +34,7 @@ include(DocsBuilder)
 include(QemuEmulator)
 
 option(EREBUS_BUILD_TESTS "Build the test images, and the targets that boot them" ON)
+option(HOST_FUZZ "Build sanitized host libFuzzer targets under host/fuzz/" OFF)
 
 enable_testing()
 
@@ -44,6 +45,21 @@ add_subdirectory(user)
 if(EREBUS_BUILD_TESTS)
   add_subdirectory(tests)
 endif()
+
+# Native host build in an isolated ExternalProject so bare-metal toolchain flags
+# never leak into host/ and sanitizer/fuzzer flags stay strictly inside host/fuzz/.
+include(ExternalProject)
+ExternalProject_Add(
+  erebus_host
+  SOURCE_DIR "${PROJECT_SOURCE_DIR}/host"
+  BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/host"
+  CMAKE_ARGS
+    "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+    "-DHOST_ARCH_LEVEL=${EREBUS_ARCH_LEVEL}"
+    "-DHOST_FUZZ=${HOST_FUZZ}"
+  BUILD_ALWAYS ON
+  INSTALL_COMMAND ""
+)
 
 # ------------------------------------------------------------------------------
 # The bootable image, and ways to run it

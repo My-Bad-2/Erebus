@@ -26,6 +26,9 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import make_orbis_image
+
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[=>][0-9]*[A-Za-z]?")
 POLL_INTERVAL = 0.2
 
@@ -116,7 +119,15 @@ def numa_arguments(config: Config) -> list[str]:
     return args
 
 
-def qemu_command(args: argparse.Namespace, config: Config, log: Path, vars_file: Path) -> list[str]:
+def qemu_command(args: argparse.Namespace, config: Config, log: Path, vars_file: Path,
+                 nvme_files: list[Path]) -> list[str]:
+    nvme_args: list[str] = []
+    for idx, img in enumerate(nvme_files):
+        nvme_args += [
+            "-drive", f"if=none,id=nvme{idx},format=raw,file={img}",
+            "-device", f"nvme,drive=nvme{idx},serial=EREBUS_NVME{idx}",
+        ]
+
     return [
         args.qemu,
         "-M", "q35",
@@ -133,6 +144,7 @@ def qemu_command(args: argparse.Namespace, config: Config, log: Path, vars_file:
         "-no-reboot",
         "-no-shutdown",
         *IOMMU_ARGUMENTS[config.iommu],
+        *nvme_args,
         *args.extra_arg,
     ]
 
@@ -144,11 +156,19 @@ def run_one(args: argparse.Namespace, config: Config) -> Result:
     shutil.copyfile(args.ovmf_vars, vars_file)
     log.write_bytes(b"")
 
+    nvme_files: list[Path] = []
+    if args.nvme_disks > 0:
+        nvme_size_bytes = make_orbis_image.parse_size(args.nvme_size)
+        for idx in range(args.nvme_disks):
+            img = args.log_dir / f"{config.name}.nvme{idx}.img"
+            make_orbis_image.format_image(img, nvme_size_bytes, 512, f"OrbisNVMe{idx}", quiet=True)
+            nvme_files.append(img)
+
     expect = [re.compile(pattern) for pattern in args.expect]
     fail = [re.compile(pattern) for pattern in args.fail]
 
     start = time.monotonic()
-    process = subprocess.Popen(qemu_command(args, config, log, vars_file),
+    process = subprocess.Popen(qemu_command(args, config, log, vars_file, nvme_files),
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.PIPE)
 
@@ -161,6 +181,8 @@ def run_one(args: argparse.Namespace, config: Config) -> Result:
                 process.kill()
                 process.wait()
         vars_file.unlink(missing_ok=True)
+        for img in nvme_files:
+            img.unlink(missing_ok=True)
         return Result(config, passed, time.monotonic() - start, reason, log)
 
     echoed = 0
@@ -241,6 +263,10 @@ def main() -> int:
                         help="regex that fails a boot as soon as it appears")
     parser.add_argument("--extra-arg", action="append", default=[],
                         help="extra QEMU argument, once per argument")
+    parser.add_argument("--nvme-disks", type=int, default=0,
+                        help="number of fresh per-boot Orbis GPT NVMe disks to attach")
+    parser.add_argument("--nvme-size", default="16M",
+                        help="size of each temporary NVMe disk image (default: 16M)")
     parser.add_argument("--echo", action="store_true",
                         help="copy the serial console to the terminal as it comes")
     args = parser.parse_args()

@@ -96,7 +96,8 @@ def build_gpt_header(
     return hdr.ljust(sector_size, b"\x00")
 
 
-def format_image(path: pathlib.Path, size_bytes: int | None, sector_size: int, label: str) -> None:
+def format_image(path: pathlib.Path, size_bytes: int | None, sector_size: int, label: str,
+                 quiet: bool = False) -> None:
     if sector_size < 512 or (sector_size & (sector_size - 1)) != 0 or sector_size > ORBIS_BLOCK_SIZE:
         raise ValueError(f"unsupported sector size: {sector_size}")
 
@@ -176,10 +177,11 @@ def format_image(path: pathlib.Path, size_bytes: int | None, sector_size: int, l
         f.seek((total_sectors - 1) * sector_size)
         f.write(backup_hdr)
 
-    print(
-        f"Prepared Orbis GPT image: {path} ({size_bytes // (1024 * 1024)} MiB, "
-        f"LBA {part_first_lba}..{part_last_lba}, {part_sectors // blk_sectors} x 4 KiB blocks)"
-    )
+    if not quiet:
+        print(
+            f"Prepared Orbis GPT image: {path} ({size_bytes // (1024 * 1024)} MiB, "
+            f"LBA {part_first_lba}..{part_last_lba}, {part_sectors // blk_sectors} x 4 KiB blocks)"
+        )
 
 
 def main(argv: list[str]) -> int:

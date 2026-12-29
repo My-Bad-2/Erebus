@@ -281,6 +281,27 @@ void Backend::invalidate_backing_vmo(std::uint64_t ino) noexcept {
   }
 }
 
+void Backend::reclaim_backing_vmos() noexcept {
+  // Keep entries with open handles so live client backing_vmo mappings stay coherent
+  // across memory-pressure reclaim and DropCaches.
+  BackingVmoEntry* e = m_backing_vmos.first();
+  while (e != nullptr) {
+    BackingVmoEntry* next = m_backing_vmos.next(*e);
+    if (m_vol.open_refcount(e->ino) == 0) {
+      m_backing_vmos.erase(*e);
+      sys::CapId vmo = e->vmo;
+      std::size_t pages = e->vmo_pages;
+      delete e;
+      if (!vmo.is_null()) {
+        shootdown_vmo_range(vmo, 0, pages, sys::VmoUnmapFlags::None);
+        (void)sys::cap::remove(sys::NULL_CAP, vmo);
+      }
+    }
+
+    e = next;
+  }
+}
+
 void Backend::clear_backing_vmos(bool secure_zero) noexcept {
   while (BackingVmoEntry* e = m_backing_vmos.first()) {
     m_backing_vmos.erase(*e);

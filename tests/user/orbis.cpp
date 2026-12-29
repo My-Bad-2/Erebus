@@ -3184,7 +3184,6 @@ struct CrashDisk {
     };
 
     std::size_t pos = 0;
-    std::size_t epoch_idx = 0;
     while (pos < op_count) {
       std::size_t end = pos;
       while (end < op_count && ops[end].kind != CrashOpKind::Flush && !ops[end].fua) {
@@ -3317,7 +3316,6 @@ struct CrashDisk {
       }
 
       pos = advance_end;
-      ++epoch_idx;
     }
 
     // Final post-workload durable image.

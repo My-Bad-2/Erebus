@@ -365,6 +365,8 @@ function(add_kernel_test_targets)
     "--cpu=${EREBUS_QEMU_CPU}"
     "--smp=${EREBUS_QEMU_SMP}"
     "--memory=${EREBUS_QEMU_MEMORY}"
+    --nvme-disks=2
+    --nvme-size=16M
     --echo
   )
 
@@ -432,6 +434,8 @@ function(add_kernel_test_targets)
     ${EREBUS_QEMU_STRESS_ITERATIONS}
     --jobs
     ${EREBUS_QEMU_STRESS_JOBS}
+    --nvme-disks=2
+    --nvme-size=16M
   )
 
   # One option per value: CPU models contain commas, and CMake lists semicolons.
