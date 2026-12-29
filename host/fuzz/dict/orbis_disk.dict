@@ -1,0 +1,11 @@
+# Orbis on-disk magic strings and boundary constants
+magic_sb="ORBISFS\x00"
+magic_node="ORBN"
+magic_wal="ORWL"
+magic_lz4="OLZ4"
+block_4k="\x00\x10\x00\x00"
+chunk_64k="\x00\x00\x01\x00"
+verity_ctx="orbis v1 fsverity-digest"
+max_u32="\xff\xff\xff\xff"
+max_u64="\xff\xff\xff\xff\xff\xff\xff\xff"
+gpt_guid="\xe5\xed\x88\x8b\x1e\x60\x85\x50\xb2\x9e\x42\x8c\xb6\xb5\x91\x7f"

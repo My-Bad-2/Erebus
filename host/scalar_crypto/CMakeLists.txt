@@ -1,0 +1,104 @@
+cmake_minimum_required(VERSION 4.5)
+
+project(ErebusScalarCrypto LANGUAGES CXX)
+
+set(EREBUS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+set(HOST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+set(CMAKE_CXX_STANDARD 26)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS ON)
+
+set(HOST_ARCH_LEVEL "x86-64-v2" CACHE STRING "Host microarchitecture (-march)")
+set(HOST_OPT_LEVEL "O2" CACHE STRING "Optimization level")
+
+add_library(scalar_san INTERFACE)
+target_compile_options(
+  scalar_san
+  INTERFACE
+    "-march=${HOST_ARCH_LEVEL}"
+    "-${HOST_OPT_LEVEL}"
+    -g
+    -fPIC
+    -fvisibility=hidden
+    -fno-omit-frame-pointer
+    -fno-optimize-sibling-calls
+    -fno-strict-aliasing
+    -fno-exceptions
+    -fno-rtti
+    -fsanitize=address,undefined,fuzzer-no-link
+    -fno-sanitize-recover=all
+    -Wno-gnu
+)
+
+set(_base_modules
+    "${EREBUS_ROOT}/common/base/interface/bitfield.cppm"
+    "${EREBUS_ROOT}/common/base/interface/bitmask.cppm"
+    "${EREBUS_ROOT}/common/base/interface/bmi_word.cppm"
+    "${EREBUS_ROOT}/common/base/interface/endian.cppm"
+    "${EREBUS_ROOT}/common/base/interface/maths.cppm"
+    "${EREBUS_ROOT}/common/base/interface/string.cppm"
+    "${EREBUS_ROOT}/common/base/interface/chrono.cppm"
+    "${EREBUS_ROOT}/common/base/interface/base.cppm"
+)
+set(_base_headers
+    "${EREBUS_ROOT}/common/base/include/macros/compiler.h"
+    "${EREBUS_ROOT}/common/base/include/macros/bitfield.hpp"
+)
+
+add_library(kbase STATIC)
+target_sources(
+  kbase
+  PUBLIC FILE_SET HEADERS BASE_DIRS "${EREBUS_ROOT}/common/base/include" FILES ${_base_headers}
+  PUBLIC FILE_SET CXX_MODULES BASE_DIRS "${EREBUS_ROOT}/common/base/interface" FILES ${_base_modules}
+)
+target_link_libraries(kbase PRIVATE scalar_san)
+
+add_library(klibc STATIC)
+target_sources(
+  klibc
+  PUBLIC
+    FILE_SET CXX_MODULES
+      BASE_DIRS "${EREBUS_ROOT}/common/libc/interface"
+      FILES "${EREBUS_ROOT}/common/libc/interface/libc.cppm"
+)
+target_link_libraries(klibc PRIVATE scalar_san PUBLIC kbase)
+
+add_library(simd_scalar STATIC)
+target_sources(
+  simd_scalar
+  PUBLIC
+    FILE_SET CXX_MODULES
+      BASE_DIRS "${HOST_DIR}/shims/simd_scalar"
+      FILES "${HOST_DIR}/shims/simd_scalar/simd.cppm"
+)
+target_link_libraries(simd_scalar PRIVATE scalar_san PUBLIC kbase)
+
+file(GLOB _crypto_sources CONFIGURE_DEPENDS "${EREBUS_ROOT}/common/crypto/src/*.cpp")
+set(_crypto_modules
+    "${EREBUS_ROOT}/common/crypto/interface/bytes.cppm"
+    "${EREBUS_ROOT}/common/crypto/interface/blake2b.cppm"
+    "${EREBUS_ROOT}/common/crypto/interface/blake3.cppm"
+    "${EREBUS_ROOT}/common/crypto/interface/chacha20.cppm"
+    "${EREBUS_ROOT}/common/crypto/interface/siphash.cppm"
+    "${EREBUS_ROOT}/common/crypto/interface/crypto.cppm"
+    "${EREBUS_ROOT}/common/crypto/interface/aead.cppm"
+)
+add_library(crypto_scalar STATIC)
+target_sources(
+  crypto_scalar
+  PRIVATE ${_crypto_sources}
+  PUBLIC FILE_SET CXX_MODULES BASE_DIRS "${EREBUS_ROOT}/common/crypto/interface" FILES ${_crypto_modules}
+)
+target_link_libraries(crypto_scalar PRIVATE scalar_san simd_scalar PUBLIC klibc)
+
+add_library(scalar_crypto_bridge SHARED "${HOST_DIR}/shims/simd_scalar/scalar_bridge.cpp")
+target_include_directories(scalar_crypto_bridge PUBLIC "${HOST_DIR}/shims/simd_scalar")
+target_link_libraries(scalar_crypto_bridge PRIVATE crypto_scalar scalar_san)
+target_link_options(
+  scalar_crypto_bridge
+  PRIVATE
+    -fsanitize=address,undefined
+    -fno-sanitize-recover=all
+    -Wl,-Bsymbolic
+)

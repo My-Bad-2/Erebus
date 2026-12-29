@@ -92,7 +92,7 @@ A run should look like this:
 ktest: running 706 tests on 4 CPUs
 ktest: pass CSpace.a_capability_is_found_until_it_is_removed_and_never_again (2 ms)
 ...
-ktest: 688 passed, 0 failed, 18 skipped
+ktest: 713 passed, 0 failed, 18 skipped
 ktest: ALL PASSED
 ```
 
@@ -109,27 +109,6 @@ cmake --build --preset release --target qemu_stress
 `cmake --workflow --preset stress` does both. The matrix lives in the `EREBUS_QEMU_STRESS_*`
 cache variables (`-DEREBUS_QEMU_STRESS_JOBS=4` boots four at a time, if you have the cores),
 and every boot leaves its serial log in `build/qemu_stress/`.
-
-### Writing a test
-
-Put a `.cpp` file anywhere under `tests/`:
-
-```cpp
-#include "utils/maths.hpp"
-
-#include "ktest.hpp"
-
-namespace maths = kernel::utils::maths;
-
-KTEST(Maths, alignment) {
-  KEXPECT_EQ(maths::align_up(0x1234, 0x1000), 0x2000);
-  KEXPECT(maths::is_aligned(0x3000, 0x1000));
-}
-```
-
-`KEXPECT_*` reports a failure and carries on, and `KREQUIRE_*` reports it and leaves the test. `KTEST_ALL_CPUS` runs the
-body on every CPU at the same time, and `KTEST_SKIP` gives up politely when the machine can't run the test. The whole
-framework is described in [tests/framework/ktest.hpp](tests/framework/ktest.hpp).
 
 ## Arch levels
 
@@ -164,6 +143,7 @@ user/          the ring-3 root task, userspace libraries, services, and drivers
 docs/          how each part works and why, and the system call reference
 tests/         the in-kernel test framework, and the tests
 cmake/         build modules, the QEMU test runner, Doxygen templates
+host/          Host PC specific tools: includes fuzz-test.
 third_party/   submodules, and the recipes for the Limine and OVMF downloads
 misc/          limine.conf
 ```

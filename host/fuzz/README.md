@@ -1,0 +1,49 @@
+# Host Fuzzing Suite (libFuzzer + ASan + UBSan)
+
+Standalone host build for fuzzing Orbis (`liborbis`), `common/crypto`, LZ4, `FsVerity`, `libvfs-server`, `user/vfs`, and `user/orbis`.
+
+## Targets
+
+- `fuzz_crypto`: `hchacha20`, `chacha20`, `ChaChaRng`, `poly1305`, `chacha20_poly1305`, `xchacha20_poly1305`, `Blake3` (including 4 KiB fast path), `Blake2b`, `SipHash24`, plus SIMD vs scalar differential checks.
+- `fuzz_orbis_lz4`: LZ4 block decompression, round-trip checks, 4 KiB incompressibility gate boundary, and hostile `CompressedExtentHeader` framing inside `orbis::Volume`.
+- `fuzz_orbis_btree`: hostile `TreePtr` / `NodeHeader` / slot decoding (`DUP_META` included) and stateful `CowBTree` differential fuzzing against `std::map`.
+- `fuzz_orbis_disk`: superblock validation, `DUP_META` mirror corruption, all metadata record types, locked zero-knowledge `fsck`, `scrub`, and `delete_snapshot` on corrupted images.
+- `fuzz_orbis_verity`: `InodeFlags::FsVerity` sealing, immutability checks, and adversarial tampering across plain, LZ4, and encrypted volumes.
+- `fuzz_orbis_stateful`: `FuzzedDataProvider` operation sequences covering CRUD, slabs, extent compaction, >256 free-extent fragmentation, snapshots, transactions, GC/shrink/grow, and I/O fault injection (`TxGuard` rollback).
+- `fuzz_ipc_vfs`: `rt::vfs` path canonicalizer, `VfsService`/`DevTmpFs`, and `FsServer` over both `TmpFs` and `orbis_srv::Backend` (all `FsOp`/`VfsOp` opcodes, malformed frames, cross-client IDs, IoRing corruption, preemption, `ReleaseOwner`).
+- `fuzz_ipc_orbis_admin`: `OrbisDispatcher` general, isolated pager (strict denial checks), admin (all 49 `AdminOp` opcodes + invalid opcodes), doorbell, maintenance ticks, and memory pressure.
+
+## Configure and Build
+
+```bash
+cmake -S host -B build-fuzz -G Ninja -DCMAKE_CXX_COMPILER=clang++
+ninja -C build-fuzz
+```
+
+Optional cached flags:
+
+- `-DHOST_ARCH_LEVEL=x86-64-v2` (default; exercises SSSE3 crypto paths)
+- `-DHOST_OPT_LEVEL=O2` (or `O1`)
+
+## Seed and Run
+
+```bash
+./build-fuzz/seed_gen host/fuzz/corpus
+MAX_TIME=15 ./host/fuzz/run_all.sh
+```
+
+Run a single target:
+
+```bash
+ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+./build-fuzz/fuzz_orbis_disk host/fuzz/corpus/fuzz_orbis_disk -dict=host/fuzz/dict/orbis_disk.dict -max_len=16384 -max_total_time=30
+```
+
+Reproduce a crash artifact:
+
+```bash
+ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+./build-fuzz/<target> path/to/crash-file
+```

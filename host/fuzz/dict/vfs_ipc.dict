@@ -1,0 +1,12 @@
+# VFS / Orbis IPC path edge cases and boundary words
+path_root="/"
+path_dot="/."
+path_dotdot="/.."
+path_trav="/../escape"
+path_double="//a//b"
+path_nul="/a\x00b"
+xattr_tag="user.tag"
+max_u32="\xff\xff\xff\xff"
+max_u64="\xff\xff\xff\xff\xff\xff\xff\xff"
+page_4k="\x00\x10\x00\x00"
+ring_16k="\x00\x40\x00\x00"
