@@ -41,6 +41,7 @@ Optional cached flags:
 
 - `-DHOST_ARCH_LEVEL=x86-64-v2` (default; exercises SSSE3 crypto paths)
 - `-DHOST_OPT_LEVEL=O2` (or `O1`)
+- `-DHOST_STDLIB=auto` (auto-detects `libstdc++.modules.json` from GCC 15+ or `libc++.modules.json` from `libc++-dev`)
 
 ## Seed and Run
 

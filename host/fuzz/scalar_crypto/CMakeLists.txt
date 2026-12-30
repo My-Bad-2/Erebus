@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 4.5)
 
+if(HOST_STDLIB_IS_LIBCXX)
+  string(STRIP "${CMAKE_CXX_FLAGS_INIT} -stdlib=libc++" CMAKE_CXX_FLAGS_INIT)
+  string(STRIP "${CMAKE_SHARED_LINKER_FLAGS_INIT} -stdlib=libc++" CMAKE_SHARED_LINKER_FLAGS_INIT)
+endif()
+
 project(ErebusScalarCrypto LANGUAGES CXX)
 
 set(EREBUS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
