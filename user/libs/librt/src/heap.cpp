@@ -15,8 +15,8 @@ constexpr std::size_t SEGMENT_PAGES = SEGMENT_SIZE / PAGE_SIZE;
 constexpr std::size_t SEGMENT_USABLE_PAGES = SEGMENT_PAGES - 1;  // slice 0 is SegmentHeader
 constexpr std::size_t BITMAP_WORDS = SEGMENT_PAGES / 64;
 
-constexpr std::uint64_t PAGE_MAGIC = 0x4552454255535047ULL;   // "EREBUSPG"
-constexpr std::uint64_t LARGE_MAGIC = 0x4552454255534C47ULL;  // "EREBUSLG"
+constexpr std::uint64_t PAGE_MAGIC = 0x4552454255535047ul;   // "EREBUSPG"
+constexpr std::uint64_t LARGE_MAGIC = 0x4552454255534C47ul;  // "EREBUSLG"
 
 // 22 size classes covering 16 B...1984 B (all 16-byte aligned; 2 * 1984 = 3968 = 4096 - 128).
 constexpr std::array<std::uint16_t, 22> CLASS_SIZES = {

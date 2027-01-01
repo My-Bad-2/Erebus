@@ -30,7 +30,7 @@ void RunQueue::initialize(std::uint32_t cpu_id, NumaDomain* domain, std::uint32_
   m_current.store(idle_thread, std::memory_order_release);
 
   // Any odd multiple of the golden ratio will do, as long as CPUs do not all start out the same.
-  m_rng_state.store((std::uint64_t{cpu_id} + 1) * 0x9E37'79B9'7F4A'7C15ull,
+  m_rng_state.store((std::uint64_t{cpu_id} + 1) * 0x9E37'79B9'7F4A'7C15ul,
                     std::memory_order_relaxed);
   m_charged_until_ns = 0;
 }

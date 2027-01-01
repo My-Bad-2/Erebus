@@ -173,7 +173,7 @@ std::int64_t proc_exit(const Frame& frame) noexcept {
 
 std::int64_t proc_wait(const Frame& frame) noexcept {
   auto proc_id = frame.cap_arg<0>();
-  if (!proc_id || frame.arg<1>() > 0xFFFFFFFFull) [[unlikely]] {
+  if (!proc_id || frame.arg<1>() > 0xFFFFFFFFul) [[unlikely]] {
     return encode_error(!proc_id ? proc_id.error() : Error::InvalidArgument);
   }
 

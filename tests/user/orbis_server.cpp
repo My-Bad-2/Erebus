@@ -2503,7 +2503,7 @@ class BlkMgrHarness {
         [](void* raw) noexcept {
           auto* self = static_cast<BlkMgrHarness*>(raw);
           while (!self->m_stop.load(std::memory_order_acquire)) {
-            (void)sys::ipc::wait(self->m_probe_notif, 50'000'000ull);
+            (void)sys::ipc::wait(self->m_probe_notif, 50'000'000ul);
             if (self->m_stop.load(std::memory_order_acquire)) {
               break;
             }
@@ -2647,7 +2647,7 @@ struct NvmeSoakServer {
         break;
       }
     }
-    (void)sys::time::sleep_for(5'000'000ull);
+    (void)sys::time::sleep_for(5'000'000ul);
   }
   return std::nullopt;
 }
@@ -2691,7 +2691,7 @@ KTEST(OrbisServer, nvme_multidisk_end_to_end_soak) {
   std::array<std::uint32_t, 1> local0{(*drv0)->dev_id};
   auto reg0 = rt::blk::ManagerClient{mgr_c0.get()}.register_driver((*drv0)->ep, local0);
   KREQUIRE_OK(reg0);
-  auto part0 = wait_for_orbis_partition(mgr_admin, 5'000'000'000ull);
+  auto part0 = wait_for_orbis_partition(mgr_admin, 5'000'000'000ul);
   KREQUIRE(part0.has_value());
 
   auto opened0 = mgr_admin.open_device(part0->device_id);
@@ -2720,8 +2720,8 @@ KTEST(OrbisServer, nvme_multidisk_end_to_end_soak) {
   KREQUIRE(srv->backend.mount().has_value());
 
   orbis_srv::MaintenanceConfig mcfg{
-      .tick_ns = 15'000'000ull,
-      .sleep_slice_ns = 5'000'000ull,
+      .tick_ns = 15'000'000ul,
+      .sleep_slice_ns = 5'000'000ul,
       .checkpoint_interval_ticks = 2,
       .gc_interval_ticks = 2,
       .dedup_interval_ticks = 2,
@@ -2819,12 +2819,12 @@ KTEST(OrbisServer, nvme_multidisk_end_to_end_soak) {
       if (di && di->state == expected) {
         return true;
       }
-      (void)sys::time::sleep_for(5'000'000ull);
+      (void)sys::time::sleep_for(5'000'000ul);
     }
     return false;
   };
 
-  KREQUIRE(wait_dev_state(orbis::DeviceState::Online, 5'000'000'000ull));
+  KREQUIRE(wait_dev_state(orbis::DeviceState::Online, 5'000'000'000ul));
   KEXPECT_EQ(adm.device_count().value(), 2u);
   auto st_hp = adm.get_stats();
   KREQUIRE_OK(st_hp);
@@ -3132,7 +3132,7 @@ KTEST(OrbisServer, nvme_multidisk_end_to_end_soak) {
   KEXPECT_EQ(vmo_ctx.iters, 24u);
   KEXPECT(pgr_ctx.ok.load());
   KEXPECT(pgr_ctx.ops >= 32u);
-  KEXPECT(pgr_ctx.max_op_ns < 5'000'000'000ull);
+  KEXPECT(pgr_ctx.max_op_ns < 5'000'000'000ul);
   KEXPECT(adm_ctx.ok.load());
   KEXPECT_EQ(adm_ctx.scrub_errors, 0u);
 
@@ -3145,7 +3145,7 @@ KTEST(OrbisServer, nvme_multidisk_end_to_end_soak) {
 
   // Phase 3: Live NVMe hot-unplug -> primary stays readable -> re-arrival -> evacuate -> remove.
   KREQUIRE_OK(mgr_admin.release_owner(DRV1_BADGE));
-  KREQUIRE(wait_dev_state(orbis::DeviceState::Offline, 5'000'000'000ull));
+  KREQUIRE(wait_dev_state(orbis::DeviceState::Offline, 5'000'000'000ul));
 
   // Verify primary data remains intact while secondary NVMe disk is offline.
   {
@@ -3161,7 +3161,7 @@ KTEST(OrbisServer, nvme_multidisk_end_to_end_soak) {
   // Hot-reinsert secondary NVMe disk and verify auto-reonline.
   auto reg1_re = rt::blk::ManagerClient{mgr_c1.get()}.register_driver((*drv1)->ep, local1);
   KREQUIRE_OK(reg1_re);
-  KREQUIRE(wait_dev_state(orbis::DeviceState::Online, 5'000'000'000ull));
+  KREQUIRE(wait_dev_state(orbis::DeviceState::Online, 5'000'000'000ul));
 
   // Evacuate a segment and then evacuate + remove the secondary NVMe device.
   auto ev_seg = adm.evacuate_segment(0, /*relocate_metadata=*/true, /*checkpoint=*/true);

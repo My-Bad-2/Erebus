@@ -331,12 +331,12 @@ class SystemClock {
   static inline std::uint64_t s_cached_apic_bus_hz{0};
 
   static inline hw::MmioResource s_hpet{};
-  static inline std::uint64_t s_hpet_mask{~0ull};
+  static inline std::uint64_t s_hpet_mask{~0ul};
   static inline bool s_hpet_64bit{true};
   static inline hw::PmioResource s_pm_timer{};
   static inline std::uint64_t s_pm_timer_mask{0};
 
-  static inline std::uint64_t s_backend_mask{~0ull};
+  static inline std::uint64_t s_backend_mask{~0ul};
   static inline std::atomic<std::uint64_t> s_widened{0};
 
   [[nodiscard]] static std::uint64_t initialize_hpet() noexcept;
@@ -603,7 +603,7 @@ class Lapic {
 
   static constexpr std::uint32_t LAPIC_BASE_MSR = 0x800;
   static constexpr std::uint32_t TSC_DEADLINE_MSR = 0x6E0;
-  static constexpr std::uint64_t MAX_TIMER_COUNT = 0xFFFF'FFFFull;
+  static constexpr std::uint64_t MAX_TIMER_COUNT = 0xFFFF'FFFFul;
 
   [[nodiscard]] std::uint64_t calibrate_bus_frequency() const noexcept;
 
@@ -724,8 +724,8 @@ class Lapic {
         return 0;
       }
 
-      auto ns = (static_cast<std::uint128_t>(1ull << 60) * 1'000'000'000) / scaler.freq_hz;
-      return static_cast<std::uint64_t>(std::min<std::uint128_t>(ns, (~0ull) / 2));
+      auto ns = (static_cast<std::uint128_t>(1ul << 60) * 1'000'000'000) / scaler.freq_hz;
+      return static_cast<std::uint64_t>(std::min<std::uint128_t>(ns, (~0ul) / 2));
     }
 
     return m_bus_scaler.freq_hz != 0 ? m_bus_scaler.ticks_to_ns(MAX_TIMER_COUNT) : 0;

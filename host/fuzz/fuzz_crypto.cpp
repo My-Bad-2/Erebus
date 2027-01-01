@@ -1,9 +1,10 @@
+#include <fuzzer/FuzzedDataProvider.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fuzzer/FuzzedDataProvider.h>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -23,8 +24,7 @@ void fail_diff(const char* name) noexcept {
 
 void assert_eq(std::span<const std::byte> a, std::span<const std::byte> b,
                const char* name) noexcept {
-  if (a.size() != b.size() ||
-      (a.size() > 0 && std::memcmp(a.data(), b.data(), a.size()) != 0)) {
+  if (a.size() != b.size() || (a.size() > 0 && std::memcmp(a.data(), b.data(), a.size()) != 0)) {
     fail_diff(name);
   }
 }
@@ -92,6 +92,7 @@ void fuzz_chacha_and_aead(FuzzedDataProvider& fdp) noexcept {
     mac.update(raw_msg);
     mac.finalize(p_single);
   }
+
   {
     poly1305::Mac mac{key};
     std::size_t off = 0;
@@ -114,6 +115,7 @@ void fuzz_chacha_and_aead(FuzzedDataProvider& fdp) noexcept {
     std::memcpy(msg_simd.data(), raw_msg.data(), msg_len);
     std::memcpy(msg_scal.data(), raw_msg.data(), msg_len);
   }
+
   chacha20_poly1305::Tag tag_simd{};
   chacha20_poly1305::Tag tag_scal{};
   chacha20_poly1305::seal_in_place(key, nonce, raw_aad, msg_simd, tag_simd);
@@ -130,6 +132,7 @@ void fuzz_chacha_and_aead(FuzzedDataProvider& fdp) noexcept {
   if (chacha20_poly1305::open_in_place(key, nonce, raw_aad, msg_simd, bad_tag)) {
     fail_diff("chacha20_poly1305 accepted flipped tag");
   }
+
   assert_eq(msg_simd, ct_snap, "chacha20_poly1305 modified ciphertext on auth failure");
 
   // Tampered AAD must fail (replay/swap across inode/offset/epoch).
@@ -200,6 +203,7 @@ void fuzz_blake3_and_hashes(FuzzedDataProvider& fdp) noexcept {
   if (!rest.empty()) {
     std::memcpy(aligned_in.data() + align_off, rest.data(), rest.size());
   }
+
   std::span<const std::byte> in{aligned_in.data() + align_off, rest.size()};
 
   std::vector<std::byte> out_simd(out_len, std::byte{0});

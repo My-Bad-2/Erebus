@@ -148,7 +148,7 @@ KTEST(BenchKlib, stdlib_kformat_and_containers) {
   });
 
   std::array<std::uint64_t, 128> unsorted{};
-  Rng rng{0x123456789abcdef0ull};
+  Rng rng{0x123456789abcdef0ul};
   for (auto& x : unsorted) {
     x = rng.next();
   }
@@ -175,7 +175,7 @@ KTEST(BenchKlib, stdlib_kformat_and_containers) {
 
   bench::report("klib.kformat_int_hex_str", 32, 512, [] {
     std::uint64_t a = 123456789u;
-    std::uint64_t b = 0xffff80001234abcdull;
+    std::uint64_t b = 0xffff80001234abcdul;
     KLIB_NAMESPACE::kprint(g_fmt_buf, sizeof(g_fmt_buf), "req={} ep={:#x} tag={} ok", a, b, 42);
     bench::do_not_optimize(g_fmt_buf[0]);
     bench::clobber_memory();
@@ -220,7 +220,7 @@ KTEST(BenchKlib, stdlib_kformat_and_containers) {
     bench::clobber_memory();
   });
 
-  KLIB_NAMESPACE::BmiWord word{0xFFFF'FFFF'FFFF'FFFFull};
+  KLIB_NAMESPACE::BmiWord word{0xFFFF'FFFF'FFFF'FFFFul};
   bench::report("klib.bmi_acquire_release", 32, 2048, [&] {
     std::uint32_t bit = word.acquire_first_free();
     if (bit < 64) {

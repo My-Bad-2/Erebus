@@ -445,3 +445,40 @@ Every release gate requires passing five automated verification pillars:
 3. **End-to-End Integrity & Bit-Rot Injection (M5/M6)**: Inject random sector bit-flips and block swaps; assert 100% detection before decompression, transparent self-healing on `DUP_META`/`MIRROR_2`/`EC_RS`, and strict AEAD nonce uniqueness across CoW/snapshots.
 4. **24/7 Untrusted On-Disk Fuzzing (M7)**: libFuzzer/AFL++ under ASan/UBSan across superblock, WAL, B-tree node, RMAP, and decompressor parsers with zero panics or OOB accesses.
 5. **Golden Cross-Version & Cross-OS Conformance (M7)**: Frozen format images in CI proving backward compatibility, `ro_compat` degradation, `incompat` rejection, `pjdfstest`/`xfstests`, and workload benchmarks.
+
+## 10. Host `orbis` CLI Toolchain
+
+The host-side `orbis` tool (`host/tools/orbis/`, built by default under `build/host/tools/orbis/orbis` with `mkfs.orbis` and `fsck.orbis` symlink aliases) links directly against unmodified `liborbis` over a POSIX `FileDisk` transport (`host/shims/host_file_disk.cppm`) and the freestanding zero-allocation CLI parser in `common/cli/`.
+
+### 10.1 Subcommands
+
+- **Volume**: `mkfs`, `info`, `fsck`, `scrub`, `grow`, `shrink`, `rotate-kek`
+- **Tree**: `ls [-l] [-r]`, `stat`, `cat`, `readlink`, `extract`, `mkdir [-p]`, `rm [-r] [-f]`, `mv`, `ln [-s]`, `cp [--reflink]`, `import`
+- **Snapshots**: `snap list | create | stat | delete | extract`
+- **Pool & GC**: `dev list | add | evacuate | remove | state`, `gc`, `dedup`, `migrate-tiers`
+- **Metadata & Security**: `policy get | set`, `quota get | set`, `verity seal | verify | measure`, `xattr ls | get | set | rm`, `acl get | set | rm`
+
+Passing `--populate <host-dir>` to `orbis mkfs` imports a directory tree offline for pre-seeded `/data` images. Passing a full GPT disk image works automatically by probing the `ORBIS_GPT_TYPE_GUID` partition, or explicitly with `--offset` and `--size`.
+
+### 10.2 Keys, Output & Exit Codes
+
+Keys are read only from `--key-file`, `--key-fd`, or an interactive no-echo prompt (32 raw bytes or 64 hex digits) and are wiped with `secure_zero` on exit or error. Keys are never accepted in `argv`.
+
+Structured output is available on inspection and maintenance commands via `--json`.
+
+| Exit Code | Meaning                                                          |
+| --------- | ---------------------------------------------------------------- |
+| `0`       | Success                                                          |
+| `1`       | Usage, argument, or generic I/O error                            |
+| `2`       | Corrupt metadata, checksum mismatch, or incompatible feature flag |
+| `3`       | Volume locked or key authentication failed                       |
+| `4`       | Out of space (`ENOSPC`) or quota exceeded                        |
+
+### 10.3 Golden Format Images
+
+`host/tools/orbis/golden/` stores frozen compressed v1 images verified by `test_cli.sh` (CTest `orbis_cli_tests`):
+
+- `v1_compat_basic.img.gz`: clean v1 volume with files, nested dirs, relative symlink, xattr, ACL, and snapshot.
+- `v1_ro_compat_unknown.img.gz`: unknown `ro_compat_flags` bit (`1 << 63`); must mount read-only and reject writes.
+- `v1_incompat_unknown.img.gz`: unknown `incompat_flags` bit (`1 << 63`); must refuse mount with exit code `2`.
+- `v1_pre_rmap_root.img.gz`: zeroed `rmap_root`; must fall back to in-memory RMAP rebuild (`rmap_loaded_from_disk: false`).

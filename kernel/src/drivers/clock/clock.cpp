@@ -155,7 +155,7 @@ void SystemClock::use_backend(ClockBackend backend, std::uint64_t hz, hw::timer:
 
   if (backend == ClockBackend::Hpet) {
     s_widened.store(read_hpet(), std::memory_order_relaxed);
-    auto fn = mask == ~0ull ? &detail::ClockOps::from_hpet64 : &detail::ClockOps::from_hpet32;
+    auto fn = mask == ~0ul ? &detail::ClockOps::from_hpet64 : &detail::ClockOps::from_hpet32;
     std::array ops{patch::make_patch_op(&clock_raw_ticks, fn)};
     (void)patch::StaticCallPatcher::patch(ops);
   } else if (backend == ClockBackend::AcpiPmTimer) {
@@ -176,7 +176,7 @@ void SystemClock::initialize() noexcept {
   s_cached_apic_bus_hz = res.apic_bus_hz;
 
   if (tsc_usable && res.tsc_hz != 0) {
-    use_backend(ClockBackend::InvariantTsc, res.tsc_hz, res.source, ~0ull);
+    use_backend(ClockBackend::InvariantTsc, res.tsc_hz, res.source, ~0ul);
   }
 
   if (s_scaler.freq_hz == 0) {
@@ -208,7 +208,7 @@ void SystemClock::initialize() noexcept {
       }
 
       if (tsc_hz != 0) {
-        use_backend(ClockBackend::InvariantTsc, tsc_hz, source, ~0ull);
+        use_backend(ClockBackend::InvariantTsc, tsc_hz, source, ~0ul);
       }
     }
 

@@ -337,7 +337,7 @@ void dispatch_legacy_ist(LegacyFrame* frame) noexcept {
 
   if (frame->vector == std::to_underlying(InterruptVector::Debug) && (frame->cs & 0x3u) == 0 &&
       syscall::is_entry_ip(frame->rip)) [[unlikely]] {
-    asm volatile("movq %0, %%dr6" : : "r"(std::uint64_t{0xFFFF'0FF0ULL}) : "memory");
+    asm volatile("movq %0, %%dr6" : : "r"(std::uint64_t{0xFFFF'0FF0ul}) : "memory");
     frame->rflags |= (std::uint64_t{1} << 16);  // RFLAGS.RF
     return;
   }

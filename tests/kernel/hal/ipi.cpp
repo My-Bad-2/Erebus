@@ -175,7 +175,7 @@ KTEST_ALL_CPUS(Ipi, survives_every_cpu_calling_every_other, cpu) {
   }
   sync_cpus();
 
-  Rng rng{0x9E3779B97F4A7C15ull * (cpu + 1)};
+  Rng rng{0x9E3779B97F4A7C15ul * (cpu + 1)};
   for (std::uint32_t round = 0; round < ROUNDS; ++round) {
     if (round & 1) {
       utils::IrqDisableGuard guard;

@@ -445,10 +445,10 @@ class XCR0 {
   constexpr explicit XCR0(std::uint64_t val = 0) noexcept : m_data(val) {}
   [[nodiscard]] constexpr std::uint64_t raw() const noexcept { return m_data; }
 
-  static constexpr std::uint64_t XTILECFG = 1ull << 17;
-  static constexpr std::uint64_t XTILEDATA = 1ull << 18;
+  static constexpr std::uint64_t XTILECFG = 1ul << 17;
+  static constexpr std::uint64_t XTILEDATA = 1ul << 18;
 
-  static constexpr std::uint64_t STANDARD_MASK = 0x2e7ull | XTILECFG;
+  static constexpr std::uint64_t STANDARD_MASK = 0x2e7ul | XTILECFG;
   static constexpr std::uint64_t STANDARD_AMX_MASK = STANDARD_MASK | XTILEDATA;
 
   BF_BIT_RW(x87, 0)

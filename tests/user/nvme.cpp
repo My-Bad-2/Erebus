@@ -31,7 +31,7 @@ KTEST(Nvme, registers_sqe_and_cqe_helpers) {
   KEXPECT_EQ(cap.get_dstrd(), 2u);
   KEXPECT_EQ(cap.doorbell_stride(), 16u);
   KEXPECT_EQ(cap.max_queue_entries(), 64u);
-  KEXPECT_EQ(cap.timeout_ns(), 5'000'000'000ull);
+  KEXPECT_EQ(cap.timeout_ns(), 5'000'000'000ul);
   KEXPECT_EQ(cap.min_page_size(), 4096u);
 
   nvme::VsReg vs{(1u << 16) | (4u << 8) | 0u};
@@ -67,7 +67,7 @@ KTEST(Nvme, registers_sqe_and_cqe_helpers) {
   KEXPECT_EQ(nq.cdw10, nvme::FID_NUM_QUEUES);
   KEXPECT_EQ(nq.cdw11, (1u << 16) | 0u);
 
-  auto rw = nvme::SqEntry::rw(true, 1, 0x1'0000'0010ull, 8, 0x2000, 0x3000);
+  auto rw = nvme::SqEntry::rw(true, 1, 0x1'0000'0010ul, 8, 0x2000, 0x3000);
   KEXPECT_EQ(rw.opcode, nvme::NVM_WRITE);
   KEXPECT_EQ(rw.nsid, 1u);
   KEXPECT_EQ(rw.cdw10, 0x10u);
@@ -81,12 +81,12 @@ KTEST(Nvme, registers_sqe_and_cqe_helpers) {
   KEXPECT_EQ(dsm.cdw10, 0u);
   KEXPECT_EQ(dsm.cdw11, nvme::DSM_ATTR_DEALLOCATE);
 
-  auto fdp_wr = nvme::SqEntry::rw(true, 1, 0x20ull, 4, 0x5000, 0, true, true, 0x1234u);
+  auto fdp_wr = nvme::SqEntry::rw(true, 1, 0x20ul, 4, 0x5000, 0, true, true, 0x1234u);
   KEXPECT_EQ(fdp_wr.cdw12,
              3u | nvme::SqEntry::NVM_RW_FUA | nvme::SqEntry::NVM_WRITE_DTYPE_DATA_PLACEMENT);
   KEXPECT_EQ(fdp_wr.cdw13, 0x1234u << 16);
 
-  auto fdp_rd = nvme::SqEntry::rw(false, 1, 0x20ull, 4, 0x5000, 0, false, true, 0x1234u);
+  auto fdp_rd = nvme::SqEntry::rw(false, 1, 0x20ul, 4, 0x5000, 0, false, true, 0x1234u);
   KEXPECT_EQ(fdp_rd.cdw12, 3u);
   KEXPECT_EQ(fdp_rd.cdw13, 0u);
 }

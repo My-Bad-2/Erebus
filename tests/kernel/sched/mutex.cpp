@@ -637,7 +637,7 @@ KTEST(Mutex, a_woken_thread_loses_the_race_only_once) {
   KEXPECT(wait_for([&] { return hog_payload.done.load(std::memory_order_acquire); }));
 
   // One more than it takes, for a stray wakeup from whatever else may be going on.
-  KEXPECT_LE(latecomer.wakeups.load(), 3ull);
+  KEXPECT_LE(latecomer.wakeups.load(), 3ul);
 }
 
 // With the lock free and the first in line not there yet, a thread out of time can still take it if
@@ -1141,7 +1141,7 @@ KTEST(MutexInheritance, everything_is_back_to_normal_after_a_lot_of_turmoil) {
   // Every lock taken shows up exactly twice, once on the way in and once on the way out. Being
   // plain counters, they only add up if each was protected the whole time.
   for (std::uint64_t counter : turmoil.counters) {
-    KEXPECT_EQ(counter % 2, 0ull);
+    KEXPECT_EQ(counter % 2, 0ul);
   }
 }
 }  // namespace kernel::testing

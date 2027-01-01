@@ -412,10 +412,10 @@ KTEST(Ipc, notification_wait_timeout) {
   auto notif = sys::cap::create_notification();
   KREQUIRE_OK(notif);
 
-  KEXPECT_ERROR(sys::ipc::wait(*notif, 5'000'000ull), sys::Error::Timeout);
+  KEXPECT_ERROR(sys::ipc::wait(*notif, 5'000'000ul), sys::Error::Timeout);
 
   KREQUIRE_OK(sys::ipc::signal(*notif));
-  auto bits = sys::ipc::wait(*notif, 50'000'000ull);
+  auto bits = sys::ipc::wait(*notif, 50'000'000ul);
   KREQUIRE_OK(bits);
   KEXPECT(*bits != 0u);
 

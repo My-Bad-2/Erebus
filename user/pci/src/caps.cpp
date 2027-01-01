@@ -142,7 +142,7 @@ constexpr std::size_t EXT_BITMAP_WORDS = (EXT_CAP_SLOTS + 63) / 64;
     bool overlaps = false;
     for (std::uint16_t probe = vc.offset + 4u; probe < vc.offset + vc.length; probe += 4u) {
       auto slot = static_cast<unsigned>((probe - STD_CAP_MIN) >> 2);
-      if ((visited & (1ull << slot)) != 0) {
+      if ((visited & (1ul << slot)) != 0) {
         overlaps = true;
         break;
       }

@@ -105,7 +105,7 @@ KTEST(FbBlitter, dirty_region_keeps_distant_rects_disjoint) {
   dirty.add({0, 1048, 1920, 32}, 1920, 1080);
 
   KEXPECT_EQ(dirty.size(), 2u);
-  KEXPECT_EQ(dirty.rects()[0].area() + dirty.rects()[1].area(), 1920ull * 64ull);
+  KEXPECT_EQ(dirty.rects()[0].area() + dirty.rects()[1].area(), 1920ul * 64ul);
 }
 
 KTEST(FbBlitter, dirty_region_coalesces_adjacent_and_contained) {

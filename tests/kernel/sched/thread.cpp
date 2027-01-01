@@ -283,7 +283,7 @@ KTEST_ALL_CPUS(Thread, every_cpu_starts_on_a_boot_thread, cpu) {
 
   KEXPECT_EQ(self->stack_top(), hw::percpu::self()->stack_top);
   KEXPECT_EQ(self->stack_size(), KSTACK_SIZE);
-  KEXPECT(self->is_stack_pointer_valid(VirtualAddress{stack_pointer() & ~7ull}));
+  KEXPECT(self->is_stack_pointer_valid(VirtualAddress{stack_pointer() & ~7ul}));
   KEXPECT(self->verify_stack_canary());
 }
 

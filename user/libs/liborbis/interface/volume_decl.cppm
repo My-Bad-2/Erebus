@@ -1648,7 +1648,7 @@ class Volume {
   }
 
   [[nodiscard]] Result<void> format(const FormatOptions& opts = {}) noexcept;
-  [[nodiscard]] Result<void> mount() noexcept;
+  [[nodiscard]] Result<void> mount(bool read_only = false) noexcept;
   [[nodiscard]] Result<void> fsync() noexcept;
   [[nodiscard]] Result<void> fsync_inode(std::uint64_t ino, std::uint32_t shard_id = 0) noexcept;
   [[nodiscard]] Result<void> flush_wal_shard(std::uint32_t shard_id) noexcept;

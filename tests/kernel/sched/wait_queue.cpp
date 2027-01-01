@@ -361,6 +361,6 @@ KTEST(WaitQueue, comes_through_timeouts_and_wakes_at_the_same_moment) {
 
   KEXPECT(wait_for([&] { return churn.running.load(std::memory_order_acquire) == 0; }));
   KEXPECT_EQ(churn.queue.waiters(), 0u);
-  KEXPECT_GT(churn.waits.load(), 0ull);
+  KEXPECT_GT(churn.waits.load(), 0ul);
 }
 }  // namespace kernel::testing

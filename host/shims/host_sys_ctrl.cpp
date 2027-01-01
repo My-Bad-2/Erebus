@@ -85,14 +85,14 @@ struct MockState {
   MemoryInfo mem_info{};
   std::size_t alloc_count{0};
   std::size_t oom_after{0};
-  std::uint64_t clock_ns{1'000'000'000ull};
+  std::uint64_t clock_ns{1'000'000'000ul};
 
   MockState() noexcept {
-    mem_info.total_bytes = 256ull * 1024 * 1024;
-    mem_info.free_bytes = 192ull * 1024 * 1024;
+    mem_info.total_bytes = 256ul * 1024 * 1024;
+    mem_info.free_bytes = 192ul * 1024 * 1024;
     mem_info.quota_used = 0;
-    mem_info.quota_limit = 128ull * 1024 * 1024;
-    mem_info.quota_available = 128ull * 1024 * 1024;
+    mem_info.quota_limit = 128ul * 1024 * 1024;
+    mem_info.quota_available = 128ul * 1024 * 1024;
   }
 
   bool check_oom_locked() noexcept {
@@ -166,7 +166,7 @@ void reset_all() noexcept {
   s.next_cap_id = 1;
   s.alloc_count = 0;
   s.oom_after = 0;
-  s.clock_ns = 1'000'000'000ull;
+  s.clock_ns = 1'000'000'000ul;
   t_ipc_buf = {};
   t_ipc_ptr = &t_ipc_buf;
 }
@@ -304,8 +304,10 @@ Result<Message> ipc_call(CapId endpoint, const Message& request) noexcept {
     for (std::uint8_t i = 0; i < copy_n; ++i) {
       t_ipc_ptr->recv_caps[i] = t_ipc_ptr->send_caps[i].src_cap;
     }
+
     t_ipc_ptr->received_cap_count = copy_n;
   }
+
   return handler(ctx, req, t_ipc_ptr);
 }
 
@@ -381,7 +383,7 @@ Result<void> ipc_signal(CapId notification) noexcept {
     badge = entry->badge;
   }
 
-  std::uint64_t sig_bits = badge != 0 ? badge : 1ull;
+  std::uint64_t sig_bits = badge != 0 ? badge : 1ul;
   obj->bits.fetch_or(sig_bits, std::memory_order_release);
   NotifHook hook = nullptr;
   void* ctx = nullptr;
@@ -532,7 +534,7 @@ Result<CapId> cap_create_notification() noexcept {
 }
 
 Result<CapId> cap_create_vmo(std::size_t size_bytes) noexcept {
-  if (size_bytes == 0 || (size_bytes % PAGE_SIZE) != 0 || size_bytes > 64ull * 1024 * 1024) {
+  if (size_bytes == 0 || (size_bytes % PAGE_SIZE) != 0 || size_bytes > 64ul * 1024 * 1024) {
     return std::unexpected(Error::InvalidArgument);
   }
 
@@ -569,8 +571,8 @@ Result<CapId> cap_mint(CapId src, CapRights rights, std::uint64_t badge) noexcep
 
   CapEntry minted{
       .type = entry->type,
-      .rights = static_cast<CapRights>(std::to_underlying(entry->rights) &
-                                       std::to_underlying(rights)),
+      .rights =
+          static_cast<CapRights>(std::to_underlying(entry->rights) & std::to_underlying(rights)),
       .badge = entry->is_badged ? entry->badge : badge,
       .is_badged = entry->is_badged || (badge != 0),
       .obj = entry->obj,
@@ -655,7 +657,7 @@ Result<std::uint32_t> cap_revoke(CapId original) noexcept {
 }
 
 Result<void*> mem_allocate(std::size_t size) noexcept {
-  if (size == 0 || (size % PAGE_SIZE) != 0 || size > 64ull * 1024 * 1024) {
+  if (size == 0 || (size % PAGE_SIZE) != 0 || size > 64ul * 1024 * 1024) {
     return std::unexpected(Error::InvalidArgument);
   }
 
@@ -764,15 +766,15 @@ Result<CapId> mem_derive_object(CapId object, std::size_t first_page, std::size_
   child->slice_size = pages * PAGE_SIZE;
   return s.insert_cap_locked(CapEntry{
       .type = CapType::VmObject,
-      .rights = static_cast<CapRights>(std::to_underlying(entry->rights) &
-                                       std::to_underlying(rights)),
+      .rights =
+          static_cast<CapRights>(std::to_underlying(entry->rights) & std::to_underlying(rights)),
       .obj = std::move(child),
       .root_id = entry->root_id,
   });
 }
 
 Result<void> mem_resize_object(CapId object, std::size_t pages) noexcept {
-  if (pages > (64ull * 1024 * 1024) / PAGE_SIZE) {
+  if (pages > (64ul * 1024 * 1024) / PAGE_SIZE) {
     return std::unexpected(Error::OutOfMemory);
   }
 

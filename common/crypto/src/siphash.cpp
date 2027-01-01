@@ -42,7 +42,7 @@ template <std::size_t Rounds>
 
 [[nodiscard, gnu::always_inline]] std::uint64_t pack_tail_block(std::span<const std::byte> tail,
                                                                 std::uint64_t total_len) noexcept {
-  std::uint64_t b = (total_len & 0xffULL) << 56;
+  std::uint64_t b = (total_len & 0xfful) << 56;
   switch (tail.size()) {
     case 7:
       b |= static_cast<std::uint64_t>(tail[6]) << 48;

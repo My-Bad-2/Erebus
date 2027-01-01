@@ -1,9 +1,10 @@
+#include <fuzzer/FuzzedDataProvider.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fuzzer/FuzzedDataProvider.h>
 #include <span>
 #include <vector>
 
@@ -37,6 +38,7 @@ void assign_wire_str(std::array<char, N>& dst, std::uint16_t& len_out,
   if (n > 0) {
     std::memcpy(dst.data(), sv.data(), n);
   }
+
   len_out = static_cast<std::uint16_t>(n);
 }
 
@@ -58,6 +60,7 @@ void pack_raw(RawMsg& out, std::uint32_t label, std::uint64_t badge,
   if (inl > 0) {
     std::memcpy(out.msg.words.data(), bytes.data(), inl);
   }
+
   if (n > inl) {
     std::memcpy(out.buf.overflow_words.data(), bytes.data() + inl, n - inl);
   }
@@ -68,6 +71,7 @@ void pack_raw(RawMsg& out, std::uint32_t label, std::uint64_t badge,
   for (std::uint8_t i = 0; i < cc; ++i) {
     out.buf.recv_caps[i] = caps[i];
   }
+
   out.buf.received_cap_count = cc;
   out.msg.tag = sys::MsgTag::make(label, wc, cc, sys::MsgFlags::ReplyRequired);
 }
@@ -136,9 +140,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         std::uint8_t lane = fdp.ConsumeIntegralInRange<std::uint8_t>(0, 4);
 
         if (lane == 0 || lane == 1) {
-          std::uint32_t op = fdp.ConsumeBool()
-                                 ? fdp.ConsumeIntegralInRange<std::uint32_t>(0, 55)
-                                 : fdp.ConsumeIntegral<std::uint32_t>();
+          std::uint32_t op = fdp.ConsumeBool() ? fdp.ConsumeIntegralInRange<std::uint32_t>(0, 55)
+                                               : fdp.ConsumeIntegral<std::uint32_t>();
           std::size_t plen = fdp.ConsumeIntegralInRange<std::size_t>(0, rt::rpc::MAX_PAYLOAD_BYTES);
           std::vector<std::byte> payload = fdp.ConsumeBytes<std::byte>(plen);
           bool override_wc = fdp.ConsumeBool();
@@ -151,6 +154,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 caps.push_back(*c);
               }
             }
+
             pack_raw(req, op, 0, payload, wc, override_wc, caps);
             (void)disp.handle_admin_rpc(req.view());
           } else if (op == std::to_underlying(orbis_srv::AdminOp::OpenSnapshotMount)) {
@@ -167,7 +171,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
           if (op == std::to_underlying(rt::vfs::FsOp::Open)) {
             rt::vfs::OpenReq o{};
-            o.disposition = static_cast<rt::vfs::OpenDisposition>(fdp.ConsumeIntegral<std::uint8_t>());
+            o.disposition =
+                static_cast<rt::vfs::OpenDisposition>(fdp.ConsumeIntegral<std::uint8_t>());
             o.rights = static_cast<rt::vfs::Rights>(fdp.ConsumeIntegral<std::uint32_t>());
             o.share = rt::vfs::ShareMode::All;
             assign_wire_str(o.path, o.path_len, "/f");
@@ -180,8 +185,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                                ((o.rights & FORBIDDEN) != rt::vfs::Rights::None);
             if (should_deny && reply_status(rep) != sys::Error::PermissionDenied) {
               std::fprintf(stderr, "Pager lane allowed forbidden Open (disp=%u rights=%u)\n",
-                           static_cast<unsigned>(o.disposition),
-                           static_cast<unsigned>(o.rights));
+                           static_cast<unsigned>(o.disposition), static_cast<unsigned>(o.rights));
               std::abort();
             }
           } else {
@@ -194,6 +198,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
               std::fprintf(stderr, "Pager lane allowed ReleaseOwner with non-zero badge\n");
               std::abort();
             }
+
             if ((op == std::to_underlying(rt::vfs::FsOp::WriteInline) ||
                  op == std::to_underlying(rt::vfs::FsOp::WriteVmo) ||
                  op == std::to_underlying(rt::vfs::FsOp::Truncate) ||
@@ -228,6 +233,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     (void)sys::cap::remove(sys::NULL_CAP, *doorbell);
     tr->close();
   }
+
   drv.shutdown();
 
   if (host::sys_ctrl::live_cap_count() != 0 || host::sys_ctrl::live_mapping_count() != 0) {

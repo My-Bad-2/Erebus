@@ -1,9 +1,10 @@
+#include <fuzzer/FuzzedDataProvider.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fuzzer/FuzzedDataProvider.h>
 #include <span>
 #include <vector>
 
@@ -46,8 +47,8 @@ void recompute_leaf_and_sb(MemDisk& disk, std::uint64_t total_blocks,
     NodeHeader hdr = disk.read_struct<NodeHeader>(ptr.lba);
     bool changed = false;
     for (std::uint16_t i = 0; i < hdr.item_count; ++i) {
-      std::size_t off =
-          static_cast<std::size_t>(ptr.lba) * BLOCK_SIZE + sizeof(NodeHeader) + i * sizeof(InternalSlot);
+      std::size_t off = static_cast<std::size_t>(ptr.lba) * BLOCK_SIZE + sizeof(NodeHeader) +
+                        i * sizeof(InternalSlot);
       if (off + sizeof(InternalSlot) > raw.size()) {
         break;
       }
@@ -102,17 +103,19 @@ void tamper_verity_or_inode(MemDisk& disk, std::uint64_t total_blocks, std::uint
     NodeHeader hdr = disk.read_struct<NodeHeader>(lba);
     if (hdr.level > 0) {
       for (std::uint16_t i = 0; i < hdr.item_count; ++i) {
-        std::size_t off =
-            static_cast<std::size_t>(lba) * BLOCK_SIZE + sizeof(NodeHeader) + i * sizeof(InternalSlot);
+        std::size_t off = static_cast<std::size_t>(lba) * BLOCK_SIZE + sizeof(NodeHeader) +
+                          i * sizeof(InternalSlot);
         if (off + sizeof(InternalSlot) > raw.size()) {
           break;
         }
+
         InternalSlot s{};
         std::memcpy(&s, raw.data() + off, sizeof(s));
         if (!s.child.empty() && s.child.lba < total_blocks) {
           stack.push_back(s.child.lba);
         }
       }
+
       continue;
     }
 
@@ -140,12 +143,12 @@ void tamper_verity_or_inode(MemDisk& disk, std::uint64_t total_blocks, std::uint
           if (ext_off + bit_off < raw.size()) {
             raw[ext_off + bit_off] ^= std::byte{flip_mask};
             if (fix_csum && ext_off + ext.physical_len <= raw.size()) {
-              ext.checksum =
-                  ulib::crypto::Blake3::hash<16>(raw.subspan(ext_off, ext.physical_len));
+              ext.checksum = ulib::crypto::Blake3::hash<16>(raw.subspan(ext_off, ext.physical_len));
               std::memcpy(raw.data() + voff + sizeof(ValHeader), &ext, sizeof(ext));
               recompute_leaf_and_sb(disk, total_blocks, lba);
             }
           }
+
           disk.sync_durable();
           return;
         }
@@ -153,11 +156,13 @@ void tamper_verity_or_inode(MemDisk& disk, std::uint64_t total_blocks, std::uint
                  s.key.offset_or_hash == VERITY_POLICY_OFFSET &&
                  s.val_len >= sizeof(ValHeader) + sizeof(FsVerityDescriptor)) {
         std::size_t d_off = voff + sizeof(ValHeader);
-        std::size_t field = fdp.ConsumeIntegralInRange<std::size_t>(0, sizeof(FsVerityDescriptor) - 1);
+        std::size_t field =
+            fdp.ConsumeIntegralInRange<std::size_t>(0, sizeof(FsVerityDescriptor) - 1);
         raw[d_off + field] ^= std::byte{flip_mask};
         if (fix_csum) {
           recompute_leaf_and_sb(disk, total_blocks, lba);
         }
+
         disk.sync_durable();
         return;
       } else if (tamper_kind == 2 && s.key.record_type == RecordType::Inode &&
@@ -169,15 +174,18 @@ void tamper_verity_or_inode(MemDisk& disk, std::uint64_t total_blocks, std::uint
         if (fix_csum) {
           recompute_leaf_and_sb(disk, total_blocks, lba);
         }
+
         disk.sync_durable();
         return;
       } else if (tamper_kind == 3 && s.key.record_type == RecordType::InlineData &&
                  s.val_len > sizeof(ValHeader)) {
-        std::size_t pos = fdp.ConsumeIntegralInRange<std::size_t>(0, s.val_len - sizeof(ValHeader) - 1);
+        std::size_t pos =
+            fdp.ConsumeIntegralInRange<std::size_t>(0, s.val_len - sizeof(ValHeader) - 1);
         raw[voff + sizeof(ValHeader) + pos] ^= std::byte{flip_mask};
         if (fix_csum) {
           recompute_leaf_and_sb(disk, total_blocks, lba);
         }
+
         disk.sync_durable();
         return;
       }
@@ -191,7 +199,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   constexpr std::uint64_t BLOCKS = 256;
   bool use_comp = fdp.ConsumeBool();
   bool use_enc = fdp.ConsumeBool();
-  static constexpr std::size_t SIZE_CHOICES[] = {0, 1, 512, 2048, 2049, 4095, 4096, 4097, 8192, 16385};
+  static constexpr std::size_t SIZE_CHOICES[] = {0,    1,    512,  2048, 2049,
+                                                 4095, 4096, 4097, 8192, 16385};
   std::size_t file_size = fdp.ConsumeBool()
                               ? SIZE_CHOICES[fdp.ConsumeIntegralInRange<std::size_t>(0, 9)]
                               : fdp.ConsumeIntegralInRange<std::size_t>(0, 20480);
@@ -227,11 +236,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     ino = *f;
     if (file_size > 0) {
       std::vector<std::byte> body(file_size, std::byte{'V'});
-      std::size_t n = fdp.ConsumeIntegralInRange<std::size_t>(0, std::min<std::size_t>(file_size, 256));
+      std::size_t n =
+          fdp.ConsumeIntegralInRange<std::size_t>(0, std::min<std::size_t>(file_size, 256));
       auto prefix = fdp.ConsumeBytes<std::byte>(n);
       if (!prefix.empty()) {
         std::memcpy(body.data(), prefix.data(), prefix.size());
       }
+
       if (!vol.write(ino, 0, body)) {
         return 0;
       }
@@ -241,6 +252,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (!sealed) {
       return 0;
     }
+
     expected_digest = *sealed;
 
     // Sealed files must reject all mutations.

@@ -136,25 +136,42 @@ function(_erebus_unavailable target message)
 endfunction()
 
 function(_erebus_add_disk_image target output_file size)
-  if(Python3_Interpreter_FOUND)
-    set(
-      cmd
-      "${Python3_EXECUTABLE}"
-      "${CMAKE_SOURCE_DIR}/cmake/scripts/make_orbis_image.py"
-      "${output_file}"
-      "--size"
-      "${size}"
-    )
-  else()
+  if(NOT Python3_Interpreter_FOUND)
     _erebus_unavailable(${target} "Cannot create ${output_file}: install Python 3.")
     return()
   endif()
 
+  get_property(_disk_entries GLOBAL PROPERTY EREBUS_DISK_ENTRIES)
+  set(_disk_args "")
+  set(
+    _disk_deps
+    erebus_host
+    "${EREBUS_ORBIS_CLI}"
+    "${CMAKE_SOURCE_DIR}/cmake/scripts/make_orbis_disk.py"
+    "${CMAKE_SOURCE_DIR}/cmake/scripts/make_orbis_image.py"
+  )
+  foreach(entry IN LISTS _disk_entries)
+    string(REPLACE ":" ";" _pair "${entry}")
+    list(GET _pair 0 _tgt)
+    list(GET _pair 1 _dest)
+    list(APPEND _disk_args "$<TARGET_FILE:${_tgt}>=${_dest}")
+    list(APPEND _disk_deps ${_tgt})
+  endforeach()
+
   add_custom_command(
     OUTPUT "${output_file}"
-    COMMAND ${cmd}
-    DEPENDS "${CMAKE_SOURCE_DIR}/cmake/scripts/make_orbis_image.py"
-    COMMENT "Creating ${size} Orbis GPT disk image ${output_file}"
+    COMMAND
+      "${Python3_EXECUTABLE}"
+      "${CMAKE_SOURCE_DIR}/cmake/scripts/make_orbis_disk.py"
+      "--output"
+      "${output_file}"
+      "--size"
+      "${size}"
+      "--orbis"
+      "${EREBUS_ORBIS_CLI}"
+      ${_disk_args}
+    DEPENDS ${_disk_deps}
+    COMMENT "Creating ${size} pre-seeded Orbis GPT disk image ${output_file}"
     VERBATIM
   )
   add_custom_target(${target} DEPENDS "${output_file}")

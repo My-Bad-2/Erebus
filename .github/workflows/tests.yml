@@ -44,6 +44,9 @@ jobs:
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }}
 
+      - name: Run the host CLI tests
+        run: ctest --test-dir ${{ matrix.build-dir }}/host --output-on-failure
+
       - name: Run the kernel tests
         run: cmake --build --preset ${{ matrix.preset }} --target check
 

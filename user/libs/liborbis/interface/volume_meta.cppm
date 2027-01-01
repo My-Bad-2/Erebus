@@ -1967,7 +1967,7 @@ Result<Checksum256> Volume<Dev, Cache, Rt>::compute_verity_root(std::uint64_t in
     lh.finalize(cur);
 
     std::uint64_t count = blk + 1;
-    while ((count & 1ull) == 0 && depth > 0) {
+    while ((count & 1ul) == 0 && depth > 0) {
       cur = hash_parent(stack[--depth], cur);
       count >>= 1;
     }

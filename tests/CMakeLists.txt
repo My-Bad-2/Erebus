@@ -54,7 +54,7 @@ target_sources(
         framework/interface/kernel_runner.cppm
 )
 target_include_directories(kernel_test PRIVATE framework)
-target_link_libraries(kernel_test PRIVATE sys_abi_kernel)
+target_link_libraries(kernel_test PRIVATE sys_abi_kernel erebus::kcli)
 target_compile_definitions(
   kernel_test
   PRIVATE
@@ -113,6 +113,7 @@ target_link_libraries(
     erebus::dma
     erebus::liborbis
     erebus::ucrypto
+    erebus::ucli
 )
 target_compile_definitions(user_test PRIVATE EREBUS_USER_TESTS)
 

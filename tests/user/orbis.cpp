@@ -142,13 +142,13 @@ struct TrackingCache {
 
 struct TestRuntime {
   std::uint64_t clock_ns{1'000'000};
-  std::uint64_t rng_state{0x9E3779B97F4A7C15ull};
+  std::uint64_t rng_state{0x9E3779B97F4A7C15ul};
 
   [[nodiscard]] std::uint64_t now_ns() noexcept { return clock_ns += 1000; }
 
   void fill_random(std::span<std::byte> out) noexcept {
     for (std::byte& b : out) {
-      rng_state = rng_state * 6364136223846793005ull + 1442695040888963407ull;
+      rng_state = rng_state * 6364136223846793005ul + 1442695040888963407ul;
       b = static_cast<std::byte>(rng_state >> 56);
     }
   }
@@ -659,7 +659,7 @@ KTEST(Orbis, corruption_and_feature_flags) {
     }
   }
   SuperBlock ro_sb = best;
-  ro_sb.ro_compat_flags |= static_cast<std::uint64_t>(RoCompatFlags::Quotas);
+  ro_sb.ro_compat_flags |= (1ul << 60);
   ro_sb.sb_checksum = compute_superblock_checksum(ro_sb);
   for (std::uint64_t slot : slots) {
     disk.write_struct_durable(slot, ro_sb);
@@ -673,7 +673,7 @@ KTEST(Orbis, corruption_and_feature_flags) {
 
   // Unknown incompat flag -> refuse mount.
   SuperBlock inc_sb = best;
-  inc_sb.incompat_flags |= (1ull << 60);
+  inc_sb.incompat_flags |= (1ul << 60);
   inc_sb.sb_checksum = compute_superblock_checksum(inc_sb);
   for (std::uint64_t slot : slots) {
     disk.write_struct_durable(slot, inc_sb);
@@ -1636,13 +1636,13 @@ KTEST(Orbis, fsverity_sealing_length_binding_and_immutability) {
 
 struct PressureTestRuntime {
   std::uint64_t clock_ns{1'000'000};
-  std::uint64_t rng_state{0x123456789ABCDEF0ull};
+  std::uint64_t rng_state{0x123456789ABCDEF0ul};
   std::atomic<MemoryPressure> pressure{MemoryPressure::None};
 
   [[nodiscard]] std::uint64_t now_ns() noexcept { return clock_ns += 1000; }
   void fill_random(std::span<std::byte> out) noexcept {
     for (std::byte& b : out) {
-      rng_state = rng_state * 6364136223846793005ull + 1442695040888963407ull;
+      rng_state = rng_state * 6364136223846793005ul + 1442695040888963407ul;
       b = static_cast<std::byte>(rng_state >> 56);
     }
   }
@@ -2122,10 +2122,10 @@ KTEST(Orbis, quota_accounting_cross_uid_reflink_chown_and_rollback) {
   check_exact(2000);
   KREQUIRE(vol.sync().has_value());
 
-  // Remount verifies clean fsck (note: existing corruption_and_feature_flags test treats
-  // RoCompatFlags::Quotas as an unknown RO-compat bit, so it mounts read-only here).
+  // Remount verifies quota-enabled volumes mount read-write and pass fsck.
   TestVol vol2{disk, cache, rt};
   KREQUIRE(vol2.mount().has_value());
+  KEXPECT(!vol2.is_read_only());
   KEXPECT(vol2.fsck().has_value());
 }
 
@@ -2895,9 +2895,9 @@ KTEST(Orbis, tx_rollback_rmap_undo_and_gc_cost_benefit) {
 namespace {
 
 struct CrashRng {
-  std::uint64_t state{0x9E3779B97F4A7C15ULL};
+  std::uint64_t state{0x9E3779B97F4A7C15ul};
 
-  explicit CrashRng(std::uint64_t seed) noexcept : state{seed ? seed : 0x9E3779B97F4A7C15ULL} {}
+  explicit CrashRng(std::uint64_t seed) noexcept : state{seed ? seed : 0x9E3779B97F4A7C15ul} {}
 
   [[nodiscard]] std::uint64_t next() noexcept {
     std::uint64_t x = state;
@@ -2905,7 +2905,7 @@ struct CrashRng {
     x ^= x << 25;
     x ^= x >> 27;
     state = x;
-    return x * 0x2545F4914F6CDD1DULL;
+    return x * 0x2545F4914F6CDD1Dul;
   }
 
   [[nodiscard]] std::size_t uniform(std::size_t bound) noexcept {
@@ -3460,7 +3460,7 @@ KTEST(Orbis, crash_disk_power_loss_matrix) {
     }
 
     total_crash_images +=
-        disk.for_each_crash_image(0x1001ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+        disk.for_each_crash_image(0x1001ul, 160, [&](MultiDevTestDisk& img, std::size_t) {
           verify_crash_image(img, [&](ReplayVol& v) {
             std::array<std::byte, 8192> out{};
             KREQUIRE_EQ(*v.read(anchor_ino, 0, out), out.size());
@@ -3520,7 +3520,7 @@ KTEST(Orbis, crash_disk_power_loss_matrix) {
     }
 
     total_crash_images +=
-        disk.for_each_crash_image(0x2002ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+        disk.for_each_crash_image(0x2002ul, 160, [&](MultiDevTestDisk& img, std::size_t) {
           verify_crash_image(img, [&](ReplayVol& v) {
             std::array<std::byte, 8192> out{};
             // snap1 was durable before recording; it must always return exact v1 bytes.
@@ -3589,7 +3589,7 @@ KTEST(Orbis, crash_disk_power_loss_matrix) {
     }
 
     total_crash_images +=
-        disk.for_each_crash_image(0x3003ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+        disk.for_each_crash_image(0x3003ul, 160, [&](MultiDevTestDisk& img, std::size_t) {
           verify_crash_image(img, [&](ReplayVol& v) {
             std::array<std::byte, BLOCK_SIZE> out{};
             std::array<std::byte, BLOCK_SIZE> exp{};
@@ -3646,7 +3646,7 @@ KTEST(Orbis, crash_disk_power_loss_matrix) {
     }
 
     total_crash_images +=
-        disk.for_each_crash_image(0x4004ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+        disk.for_each_crash_image(0x4004ul, 160, [&](MultiDevTestDisk& img, std::size_t) {
           verify_crash_image(img, [&](ReplayVol& v) {
             std::array<std::byte, BLOCK_SIZE> out{};
             KREQUIRE_EQ(*v.read(anchor_ino, 0, out), out.size());
@@ -3702,7 +3702,7 @@ KTEST(Orbis, crash_disk_power_loss_matrix) {
     }
 
     total_crash_images +=
-        disk.for_each_crash_image(0x5005ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+        disk.for_each_crash_image(0x5005ul, 160, [&](MultiDevTestDisk& img, std::size_t) {
           verify_crash_image(img, [&](ReplayVol& v) {
             std::array<std::byte, 16384> out{};
             KREQUIRE_EQ(*v.read(m2_ino, 0, out), out.size());
@@ -3752,7 +3752,7 @@ KTEST(Orbis, crash_disk_power_loss_matrix) {
 
     bool saw_loaded_from_disk = false;
     total_crash_images +=
-        disk.for_each_crash_image(0x6006ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+        disk.for_each_crash_image(0x6006ul, 160, [&](MultiDevTestDisk& img, std::size_t) {
           verify_crash_image(img, [&](ReplayVol& v) {
             KREQUIRE(v.rmap_entry_count() >= inos.size());
             if (v.rmap_loaded_from_disk()) {
@@ -3827,7 +3827,7 @@ KTEST(Orbis, crash_disk_power_loss_matrix) {
     }
 
     total_crash_images +=
-        disk.for_each_crash_image(0x7007ULL, 160, [&](MultiDevTestDisk& img, std::size_t) {
+        disk.for_each_crash_image(0x7007ul, 160, [&](MultiDevTestDisk& img, std::size_t) {
           verify_crash_image(img, [&](ReplayVol& v) {
             std::array<std::byte, 8192> out{};
             KREQUIRE_EQ(*v.read(hot_ino, 0, out), out.size());

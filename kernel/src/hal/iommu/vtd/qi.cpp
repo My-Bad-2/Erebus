@@ -179,7 +179,7 @@ void invalidate_device_tlb_range(Unit& unit, Source source, const AttachOptions&
   std::uint64_t rid = source.requester_id;
   std::uint64_t encoded =
       am == 0 ? (aligned & ~0xFFFul)
-              : ((aligned & ~0xFFFul) | ((mask >> 1) & 0xFFFF'FFFF'FFFF'F000ull) | 1);
+              : ((aligned & ~0xFFFul) | ((mask >> 1) & 0xFFFF'FFFF'FFFF'F000ul) | 1);
   if (options.pasid == NO_PASID) {
     submit(unit,
            0x3 | (std::uint64_t{options.ats_queue_depth & 0x1Fu} << 16) | (rid << 32) |

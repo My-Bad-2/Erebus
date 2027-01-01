@@ -49,7 +49,7 @@ std::expected<void, std::string_view> SerialPort::initialize(std::uint32_t baud_
     }
 
     // The UART samples every bit 16 times. Round to the nearest divisor.
-    std::uint64_t bit_clock = 16ull * baud_rate;
+    std::uint64_t bit_clock = 16ul * baud_rate;
     std::uint64_t divisor = (base_clock_hz + bit_clock / 2) / bit_clock;
     if (divisor == 0 || divisor > std::numeric_limits<std::uint16_t>::max()) {
       write<Lcr>(LCR{}.with_word_length(3));

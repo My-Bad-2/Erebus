@@ -1,5 +1,5 @@
 # ==============================================================================
-# Userland: shared runtime (libs/), root task (root/), and initrd drivers
+# Userland: shared runtime (libs/), root task (root/), initrd and disk ELFs
 # ==============================================================================
 set(EREBUS_USER_LINKER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/linker/linker.ld" CACHE INTERNAL "")
 define_property(
@@ -8,6 +8,12 @@ define_property(
   BRIEF_DOCS "Pairs of <target>:<arcname> to pack into initrd.tar"
 )
 set_property(GLOBAL PROPERTY EREBUS_INITRD_ENTRIES "")
+define_property(
+  GLOBAL
+  PROPERTY EREBUS_DISK_ENTRIES
+  BRIEF_DOCS "Pairs of <target>:<disk-rel-path> to populate onto the Orbis disk image"
+)
+set_property(GLOBAL PROPERTY EREBUS_DISK_ENTRIES "")
 
 # Builds a standalone ring-3 ELF linked against erebus::rt and user/linker/linker.ld.
 function(add_user_image target)
@@ -26,6 +32,46 @@ function(add_initrd_elf target)
   add_user_image(${target} ${ARGN})
   erebus_code_quality(${target})
   set_property(GLOBAL APPEND PROPERTY EREBUS_INITRD_ENTRIES "${target}:${target}.elf")
+endfunction()
+
+# Moves a userspace ELF target onto the pre-seeded Orbis NVMe/SATA disk image instead of initrd.tar.
+# Usage: erebus_install_to_disk(<target> [DEST <rel-path>])
+function(erebus_install_to_disk target)
+  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "DEST" "")
+  if(NOT ARG_DEST)
+    set(ARG_DEST "services/${target}.elf")
+  endif()
+
+  get_property(_initrd GLOBAL PROPERTY EREBUS_INITRD_ENTRIES)
+  set(_kept_initrd "")
+  foreach(entry IN LISTS _initrd)
+    string(REPLACE ":" ";" _pair "${entry}")
+    list(GET _pair 0 _tgt)
+    if(NOT _tgt STREQUAL target)
+      list(APPEND _kept_initrd "${entry}")
+    endif()
+  endforeach()
+  set_property(GLOBAL PROPERTY EREBUS_INITRD_ENTRIES "${_kept_initrd}")
+
+  get_property(_disk GLOBAL PROPERTY EREBUS_DISK_ENTRIES)
+  set(_kept_disk "")
+  foreach(entry IN LISTS _disk)
+    string(REPLACE ":" ";" _pair "${entry}")
+    list(GET _pair 0 _tgt)
+    if(NOT _tgt STREQUAL target)
+      list(APPEND _kept_disk "${entry}")
+    endif()
+  endforeach()
+  list(APPEND _kept_disk "${target}:${ARG_DEST}")
+  set_property(GLOBAL PROPERTY EREBUS_DISK_ENTRIES "${_kept_disk}")
+endfunction()
+
+# Builds a ring-3 driver/server ELF and registers it for the pre-seeded Orbis disk image.
+# Usage: add_disk_elf(<target> <sources...>)
+function(add_disk_elf target)
+  add_user_image(${target} ${ARGN})
+  erebus_code_quality(${target})
+  erebus_install_to_disk(${target})
 endfunction()
 
 add_subdirectory(libs)

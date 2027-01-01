@@ -1,9 +1,10 @@
+#include <fuzzer/FuzzedDataProvider.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fuzzer/FuzzedDataProvider.h>
 #include <map>
 #include <span>
 #include <vector>
@@ -59,7 +60,8 @@ void fuzz_hostile_tree_pages(FuzzedDataProvider& fdp) noexcept {
   std::uint8_t root_level = fdp.ConsumeIntegralInRange<std::uint8_t>(0, 20);
   std::uint64_t root_lba = fdp.ConsumeIntegralInRange<std::uint64_t>(0, BLOCKS + 4);
   std::uint8_t root_flags = fdp.ConsumeIntegral<std::uint8_t>();
-  std::uint32_t root_byte_len = fdp.ConsumeBool() ? BLOCK_SIZE : fdp.ConsumeIntegral<std::uint32_t>();
+  std::uint32_t root_byte_len =
+      fdp.ConsumeBool() ? BLOCK_SIZE : fdp.ConsumeIntegral<std::uint32_t>();
   std::uint64_t root_gen = fdp.ConsumeIntegral<std::uint64_t>();
   std::uint64_t root_mirror_lba = fdp.ConsumeIntegralInRange<std::uint64_t>(0, BLOCKS + 4);
 
@@ -74,7 +76,8 @@ void fuzz_hostile_tree_pages(FuzzedDataProvider& fdp) noexcept {
       hdr.level = fdp.ConsumeIntegralInRange<std::uint16_t>(0, 18);
       hdr.item_count = fdp.ConsumeIntegralInRange<std::uint16_t>(0, 150);
       hdr.generation = root_gen;
-      hdr.self_lba = fdp.ConsumeBool() ? p : fdp.ConsumeIntegralInRange<std::uint64_t>(0, BLOCKS + 4);
+      hdr.self_lba =
+          fdp.ConsumeBool() ? p : fdp.ConsumeIntegralInRange<std::uint64_t>(0, BLOCKS + 4);
       hdr.free_offset = fdp.ConsumeIntegralInRange<std::uint16_t>(0, BLOCK_SIZE + 64);
       hdr.data_offset = fdp.ConsumeIntegralInRange<std::uint16_t>(0, BLOCK_SIZE + 64);
       std::memcpy(raw.data() + base, &hdr, sizeof(hdr));
@@ -91,6 +94,7 @@ void fuzz_hostile_tree_pages(FuzzedDataProvider& fdp) noexcept {
       }
     }
   }
+
   disk.sync_durable();
 
   TreePtr root{};
@@ -112,16 +116,18 @@ void fuzz_hostile_tree_pages(FuzzedDataProvider& fdp) noexcept {
 
   std::array<std::byte, BLOCK_SIZE> val_buf{};
   Key probe{fdp.ConsumeIntegralInRange<std::uint64_t>(0, 10),
-            fdp.ConsumeIntegralInRange<std::uint64_t>(0, 10), 0, 0, RecordType::Inode,
+            fdp.ConsumeIntegralInRange<std::uint64_t>(0, 10),
+            0,
+            0,
+            RecordType::Inode,
             KeyFlags::None};
   (void)tree.get(root, probe, val_buf);
 
   std::size_t visited = 0;
-  (void)tree.scan_range(root, Key{}, Key{UINT64_MAX, UINT64_MAX, UINT32_MAX, UINT16_MAX,
-                                         RecordType::Rmap, KeyFlags::None},
-                        [&](const Key&, std::span<const std::byte>) noexcept {
-                          return ++visited < 64;
-                        });
+  (void)tree.scan_range(
+      root, Key{},
+      Key{UINT64_MAX, UINT64_MAX, UINT32_MAX, UINT16_MAX, RecordType::Rmap, KeyFlags::None},
+      [&](const Key&, std::span<const std::byte>) noexcept { return ++visited < 64; });
 
   std::size_t nodes_seen = 0;
   (void)tree.verify_tree(root, fdp.ConsumeBool());
@@ -213,13 +219,13 @@ void fuzz_stateful_btree_diff(FuzzedDataProvider& fdp) noexcept {
       } else {
         disk.clear_faults();
         std::size_t cnt = 0;
-        (void)tree.scan_range(root, Key{},
-                              Key{UINT64_MAX, UINT64_MAX, UINT32_MAX, UINT16_MAX,
-                                  RecordType::Rmap, KeyFlags::None},
-                              [&](const Key&, std::span<const std::byte>) noexcept {
-                                ++cnt;
-                                return true;
-                              });
+        (void)tree.scan_range(
+            root, Key{},
+            Key{UINT64_MAX, UINT64_MAX, UINT32_MAX, UINT16_MAX, RecordType::Rmap, KeyFlags::None},
+            [&](const Key&, std::span<const std::byte>) noexcept {
+              ++cnt;
+              return true;
+            });
         if (!inject_faults && cnt != model.size()) {
           std::fprintf(stderr, "CowBTree scan count %zu != model %zu\n", cnt, model.size());
           std::abort();

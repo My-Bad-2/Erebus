@@ -592,7 +592,7 @@ Result<GcStats> Volume<Dev, Cache, Rt>::gc_segments(const GcOptions& opts) noexc
       return;
     }
 
-    std::uint64_t free_pct = ((seg_span - live) * 100ull) / seg_span;
+    std::uint64_t free_pct = ((seg_span - live) * 100ul) / seg_span;
     if (free_pct < opts.min_free_percent) {
       return;
     }

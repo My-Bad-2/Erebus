@@ -51,8 +51,7 @@ HOST_SCALAR_API void xchacha20_poly1305_seal(std::span<const std::byte, 32> key,
     std::span<const std::byte> aad, std::span<std::byte> data,
     std::span<const std::byte, 16> tag) noexcept;
 
-HOST_SCALAR_API void blake3_hash(std::span<std::byte> out,
-                                 std::span<const std::byte> in) noexcept;
+HOST_SCALAR_API void blake3_hash(std::span<std::byte> out, std::span<const std::byte> in) noexcept;
 
 HOST_SCALAR_API void blake3_hash_keyed(std::span<std::byte> out, std::span<const std::byte> in,
                                        std::span<const std::byte, 32> key) noexcept;

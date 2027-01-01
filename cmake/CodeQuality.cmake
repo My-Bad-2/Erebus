@@ -13,6 +13,8 @@
 
 include_guard(GLOBAL)
 
+cmake_path(GET CMAKE_CURRENT_LIST_DIR PARENT_PATH _EREBUS_CODE_QUALITY_ROOT)
+
 option(EREBUS_CLANG_TIDY "Run clang-tidy on Erebus's own sources while building" OFF)
 
 find_program(CLANG_TIDY_PROGRAM NAMES clang-tidy HINTS "${LLVM_PREFIX}/bin")
@@ -42,7 +44,7 @@ function(erebus_code_quality target)
       tidy_command
       "${CLANG_TIDY_PROGRAM}"
       --quiet
-      "--config-file=${PROJECT_SOURCE_DIR}/.clang-tidy"
+      "--config-file=${_EREBUS_CODE_QUALITY_ROOT}/.clang-tidy"
     )
     set_target_properties(
       ${target}
@@ -57,32 +59,57 @@ function(erebus_code_quality target)
   get_target_property(source_dir ${target} SOURCE_DIR)
   get_target_property(target_type ${target} TYPE)
   if(target_type STREQUAL "INTERFACE_LIBRARY")
-    get_target_property(sources ${target} INTERFACE_SOURCES)
-    get_target_property(headers ${target} INTERFACE_HEADER_SET)
-    get_target_property(modules ${target} INTERFACE_CXX_MODULE_SET)
+    set(_sources_prop INTERFACE_SOURCES)
+    set(_header_sets_prop INTERFACE_HEADER_SETS)
+    set(_header_set_prefix INTERFACE_HEADER_SET)
+    set(_module_sets_prop INTERFACE_CXX_MODULE_SETS)
+    set(_module_set_prefix INTERFACE_CXX_MODULE_SET)
   else()
-    get_target_property(sources ${target} SOURCES)
-    get_target_property(headers ${target} HEADER_SET)
-    get_target_property(modules ${target} CXX_MODULE_SET)
-  endif()
-  if(NOT sources)
-    set(sources "")
-  endif()
-  if(NOT headers)
-    set(headers "")
-  endif()
-  if(NOT modules)
-    set(modules "")
+    set(_sources_prop SOURCES)
+    set(_header_sets_prop HEADER_SETS)
+    set(_header_set_prefix HEADER_SET)
+    set(_module_sets_prop CXX_MODULE_SETS)
+    set(_module_set_prefix CXX_MODULE_SET)
   endif()
 
+  set(raw_files "")
+  get_target_property(sources ${target} ${_sources_prop})
+  if(sources)
+    list(APPEND raw_files ${sources})
+  endif()
+
+  foreach(_spec "header:${_header_sets_prop}:${_header_set_prefix}" "module:${_module_sets_prop}:${_module_set_prefix}")
+    string(REPLACE ":" ";" _parts "${_spec}")
+    list(GET _parts 1 _sets_prop)
+    list(GET _parts 2 _set_prefix)
+
+    get_target_property(_default_set ${target} ${_set_prefix})
+    if(_default_set)
+      list(APPEND raw_files ${_default_set})
+    endif()
+
+    get_target_property(_named_sets ${target} ${_sets_prop})
+    if(_named_sets)
+      foreach(_set_name IN LISTS _named_sets)
+        get_target_property(_set_files ${target} "${_set_prefix}_${_set_name}")
+        if(_set_files)
+          list(APPEND raw_files ${_set_files})
+        endif()
+      endforeach()
+    endif()
+  endforeach()
+
   set(files "")
-  foreach(file IN LISTS sources headers modules)
+  foreach(file IN LISTS raw_files)
     if(NOT file MATCHES "\\.(c|cc|cpp|cppm|cxx|h|hh|hpp|hxx)$")
       continue()
     endif()
 
     cmake_path(ABSOLUTE_PATH file BASE_DIRECTORY "${source_dir}" NORMALIZE)
-    if(NOT file MATCHES "${EREBUS_FORMAT_EXCLUDE_REGEX}")
+    # Only format files owned by the current project so ExternalProject subbuilds
+    # never race to rewrite shared common/ or user/ sources.
+    cmake_path(IS_PREFIX PROJECT_SOURCE_DIR "${file}" NORMALIZE _in_project)
+    if(_in_project AND NOT file MATCHES "${EREBUS_FORMAT_EXCLUDE_REGEX}")
       list(APPEND files "${file}")
     endif()
   endforeach()

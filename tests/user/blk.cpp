@@ -695,19 +695,19 @@ KTEST(Blk, hotplug_watch_unwatch_and_remove_devices) {
   auto driver_id = drv_mgr.register_driver(*drv_ep, first);
   KREQUIRE_OK(driver_id);
   mgr_srv.probe_pending_disks();
-  KEXPECT_OK(sys::ipc::wait(*watch_notif, 500'000'000ull));
+  KEXPECT_OK(sys::ipc::wait(*watch_notif, 500'000'000ul));
   KEXPECT_EQ(client.list_devices(0)->total, 1u);
 
   // Hot-add disk2 and expect watcher notification.
   std::array<std::uint32_t, 1> second{*id2};
   KREQUIRE_OK(drv_mgr.add_driver_devices(*driver_id, second));
   mgr_srv.probe_pending_disks();
-  KEXPECT_OK(sys::ipc::wait(*watch_notif, 500'000'000ull));
+  KEXPECT_OK(sys::ipc::wait(*watch_notif, 500'000'000ul));
   KEXPECT_EQ(client.list_devices(0)->total, 2u);
 
   // Remove disk2 and expect watcher notification.
   KREQUIRE_OK(drv_mgr.remove_driver_devices(*driver_id, second));
-  KEXPECT_OK(sys::ipc::wait(*watch_notif, 500'000'000ull));
+  KEXPECT_OK(sys::ipc::wait(*watch_notif, 500'000'000ul));
   KEXPECT_EQ(client.list_devices(0)->total, 1u);
 
   // Unwatch stops further notifications.

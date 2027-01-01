@@ -65,7 +65,7 @@ KTEST(Pmm, hands_out_distinct_order_zero_pages) {
 }
 
 KTEST(Pmm, aligns_blocks_of_every_order) {
-  Rng rng{0x9E3779B97F4A7C15ull};
+  Rng rng{0x9E3779B97F4A7C15ul};
   for (int round = 0; round < 8; ++round) {
     for (std::size_t i = 0; i < 512; ++i) {
       g_orders[i] = static_cast<std::uint8_t>(rng.below(7));

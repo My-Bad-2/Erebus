@@ -312,7 +312,7 @@ struct KLIB_NAMESPACE::formatter<TestEntry> {
   template <typename Sink>
   static constexpr void format(Sink& buf, const TestEntry& pte, const FormatSpec& spec) noexcept {
     if (spec.custom == "val") {
-      KLIB_NAMESPACE::format_to(buf, "{:#010x}", pte.val & ~0xFFFULL);
+      KLIB_NAMESPACE::format_to(buf, "{:#010x}", pte.val & ~0xFFFul);
     } else if (spec.custom == "pres") {
       KLIB_NAMESPACE::format_to(buf, "[{}{}]", pte.pres ? 'P' : '-', pte.pres ? 'Y' : 'N');
     }

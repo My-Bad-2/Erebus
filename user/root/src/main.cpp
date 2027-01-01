@@ -25,6 +25,7 @@ void boot_services(const sys::BootInfo& bi) noexcept {
 
   root::ProcessManager procs{};
   procs.launch_initrd(bi, sup, ctx);
+  procs.launch_disk_services(bi, sup, ctx);
   procs.reap_all(sup.registry_ep);
 }
 }  // namespace

@@ -61,8 +61,8 @@ InterruptStatus hold_on(const Event&, void* context) noexcept {
 
 // Handlers that know whether they are supposed to be registered. Once unregister_handler() has
 // returned, one is marked dead, and no call may find it so.
-constexpr std::uint64_t LIVE = 0x4C49'5645'4C49'5645ull;
-constexpr std::uint64_t DEAD = 0xDEAD'DEAD'DEAD'DEADull;
+constexpr std::uint64_t LIVE = 0x4C49'5645'4C49'5645ul;
+constexpr std::uint64_t DEAD = 0xDEAD'DEAD'DEAD'DEADul;
 constexpr std::uint32_t CHURNED = 4;
 
 std::atomic<std::uint64_t> g_calls{0};

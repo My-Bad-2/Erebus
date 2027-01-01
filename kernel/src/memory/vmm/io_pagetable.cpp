@@ -23,8 +23,8 @@ constexpr std::size_t ENTRIES = 512;
 constexpr std::uint64_t ADDRESS_MASK = 0x000FFFFFFFFFF000ul;
 
 // Intel second-level entries.
-constexpr std::uint64_t VTD_READ = 1ull << 0;
-constexpr std::uint64_t VTD_WRITE = 1ull << 1;
+constexpr std::uint64_t VTD_READ = 1ul << 0;
+constexpr std::uint64_t VTD_WRITE = 1ul << 1;
 
 // First-stage entries, in the CPU's format (VT-d first stage, AMD-Vi v2). Requests come without
 // supervisor privilege, so every level is a user page. Accessed and dirty are set up front: the

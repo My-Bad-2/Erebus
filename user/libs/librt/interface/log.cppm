@@ -16,7 +16,7 @@ using LogLocStr = ulib::log::LocStr<Args...>;
 enum class Sink : std::uint8_t { Framebuffer = 0, Debug = 1 };
 
 inline constexpr std::size_t MAX_TAG_LEN = 31;
-inline constexpr std::uint64_t DEFAULT_RETRY_INTERVAL_NS = 500'000'000ull;
+inline constexpr std::uint64_t DEFAULT_RETRY_INTERVAL_NS = 500'000'000ul;
 
 // Thread-safe userspace logger that writes to the framebuffer console (`fb` service) first and
 // falls back automatically to `sys::debug::print()` whenever `fb` is unavailable or disconnects.

@@ -249,8 +249,8 @@ inline constexpr std::uint16_t CMD_HDR_WRITE = 1u << 6;
 
 inline constexpr std::uint32_t LBA28_MAX_SECTORS = 255u;
 inline constexpr std::uint32_t LBA48_MAX_SECTORS = 65535u;
-inline constexpr std::uint64_t LBA28_MAX_LBA = 1ull << 28;
-inline constexpr std::uint64_t LBA48_MAX_LBA = 1ull << 48;
+inline constexpr std::uint64_t LBA28_MAX_LBA = 1ul << 28;
+inline constexpr std::uint64_t LBA48_MAX_LBA = 1ul << 48;
 
 inline constexpr std::size_t DSM_SECTOR_BYTES = 512u;
 inline constexpr std::size_t DSM_ENTRIES_PER_SECTOR = 64u;
@@ -379,11 +379,11 @@ struct IdentifyInfo {
                               (static_cast<std::uint64_t>(words[101]) << 16) |
                               (static_cast<std::uint64_t>(words[102]) << 32) |
                               (static_cast<std::uint64_t>(words[103]) << 48);
-    info.sector_count = raw_lba48 & 0x0000'FFFF'FFFF'FFFFull;
+    info.sector_count = raw_lba48 & 0x0000'FFFF'FFFF'FFFFul;
   } else {
     std::uint64_t raw_lba28 =
         static_cast<std::uint64_t>(words[60]) | (static_cast<std::uint64_t>(words[61]) << 16);
-    info.sector_count = raw_lba28 & 0x0FFF'FFFFull;
+    info.sector_count = raw_lba28 & 0x0FFF'FFFFul;
   }
 
   if (info.sector_count == 0) [[unlikely]] {
@@ -394,7 +394,7 @@ struct IdentifyInfo {
   if ((w106 & 0xC000u) == 0x4000u && (w106 & (1u << 12)) != 0) {
     std::uint64_t words_per_sector =
         static_cast<std::uint64_t>(words[117]) | (static_cast<std::uint64_t>(words[118]) << 16);
-    std::uint64_t bytes = words_per_sector * 2ull;
+    std::uint64_t bytes = words_per_sector * 2ul;
     if (bytes >= 512 && bytes <= 4096 && std::has_single_bit(bytes)) {
       info.block_size = static_cast<std::uint32_t>(bytes);
     }
@@ -536,7 +536,7 @@ struct TrimFillResult {
   while (packed < block_count && entry_idx < max_entries) {
     std::uint32_t chunk = std::min(block_count - packed, DSM_MAX_RANGE_SECTORS);
     std::uint64_t entry =
-        (lba & 0x0000'FFFF'FFFF'FFFFull) | (static_cast<std::uint64_t>(chunk) << 48);
+        (lba & 0x0000'FFFF'FFFF'FFFFul) | (static_cast<std::uint64_t>(chunk) << 48);
     std::memcpy(out_buf.data() + entry_idx * sizeof(entry), &entry, sizeof(entry));
     lba += chunk;
     packed += chunk;

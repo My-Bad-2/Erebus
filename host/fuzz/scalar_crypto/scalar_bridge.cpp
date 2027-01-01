@@ -4,20 +4,17 @@ import erebus.crypto;
 
 namespace host::scalar_crypto {
 void chacha20_block(std::span<const std::byte, 32> key, std::uint32_t counter,
-                    std::span<const std::byte, 12> nonce,
-                    std::span<std::byte, 64> out) noexcept {
+                    std::span<const std::byte, 12> nonce, std::span<std::byte, 64> out) noexcept {
   klib::crypto::chacha20::block(key, counter, nonce, out);
 }
 
 void chacha20_keystream(std::span<const std::byte, 32> key, std::uint32_t counter,
-                        std::span<const std::byte, 12> nonce,
-                        std::span<std::byte> out) noexcept {
+                        std::span<const std::byte, 12> nonce, std::span<std::byte> out) noexcept {
   klib::crypto::chacha20::keystream(key, counter, nonce, out);
 }
 
 void chacha20_xor_stream(std::span<const std::byte, 32> key, std::uint32_t counter,
-                         std::span<const std::byte, 12> nonce,
-                         std::span<std::byte> data) noexcept {
+                         std::span<const std::byte, 12> nonce, std::span<std::byte> data) noexcept {
   klib::crypto::chacha20::xor_stream(key, counter, nonce, data);
 }
 
@@ -34,29 +31,27 @@ void poly1305_mac(std::span<const std::byte, 32> key, std::span<const std::byte>
 }
 
 void chacha20_poly1305_seal(std::span<const std::byte, 32> key,
-                            std::span<const std::byte, 12> nonce,
-                            std::span<const std::byte> aad, std::span<std::byte> data,
-                            std::span<std::byte, 16> tag_out) noexcept {
+                            std::span<const std::byte, 12> nonce, std::span<const std::byte> aad,
+                            std::span<std::byte> data, std::span<std::byte, 16> tag_out) noexcept {
   klib::crypto::chacha20_poly1305::seal_in_place(key, nonce, aad, data, tag_out);
 }
 
 bool chacha20_poly1305_open(std::span<const std::byte, 32> key,
-                            std::span<const std::byte, 12> nonce,
-                            std::span<const std::byte> aad, std::span<std::byte> data,
+                            std::span<const std::byte, 12> nonce, std::span<const std::byte> aad,
+                            std::span<std::byte> data,
                             std::span<const std::byte, 16> tag) noexcept {
   return klib::crypto::chacha20_poly1305::open_in_place(key, nonce, aad, data, tag);
 }
 
 void xchacha20_poly1305_seal(std::span<const std::byte, 32> key,
-                             std::span<const std::byte, 24> nonce,
-                             std::span<const std::byte> aad, std::span<std::byte> data,
-                             std::span<std::byte, 16> tag_out) noexcept {
+                             std::span<const std::byte, 24> nonce, std::span<const std::byte> aad,
+                             std::span<std::byte> data, std::span<std::byte, 16> tag_out) noexcept {
   klib::crypto::xchacha20_poly1305::seal_in_place(key, nonce, aad, data, tag_out);
 }
 
 bool xchacha20_poly1305_open(std::span<const std::byte, 32> key,
-                             std::span<const std::byte, 24> nonce,
-                             std::span<const std::byte> aad, std::span<std::byte> data,
+                             std::span<const std::byte, 24> nonce, std::span<const std::byte> aad,
+                             std::span<std::byte> data,
                              std::span<const std::byte, 16> tag) noexcept {
   return klib::crypto::xchacha20_poly1305::open_in_place(key, nonce, aad, data, tag);
 }

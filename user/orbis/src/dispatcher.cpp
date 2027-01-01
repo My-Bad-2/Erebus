@@ -85,7 +85,7 @@ void OrbisDispatcher::poll_memory_pressure_tick() noexcept {
   orbis::MemoryPressure level = m_runtime.memory_pressure();
   if (m_maint_cfg.auto_mem_pressure && level == orbis::MemoryPressure::None) {
     if (auto mi = sys::mem::info(); mi && mi->quota_limit > 0) {
-      std::uint64_t avail_pct = (mi->quota_available * 100ull) / mi->quota_limit;
+      std::uint64_t avail_pct = (mi->quota_available * 100ul) / mi->quota_limit;
       if (avail_pct <= 5) {
         level = orbis::MemoryPressure::Critical;
       } else if (avail_pct <= 15) {

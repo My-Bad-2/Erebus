@@ -10,5 +10,5 @@ target_sources(
 target_link_libraries(ramdisk_objects PUBLIC erebus::blk_server)
 erebus_code_quality(ramdisk_objects)
 
-add_initrd_elf(ramdisk "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+add_disk_elf(ramdisk "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
 target_link_libraries(ramdisk PRIVATE ramdisk_objects)

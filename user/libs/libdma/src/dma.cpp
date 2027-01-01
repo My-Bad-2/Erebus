@@ -16,7 +16,7 @@ struct IovaRange {
 };
 
 struct DmaState {
-  static constexpr std::uint64_t IOVA_BASE = 1ull << 20;
+  static constexpr std::uint64_t IOVA_BASE = 1ul << 20;
 
   std::atomic<std::uint32_t> refs{1};
   rt::Mutex lock{};

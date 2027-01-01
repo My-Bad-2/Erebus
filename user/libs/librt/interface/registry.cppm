@@ -19,10 +19,10 @@ inline constexpr ProtocolId PROTOCOL_NONE = 0;
 
 [[nodiscard]] consteval ProtocolId protocol_id(std::string_view name) noexcept {
   // FNV-1a 64-bit hash; remap 0 -> 1 so valid protocol IDs never collide with PROTOCOL_NONE.
-  std::uint64_t hash = 14695981039346656037ull;
+  std::uint64_t hash = 14695981039346656037ul;
   for (char c : name) {
     hash ^= static_cast<std::uint8_t>(c);
-    hash *= 1099511628211ull;
+    hash *= 1099511628211ul;
   }
   return hash != PROTOCOL_NONE ? hash : 1;
 }

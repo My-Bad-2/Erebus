@@ -92,9 +92,9 @@ KTEST(FixedPoint, alignment_and_zero_padding) {
 
 KTEST(FixedPoint, precision_above_18_and_scale_1e19) {
   char buf[64];
-  constexpr std::uint64_t scale_19 = 10'000'000'000'000'000'000ull;
+  constexpr std::uint64_t scale_19 = 10'000'000'000'000'000'000ul;
   KLIB_NAMESPACE::kprint(buf, sizeof(buf), "{}",
-                         KLIB_NAMESPACE::fixed<scale_19>(scale_19 + 1234567890123456789ull));
+                         KLIB_NAMESPACE::fixed<scale_19>(scale_19 + 1234567890123456789ul));
   KEXPECT_STREQ(buf, "1.1234567890123456789");
 
   KLIB_NAMESPACE::kprint(buf, sizeof(buf), "{:.20}", KLIB_NAMESPACE::fixed<3u>(1u));

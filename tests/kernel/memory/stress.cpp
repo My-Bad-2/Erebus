@@ -70,7 +70,7 @@ KTEST_ALL_CPUS(MemoryStress, survives_every_cpu_allocating_and_unmapping, cpu) {
   sync_cpus();
   KREQUIRE(static_cast<bool>(g_lazy));
 
-  Rng rng{0xA5A5A5A5ull * (cpu + 1)};
+  Rng rng{0xA5A5A5A5ul * (cpu + 1)};
   if (cpu == 0) {
     for (std::uint64_t round = 0; round < 200000; ++round) {
       take_object(rng);

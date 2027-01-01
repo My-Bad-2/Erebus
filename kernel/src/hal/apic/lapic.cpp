@@ -84,7 +84,7 @@ struct LapicOps {
   }
 
   static void stop_timer_tsc_deadline(const Lapic*) noexcept {
-    write::msr(Lapic::TSC_DEADLINE_MSR, 0ull);
+    write::msr(Lapic::TSC_DEADLINE_MSR, 0ul);
   }
 };
 }  // namespace detail
@@ -167,7 +167,7 @@ void Lapic::initialize(memory::VirtualAddress mmio_base, bool prefer_x2apic) noe
   if (cpu->vendor() == Vendor::Intel && cpu->has<Feature::MCA>()) {
     constexpr std::uint32_t IA32_MCG_CAP = 0x179;
     std::uint64_t mcg_cap = read::msr(IA32_MCG_CAP);
-    m_caps.has_cmci = (mcg_cap & (1ull << 10)) != 0;
+    m_caps.has_cmci = (mcg_cap & (1ul << 10)) != 0;
   }
 
   m_caps.has_amd_ext_apic = cpu->has<Feature::EXT_APIC>();

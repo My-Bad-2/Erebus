@@ -394,7 +394,7 @@ class TrackingCache {
     }
 
     // Cap single allocation so hostile metadata lengths cannot trigger spurious ASan OOM aborts.
-    if (bytes > 16ull * 1024 * 1024) {
+    if (bytes > 16ul * 1024 * 1024) {
       return nullptr;
     }
 
@@ -420,16 +420,16 @@ class TrackingCache {
 class DetRuntime {
  public:
   std::uint64_t clock_ns{1'000'000};
-  std::uint64_t rng_state{0x9E3779B97F4A7C15ull};
+  std::uint64_t rng_state{0x9E3779B97F4A7C15ul};
   orbis::MemoryPressure pressure{orbis::MemoryPressure::None};
 
-  explicit DetRuntime(std::uint64_t seed = 0x9E3779B97F4A7C15ull) noexcept : rng_state(seed) {}
+  explicit DetRuntime(std::uint64_t seed = 0x9E3779B97F4A7C15ul) noexcept : rng_state(seed) {}
 
   [[nodiscard]] std::uint64_t now_ns() noexcept { return clock_ns += 1000; }
 
   void fill_random(std::span<std::byte> out) noexcept {
     for (std::byte& b : out) {
-      rng_state = rng_state * 6364136223846793005ull + 1442695040888963407ull;
+      rng_state = rng_state * 6364136223846793005ul + 1442695040888963407ul;
       b = static_cast<std::byte>(rng_state >> 56);
     }
   }

@@ -1,9 +1,10 @@
+#include <fuzzer/FuzzedDataProvider.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fuzzer/FuzzedDataProvider.h>
 #include <span>
 #include <vector>
 
@@ -26,6 +27,7 @@ VolumeKey test_kek() noexcept {
   for (std::size_t i = 0; i < k.size(); ++i) {
     k[i] = static_cast<std::byte>(0xA0 + i);
   }
+
   return k;
 }
 
@@ -48,8 +50,9 @@ TemplateImg build_template(bool encrypted, bool dup_meta, bool multi_dev) noexce
   if (multi_dev) {
     disk.init_device(1, 128);
   }
+
   TrackingCache cache{};
-  DetRuntime rt{0x517cc1b727220a95ull};
+  DetRuntime rt{0x517cc1b727220a95ul};
   HostVolume vol{disk, cache, rt};
 
   FormatOptions opts{
@@ -94,6 +97,7 @@ TemplateImg build_template(bool encrypted, bool dup_meta, bool multi_dev) noexce
         (void)vol.write(*f2, 0, small_b);
         (void)vol.set_storage_policy(*f2, pol);
       }
+
       // Leave an unlinked-while-open orphan record in the volume.
       if (auto f_orph = vol.create_file(*dir, "orphan.tmp")) {
         (void)vol.open_inode(*f_orph);
@@ -101,6 +105,7 @@ TemplateImg build_template(bool encrypted, bool dup_meta, bool multi_dev) noexce
         (void)vol.unlink(*dir, "orphan.tmp");
       }
     }
+
     (void)vol.symlink(*dir, "lnk", "/dir/s1.bin");
   }
 
@@ -111,6 +116,7 @@ TemplateImg build_template(bool encrypted, bool dup_meta, bool multi_dev) noexce
     if (!encrypted) {
       (void)vol.dedup_inode(*f_big);
     }
+
     if (auto f_ref = vol.create_file(ROOT_INODE_ID, "ref.bin")) {
       (void)vol.reflink(*f_big, *f_ref);
     }
@@ -164,9 +170,8 @@ void fixup_tree_checksums(MemDisk& disk, std::uint64_t total_blocks, TreePtr& ro
     NodeHeader hdr = disk.read_struct<NodeHeader>(ptr.lba);
     if (hdr.level > 0 && hdr.level < 16 && hdr.item_count <= 64) {
       for (std::uint16_t i = 0; i < hdr.item_count; ++i) {
-        std::size_t off =
-            static_cast<std::size_t>(ptr.lba) * BLOCK_SIZE + sizeof(NodeHeader) +
-            i * sizeof(InternalSlot);
+        std::size_t off = static_cast<std::size_t>(ptr.lba) * BLOCK_SIZE + sizeof(NodeHeader) +
+                          i * sizeof(InternalSlot);
         if (off + sizeof(InternalSlot) > raw.size()) {
           break;
         }
@@ -356,6 +361,7 @@ void fuzz_template_mutation(FuzzedDataProvider& fdp) noexcept {
   if (fix_sb) {
     fixup_all_sb_checksums(disk, TMPL_BLOCKS);
   }
+
   disk.sync_durable();
 
   TrackingCache cache{};
@@ -385,8 +391,8 @@ void fuzz_raw_hostile_image(FuzzedDataProvider& fdp) noexcept {
     std::memcpy(raw.data() + off, sb_bytes.data(), sb_bytes.size());
     if (mirror_sbs) {
       for (std::size_t i = 1; i < slots.size(); ++i) {
-        std::memcpy(raw.data() + static_cast<std::size_t>(slots[i]) * BLOCK_SIZE,
-                    raw.data() + off, BLOCK_SIZE);
+        std::memcpy(raw.data() + static_cast<std::size_t>(slots[i]) * BLOCK_SIZE, raw.data() + off,
+                    BLOCK_SIZE);
       }
     }
   }
@@ -402,6 +408,7 @@ void fuzz_raw_hostile_image(FuzzedDataProvider& fdp) noexcept {
     std::size_t n = std::min(rest.size(), raw.size() - dst_off);
     std::memcpy(raw.data() + dst_off, rest.data(), n);
   }
+
   disk.sync_durable();
 
   TrackingCache cache{};

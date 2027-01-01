@@ -101,8 +101,8 @@ KTEST(Bitfield, narrow_storage) {
 }
 
 KTEST(Bitfield, full_width_field) {
-  auto f = Full{}.with_all(0xFFFF'FFFF'FFFF'FFFFull);
-  KEXPECT_EQ(f.get_all(), 0xFFFF'FFFF'FFFF'FFFFull);
+  auto f = Full{}.with_all(0xFFFF'FFFF'FFFF'FFFFul);
+  KEXPECT_EQ(f.get_all(), 0xFFFF'FFFF'FFFF'FFFFul);
 }
 
 KTEST(Bitfield, make_mask) {

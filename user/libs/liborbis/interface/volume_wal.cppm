@@ -719,7 +719,7 @@ Result<void> Volume<Dev, Cache, Rt>::upgrade_live_dup_meta_locked(std::uint64_t 
 }
 
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
-Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
+Result<void> Volume<Dev, Cache, Rt>::mount(bool read_only) noexcept {
   auto spb = sectors_per_block();
   const std::uint64_t dev_blocks = spb ? (m_dev.total_sectors() / *spb) : 0;
   if constexpr (!MultiDeviceTransport<Dev>) {
@@ -885,8 +885,9 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
     m_total_blocks = cand.total_sectors;
     m_dup_meta = erebus::has_flag(m_sb.crypto.policy_flags, VolumePolicyFlags::DupMeta);
     m_tree.set_dup_meta(m_dup_meta);
-    m_read_only = entry.from_secondary || (static_cast<RoCompatFlags>(cand.ro_compat_flags) &
-                                           ~SUPPORTED_RO_COMPAT_FLAGS) != RoCompatFlags::None;
+    m_read_only = read_only || entry.from_secondary ||
+                  (static_cast<RoCompatFlags>(cand.ro_compat_flags) & ~SUPPORTED_RO_COMPAT_FLAGS) !=
+                      RoCompatFlags::None;
     m_reserved_blocks = compute_reserved_blocks(m_total_blocks, 4);
 
     auto root_ino = read_inode(ROOT_INODE_ID);
@@ -979,7 +980,7 @@ Result<void> Volume<Dev, Cache, Rt>::mount() noexcept {
     reclaimed = *rec;
   }
 
-  if (did_replay || reclaimed > 0) {
+  if (!m_read_only && (did_replay || reclaimed > 0)) {
     struct MountRecoveryGuard {
       bool& flag;
       explicit MountRecoveryGuard(bool& f) noexcept : flag{f} { flag = true; }
@@ -2006,6 +2007,94 @@ Result<ScrubStats> Volume<Dev, Cache, Rt>::scrub(const ScrubOptions& opts) noexc
                 io_err = vr.error();
                 return false;
               }
+
+              return true;
+            }
+
+            // read_and_heal_extent_raw returns as soon as the primary copy verifies;
+            // also check secondary mirror replicas and EcRs parity so silent bit-rot
+            // there is caught and healed before the primary fails.
+            RedundancyProfile red = extent_redundancy(ext);
+            std::uint32_t phys_blocks = ext.physical_len / BLOCK_SIZE;
+            bool is_enc = enc == EncAlgo::XChaCha20Poly1305;
+            if (red == RedundancyProfile::Mirror2 || red == RedundancyProfile::Mirror3) {
+              AlignedPage<Cache> sec_buf{m_cache, ext.physical_len};
+              if (!sec_buf.valid()) [[unlikely]] {
+                io_err = FsError::OutOfMemory;
+                return false;
+              }
+
+              std::uint32_t copies = (red == RedundancyProfile::Mirror3) ? 3u : 2u;
+              for (std::uint32_t c = 1; c < copies; ++c) {
+                std::uint16_t mirror_dev = (de->is_cross_device() && (c - 1) < de->replica_count)
+                                               ? de->replicas[c - 1].device_id
+                                               : ext.device_id;
+                std::uint64_t mirror_lba =
+                    (de->is_cross_device() && (c - 1) < de->replica_count)
+                        ? de->replicas[c - 1].physical_lba
+                        : (ext.physical_lba + static_cast<std::uint64_t>(c) * phys_blocks);
+                DeviceDescriptor desc{};
+                if (m_devices.get(mirror_dev, desc) && desc.state == DeviceState::Offline) {
+                  continue;
+                }
+
+                auto sec_span = sec_buf.span().first(ext.physical_len);
+                auto srr = read_blocks_on(mirror_dev, mirror_lba, phys_blocks, sec_span);
+                bool matches =
+                    srr && std::memcmp(sec_span.data(), phys_span.data(), ext.physical_len) == 0;
+                if (!matches) {
+                  if (!m_read_only &&
+                      write_blocks_on(mirror_dev, mirror_lba, phys_blocks, phys_span,
+                                      /*fua=*/true)) {
+                    ++m_data_self_heal_count;
+                  } else {
+                    ++stats.checksum_errors;
+                  }
+                }
+              }
+
+              if (is_enc) {
+                ulib::crypto::secure_zero(sec_buf.span());
+              }
+            } else if (red == RedundancyProfile::EcRs) {
+              std::uint16_t parity_dev =
+                  de->is_cross_device() ? de->replicas[0].device_id : ext.device_id;
+              std::uint64_t parity_lba = de->is_cross_device() ? de->replicas[0].physical_lba
+                                                               : (ext.physical_lba + phys_blocks);
+              DeviceDescriptor desc{};
+              if (!m_devices.get(parity_dev, desc) || desc.state != DeviceState::Offline) {
+                AlignedPage<Cache> expected{m_cache, BLOCK_SIZE};
+                AlignedPage<Cache> on_disk{m_cache, BLOCK_SIZE};
+                if (!expected.valid() || !on_disk.valid()) [[unlikely]] {
+                  io_err = FsError::OutOfMemory;
+                  return false;
+                }
+
+                expected.zero();
+                auto exp_span = expected.span().first(BLOCK_SIZE);
+                for (std::uint32_t b = 0; b < phys_blocks; ++b) {
+                  auto blk =
+                      phys_span.subspan(static_cast<std::size_t>(b) * BLOCK_SIZE, BLOCK_SIZE);
+                  xor_block_inplace(exp_span.template first<BLOCK_SIZE>(),
+                                    blk.template first<BLOCK_SIZE>());
+                }
+
+                auto prr = read_blocks_on(parity_dev, parity_lba, 1, on_disk.span());
+                bool matches = prr && std::memcmp(on_disk.data(), expected.data(), BLOCK_SIZE) == 0;
+                if (!matches) {
+                  if (!m_read_only &&
+                      write_blocks_on(parity_dev, parity_lba, 1, exp_span, /*fua=*/true)) {
+                    ++m_data_self_heal_count;
+                  } else {
+                    ++stats.checksum_errors;
+                  }
+                }
+
+                if (is_enc) {
+                  ulib::crypto::secure_zero(expected.span());
+                  ulib::crypto::secure_zero(on_disk.span());
+                }
+              }
             }
 
             return true;
@@ -2383,7 +2472,7 @@ Result<void> Volume<Dev, Cache, Rt>::maybe_throttle_writeback() noexcept {
     return {};
   }
 
-  std::uint64_t dirty_pct = (st.dirty_pages * 100ull) / st.capacity;
+  std::uint64_t dirty_pct = (st.dirty_pages * 100ul) / st.capacity;
   std::uint64_t now = m_rt.now_ns();
   std::uint64_t epoch_age =
       (m_dirty && m_dirty_timer_armed && now > m_dirty_since_ns) ? (now - m_dirty_since_ns) : 0;

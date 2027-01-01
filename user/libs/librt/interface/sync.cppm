@@ -115,7 +115,7 @@ class CondVar {
 };
 
 class Semaphore {
-  static constexpr std::uint64_t COUNT_MASK = 0xFFFF'FFFFull;
+  static constexpr std::uint64_t COUNT_MASK = 0xFFFF'FFFFul;
   static constexpr std::uint64_t WAITER_ONE = std::uint64_t{1} << 32;
 
   std::atomic<std::uint64_t> m_state;

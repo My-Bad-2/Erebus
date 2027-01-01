@@ -3,7 +3,8 @@ export module erebus.sys:invoker;
 import std;
 export import erebus.sys.abi;
 
-// Host shim replacing x86-64 `syscall` inline asm; real syscall dispatch lives in host_syscalls.cpp.
+// Host shim replacing x86-64 `syscall` inline asm; real syscall dispatch lives in
+// host_syscalls.cpp.
 export namespace user::sys {
 namespace detail {
 template <typename T>

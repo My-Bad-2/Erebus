@@ -169,6 +169,16 @@ function(erebus_add_host_libs)
   )
   target_link_libraries(host_format PRIVATE ${_extra} host_erebus_warnings PUBLIC host_libc)
 
+  add_library(host_cli STATIC)
+  target_sources(
+    host_cli
+    PUBLIC
+      FILE_SET CXX_MODULES
+        BASE_DIRS "${_root}/common/cli/interface"
+        FILES "${_root}/common/cli/interface/cli.cppm"
+  )
+  target_link_libraries(host_cli PRIVATE ${_extra} host_strict_warnings)
+
   file(GLOB _orbis_modules CONFIGURE_DEPENDS "${_root}/user/libs/liborbis/interface/*.cppm")
   add_library(host_liborbis STATIC)
   target_sources(
@@ -303,4 +313,10 @@ function(erebus_add_host_libs)
     PRIVATE ${_extra} host_strict_warnings
     PUBLIC host_liborbis host_rt host_vfs_server host_svc_orbis
   )
+
+  if(COMMAND erebus_code_quality)
+    erebus_code_quality(host_sys)
+    erebus_code_quality(host_rt)
+    erebus_code_quality(host_shims)
+  endif()
 endfunction()

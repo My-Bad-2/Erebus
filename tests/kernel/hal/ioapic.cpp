@@ -96,7 +96,7 @@ struct Comparator {
   return Comparator{.registers = registers,
                     .timer = timer,
                     .gsi = static_cast<std::uint32_t>(std::countr_zero(pci_lines)),
-                    .ticks_per_ms = 1'000'000'000'000ull / period_fs};
+                    .ticks_per_ms = 1'000'000'000'000ul / period_fs};
 }
 
 struct Fired {
@@ -116,7 +116,7 @@ hw::interrupts::InterruptStatus on_fire(const hw::interrupts::Event&, void* cont
 void arm(const Comparator& comparator, bool level) noexcept {
   const hw::MmioResource& registers = comparator.registers;
   std::uint64_t config = registers.read<std::uint64_t>(timer_config(comparator.timer));
-  std::uint64_t armed = (config & ~(TIMER_LEVEL | (0x1Full << TIMER_ROUTE_SHIFT))) | TIMER_ENABLE |
+  std::uint64_t armed = (config & ~(TIMER_LEVEL | (0x1Ful << TIMER_ROUTE_SHIFT))) | TIMER_ENABLE |
                         (level ? TIMER_LEVEL : 0) |
                         (std::uint64_t{comparator.gsi} << TIMER_ROUTE_SHIFT);
   registers.write<std::uint64_t>(timer_config(comparator.timer), armed);

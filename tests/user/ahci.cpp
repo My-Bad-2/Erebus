@@ -59,7 +59,7 @@ KTEST(Ahci, registers_and_fis_factories) {
   KEXPECT_EQ(id.pmport_c, 0x80u);
   KEXPECT_EQ(id.command, ahci::ATA_CMD_IDENTIFY);
 
-  auto rd48 = ahci::FisRegH2D::dma_rw(false, 0x112233445566ull, 0x1234u, true);
+  auto rd48 = ahci::FisRegH2D::dma_rw(false, 0x112233445566ul, 0x1234u, true);
   KEXPECT_EQ(rd48.command, ahci::ATA_CMD_READ_DMA_EXT);
   KEXPECT_EQ(rd48.device, 1u << 6);
   KEXPECT_EQ(rd48.lba0, 0x66u);
@@ -71,7 +71,7 @@ KTEST(Ahci, registers_and_fis_factories) {
   KEXPECT_EQ(rd48.countl, 0x34u);
   KEXPECT_EQ(rd48.counth, 0x12u);
 
-  auto wr28 = ahci::FisRegH2D::dma_rw(true, 0x0A123456ull, 128u, false);
+  auto wr28 = ahci::FisRegH2D::dma_rw(true, 0x0A123456ul, 128u, false);
   KEXPECT_EQ(wr28.command, ahci::ATA_CMD_WRITE_DMA);
   KEXPECT_EQ(wr28.device, 0xEAu);
   KEXPECT_EQ(wr28.lba0, 0x56u);
@@ -110,7 +110,7 @@ KTEST(Ahci, parse_identify_lba48_lba28_4kn_and_capabilities) {
   auto parsed = ahci::parse_identify(words);
   KREQUIRE_OK(parsed);
   KEXPECT(parsed->lba48);
-  KEXPECT_EQ(parsed->sector_count, 0x0000'0002'0010'1000ull);
+  KEXPECT_EQ(parsed->sector_count, 0x0000'0002'0010'1000ul);
   KEXPECT_EQ(parsed->block_size, 4096u);
   KEXPECT(parsed->supports_flush);
   KEXPECT(parsed->supports_flush_ext);
@@ -133,7 +133,7 @@ KTEST(Ahci, parse_identify_lba48_lba28_4kn_and_capabilities) {
   auto parsed_legacy = ahci::parse_identify(legacy);
   KREQUIRE_OK(parsed_legacy);
   KEXPECT(!parsed_legacy->lba48);
-  KEXPECT_EQ(parsed_legacy->sector_count, 0x00010800ull);
+  KEXPECT_EQ(parsed_legacy->sector_count, 0x00010800ul);
   KEXPECT_EQ(parsed_legacy->block_size, 512u);
   KEXPECT(!parsed_legacy->supports_flush);
   KEXPECT(!parsed_legacy->supports_flush_ext);
@@ -153,7 +153,7 @@ KTEST(Ahci, build_prdt_splitting_and_validation) {
   KEXPECT_EQ(*zero, 0u);
 
   // Single 6 MiB segment splits into 4 MiB + 2 MiB with IOC only on the last entry.
-  sys::DmaSegment big_seg{.phys_addr = 0x1'0000'0000ull, .size_bytes = 6u * 1024u * 1024u};
+  sys::DmaSegment big_seg{.phys_addr = 0x1'0000'0000ul, .size_bytes = 6u * 1024u * 1024u};
   auto split = ahci::build_prdt(prdt, std::span{&big_seg, 1}, 6u * 1024u * 1024u, true);
   KREQUIRE_OK(split);
   KEXPECT_EQ(*split, 2u);
@@ -165,7 +165,7 @@ KTEST(Ahci, build_prdt_splitting_and_validation) {
   KEXPECT_EQ(prdt[1].dbc, ((2u * 1024u * 1024u) - 1u) | ahci::PRDT_IOC);
 
   // 32-bit controller rejects segments above or crossing 4 GiB.
-  sys::DmaSegment cross_4g{.phys_addr = 0xFFFF'F000ull, .size_bytes = 8192u};
+  sys::DmaSegment cross_4g{.phys_addr = 0xFFFF'F000ul, .size_bytes = 8192u};
   KEXPECT_ERROR(ahci::build_prdt(prdt, std::span{&cross_4g, 1}, 8192u, false),
                 sys::Error::OutOfBounds);
 
@@ -192,7 +192,7 @@ KTEST(Ahci, fill_dsm_trim_ranges_packs_and_pads) {
   std::memset(buf.data(), 0xAA, buf.size());
 
   // 70000 blocks splits into 65535 + 4465 entries inside 1 sector (512 B).
-  auto res = ahci::fill_dsm_trim_ranges(1024ull, 70000u, buf, 2u);
+  auto res = ahci::fill_dsm_trim_ranges(1024ul, 70000u, buf, 2u);
   KEXPECT_EQ(res.blocks_packed, 70000u);
   KEXPECT_EQ(res.range_blocks_512b, 1u);
 
@@ -203,11 +203,11 @@ KTEST(Ahci, fill_dsm_trim_ranges_packs_and_pads) {
   std::memcpy(&e1, buf.data() + 8, sizeof(e1));
   std::memcpy(&e2, buf.data() + 16, sizeof(e2));
 
-  KEXPECT_EQ(e0 & 0x0000'FFFF'FFFF'FFFFull, 1024ull);
-  KEXPECT_EQ(e0 >> 48, 65535ull);
-  KEXPECT_EQ(e1 & 0x0000'FFFF'FFFF'FFFFull, 1024ull + 65535ull);
-  KEXPECT_EQ(e1 >> 48, 4465ull);
-  KEXPECT_EQ(e2, 0ull);
+  KEXPECT_EQ(e0 & 0x0000'FFFF'FFFF'FFFFul, 1024ul);
+  KEXPECT_EQ(e0 >> 48, 65535ul);
+  KEXPECT_EQ(e1 & 0x0000'FFFF'FFFF'FFFFul, 1024ul + 65535ul);
+  KEXPECT_EQ(e1 >> 48, 4465ul);
+  KEXPECT_EQ(e2, 0ul);
   KEXPECT_EQ(buf[511], std::byte{0});
 }
 }  // namespace user::testing

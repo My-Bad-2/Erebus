@@ -61,7 +61,7 @@ class CapReg {
 
   [[nodiscard]] constexpr std::uint64_t timeout_ns() const noexcept {
     std::uint64_t units = std::clamp<std::uint64_t>(get_to(), 4, 60);
-    return units * 500'000'000ull;
+    return units * 500'000'000ul;
   }
 
   [[nodiscard]] constexpr std::size_t min_page_size() const noexcept {
@@ -345,7 +345,7 @@ struct IdentifyControllerInfo {
     std::uint32_t shift =
         std::min<std::uint32_t>(info.mdts, 20u) + std::min<std::uint32_t>(mpsmin, 15u);
     info.max_transfer_bytes =
-        static_cast<std::size_t>(4096ull << std::min<std::uint32_t>(shift, 30u));
+        static_cast<std::size_t>(4096ul << std::min<std::uint32_t>(shift, 30u));
   }
 
   std::uint32_t ctratt = ulib::endian::load_le32(raw, 96);

@@ -8,6 +8,8 @@ erebus_configure_host_std_module()
 
 project(ErebusHostFuzz LANGUAGES CXX)
 
+include("${EREBUS_ROOT}/cmake/CodeQuality.cmake")
+
 if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   message(FATAL_ERROR "Host fuzz suite requires Clang; got ${CMAKE_CXX_COMPILER_ID}")
 endif()
@@ -71,10 +73,31 @@ ExternalProject_Add(
     "-DHOST_STDLIB_IS_LIBCXX=${HOST_STDLIB_IS_LIBCXX}"
     "-DHOST_ARCH_LEVEL=${HOST_ARCH_LEVEL}"
     "-DHOST_OPT_LEVEL=${HOST_OPT_LEVEL}"
+    "-DEREBUS_CLANG_TIDY=${EREBUS_CLANG_TIDY}"
   BUILD_ALWAYS ON
   BUILD_BYPRODUCTS "${_scalar_lib}"
   INSTALL_COMMAND ""
 )
+if(TARGET format)
+  add_custom_target(
+    format_scalar_crypto_ep
+    COMMAND "${CMAKE_COMMAND}" --build "${_scalar_build_dir}" --target format
+    DEPENDS scalar_crypto_ep
+    COMMENT "clang-format: scalar_crypto_ep"
+    VERBATIM
+  )
+  add_dependencies(format format_scalar_crypto_ep)
+endif()
+if(TARGET format_check)
+  add_custom_target(
+    format_check_scalar_crypto_ep
+    COMMAND "${CMAKE_COMMAND}" --build "${_scalar_build_dir}" --target format_check
+    DEPENDS scalar_crypto_ep
+    COMMENT "clang-format: checking scalar_crypto_ep"
+    VERBATIM
+  )
+  add_dependencies(format_check format_check_scalar_crypto_ep)
+endif()
 add_library(host_crypto_scalar_bridge SHARED IMPORTED GLOBAL)
 add_dependencies(host_crypto_scalar_bridge scalar_crypto_ep)
 set_target_properties(
@@ -95,6 +118,7 @@ function(add_host_fuzzer name src)
       host_strict_warnings
       ${ARGN}
   )
+  erebus_code_quality("${name}")
 endfunction()
 
 add_host_fuzzer(fuzz_orbis_disk fuzz_orbis_disk.cpp host_shims host_liborbis)
@@ -119,3 +143,4 @@ target_link_libraries(
     host_svc_vfs
     host_vfs_server
 )
+erebus_code_quality(seed_gen)

@@ -328,7 +328,7 @@ struct enable_bitmask_ops<orbis::DeviceCapFlags> : std::true_type {};
 
 export namespace orbis {
 inline constexpr auto SUPPORTED_COMPAT_FLAGS = CompatFlags::DirSeqIndex | CompatFlags::WalV1;
-inline constexpr auto SUPPORTED_RO_COMPAT_FLAGS = RoCompatFlags::None | RoCompatFlags::DedupHints;
+inline constexpr auto SUPPORTED_RO_COMPAT_FLAGS = RoCompatFlags::Quotas | RoCompatFlags::DedupHints;
 inline constexpr auto SUPPORTED_INCOMPAT_FLAGS =
     IncompatFlags::Blake3Checksums | IncompatFlags::InlineData | IncompatFlags::ExtentRefcounts |
     IncompatFlags::ShadowExtents | IncompatFlags::Compression | IncompatFlags::Encryption;

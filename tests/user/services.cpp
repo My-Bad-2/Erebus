@@ -148,13 +148,13 @@ KTEST(Elf, rejects_malformed_wx_unaligned_overlapping_and_bad_entry_images) {
 
   // Kernel-space e_entry rejected by header validation, and upper-half PT_LOAD rejected by bounds.
   Image upper_entry = img;
-  upper_entry.phdrs[0].p_vaddr = 0xFFFF'8000'0000'0000ull;
+  upper_entry.phdrs[0].p_vaddr = 0xFFFF'8000'0000'0000ul;
   upper_entry.ehdr.e_entry = upper_entry.phdrs[0].p_vaddr;
   KEXPECT_EQ(rt::elf::load_into(*proc, as_bytes(upper_entry)).error_or(sys::Error::Success),
              sys::Error::InvalidArgument);
 
   Image upper_seg = img;
-  upper_seg.phdrs[0].p_vaddr = 0xFFFF'8000'0000'0000ull;
+  upper_seg.phdrs[0].p_vaddr = 0xFFFF'8000'0000'0000ul;
   KEXPECT_EQ(rt::elf::load_into(*proc, as_bytes(upper_seg)).error_or(sys::Error::Success),
              sys::Error::OutOfBounds);
 
@@ -184,7 +184,7 @@ KTEST(Elf, rejects_malformed_wx_unaligned_overlapping_and_bad_entry_images) {
 }
 
 KTEST(Heap, overaligned_large_allocations_do_not_collide_with_slab_magic) {
-  constexpr std::uint64_t PAGE_MAGIC = 0x4552454255535047ULL;
+  constexpr std::uint64_t PAGE_MAGIC = 0x4552454255535047ul;
 
   // Prime the large cache with a 4 KiB mapping holding PAGE_MAGIC in every 8-byte word.
   void* seed = rt::heap::alloc_aligned(64, 3000);
@@ -211,7 +211,7 @@ KTEST(Rpc, reader_word_bounds_and_registry_ownership) {
   // Reader::word() must never leak overflow words past word_count(), and Reader::cap_count()
   // must ignore stale IpcBuffer::received_cap_count when MsgTag carries zero caps.
   sys::IpcBuffer buf{};
-  buf.overflow_words[0] = 0xDEAD'BEEF'CAFE'BABEull;
+  buf.overflow_words[0] = 0xDEAD'BEEF'CAFE'BABEul;
   buf.received_cap_count = 1;
   buf.recv_caps[0] = sys::CapId{0x1234};
   sys::Message short_msg{0x123, 11, 22};

@@ -115,7 +115,7 @@ void initialize() noexcept {
       continue;
     }
 
-    auto start_offset = klib::maths::checked_mul<std::uint64_t>(entry.start_bus, 1ull << 20);
+    auto start_offset = klib::maths::checked_mul<std::uint64_t>(entry.start_bus, 1ul << 20);
     auto base_addr = start_offset
                          ? klib::maths::checked_add<std::uint64_t>(entry.address, *start_offset)
                          : std::nullopt;

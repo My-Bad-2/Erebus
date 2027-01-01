@@ -223,6 +223,8 @@ class ProcessManager {
   ~ProcessManager() noexcept;
 
   void launch_initrd(const sys::BootInfo& bi, const Supervisors& sup, ServiceContext& ctx) noexcept;
+  void launch_disk_services(const sys::BootInfo& bi, const Supervisors& sup,
+                            ServiceContext& ctx) noexcept;
   void reap_all(sys::CapId registry_ep) noexcept;
 
  private:
@@ -252,7 +254,12 @@ class ProcessManager {
 
   PidTree m_by_pid{};
   BadgeTree m_by_badge{};
+  std::uint64_t m_next_badge{2};
+  sys::ProcessId m_orbis_pid{0};
 
+  [[nodiscard]] bool spawn_elf(std::string_view name, std::span<const std::byte> elf_bytes,
+                               const sys::BootInfo& bi, const Supervisors& sup,
+                               ServiceContext& ctx) noexcept;
   [[nodiscard]] ChildNode* find_child_by_pid(sys::ProcessId pid) noexcept;
   [[nodiscard]] ChildNode* find_child_by_badge(std::uint64_t badge) noexcept;
   void cleanup_pid(sys::ProcessId target_pid, sys::CapId registry_ep) noexcept;

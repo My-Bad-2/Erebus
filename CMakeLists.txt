@@ -49,6 +49,12 @@ endif()
 # Native host build in an isolated ExternalProject so bare-metal toolchain flags
 # never leak into host/ and sanitizer/fuzzer flags stay strictly inside host/fuzz/.
 include(ExternalProject)
+set(
+  EREBUS_ORBIS_CLI
+  "${CMAKE_CURRENT_BINARY_DIR}/host/tools/orbis/orbis"
+  CACHE INTERNAL
+  "Path to host orbis CLI binary"
+)
 ExternalProject_Add(
   erebus_host
   SOURCE_DIR "${PROJECT_SOURCE_DIR}/host"
@@ -57,9 +63,31 @@ ExternalProject_Add(
     "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
     "-DHOST_ARCH_LEVEL=${EREBUS_ARCH_LEVEL}"
     "-DHOST_FUZZ=${HOST_FUZZ}"
+    "-DEREBUS_CLANG_TIDY=${EREBUS_CLANG_TIDY}"
   BUILD_ALWAYS ON
+  BUILD_BYPRODUCTS "${EREBUS_ORBIS_CLI}"
   INSTALL_COMMAND ""
 )
+if(TARGET format)
+  add_custom_target(
+    format_erebus_host
+    COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_CURRENT_BINARY_DIR}/host" --target format
+    DEPENDS erebus_host
+    COMMENT "clang-format: erebus_host"
+    VERBATIM
+  )
+  add_dependencies(format format_erebus_host)
+endif()
+if(TARGET format_check)
+  add_custom_target(
+    format_check_erebus_host
+    COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_CURRENT_BINARY_DIR}/host" --target format_check
+    DEPENDS erebus_host
+    COMMENT "clang-format: checking erebus_host"
+    VERBATIM
+  )
+  add_dependencies(format_check format_check_erebus_host)
+endif()
 
 # ------------------------------------------------------------------------------
 # The bootable image, and ways to run it

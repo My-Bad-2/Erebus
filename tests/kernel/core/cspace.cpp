@@ -319,11 +319,11 @@ KTEST(CSpace, it_fills_up_to_its_capacity_and_reuses_what_is_freed) {
 }
 
 KTEST(CSpace, an_address_that_cannot_be_packed_is_refused) {
-  KEXPECT(ipc::CapHeader::is_representable(reinterpret_cast<void*>(0xFFFF'8000'0000'1230ull)));
-  KEXPECT(ipc::CapHeader::is_representable(reinterpret_cast<void*>(0x0000'7FFF'FFFF'FFF0ull)));
-  KEXPECT(!ipc::CapHeader::is_representable(reinterpret_cast<void*>(0x0000'8000'0000'0000ull)));
-  KEXPECT(!ipc::CapHeader::is_representable(reinterpret_cast<void*>(0xFFFF'8000'0000'1238ull)));
-  KEXPECT(!ipc::CapHeader::is_representable(reinterpret_cast<void*>(0xFF00'0000'0000'0000ull)));
+  KEXPECT(ipc::CapHeader::is_representable(reinterpret_cast<void*>(0xFFFF'8000'0000'1230ul)));
+  KEXPECT(ipc::CapHeader::is_representable(reinterpret_cast<void*>(0x0000'7FFF'FFFF'FFF0ul)));
+  KEXPECT(!ipc::CapHeader::is_representable(reinterpret_cast<void*>(0x0000'8000'0000'0000ul)));
+  KEXPECT(!ipc::CapHeader::is_representable(reinterpret_cast<void*>(0xFFFF'8000'0000'1238ul)));
+  KEXPECT(!ipc::CapHeader::is_representable(reinterpret_cast<void*>(0xFF00'0000'0000'0000ul)));
 }
 
 // A copy keeps every ID: each finds the same object with the same rights, flags and badge, only

@@ -86,6 +86,7 @@ class HostBlkDriver {
           } else {
             cqe.transferred_blocks = sqe.count;
           }
+
           break;
         }
         case user::rt::blk::IoOp::Write: {
@@ -100,14 +101,15 @@ class HostBlkDriver {
               q.dev_id, sqe.lba, sqe.count,
               buf->view.subspan(sqe.buf_offset, static_cast<std::size_t>(bytes)), fua);
           if (!r) {
-            cqe.status = r.error() == orbis::FsError::ReadOnlyVolume
-                             ? user::sys::Error::AccessDenied
-                             : (r.error() == orbis::FsError::OutOfBounds
-                                    ? user::sys::Error::OutOfBounds
-                                    : user::sys::Error::IoError);
+            cqe.status =
+                r.error() == orbis::FsError::ReadOnlyVolume
+                    ? user::sys::Error::AccessDenied
+                    : (r.error() == orbis::FsError::OutOfBounds ? user::sys::Error::OutOfBounds
+                                                                : user::sys::Error::IoError);
           } else {
             cqe.transferred_blocks = sqe.count;
           }
+
           break;
         }
         case user::rt::blk::IoOp::Flush: {
@@ -115,6 +117,7 @@ class HostBlkDriver {
           if (!r) {
             cqe.status = user::sys::Error::IoError;
           }
+
           break;
         }
         case user::rt::blk::IoOp::Discard: {
@@ -122,6 +125,7 @@ class HostBlkDriver {
           if (!r) {
             cqe.status = user::sys::Error::IoError;
           }
+
           break;
         }
         default:
@@ -159,8 +163,8 @@ class HostBlkDriver {
       user::sys::Message msg{};
       std::size_t words = (payload.size() + 7) / 8;
       if (!payload.empty()) {
-        std::size_t inl = std::min<std::size_t>(payload.size(),
-                                                user::sys::MsgTag::MAX_INLINE_WORDS * 8);
+        std::size_t inl =
+            std::min<std::size_t>(payload.size(), user::sys::MsgTag::MAX_INLINE_WORDS * 8);
         std::memcpy(msg.words.data(), payload.data(), inl);
         if (payload.size() > inl && buf != nullptr) {
           std::memcpy(buf->overflow_words.data(), payload.data() + inl, payload.size() - inl);
@@ -260,13 +264,22 @@ class HostBlkDriver {
         auto rv_copy = user::sys::cap::copy(user::sys::NULL_CAP, ring_vmo, user::sys::NULL_CAP);
         auto cb_copy = user::sys::cap::copy(user::sys::NULL_CAP, client_bell, user::sys::NULL_CAP);
         auto dbell = user::sys::cap::create_notification();
-        auto dbell_ret = dbell ? user::sys::cap::copy(user::sys::NULL_CAP, *dbell,
-                                                      user::sys::NULL_CAP)
-                               : std::unexpected(dbell.error());
+        auto dbell_ret =
+            dbell ? user::sys::cap::copy(user::sys::NULL_CAP, *dbell, user::sys::NULL_CAP)
+                  : std::unexpected(dbell.error());
         if (!rv_copy || !cb_copy || !dbell || !dbell_ret) {
-          if (rv_copy) (void)user::sys::cap::remove(user::sys::NULL_CAP, *rv_copy);
-          if (cb_copy) (void)user::sys::cap::remove(user::sys::NULL_CAP, *cb_copy);
-          if (dbell) (void)user::sys::cap::remove(user::sys::NULL_CAP, *dbell);
+          if (rv_copy) {
+            (void)user::sys::cap::remove(user::sys::NULL_CAP, *rv_copy);
+          }
+
+          if (cb_copy) {
+            (void)user::sys::cap::remove(user::sys::NULL_CAP, *cb_copy);
+          }
+
+          if (dbell) {
+            (void)user::sys::cap::remove(user::sys::NULL_CAP, *dbell);
+          }
+
           return make_reply(user::sys::Error::OutOfMemory);
         }
 
@@ -378,9 +391,9 @@ class HostBlkDriver {
       host::sys_ctrl::register_endpoint_handler(m_ep, &HostBlkDriver::rpc_thunk, this);
     }
 
-    auto client_ep = user::sys::cap::mint(
-        user::sys::NULL_CAP, m_ep, user::sys::NULL_CAP,
-        user::sys::CapRights::ClientCall | user::sys::CapRights::Grant, 1);
+    auto client_ep =
+        user::sys::cap::mint(user::sys::NULL_CAP, m_ep, user::sys::NULL_CAP,
+                             user::sys::CapRights::ClientCall | user::sys::CapRights::Grant, 1);
     if (!client_ep) {
       return std::unexpected(client_ep.error());
     }

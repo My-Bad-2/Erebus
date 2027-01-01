@@ -108,9 +108,9 @@ KTEST(Containers, hashmap_works_in_userspace_with_custom_allocator) {
     }
 
     KEXPECT_EQ(map.size(), 128u);
-    KEXPECT_EQ(map.lookup(16ull << 12), &values[15]);
-    KEXPECT_EQ(map.erase(16ull << 12), &values[15]);
-    KEXPECT_EQ(map.lookup(16ull << 12), nullptr);
+    KEXPECT_EQ(map.lookup(16ul << 12), &values[15]);
+    KEXPECT_EQ(map.erase(16ul << 12), &values[15]);
+    KEXPECT_EQ(map.lookup(16ul << 12), nullptr);
     KEXPECT_EQ(map.size(), 127u);
   }
 

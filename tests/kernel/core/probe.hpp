@@ -18,7 +18,7 @@ struct Counters {
 
 // The type tag is one these tests never look up for real.
 struct Probe final : ipc::TypedCapObject<Probe, ipc::CapType::DmaPool> {
-  static constexpr std::uint64_t ALIVE = 0x5052'4F42'4541'4C49ull;
+  static constexpr std::uint64_t ALIVE = 0x5052'4F42'4541'4C49ul;
 
   std::atomic<std::uint64_t> magic{ALIVE};
   Counters* counters;

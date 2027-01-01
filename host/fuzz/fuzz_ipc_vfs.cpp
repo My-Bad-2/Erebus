@@ -1,9 +1,10 @@
+#include <fuzzer/FuzzedDataProvider.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fuzzer/FuzzedDataProvider.h>
 #include <span>
 #include <string>
 #include <vector>
@@ -39,6 +40,7 @@ void assign_wire_str(std::array<char, N>& dst, std::uint16_t& len_out,
   if (n > 0) {
     std::memcpy(dst.data(), sv.data(), n);
   }
+
   len_out = static_cast<std::uint16_t>(n);
 }
 
@@ -47,6 +49,7 @@ rt::rpc::Reader read_reply(const rt::rpc::Reply& rep) noexcept {
   if (!msg) {
     return rt::rpc::Reader{};
   }
+
   return rt::rpc::Reader{*msg, sys::ipc::default_buffer()};
 }
 
@@ -63,16 +66,18 @@ void pack_raw_payload(RawMsg& out, std::uint32_t label, std::uint64_t badge,
   if (inl > 0) {
     std::memcpy(out.msg.words.data(), bytes.data(), inl);
   }
+
   if (n > inl) {
     std::memcpy(out.buf.overflow_words.data(), bytes.data() + inl, n - inl);
   }
 
-  std::uint8_t wc =
-      use_override ? word_count_override : static_cast<std::uint8_t>((n + 7) / 8);
-  std::uint8_t cc = static_cast<std::uint8_t>(std::min<std::size_t>(caps.size(), sys::MsgTag::MAX_EXTRA_CAPS));
+  std::uint8_t wc = use_override ? word_count_override : static_cast<std::uint8_t>((n + 7) / 8);
+  std::uint8_t cc =
+      static_cast<std::uint8_t>(std::min<std::size_t>(caps.size(), sys::MsgTag::MAX_EXTRA_CAPS));
   for (std::uint8_t i = 0; i < cc; ++i) {
     out.buf.recv_caps[i] = caps[i];
   }
+
   out.buf.received_cap_count = cc;
   out.msg.tag = sys::MsgTag::make(label, wc, cc, sys::MsgFlags::ReplyRequired);
 }
@@ -87,6 +92,7 @@ void fuzz_path_helpers(FuzzedDataProvider& fdp) noexcept {
       std::fprintf(stderr, "canonicalize_path produced non-canonical output\n");
       std::abort();
     }
+
     auto [parent, leaf] = rt::vfs::split_parent_leaf(sv);
     (void)parent;
     (void)leaf;
@@ -94,6 +100,7 @@ void fuzz_path_helpers(FuzzedDataProvider& fdp) noexcept {
     (void)rt::vfs::prefix_matches(sv, "/");
     (void)rt::vfs::strip_prefix(sv, "/");
   }
+
   (void)rt::vfs::is_canonical_path(raw);
 }
 
@@ -107,9 +114,8 @@ void fuzz_vfs_manager(FuzzedDataProvider& fdp) noexcept {
   }
 
   std::uint64_t badge = fdp.ConsumeIntegralInRange<std::uint64_t>(0, 4);
-  std::uint32_t op = fdp.ConsumeBool()
-                         ? fdp.ConsumeIntegralInRange<std::uint32_t>(1, 6)
-                         : fdp.ConsumeIntegral<std::uint32_t>();
+  std::uint32_t op = fdp.ConsumeBool() ? fdp.ConsumeIntegralInRange<std::uint32_t>(1, 6)
+                                       : fdp.ConsumeIntegral<std::uint32_t>();
   std::vector<std::byte> payload = fdp.ConsumeBytes<std::byte>(
       fdp.ConsumeIntegralInRange<std::size_t>(0, rt::rpc::MAX_PAYLOAD_BYTES));
   bool pass_cap = fdp.ConsumeBool();
@@ -196,6 +202,7 @@ void fuzz_fs_server_backend(vfs_server::FsBackend& backend, FuzzedDataProvider& 
       case 8:
         return fdp.ConsumeRandomLengthString(rt::vfs::MAX_PATH);
     }
+
     return "/";
   };
 
@@ -207,9 +214,8 @@ void fuzz_fs_server_backend(vfs_server::FsBackend& backend, FuzzedDataProvider& 
 
     if (mode == 0) {
       // Raw mutated RPC frame covering ALL valid & invalid FsOp opcodes, word counts, and caps.
-      std::uint32_t op = fdp.ConsumeBool()
-                             ? fdp.ConsumeIntegralInRange<std::uint32_t>(0, 50)
-                             : fdp.ConsumeIntegral<std::uint32_t>();
+      std::uint32_t op = fdp.ConsumeBool() ? fdp.ConsumeIntegralInRange<std::uint32_t>(0, 50)
+                                           : fdp.ConsumeIntegral<std::uint32_t>();
       std::size_t plen = fdp.ConsumeIntegralInRange<std::size_t>(0, rt::rpc::MAX_PAYLOAD_BYTES);
       std::vector<std::byte> payload = fdp.ConsumeBytes<std::byte>(plen);
       bool override_wc = fdp.ConsumeBool();
@@ -220,6 +226,7 @@ void fuzz_fs_server_backend(vfs_server::FsBackend& backend, FuzzedDataProvider& 
           extra_caps.push_back(*v);
         }
       }
+
       pack_raw_payload(req, op, badge, payload, wc, override_wc, extra_caps);
       (void)server.handle_rpc(req.view());
     } else if (mode == 1) {
@@ -235,6 +242,7 @@ void fuzz_fs_server_backend(vfs_server::FsBackend& backend, FuzzedDataProvider& 
         // Deliberately clear NUL termination / set oversized length.
         o.path_len = fdp.ConsumeIntegralInRange<std::uint16_t>(0, rt::vfs::MAX_PATH + 8);
       }
+
       pack_raw_payload(req, std::to_underlying(rt::vfs::FsOp::Open), badge,
                        std::as_bytes(std::span{&o, 1}), 0, false, {});
       auto rep = server.handle_rpc(req.view());
@@ -248,8 +256,8 @@ void fuzz_fs_server_backend(vfs_server::FsBackend& backend, FuzzedDataProvider& 
       // RegisterBuffer with valid or hostile size/flags.
       if (auto vmo = sys::cap::create_vmo(sys::PAGE_SIZE * 2)) {
         rt::RegisterBufferReq rb{};
-        rb.size_bytes = fdp.ConsumeBool() ? sys::PAGE_SIZE * 2
-                                          : fdp.ConsumeIntegral<std::uint64_t>();
+        rb.size_bytes =
+            fdp.ConsumeBool() ? sys::PAGE_SIZE * 2 : fdp.ConsumeIntegral<std::uint64_t>();
         rb.writable = fdp.ConsumeIntegralInRange<std::uint8_t>(0, 2);
         std::array<sys::CapId, 1> caps{*vmo};
         pack_raw_payload(req, std::to_underlying(rt::vfs::FsOp::RegisterBuffer), badge,
@@ -279,8 +287,13 @@ void fuzz_fs_server_backend(vfs_server::FsBackend& backend, FuzzedDataProvider& 
           }
         }
       } else {
-        if (rvmo) (void)sys::cap::remove(sys::NULL_CAP, *rvmo);
-        if (cbell) (void)sys::cap::remove(sys::NULL_CAP, *cbell);
+        if (rvmo) {
+          (void)sys::cap::remove(sys::NULL_CAP, *rvmo);
+        }
+
+        if (cbell) {
+          (void)sys::cap::remove(sys::NULL_CAP, *cbell);
+        }
       }
     } else if (mode == 4 && !ring_vmos.empty()) {
       // Mutate shared ring layout (head/tail/SQE op/offset/len/handle/buf) & ring doorbell.
@@ -303,8 +316,9 @@ void fuzz_fs_server_backend(vfs_server::FsBackend& backend, FuzzedDataProvider& 
         } else {
           layout->sq.tail.store(cur_tail + 1, std::memory_order_release);
         }
+
         bool yield_flag = fdp.ConsumeBool();
-        server.handle_doorbell(0xFFFFFFFFFFFFFFFFull, [&]() noexcept { return yield_flag; });
+        server.handle_doorbell(0xFFFFFFFFFFFFFFFFul, [&]() noexcept { return yield_flag; });
       }
     } else if (mode == 5) {
       // VMO Read / Write with overflow offsets & cross-client handles/buffers.
@@ -366,7 +380,7 @@ void fuzz_fs_server_backend(vfs_server::FsBackend& backend, FuzzedDataProvider& 
   }
 
   // Trigger cleanup for all client badges.
-  for (std::uint64_t ow_id : {1ull, 2ull, 3ull}) {
+  for (std::uint64_t ow_id : {1ul, 2ul, 3ul}) {
     rt::rpc::OwnerReq ow{.owner_badge = ow_id};
     pack_raw_payload(req, std::to_underlying(rt::vfs::FsOp::ReleaseOwner), 0,
                      std::as_bytes(std::span{&ow, 1}), 0, false, {});
@@ -403,8 +417,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         fuzz_fs_server_backend(backend, fdp);
         (void)backend.shutdown_sync();
       }
+
       tr->close();
     }
+
     drv.shutdown();
   }
 

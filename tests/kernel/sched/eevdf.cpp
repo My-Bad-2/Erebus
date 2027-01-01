@@ -547,7 +547,7 @@ KTEST(Eevdf, very_large_numbers_add_up) {
 
   // Years of virtual time, and enough weight for the sum to go well past 64 bits.
   for (std::uint32_t step = 0; step < 512; ++step) {
-    (void)run_for(queue, 1ull << 52);
+    (void)run_for(queue, 1ul << 52);
   }
 
   KEXPECT(queue.is_consistent());
@@ -621,7 +621,7 @@ KTEST(Eevdf, the_running_entity_can_change_its_weight) {
   // Eight times the weight ages at an eighth of the speed, which is what it should do from here.
   std::uint64_t before = running.vruntime();
   (void)queue.charge(8 * 1024);
-  KEXPECT_EQ(running.vruntime() - before, 1024ull);
+  KEXPECT_EQ(running.vruntime() - before, 1024ul);
 
   queue.retire_current();
   queue.dequeue(waiting);
@@ -634,7 +634,7 @@ KTEST(Eevdf, the_only_entity_on_a_queue_can_change_its_weight) {
   queue.enqueue(entity);
   queue.reweight(entity, 3 * NICE_0_WEIGHT);
 
-  KEXPECT_EQ(queue.total_weight(), 3ull * NICE_0_WEIGHT);
+  KEXPECT_EQ(queue.total_weight(), 3ul * NICE_0_WEIGHT);
   KEXPECT(queue.pick() == &entity);
   KEXPECT(queue.is_consistent());
 

@@ -8,6 +8,7 @@ endif()
 project(ErebusScalarCrypto LANGUAGES CXX)
 
 set(EREBUS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+include("${EREBUS_ROOT}/cmake/CodeQuality.cmake")
 
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -77,6 +78,7 @@ target_sources(
       FILES "${CMAKE_CURRENT_SOURCE_DIR}/simd.cppm"
 )
 target_link_libraries(simd_scalar PRIVATE scalar_san PUBLIC kbase)
+erebus_code_quality(simd_scalar)
 
 file(GLOB _crypto_sources CONFIGURE_DEPENDS "${EREBUS_ROOT}/common/crypto/src/*.cpp")
 set(_crypto_modules
@@ -97,6 +99,13 @@ target_sources(
 target_link_libraries(crypto_scalar PRIVATE scalar_san simd_scalar PUBLIC klibc)
 
 add_library(scalar_crypto_bridge SHARED "${CMAKE_CURRENT_SOURCE_DIR}/scalar_bridge.cpp")
+target_sources(
+  scalar_crypto_bridge
+  PUBLIC
+    FILE_SET HEADERS
+      BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
+      FILES "${CMAKE_CURRENT_SOURCE_DIR}/scalar_crypto.hpp"
+)
 target_include_directories(scalar_crypto_bridge PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(scalar_crypto_bridge PRIVATE crypto_scalar scalar_san)
 target_link_options(
@@ -106,3 +115,4 @@ target_link_options(
     -fno-sanitize-recover=all
     -Wl,-Bsymbolic
 )
+erebus_code_quality(scalar_crypto_bridge)

@@ -1,9 +1,10 @@
 module;
 
+#include <malloc.h>
+
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
-#include <condition_variable>
-#include <malloc.h>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -78,6 +79,7 @@ void free(void* ptr) noexcept { std::free(ptr); }
 std::size_t usable_size(const void* ptr) noexcept {
   return ptr == nullptr ? 0 : malloc_usable_size(const_cast<void*>(ptr));
 }
+
 void on_thread_exit() noexcept {}
 void purge() noexcept {}
 Stats stats() noexcept { return {}; }
@@ -213,17 +215,20 @@ void Logger::set_tag(std::string_view tag) noexcept {
     std::memcpy(m_tag.data(), tag.data(), m_tag_len);
   }
 }
+
 void Logger::set_debug_only(bool debug_only) noexcept { m_debug_only = debug_only; }
 bool Logger::is_debug_only() const noexcept { return m_debug_only; }
 void Logger::set_registry(sys::CapId registry_ep) noexcept { m_registry_ep = registry_ep; }
 void Logger::set_retry_interval(std::uint64_t interval_ns) noexcept {
   m_retry_interval_ns = interval_ns;
 }
+
 void Logger::set_framebuffer(sys::CapId fb_ep, bool owns) noexcept {
   detach_framebuffer();
   m_fb_ep = fb_ep;
   m_owns_fb_ep = owns;
 }
+
 void Logger::detach_framebuffer() noexcept {
   if (m_owns_fb_ep && !m_fb_ep.is_null()) {
     (void)sys::cap::remove(sys::NULL_CAP, m_fb_ep);
@@ -232,6 +237,7 @@ void Logger::detach_framebuffer() noexcept {
   m_fb_ep = sys::NULL_CAP;
   m_owns_fb_ep = false;
 }
+
 bool Logger::try_connect_fb() noexcept { return false; }
 bool Logger::fb_connected() const noexcept { return false; }
 Sink Logger::write(std::string_view) noexcept { return Sink::Debug; }
@@ -239,6 +245,7 @@ Sink Logger::write_leveled(Level, std::string_view, std::uint_least32_t,
                            std::string_view) noexcept {
   return Sink::Debug;
 }
+
 bool Logger::try_probe_fb_locked(bool) noexcept { return false; }
 void Logger::wait_fb_idle_locked() noexcept {}
 void Logger::drop_fb_locked() noexcept {}

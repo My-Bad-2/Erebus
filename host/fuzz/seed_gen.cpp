@@ -25,6 +25,7 @@ void write_bytes(const fs::path& dir, const char* name, std::initializer_list<st
   for (std::uint8_t b : bytes) {
     buf.push_back(static_cast<std::byte>(b));
   }
+
   write_seed(dir, name, buf);
 }
 }  // namespace

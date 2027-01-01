@@ -4,9 +4,8 @@ import std;
 export import erebus.sys.abi;
 
 export namespace host::sys_ctrl {
-using EndpointHandler = user::sys::Result<user::sys::Message> (*)(void* ctx,
-                                                                  const user::sys::Message& req,
-                                                                  user::sys::IpcBuffer* buf) noexcept;
+using EndpointHandler = user::sys::Result<user::sys::Message> (*)(
+    void* ctx, const user::sys::Message& req, user::sys::IpcBuffer* buf) noexcept;
 using NotifHook = void (*)(void* ctx, std::uint64_t bits) noexcept;
 
 void reset_all() noexcept;
@@ -36,8 +35,8 @@ void set_clock_ns(std::uint64_t ns) noexcept;
 
 // Internal mock syscall dispatch hooks called by host_syscalls.cpp (module erebus.sys).
 namespace impl {
-[[nodiscard]] user::sys::Result<user::sys::Message> ipc_call(user::sys::CapId ep,
-                                                             const user::sys::Message& req) noexcept;
+[[nodiscard]] user::sys::Result<user::sys::Message> ipc_call(
+    user::sys::CapId ep, const user::sys::Message& req) noexcept;
 [[nodiscard]] user::sys::Result<user::sys::Message> ipc_recv(user::sys::CapId ep) noexcept;
 [[nodiscard]] user::sys::Result<user::sys::Message> ipc_try_recv(user::sys::CapId ep) noexcept;
 [[nodiscard]] user::sys::Result<void> ipc_signal(user::sys::CapId notif) noexcept;

@@ -1,9 +1,10 @@
+#include <fuzzer/FuzzedDataProvider.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fuzzer/FuzzedDataProvider.h>
 #include <span>
 #include <string>
 #include <vector>
@@ -46,6 +47,7 @@ std::string pick_name(FuzzedDataProvider& fdp) noexcept {
     case 10:
       return std::string(MAX_NAME_LEN + 1, 'x');
   }
+
   return "f";
 }
 
@@ -54,6 +56,7 @@ VolumeKey make_kek(std::byte seed) noexcept {
   for (std::size_t i = 0; i < k.size(); ++i) {
     k[i] = static_cast<std::byte>(std::to_integer<std::uint8_t>(seed) + i);
   }
+
   return k;
 }
 
@@ -96,6 +99,7 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
       if (files.empty()) {
         return ROOT_INODE_ID;
       }
+
       return files[fdp.ConsumeIntegralInRange<std::size_t>(0, files.size() - 1)];
     };
 
@@ -113,12 +117,14 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
           if (auto f = vol.create_file(pick_dir(), pick_name(fdp))) {
             files.push_back(*f);
           }
+
           break;
         }
         case 1: {  // mkdir
           if (auto d = vol.mkdir(pick_dir(), pick_name(fdp))) {
             dirs.push_back(*d);
           }
+
           break;
         }
         case 2: {  // open_inode
@@ -126,6 +132,7 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
           if (vol.open_inode(ino)) {
             opened.push_back(ino);
           }
+
           break;
         }
         case 3: {  // close_inode
@@ -134,6 +141,7 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
             (void)vol.close_inode(opened[idx]);
             opened.erase(opened.begin() + static_cast<std::ptrdiff_t>(idx));
           }
+
           break;
         }
         case 4: {  // read (including offset + len overflow edge values)
@@ -151,7 +159,8 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
                                   ? fdp.ConsumeIntegralInRange<std::uint64_t>(0, 24576)
                                   : std::numeric_limits<std::uint64_t>::max() - 8;
           std::size_t len = fdp.ConsumeIntegralInRange<std::size_t>(0, 20480);
-          std::vector<std::byte> buf(len, static_cast<std::byte>(fdp.ConsumeIntegral<std::uint8_t>()));
+          std::vector<std::byte> buf(len,
+                                     static_cast<std::byte>(fdp.ConsumeIntegral<std::uint8_t>()));
           (void)vol.write(pick_file(), off, buf);
           break;
         }
@@ -162,13 +171,13 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
           for (std::uint64_t i = 0; i < 6; ++i) {
             (void)vol.write(ino, i * 64, small);
           }
+
           (void)vol.compact_file(ino);
           break;
         }
         case 7: {  // truncate
-          std::uint64_t sz = fdp.ConsumeBool()
-                                 ? fdp.ConsumeIntegralInRange<std::uint64_t>(0, 24576)
-                                 : std::numeric_limits<std::uint64_t>::max();
+          std::uint64_t sz = fdp.ConsumeBool() ? fdp.ConsumeIntegralInRange<std::uint64_t>(0, 24576)
+                                               : std::numeric_limits<std::uint64_t>::max();
           (void)vol.truncate(pick_file(), sz);
           break;
         }
@@ -211,6 +220,7 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
           } else {
             (void)vol.link(pick_dir(), pick_name(fdp), pick_file());
           }
+
           break;
         case 16: {  // xattrs
           std::uint64_t ino = pick_file();
@@ -224,6 +234,7 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
           if (fdp.ConsumeBool()) {
             (void)vol.removexattr(ino, xn);
           }
+
           break;
         }
         case 17: {  // ACLs
@@ -236,12 +247,14 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
             e.perms = AclPerm::All;
             e.principal_id = fdp.ConsumeIntegralInRange<std::uint32_t>(0, 100);
           }
+
           (void)vol.set_acl(ino, entries);
           std::vector<AclEntry> out(MAX_ACL_ENTRIES);
           (void)vol.get_acl(ino, out);
           if (fdp.ConsumeBool()) {
             (void)vol.remove_acl(ino);
           }
+
           break;
         }
         case 18: {  // flags / chmod / chown / utimens (exercises check_mutable)
@@ -255,10 +268,13 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
           break;
         }
         case 19: {  // create_snapshot
-          std::uint32_t parent = snaps.empty() ? 0 : snaps[fdp.ConsumeIntegralInRange<std::size_t>(0, snaps.size() - 1)];
+          std::uint32_t parent =
+              snaps.empty() ? 0
+                            : snaps[fdp.ConsumeIntegralInRange<std::size_t>(0, snaps.size() - 1)];
           if (auto id = vol.create_snapshot(pick_name(fdp), parent)) {
             snaps.push_back(*id);
           }
+
           break;
         }
         case 20: {  // delete_snapshot
@@ -267,6 +283,7 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
             (void)vol.delete_snapshot(snaps[idx]);
             snaps.erase(snaps.begin() + static_cast<std::ptrdiff_t>(idx));
           }
+
           break;
         }
         case 21: {  // read/stat in snapshot
@@ -280,6 +297,7 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
             (void)vol.readdir_in_snapshot(sid, ROOT_INODE_ID, 0,
                                           [](const DirEntryView&) noexcept { return true; });
           }
+
           break;
         }
         case 22:  // reflink
@@ -299,6 +317,7 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
             };
             (void)vol.gc_segments(opts);
           }
+
           break;
         }
         case 24: {  // shrink_volume / grow_volume
@@ -312,12 +331,14 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
             disk.resize_blocks(target);
             (void)vol.grow_volume(target);
           }
+
           break;
         }
         case 25: {  // storage policy & quota
           StoragePolicyVal pol{};
           pol.mask = static_cast<PolicyFieldMask>(fdp.ConsumeIntegral<std::uint32_t>());
-          pol.profile = static_cast<WorkloadProfile>(fdp.ConsumeIntegralInRange<std::uint8_t>(0, 5));
+          pol.profile =
+              static_cast<WorkloadProfile>(fdp.ConsumeIntegralInRange<std::uint8_t>(0, 5));
           pol.compression =
               static_cast<CompressionCodec>(fdp.ConsumeIntegralInRange<std::uint8_t>(0, 3));
           pol.preferred_stream =
@@ -355,6 +376,7 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
               (void)vol.tx_abort(owner, tx);
             }
           }
+
           break;
         }
         case 28:  // memory pressure / drop_caches
@@ -374,6 +396,7 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
               }
             }
           }
+
           break;
         case 30:  // >256 free-extent fragmentation stress via alternating create/unlink
           if (files.size() < 40) {
@@ -389,13 +412,16 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
                 }
               }
             }
+
             for (int k = 0; k < 20; k += 2) {
               char nm[16];
               std::snprintf(nm, sizeof(nm), "frag_%zu_%d", s, k);
               (void)vol.unlink(ROOT_INODE_ID, nm);
             }
+
             (void)vol.sync();
           }
+
           break;
         case 31:  // verity seal / verify
           (void)vol.enable_verity(pick_file());
@@ -423,6 +449,7 @@ void run_sequence(FuzzedDataProvider& fdp) noexcept {
     for (std::uint64_t ino : opened) {
       (void)vol.close_inode(ino);
     }
+
     (void)vol.fsck();
   }
 

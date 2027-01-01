@@ -1,9 +1,10 @@
+#include <fuzzer/FuzzedDataProvider.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fuzzer/FuzzedDataProvider.h>
 #include <span>
 #include <vector>
 
@@ -31,7 +32,7 @@ struct CompressedTemplate {
   CompressedTemplate() noexcept {
     MemDisk disk{total_blocks};
     TrackingCache cache{};
-    DetRuntime rt{0xC0FFEE123456789ull};
+    DetRuntime rt{0xC0FFEE123456789ul};
     HostVolume vol{disk, cache, rt};
     if (!vol.format({.label = "lz4-fuzz", .compression = CompressionCodec::Lz4})) {
       return;
@@ -47,6 +48,7 @@ struct CompressedTemplate {
     for (std::size_t i = 0; i < plain.size(); i += 64) {
       plain[i] = static_cast<std::byte>('A' + (i / 64) % 26);
     }
+
     if (!vol.write(*f, 0, plain) || !vol.sync()) {
       return;
     }
@@ -129,22 +131,25 @@ void recompute_tree_checksums_and_sb(MemDisk& disk, std::uint64_t total_blocks,
     if (ptr.empty() || ptr.lba >= total_blocks || ptr.level >= 16) {
       return false;
     }
+
     if (ptr.level == 0) {
       if (ptr.lba == target_leaf_lba) {
         ptr.checksum = hash_block(ptr.lba);
         return true;
       }
+
       return false;
     }
 
     NodeHeader hdr = disk.read_struct<NodeHeader>(ptr.lba);
     bool changed = false;
     for (std::uint16_t i = 0; i < hdr.item_count; ++i) {
-      std::size_t off =
-          static_cast<std::size_t>(ptr.lba) * BLOCK_SIZE + sizeof(NodeHeader) + i * sizeof(InternalSlot);
+      std::size_t off = static_cast<std::size_t>(ptr.lba) * BLOCK_SIZE + sizeof(NodeHeader) +
+                        i * sizeof(InternalSlot);
       if (off + sizeof(InternalSlot) > raw.size()) {
         break;
       }
+
       InternalSlot s{};
       std::memcpy(&s, raw.data() + off, sizeof(s));
       if (self(self, s.child)) {
@@ -152,9 +157,11 @@ void recompute_tree_checksums_and_sb(MemDisk& disk, std::uint64_t total_blocks,
         changed = true;
       }
     }
+
     if (changed) {
       ptr.checksum = hash_block(ptr.lba);
     }
+
     return changed;
   };
 
@@ -163,6 +170,7 @@ void recompute_tree_checksums_and_sb(MemDisk& disk, std::uint64_t total_blocks,
     for (std::uint64_t slot : slots) {
       disk.write_struct_durable(slot, sb);
     }
+
     disk.sync_durable();
   }
 }
@@ -202,9 +210,8 @@ void fuzz_volume_lz4_framing(FuzzedDataProvider& fdp) noexcept {
   if (fix_ext_csum) {
     Checksum128 new_csum = ulib::crypto::Blake3::hash<16>(raw.subspan(ext_off, ext_bytes));
     LeafSlot s{};
-    std::size_t soff =
-        static_cast<std::size_t>(tmpl.leaf_lba) * BLOCK_SIZE + sizeof(NodeHeader) +
-        tmpl.leaf_slot_idx * sizeof(LeafSlot);
+    std::size_t soff = static_cast<std::size_t>(tmpl.leaf_lba) * BLOCK_SIZE + sizeof(NodeHeader) +
+                       tmpl.leaf_slot_idx * sizeof(LeafSlot);
     std::memcpy(&s, raw.data() + soff, sizeof(s));
     std::size_t voff = static_cast<std::size_t>(tmpl.leaf_lba) * BLOCK_SIZE + s.val_offset;
     ExtentPtr ext{};
@@ -213,6 +220,7 @@ void fuzz_volume_lz4_framing(FuzzedDataProvider& fdp) noexcept {
     std::memcpy(raw.data() + voff + sizeof(ValHeader), &ext, sizeof(ext));
     recompute_tree_checksums_and_sb(disk, tmpl.total_blocks, tmpl.leaf_lba);
   }
+
   disk.sync_durable();
 
   TrackingCache cache{};
@@ -225,6 +233,7 @@ void fuzz_volume_lz4_framing(FuzzedDataProvider& fdp) noexcept {
       (void)vol.fsck();
     }
   }
+
   if (cache.live_allocs != 0 || cache.live_bytes != 0) {
     std::fprintf(stderr, "PageCache leak in fuzz_orbis_lz4: %zu allocs / %zu bytes\n",
                  cache.live_allocs, cache.live_bytes);
@@ -266,6 +275,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       if (*clen > comp_cap) {
         std::abort();
       }
+
       std::vector<std::byte> out(src.size(), std::byte{0});
       auto dlen = lz4::decompress_block(std::span<const std::byte>{comp.data(), *clen}, out);
       if (!dlen || *dlen != src.size() ||
@@ -280,6 +290,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (buf.size() > lz4::CHUNK_BYTES) {
       buf.resize(lz4::CHUNK_BYTES);
     }
+
     (void)lz4::passes_incompressibility_gate(buf);
   } else {
     fuzz_volume_lz4_framing(fdp);

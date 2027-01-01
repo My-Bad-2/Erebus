@@ -125,7 +125,7 @@ class Rng {
 
  public:
   constexpr explicit Rng(std::uint64_t seed) noexcept
-      : m_state(seed != 0 ? seed : 0x9E37'79B9'7F4A'7C15ull) {}
+      : m_state(seed != 0 ? seed : 0x9E37'79B9'7F4A'7C15ul) {}
 
   constexpr std::uint64_t next() noexcept {
     m_state ^= m_state << 13;
