@@ -30,13 +30,13 @@ skip_function_body = false
 compile_commands = ["build"]
 remove = ["-flto=thin", "-flto*", "-fomit-frame-pointer"]
 
-[[rules]]
-patterns = ["host/**"]
-lint = true
-background_index = true
-skip_function_body = false
-compile_commands = ["build/host", "build/host/fuzz"]
-remove = ["-flto=thin", "-flto*", "-fomit-frame-pointer"]
+# [[rules]]
+# patterns = ["host/**"]
+# lint = true
+# background_index = true
+# skip_function_body = false
+# compile_commands = ["build/host", "build/host/fuzz"]
+# remove = ["-flto=thin", "-flto*", "-fomit-frame-pointer"]
 
 # Fallback rule for any remaining files in the workspace.
 [[rules]]

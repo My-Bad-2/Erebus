@@ -76,4 +76,28 @@ void blake3_hash_seek(std::uint64_t seek, std::span<std::byte> out,
   h.update(in);
   h.finalize_seek(seek, out);
 }
+
+void aes128_gcm_siv_seal(std::span<const std::byte, 16> key, std::span<const std::byte, 12> nonce,
+                         std::span<const std::byte> aad, std::span<std::byte> data,
+                         std::span<std::byte, 16> tag_out) noexcept {
+  klib::crypto::aes128_gcm_siv::seal_in_place(key, nonce, aad, data, tag_out);
+}
+
+bool aes128_gcm_siv_open(std::span<const std::byte, 16> key, std::span<const std::byte, 12> nonce,
+                         std::span<const std::byte> aad, std::span<std::byte> data,
+                         std::span<const std::byte, 16> tag) noexcept {
+  return klib::crypto::aes128_gcm_siv::open_in_place(key, nonce, aad, data, tag);
+}
+
+void aes256_gcm_siv_seal(std::span<const std::byte, 32> key, std::span<const std::byte, 12> nonce,
+                         std::span<const std::byte> aad, std::span<std::byte> data,
+                         std::span<std::byte, 16> tag_out) noexcept {
+  klib::crypto::aes256_gcm_siv::seal_in_place(key, nonce, aad, data, tag_out);
+}
+
+bool aes256_gcm_siv_open(std::span<const std::byte, 32> key, std::span<const std::byte, 12> nonce,
+                         std::span<const std::byte> aad, std::span<std::byte> data,
+                         std::span<const std::byte, 16> tag) noexcept {
+  return klib::crypto::aes256_gcm_siv::open_in_place(key, nonce, aad, data, tag);
+}
 }  // namespace host::scalar_crypto

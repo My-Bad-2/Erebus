@@ -39,6 +39,14 @@ add_custom_command(
 )
 
 if(BUILD_TESTING)
+  add_executable(host_crypto_tests "${CMAKE_CURRENT_SOURCE_DIR}/test_crypto.cpp")
+  target_link_libraries(
+    host_crypto_tests
+    PRIVATE host_compile_flags host_strict_warnings host_crypto host_simd
+  )
+  erebus_code_quality(host_crypto_tests)
+  add_test(NAME host_crypto_tests COMMAND host_crypto_tests)
+
   add_test(
     NAME orbis_cli_tests
     COMMAND

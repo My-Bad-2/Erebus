@@ -42,6 +42,25 @@ using erebus::cli::FlagSpec;
   return std::unexpected(ExitCode::Error);
 }
 
+[[nodiscard]] std::expected<orbis::EncAlgo, ExitCode> parse_cipher(std::string_view s) noexcept {
+  if (s == "none") {
+    return orbis::EncAlgo::None;
+  }
+
+  if (s == "xchacha20-poly1305" || s == "xchacha20") {
+    return orbis::EncAlgo::XChaCha20Poly1305;
+  }
+
+  if (s == "aes-256-gcm-siv" || s == "aes-gcm-siv") {
+    return orbis::EncAlgo::Aes256GcmSiv;
+  }
+
+  print_err("orbis: unknown cipher (expected none, xchacha20-poly1305, or aes-256-gcm-siv): ");
+  print_err(s);
+  print_err("\n");
+  return std::unexpected(ExitCode::Error);
+}
+
 void write_sb_info(const CliVolume& vol, std::size_t dev_count, bool json) noexcept {
   const auto& sb = vol.superblock();
   const auto stfs = vol.statfs();
@@ -178,7 +197,9 @@ ExitCode cmd_mkfs(CmdArgs args) noexcept {
       {"offset", 'o', FlagKind::Value, "BYTES", "Byte offset of partition inside primary image"},
       {"label", 'l', FlagKind::Value, "NAME", "Volume label"},
       {"segment-size", '\0', FlagKind::Value, "SIZE", "Segment size (4M..64M)"},
-      {"encrypt", 'e', FlagKind::Bool, "", "Enable XChaCha20-Poly1305 encryption"},
+      {"encrypt", 'e', FlagKind::Bool, "", "Enable encryption (default: xchacha20-poly1305)"},
+      {"cipher", '\0', FlagKind::Value, "ALGO",
+       "Encryption cipher (none|xchacha20-poly1305|aes-256-gcm-siv)"},
       {"key-file", '\0', FlagKind::Value, "PATH", "Read 32-byte or 64-hex KEK from file"},
       {"key-fd", '\0', FlagKind::Value, "FD", "Read KEK from file descriptor"},
       {"compress", 'c', FlagKind::Value, "CODEC", "Default compression (none|lz4)"},
@@ -197,6 +218,7 @@ ExitCode cmd_mkfs(CmdArgs args) noexcept {
   std::string_view label{"orbis"};
   std::optional<std::string_view> seg_s{};
   bool encrypt = false;
+  std::optional<std::string_view> cipher_s{};
   std::optional<std::string_view> key_file{};
   std::optional<std::string_view> key_fd_s{};
   std::string_view compress_s{"none"};
@@ -221,6 +243,8 @@ ExitCode cmd_mkfs(CmdArgs args) noexcept {
           seg_s = val;
         } else if (spec.long_name == "encrypt") {
           encrypt = true;
+        } else if (spec.long_name == "cipher") {
+          cipher_s = val;
         } else if (spec.long_name == "key-file") {
           key_file = val;
         } else if (spec.long_name == "key-fd") {
@@ -281,6 +305,24 @@ ExitCode cmd_mkfs(CmdArgs args) noexcept {
   auto codec = parse_compression(compress_s);
   if (!codec) {
     return codec.error();
+  }
+
+  orbis::EncAlgo enc_algo = orbis::EncAlgo::None;
+  if (cipher_s) {
+    auto parsed_cipher = parse_cipher(*cipher_s);
+    if (!parsed_cipher) {
+      return parsed_cipher.error();
+    }
+
+    enc_algo = *parsed_cipher;
+    if (encrypt && enc_algo == orbis::EncAlgo::None) {
+      print_err("orbis: --encrypt cannot be combined with --cipher none\n");
+      return ExitCode::Error;
+    }
+
+    encrypt = (enc_algo != orbis::EncAlgo::None);
+  } else if (encrypt) {
+    enc_algo = orbis::EncAlgo::XChaCha20Poly1305;
   }
 
   std::uint64_t seg_bytes = orbis::DEFAULT_SEGMENT_BYTES;
@@ -378,7 +420,7 @@ ExitCode cmd_mkfs(CmdArgs args) noexcept {
   opts.segment_bytes = seg_bytes;
   opts.compression = *codec;
   if (encrypt) {
-    opts.enc_algo = orbis::EncAlgo::XChaCha20Poly1305;
+    opts.enc_algo = enc_algo;
     opts.kek = kek.key;
   }
 

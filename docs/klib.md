@@ -7,10 +7,10 @@ one category cannot pull in or pollute another:
 |---|---|---|---|
 | `common/base/` | `erebus::kbase` / `erebus::ubase` (`STATIC`) | — | `erebus.base`, `macros/compiler.h`, `macros/bitfield.hpp` |
 | `common/api/` | `erebus::kapi` / `erebus::uapi` (`STATIC`) | `erebus::*base` | `erebus.api` (`:errors`, `:abi`, `:pci_regs`) |
-| `common/simd/` | `erebus::ksimd` / `erebus::usimd` (`STATIC`) | `erebus::*base` | `erebus.simd` (`:isa`, `:arch_x86`) |
+| `common/simd/` | `erebus::ksimd` / `erebus::usimd` (`STATIC`) | `erebus::*base` | `erebus.simd` (`:features`, `:runtime`, `:ct`, `:swar`, `:memory`, `:vec128`, `:vec256`, `:vec512`, `:aes`, `:polyval`) |
 | `common/libc/` | `erebus::klibc` / `erebus::ulibc` (`STATIC`) | `erebus::*base`, `PRIVATE erebus::*simd`, `erebus::cxx_headers` | `erebus.libc`, ISO C headers, `<c*>` wrappers, `elf.h`, string/stdlib implementations |
 | `common/containers/` | `erebus::kcontainers` / `erebus::ucontainers` (`STATIC`) | `erebus::*base` | `erebus.containers` (`allocator`, `avl_tree`, `bplus_tree`, `hashmap`, `linked_list`, `lock_policy`, `ring_buffer`, `vector`) |
-| `common/crypto/` | `erebus::kcrypto` / `erebus::ucrypto` (`STATIC`) | `erebus::*libc`, `PRIVATE erebus::*simd` | `erebus.crypto` (`bytes`, `blake2b`, `blake3`, `chacha20`, `siphash`) and implementations |
+| `common/crypto/` | `erebus::kcrypto` / `erebus::ucrypto` (`STATIC`) | `erebus::*libc`, `PRIVATE erebus::*simd` | `erebus.crypto` (`bytes`, `blake2b`, `blake3`, `chacha20`, `siphash`, `aead`, `aes_gcm_siv`) and implementations |
 | `common/format/` | `erebus::kformat` / `erebus::uformat` (`STATIC`) | `erebus::*base` | `erebus.format` (`string_buffer`, `format_string`, `formatters`, `kformat`, `fixed_point`, `log`) |
 
 A kernel can't use the host's C library: there's no operating system underneath it to call.
@@ -150,16 +150,16 @@ kernel, `ulib::` in user space):
 - `common/containers/` (`erebus::containers`): `allocator.hpp`, `avl_tree.hpp`, `bplus_tree.hpp`,
   `hashmap.hpp`, `linked_list.hpp`, `lock_policy.hpp`, `ring_buffer.hpp`, `vector.hpp`. See
   [data-structures.md](data-structures.md).
-- `common/crypto/` (`erebus::kcrypto` / `erebus::ucrypto`): `blake2b.hpp`, `chacha20.hpp`,
-  `bytes.hpp` (portable BLAKE2b, ChaCha20, `ChaChaRng`, `secure_zero()`, `equal_constant_time()`).
-  `chacha20.cpp` dispatches through `common/simd` (`simd::dispatch<16>` / `Simd<16>` helpers)
-  when 128-bit SIMD is enabled (`ucrypto`) and uses the GPR fallback in `-mgeneral-regs-only`
-  `kcrypto` builds.
+- `common/crypto/` (`erebus::kcrypto` / `erebus::ucrypto`): `erebus.crypto` provides `aes128_gcm_siv`, `aes256_gcm_siv`, `chacha20`, `hchacha20`, `ChaChaRng`, `poly1305`, `chacha20_poly1305`, `xchacha20_poly1305`, `Blake2b`, `Blake3`, `SipHash`, `secure_zero()`, and `equal_constant_time()`. Every SIMD fast path is gated at runtime through `simd::isa::has_runtime()` / `has_runtime_all()` (CPUID + XCR0 via `xgetbv` only when `OSXSAVE` is set) inside `[[gnu::noinline, gnu::target("...")]]` functions, keeping the `x86-64-v2` baseline clean. `-mgeneral-regs-only` kernel builds compile with `kSimdCompiled == false` and execute pure scalar paths (including constant-time 64-bit bitsliced AES with no lookup tables).
+  - `aes128_gcm_siv` / `aes256_gcm_siv`: VAES+VPCLMULQDQ (8-block CTR + 8-way POLYVAL), AES-NI+PCLMULQDQ (4-block CTR + 4-way POLYVAL), bitsliced scalar fallback.
+  - `chacha20`: AVX2 (8-block), SSE2/SSSE3 (4-block and 1-block), scalar fallback.
+  - `poly1305`: AVX2 (4-block radix-2^26), Donna-64 scalar fallback with branchless `finalize()`.
+  - `Blake3`: AVX2 (8-chunk), SSE2 (4-chunk), scalar fallback.
+  - `Blake2b`: AVX2 (row-parallel), SSE2/SSSE3 (128-bit), scalar fallback.
 - `common/base/` (`erebus::base`): `internal/compiler.h`, `bit/{bitfield,bitmask,bmi_word,endian}.hpp`,
   `math/maths.hpp` (overflow-checked arithmetic, alignment, power-of-two helpers),
   `text/{kstring,string_util}.hpp`, and `time/chrono.hpp`.
-- `common/simd/` (`erebus::simd`): `simd/{simd,isa,arch_x86}.hpp` (`isa::kTuning`, `dispatch<Width>`,
-  SWAR/BMI helpers, `sfence()`, `Simd<N>` / `NativeSimd`).
+- `common/simd/` (`erebus::simd`): C++26 module partitions `:features` (compile-time feature flags and tuning), `:runtime` (runtime CPUID+XCR0 detection and `ScopedRuntimeMask` for down-masking tests), `:ct` (constant-time barriers, masks, selects, `ct_mem_eq`, `secure_wipe`), `:swar` (SWAR/BMI bit helpers), `:memory` (load/store/prefetch/transfer helpers), `:vec128`, `:vec256` (`Ops<32>` and target-attributed `Vec256`), `:vec512`, `:aes` (target-attributed 128-bit and 256-bit AES helpers), and `:polyval` (target-attributed carryless multiply and POLYVAL reduction helpers).
 - `common/format/` (`erebus::format`): `format/{kformat,format_string,formatters,string_buffer,fixed_point,log}.hpp`.
 - `common/libc/include/elf.h`: ELF64 structures and constants shared by `kernel/src/proc/elf.cpp`
   and `user/libs/libproc/src/elf.cpp`.
@@ -172,6 +172,8 @@ kernel, `ulib::` in user space):
 | `common/base/include/` | `internal/compiler.h`, `bit/*`, `math/maths.hpp`, `text/*`, `time/chrono.hpp` |
 | `common/libc/include/` | `cstring`, `cstdlib`, `cctype`, `cinttypes`, `cassert`, `*.h`, `elf.h` |
 | `common/containers/include/containers/` | `avl_tree.hpp`, `linked_list.hpp`, `ring_buffer.hpp`, `vector.hpp`, `bplus_tree.hpp`, `hashmap.hpp`, `allocator.hpp`, `lock_policy.hpp` |
-| `common/crypto/include/crypto/` | `blake2b.hpp`, `chacha20.hpp`, `bytes.hpp` |
+| `common/crypto/interface/` | `bytes.cppm`, `blake2b.cppm`, `blake3.cppm`, `chacha20.cppm`, `siphash.cppm`, `aead.cppm`, `aes_gcm_siv.cppm`, `crypto.cppm` |
+| `common/crypto/src/internal/` | `wipe.cppm`, `aes_gcm_siv.cppm`, `blake2b.cppm`, `blake3.cppm`, `chacha20.cppm`, `poly1305.cppm` (non-exported implementation partitions) |
+| `common/crypto/src/` | `aes_gcm_siv/`, `aead/`, `blake2b/`, `blake3/`, `chacha20/`, `siphash.cpp` |
 | `common/format/include/format/` | `kformat.hpp`, `format_string.hpp`, `formatters.hpp`, `string_buffer.hpp`, `fixed_point.hpp`, `log.hpp` |
-| `common/simd/include/simd/` | `simd.hpp`, `isa.hpp`, `arch_x86.hpp` |
+| `common/simd/interface/` | `features.cppm`, `runtime.cppm`, `ct.cppm`, `swar.cppm`, `memory.cppm`, `vec128.cppm`, `vec256.cppm`, `vec512.cppm`, `aes.cppm`, `polyval.cppm`, `simd.cppm` |

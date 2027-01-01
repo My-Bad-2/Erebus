@@ -80,7 +80,15 @@ target_sources(
 target_link_libraries(simd_scalar PRIVATE scalar_san PUBLIC kbase)
 erebus_code_quality(simd_scalar)
 
-file(GLOB _crypto_sources CONFIGURE_DEPENDS "${EREBUS_ROOT}/common/crypto/src/*.cpp")
+file(GLOB_RECURSE _crypto_sources CONFIGURE_DEPENDS "${EREBUS_ROOT}/common/crypto/src/*.cpp")
+set(_crypto_internal_modules
+    "${EREBUS_ROOT}/common/crypto/src/internal/wipe.cppm"
+    "${EREBUS_ROOT}/common/crypto/src/internal/aes_gcm_siv.cppm"
+    "${EREBUS_ROOT}/common/crypto/src/internal/blake2b.cppm"
+    "${EREBUS_ROOT}/common/crypto/src/internal/blake3.cppm"
+    "${EREBUS_ROOT}/common/crypto/src/internal/chacha20.cppm"
+    "${EREBUS_ROOT}/common/crypto/src/internal/poly1305.cppm"
+)
 set(_crypto_modules
     "${EREBUS_ROOT}/common/crypto/interface/bytes.cppm"
     "${EREBUS_ROOT}/common/crypto/interface/blake2b.cppm"
@@ -89,13 +97,20 @@ set(_crypto_modules
     "${EREBUS_ROOT}/common/crypto/interface/siphash.cppm"
     "${EREBUS_ROOT}/common/crypto/interface/crypto.cppm"
     "${EREBUS_ROOT}/common/crypto/interface/aead.cppm"
+    "${EREBUS_ROOT}/common/crypto/interface/aes_gcm_siv.cppm"
 )
 add_library(crypto_scalar STATIC)
 target_sources(
   crypto_scalar
   PRIVATE ${_crypto_sources}
+  PRIVATE
+    FILE_SET internal_modules
+      TYPE CXX_MODULES
+      BASE_DIRS "${EREBUS_ROOT}/common/crypto/src"
+      FILES ${_crypto_internal_modules}
   PUBLIC FILE_SET CXX_MODULES BASE_DIRS "${EREBUS_ROOT}/common/crypto/interface" FILES ${_crypto_modules}
 )
+target_compile_definitions(crypto_scalar PRIVATE EREBUS_CRYPTO_SCALAR_ONLY)
 target_link_libraries(crypto_scalar PRIVATE scalar_san simd_scalar PUBLIC klibc)
 
 add_library(scalar_crypto_bridge SHARED "${CMAKE_CURRENT_SOURCE_DIR}/scalar_bridge.cpp")

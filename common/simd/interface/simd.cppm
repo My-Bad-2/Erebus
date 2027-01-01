@@ -5,165 +5,22 @@ module;
 export module erebus.simd;
 
 import std;
-export import :isa;
-export import :arch_x86;
+export import :features;
+export import :runtime;
+export import :ct;
+export import :swar;
+export import :memory;
+export import :vec128;
+export import :vec256;
+export import :vec512;
+export import :aes;
+export import :polyval;
 
 export namespace KLIB_NAMESPACE::simd {
-template <typename T>
-  requires std::is_trivially_copyable_v<T>
-[[nodiscard, gnu::always_inline]] T load(const void* ptr) noexcept {
-  T val;
-  __builtin_memcpy(&val, ptr, sizeof(T));
-  return val;
-}
-
-template <typename T>
-  requires std::is_trivially_copyable_v<T>
-[[gnu::always_inline]] void store(void* ptr, const T& val) noexcept {
-  __builtin_memcpy(ptr, &val, sizeof(T));
-}
-
-template <typename T>
-  requires std::is_trivially_copyable_v<T>
-[[nodiscard, gnu::always_inline]] T load_aligned(const void* ptr) noexcept {
-  auto addr = reinterpret_cast<std::uintptr_t>(ptr) & ~(sizeof(T) - 1);
-  return *std::assume_aligned<sizeof(T)>(reinterpret_cast<const T*>(addr));
-}
-
-template <typename T>
-  requires std::is_trivially_copyable_v<T>
-[[gnu::always_inline]] void store_aligned(void* ptr, const T& val) noexcept {
-  *std::assume_aligned<sizeof(T)>(static_cast<T*>(ptr)) = val;
-}
-
-template <int Locality = 3>
-[[gnu::always_inline]] void prefetch_read(const void* ptr) noexcept {
-  static_assert(Locality >= 0 && Locality <= 3, "Locality must be between 0 and 3");
-  __builtin_prefetch(ptr, 0, Locality);
-}
-
-template <int Locality = 3>
-[[gnu::always_inline]] void prefetch_write(const void* ptr) noexcept {
-  static_assert(Locality >= 0 && Locality <= 3, "Locality must be between 0 and 3");
-  __builtin_prefetch(ptr, 1, Locality);
-}
-
-[[gnu::always_inline]] inline void sfence() noexcept { asm volatile("sfence" ::: "memory"); }
-[[gnu::always_inline]] inline void vzeroupper() noexcept {
-#ifdef __AVX__
-  __builtin_ia32_vzeroupper();
-#endif
-}
-
-[[gnu::always_inline]] inline void rep_movsb(void* dest, const void* src,
-                                             std::size_t count) noexcept {
-  asm volatile("rep movsb" : "+D"(dest), "+S"(src), "+c"(count) : : "memory");
-}
-
-[[gnu::always_inline]] inline void rep_stosb(void* dest, std::uint8_t val,
-                                             std::size_t count) noexcept {
-  asm volatile("rep stosb" : "+D"(dest), "+c"(count) : "a"(val) : "memory");
-}
-
-#ifdef __MOVDIRI__
-[[gnu::always_inline]] inline void direct_store64(void* dest, std::uint64_t val) noexcept {
-  __builtin_ia32_directstore_u64(static_cast<unsigned long*>(dest), val);
-}
-#endif
-
-#ifdef __MOVDIR64B__
-[[gnu::always_inline]] inline void direct_copy64b(void* dest, const void* src) noexcept {
-  __builtin_ia32_movdir64b(std::assume_aligned<64>(dest), src);
-}
-#endif
-
-// SWAR, BMI1/BMI2, and chunk helpers
-template <std::unsigned_integral T>
-[[nodiscard, gnu::const, gnu::always_inline]] constexpr T has_zero_byte(T v) noexcept {
-  constexpr T ones = static_cast<T>(~T{0}) / 0xFF;
-  constexpr T highs = static_cast<T>(ones << 7);
-  return static_cast<T>((v - ones) & ~v & highs);
-}
-
-[[nodiscard, gnu::const, gnu::always_inline]] constexpr std::uint64_t zero_bytes(
-    std::uint64_t v) noexcept {
-  constexpr std::uint64_t lows = 0x7F7F'7F7F'7F7F'7F7Ful;
-  return ~(((v & lows) + lows) | v | lows);
-}
-
-[[nodiscard, gnu::const, gnu::always_inline]] constexpr std::uint64_t broadcast_byte(
-    std::uint8_t c) noexcept {
-  return std::uint64_t{c} * 0x0101'0101'0101'0101ul;
-}
-
-[[nodiscard, gnu::const, gnu::always_inline]] constexpr std::uint64_t low_bits(
-    std::uint32_t n) noexcept {
-#ifdef __BMI2__
-  if !consteval {
-    return __builtin_ia32_bzhi_di(~0ul, n);
-  }
-#endif
-  return n >= 64 ? ~0ul : (std::uint64_t{1} << n) - 1;
-}
-
-[[nodiscard, gnu::const, gnu::always_inline]] constexpr std::uint64_t low_bytes(
-    std::uint32_t n) noexcept {
-  return low_bits(n * 8);
-}
-
-template <std::unsigned_integral T>
-[[nodiscard, gnu::const, gnu::always_inline]] constexpr unsigned first_set_bit(T mask) noexcept {
-  return static_cast<unsigned>(std::countr_zero(mask));
-}
-
-template <std::unsigned_integral T>
-[[nodiscard, gnu::const, gnu::always_inline]] constexpr T clear_lowest_bit(T mask) noexcept {
-  return static_cast<T>(mask & (mask - 1));
-}
-
-[[nodiscard, gnu::always_inline]] inline std::uint32_t word_offset(const void* ptr) noexcept {
-  return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(ptr) & 7);
-}
-
-template <typename T>
-[[gnu::always_inline]] void copy_chunk(std::uintptr_t dest, std::uintptr_t src,
-                                       std::size_t offset) noexcept {
-  store<T>(reinterpret_cast<void*>(dest + offset),
-           load<T>(reinterpret_cast<const void*>(src + offset)));
-}
-
-template <typename T, typename... Offsets>
-[[gnu::always_inline]] void transfer(std::uintptr_t dest, std::uintptr_t src,
-                                     Offsets... offsets) noexcept {
-  std::array<T, sizeof...(Offsets)> snap{
-      load<T>(reinterpret_cast<const void*>(src + static_cast<std::size_t>(offsets)))...};
-  [&]<std::size_t... I>(std::index_sequence<I...>) {
-    (store<T>(reinterpret_cast<void*>(dest + static_cast<std::size_t>(offsets)), snap[I]), ...);
-  }(std::index_sequence_for<Offsets...>{});
-}
-
-template <std::unsigned_integral T>
-[[nodiscard, gnu::const, gnu::always_inline]] constexpr int diff_bytes(T v1, T v2) noexcept {
-  if constexpr (sizeof(T) == 1) {
-    return static_cast<int>(v1) - static_cast<int>(v2);
-  } else {
-    return std::byteswap(v1) < std::byteswap(v2) ? -1 : 1;
-  }
-}
-
-template <std::unsigned_integral T>
-[[nodiscard, gnu::always_inline]] int check_chunk(std::uintptr_t p1, std::uintptr_t p2,
-                                                  std::size_t offset) noexcept {
-  auto v1 = load<T>(reinterpret_cast<const void*>(p1 + offset));
-  auto v2 = load<T>(reinterpret_cast<const void*>(p2 + offset));
-  return v1 == v2 ? 0 : diff_bytes(v1, v2);
-}
-
-// Generic SIMD accessor
 template <std::size_t N>
-  requires requires { typename detail::ArchOps<N>::Vec; }
-struct Simd : detail::ArchOps<N> {
-  using Ops = detail::ArchOps<N>;
+  requires requires { typename detail::Ops<N>::Vec; }
+struct Simd : detail::Ops<N> {
+  using Ops = detail::Ops<N>;
   using Vec = typename Ops::Vec;
   using Mask = typename Ops::Mask;
   static constexpr std::size_t kWidth = N;
@@ -222,6 +79,49 @@ struct Simd : detail::ArchOps<N> {
   [[nodiscard, gnu::const, gnu::always_inline]] static Vec rotr_u32(Vec v) noexcept {
     static_assert(Shift > 0 && Shift < 32, "Rotation count must be in [1, 31]");
     return Ops::template rotl_u32<32 - Shift>(v);
+  }
+
+  template <int Shift>
+    requires(N == 16)
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec rotr_u64(Vec v) noexcept {
+    static_assert(Shift > 0 && Shift < 64, "Rotation count must be in [1, 63]");
+    return Ops::template rotr_u64<Shift>(v);
+  }
+
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec add_u64(Vec a, Vec b) noexcept
+    requires requires { Ops::add_u64(a, b); }
+  {
+    return Ops::add_u64(a, b);
+  }
+
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec bit_and(Vec a, Vec b) noexcept
+    requires requires { Ops::bit_and(a, b); }
+  {
+    return Ops::bit_and(a, b);
+  }
+
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec bit_or(Vec a, Vec b) noexcept
+    requires requires { Ops::bit_or(a, b); }
+  {
+    return Ops::bit_or(a, b);
+  }
+
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec bit_andnot(Vec a, Vec b) noexcept
+    requires requires { Ops::bit_andnot(a, b); }
+  {
+    return Ops::bit_andnot(a, b);
+  }
+
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec unpacklo_u64(Vec a, Vec b) noexcept
+    requires requires { Ops::unpacklo_u64(a, b); }
+  {
+    return Ops::unpacklo_u64(a, b);
+  }
+
+  [[nodiscard, gnu::const, gnu::always_inline]] static Vec unpackhi_u64(Vec a, Vec b) noexcept
+    requires requires { Ops::unpackhi_u64(a, b); }
+  {
+    return Ops::unpackhi_u64(a, b);
   }
 
   template <int Shift>

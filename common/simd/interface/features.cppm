@@ -2,7 +2,7 @@ module;
 
 #include <macros/compiler.h>
 
-export module erebus.simd:isa;
+export module erebus.simd:features;
 
 import std;
 
@@ -16,14 +16,19 @@ struct Features {
   bool avx2 = false;
   bool bmi1 = false;
   bool bmi2 = false;
-  bool avx512 = false;    // AVX-512F + AVX-512BW
-  bool avx512vl = false;  // AVX-512BW + AVX-512VL
+  bool avx512 = false;
+  bool avx512vl = false;
   bool avx512vbmi = false;
   bool avx512bitalg = false;
   bool movdiri = false;
   bool movdir64b = false;
   bool zen4 = false;
   bool zen5 = false;
+  bool aes = false;
+  bool pclmul = false;
+  bool vaes = false;
+  bool vpclmul = false;
+  bool sha_ni = false;
 };
 
 consteval Features detect() noexcept {
@@ -76,10 +81,31 @@ consteval Features detect() noexcept {
 #ifdef __znver5__
   f.zen5 = true;
 #endif
+#ifdef __AES__
+  f.aes = true;
+#endif
+#ifdef __PCLMUL__
+  f.pclmul = true;
+#endif
+#ifdef __VAES__
+  f.vaes = true;
+#endif
+#ifdef __VPCLMULQDQ__
+  f.vpclmul = true;
+#endif
+#ifdef __SHA__
+  f.sha_ni = true;
+#endif
   return f;
 }
 
 inline constexpr Features kCurrent = detect();
+
+#ifdef __SSE2__
+inline constexpr bool kSimdCompiled = true;
+#else
+inline constexpr bool kSimdCompiled = false;
+#endif
 
 struct Tuning {
   std::size_t vec_width = kCurrent.avx512 ? 64 : (kCurrent.avx2 ? 32 : (kCurrent.sse2 ? 16 : 8));
@@ -90,4 +116,27 @@ struct Tuning {
 };
 
 inline constexpr Tuning kTuning{};
+
+enum class FeatureBit : std::uint32_t {
+  None = 0,
+  Sse2 = 1u << 0,
+  Ssse3 = 1u << 1,
+  Sse41 = 1u << 2,
+  Sse42 = 1u << 3,
+  Avx = 1u << 4,
+  Avx2 = 1u << 5,
+  Bmi1 = 1u << 6,
+  Bmi2 = 1u << 7,
+  Avx512 = 1u << 8,
+  Avx512Vl = 1u << 9,
+  Aes = 1u << 10,
+  Pclmul = 1u << 11,
+  Vaes = 1u << 12,
+  Vpclmul = 1u << 13,
+  ShaNi = 1u << 14,
+};
+
+[[nodiscard]] constexpr std::uint32_t bit(FeatureBit f) noexcept {
+  return static_cast<std::uint32_t>(f);
+}
 }  // namespace KLIB_NAMESPACE::simd::isa

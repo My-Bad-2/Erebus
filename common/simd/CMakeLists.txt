@@ -1,6 +1,14 @@
 set(erebus_simd_modules
-    interface/isa.cppm
-    interface/arch_x86.cppm
+    interface/features.cppm
+    interface/runtime.cppm
+    interface/ct.cppm
+    interface/swar.cppm
+    interface/memory.cppm
+    interface/vec128.cppm
+    interface/vec256.cppm
+    interface/vec512.cppm
+    interface/aes.cppm
+    interface/polyval.cppm
     interface/simd.cppm
 )
 

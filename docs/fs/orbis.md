@@ -331,9 +331,10 @@ Verifying integrity before decompression eliminates untrusted-input parser explo
 
 ### 6.1 AEAD Encryption & Key Hierarchy
 
-- **Ciphers**: `AES-256-GCM-SIV` (hardware AES-NI, nonce-misuse resistant) or `XChaCha20-Poly1305` (SIMD, 192-bit nonce).
+- **Ciphers**: `AES-256-GCM-SIV` (RFC 8452, 96-bit nonce, nonce-misuse resistant, runtime-dispatched VAES+VPCLMULQDQ / AES-NI+PCLMULQDQ with a constant-time 64-bit bitsliced scalar fallback) or `XChaCha20-Poly1305` (SIMD, 192-bit nonce).
+- **Auth-Failure Zeroization**: `aes256_gcm_siv::open_in_place` decrypts and verifies in one pass, then wipes the output buffer to zero on mismatch so unauthenticated plaintext is never exposed. `EcRs` recovery re-reads raw ciphertext before parity reconstruction.
 - **Anti-Swap AAD & Zero Double-Hashing**: The 128-bit AEAD tag serves directly as `ExtentPtr.checksum[16]`. AAD binds `(fs_uuid, subvol_id, object_id, logical_offset, generation)` to block cross-file and cross-offset ciphertext swaps.
-- **3-Tier Keys & Crypto-Shred**: External Wrapping Key (KEK: TPM2 / Argon2id / keystore cap) -> Wrapped Subvolume Master Key (SMK) -> Per-Inode Derived Key (`HKDF-BLAKE3(SMK, object_id || key_epoch)`). Deleting a subvolume wipes its SMK, crypto-shredding its data immediately.
+- **3-Tier Keys & Crypto-Shred**: External Wrapping Key (KEK: TPM2 / Argon2id / keystore cap) -> Wrapped Subvolume Master Key (SMK, AEAD-wrapped using `default_enc_algo` with `VolumeCryptoHeader::version == 1`) -> Per-Inode Derived Key (`HKDF-BLAKE3(SMK, object_id || key_epoch)`). Deleting a subvolume wipes its SMK, crypto-shredding its data immediately.
 - **Zero-Knowledge Maintenance**: Locked subvolumes still support online scrub, GC, ZNS migration, and raw encrypted `send`/`receive` without decryption keys in RAM.
 
 ### 6.2 Chunked Compression & Side-Channel Control
@@ -458,7 +459,7 @@ The host-side `orbis` tool (`host/tools/orbis/`, built by default under `build/h
 - **Pool & GC**: `dev list | add | evacuate | remove | state`, `gc`, `dedup`, `migrate-tiers`
 - **Metadata & Security**: `policy get | set`, `quota get | set`, `verity seal | verify | measure`, `xattr ls | get | set | rm`, `acl get | set | rm`
 
-Passing `--populate <host-dir>` to `orbis mkfs` imports a directory tree offline for pre-seeded `/data` images. Passing a full GPT disk image works automatically by probing the `ORBIS_GPT_TYPE_GUID` partition, or explicitly with `--offset` and `--size`.
+Passing `--populate <host-dir>` to `orbis mkfs` imports a directory tree offline for pre-seeded `/data` images. Passing `--cipher <none|xchacha20-poly1305|aes-256-gcm-siv>` selects the volume encryption cipher (alias `aes-gcm-siv` for `aes-256-gcm-siv`, `xchacha20` for `xchacha20-poly1305`); `-e` / `--encrypt` alone keeps `xchacha20-poly1305` as the default. Passing a full GPT disk image works automatically by probing the `ORBIS_GPT_TYPE_GUID` partition, or explicitly with `--offset` and `--size`.
 
 ### 10.2 Keys, Output & Exit Codes
 

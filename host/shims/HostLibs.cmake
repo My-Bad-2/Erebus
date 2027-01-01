@@ -88,8 +88,16 @@ function(erebus_add_host_libs)
   target_link_libraries(host_api PRIVATE ${_extra} host_erebus_warnings PUBLIC host_base)
 
   set(_simd_modules
-      "${_root}/common/simd/interface/isa.cppm"
-      "${_root}/common/simd/interface/arch_x86.cppm"
+      "${_root}/common/simd/interface/features.cppm"
+      "${_root}/common/simd/interface/runtime.cppm"
+      "${_root}/common/simd/interface/ct.cppm"
+      "${_root}/common/simd/interface/swar.cppm"
+      "${_root}/common/simd/interface/memory.cppm"
+      "${_root}/common/simd/interface/vec128.cppm"
+      "${_root}/common/simd/interface/vec256.cppm"
+      "${_root}/common/simd/interface/vec512.cppm"
+      "${_root}/common/simd/interface/aes.cppm"
+      "${_root}/common/simd/interface/polyval.cppm"
       "${_root}/common/simd/interface/simd.cppm"
   )
   add_library(host_simd STATIC)
@@ -131,7 +139,15 @@ function(erebus_add_host_libs)
   )
   target_link_libraries(host_containers PRIVATE ${_extra} host_erebus_warnings PUBLIC host_libc)
 
-  file(GLOB _crypto_sources CONFIGURE_DEPENDS "${_root}/common/crypto/src/*.cpp")
+  file(GLOB_RECURSE _crypto_sources CONFIGURE_DEPENDS "${_root}/common/crypto/src/*.cpp")
+  set(_crypto_internal_modules
+      "${_root}/common/crypto/src/internal/wipe.cppm"
+      "${_root}/common/crypto/src/internal/aes_gcm_siv.cppm"
+      "${_root}/common/crypto/src/internal/blake2b.cppm"
+      "${_root}/common/crypto/src/internal/blake3.cppm"
+      "${_root}/common/crypto/src/internal/chacha20.cppm"
+      "${_root}/common/crypto/src/internal/poly1305.cppm"
+  )
   set(_crypto_modules
       "${_root}/common/crypto/interface/bytes.cppm"
       "${_root}/common/crypto/interface/blake2b.cppm"
@@ -140,11 +156,17 @@ function(erebus_add_host_libs)
       "${_root}/common/crypto/interface/siphash.cppm"
       "${_root}/common/crypto/interface/crypto.cppm"
       "${_root}/common/crypto/interface/aead.cppm"
+      "${_root}/common/crypto/interface/aes_gcm_siv.cppm"
   )
   add_library(host_crypto STATIC)
   target_sources(
     host_crypto
     PRIVATE ${_crypto_sources}
+    PRIVATE
+      FILE_SET internal_modules
+        TYPE CXX_MODULES
+        BASE_DIRS "${_root}/common/crypto/src"
+        FILES ${_crypto_internal_modules}
     PUBLIC FILE_SET CXX_MODULES BASE_DIRS "${_root}/common/crypto/interface" FILES ${_crypto_modules}
   )
   target_link_libraries(

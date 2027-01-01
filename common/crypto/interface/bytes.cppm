@@ -56,7 +56,7 @@ template <typename T>
 
   std::uint8_t diff = 0;
   for (std::size_t i = 0; i < a.size(); ++i) {
-    diff |= static_cast<std::uint8_t>(a[i] ^ b[i]);
+    diff = static_cast<std::uint8_t>(diff | static_cast<std::uint8_t>(a[i] ^ b[i]));
     // Keeps the accumulator opaque so the compiler cannot short-circuit on mismatch.
     asm volatile("" : "+r"(diff));
   }

@@ -177,6 +177,43 @@ void fuzz_chacha_and_aead(FuzzedDataProvider& fdp) noexcept {
 
   assert_eq(msg_simd, raw_msg, "xchacha20_poly1305 roundtrip");
 
+  // AES-256-GCM-SIV and AES-128-GCM-SIV seal/open/tamper/differential.
+  if (msg_len > 0) {
+    std::memcpy(msg_simd.data(), raw_msg.data(), msg_len);
+    std::memcpy(msg_scal.data(), raw_msg.data(), msg_len);
+  }
+
+  aes256_gcm_siv::Tag g256_simd{};
+  aes256_gcm_siv::Tag g256_scal{};
+  aes256_gcm_siv::seal_in_place(key, nonce, raw_aad, msg_simd, g256_simd);
+  host::scalar_crypto::aes256_gcm_siv_seal(key, nonce, raw_aad, msg_scal, g256_scal);
+  assert_eq(msg_simd, msg_scal, "aes256_gcm_siv ciphertext");
+  assert_eq(g256_simd, g256_scal, "aes256_gcm_siv tag");
+  if (!aes256_gcm_siv::open_in_place(key, nonce, raw_aad, msg_simd, g256_simd)) {
+    fail_diff("aes256_gcm_siv failed valid open");
+  }
+
+  assert_eq(msg_simd, raw_msg, "aes256_gcm_siv roundtrip");
+
+  if (msg_len > 0) {
+    std::memcpy(msg_simd.data(), raw_msg.data(), msg_len);
+    std::memcpy(msg_scal.data(), raw_msg.data(), msg_len);
+  }
+
+  std::array<std::byte, 16> key16{};
+  std::memcpy(key16.data(), key.data(), key16.size());
+  aes128_gcm_siv::Tag g128_simd{};
+  aes128_gcm_siv::Tag g128_scal{};
+  aes128_gcm_siv::seal_in_place(key16, nonce, raw_aad, msg_simd, g128_simd);
+  host::scalar_crypto::aes128_gcm_siv_seal(key16, nonce, raw_aad, msg_scal, g128_scal);
+  assert_eq(msg_simd, msg_scal, "aes128_gcm_siv ciphertext");
+  assert_eq(g128_simd, g128_scal, "aes128_gcm_siv tag");
+  if (!aes128_gcm_siv::open_in_place(key16, nonce, raw_aad, msg_simd, g128_simd)) {
+    fail_diff("aes128_gcm_siv failed valid open");
+  }
+
+  assert_eq(msg_simd, raw_msg, "aes128_gcm_siv roundtrip");
+
   // ChaChaRng determinism & reseed sanity.
   ChaChaRng rng{key};
   std::vector<std::byte> rbuf(fdp.ConsumeIntegralInRange<std::size_t>(0, 256));

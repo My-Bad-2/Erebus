@@ -8,6 +8,8 @@ module erebus.crypto;
 
 import std;
 import erebus.libc;
+import :bytes;
+import :internal_wipe;
 
 namespace KLIB_NAMESPACE::crypto {
 namespace {
@@ -70,6 +72,25 @@ template <std::size_t Rounds>
   }
 
   return b;
+}
+
+template <std::size_t C>
+[[gnu::always_inline]] void siphash_absorb(std::uint64_t& a, std::uint64_t& b, std::uint64_t& c,
+                                           std::uint64_t& d,
+                                           std::span<const std::byte> in) noexcept {
+  std::uint64_t total_len = in.size();
+  while (in.size() >= 8) {
+    std::uint64_t m = load_le64(in.template first<8>());
+    d ^= m;
+    run_rounds<C>(a, b, c, d);
+    a ^= m;
+    in = in.subspan(8);
+  }
+
+  std::uint64_t block = pack_tail_block(in, total_len);
+  d ^= block;
+  run_rounds<C>(a, b, c, d);
+  a ^= block;
 }
 }  // namespace
 
@@ -153,7 +174,6 @@ void SipHash<C, D>::update(std::span<const std::byte> data) noexcept {
     m_buf_len = 0;
   }
 
-  // Keep state in local registers across consecutive full 8-byte blocks.
   if (data.size() >= BLOCK_BYTES) {
     std::uint64_t a = m_v[0];
     std::uint64_t b = m_v[1];
@@ -230,21 +250,19 @@ template <std::size_t C, std::size_t D>
 void SipHash<C, D>::finalize(std::span<std::byte> out) noexcept {
   if (m_mode == OutputMode::Bits128) {
     Digest128 digest = finalize128();
+    detail::WipeGuard guard{digest};
     std::size_t n = std::min(out.size(), DIGEST128_BYTES);
     if (n != 0) {
       std::memcpy(out.data(), digest.data(), n);
     }
-
-    secure_zero(digest);
   } else {
     Digest64 digest{};
+    detail::WipeGuard guard{digest};
     store_le64(digest, finalize64());
     std::size_t n = std::min(out.size(), DIGEST64_BYTES);
     if (n != 0) {
       std::memcpy(out.data(), digest.data(), n);
     }
-
-    secure_zero(digest);
   }
 }
 
@@ -266,23 +284,9 @@ std::uint64_t SipHash<C, D>::hash64(std::uint64_t k0, std::uint64_t k1,
   std::uint64_t c = IV[2] ^ k0;
   std::uint64_t d = IV[3] ^ k1;
 
-  std::uint64_t total_len = in.size();
-  while (in.size() >= BLOCK_BYTES) {
-    std::uint64_t m = load_le64(in.template first<BLOCK_BYTES>());
-    d ^= m;
-    run_rounds<C>(a, b, c, d);
-    a ^= m;
-    in = in.subspan(BLOCK_BYTES);
-  }
-
-  std::uint64_t block = pack_tail_block(in, total_len);
-  d ^= block;
-  run_rounds<C>(a, b, c, d);
-  a ^= block;
-
+  siphash_absorb<C>(a, b, c, d, in);
   c ^= 0xFF;
   run_rounds<D>(a, b, c, d);
-
   return a ^ b ^ c ^ d;
 }
 
@@ -295,20 +299,7 @@ typename SipHash<C, D>::Digest128 SipHash<C, D>::hash128(std::uint64_t k0, std::
   std::uint64_t c = IV[2] ^ k0;
   std::uint64_t d = IV[3] ^ k1;
 
-  std::uint64_t total_len = in.size();
-  while (in.size() >= BLOCK_BYTES) {
-    std::uint64_t m = load_le64(in.template first<BLOCK_BYTES>());
-    d ^= m;
-    run_rounds<C>(a, b, c, d);
-    a ^= m;
-    in = in.subspan(BLOCK_BYTES);
-  }
-
-  std::uint64_t block = pack_tail_block(in, total_len);
-  d ^= block;
-  run_rounds<C>(a, b, c, d);
-  a ^= block;
-
+  siphash_absorb<C>(a, b, c, d, in);
   c ^= 0xEE;
   run_rounds<D>(a, b, c, d);
   std::uint64_t h0 = a ^ b ^ c ^ d;
@@ -333,13 +324,13 @@ void SipHash<C, D>::hash(std::span<std::byte> out, std::span<const std::byte> in
 
   if (out.size() >= DIGEST128_BYTES) {
     Digest128 digest = hash128(key, in);
+    detail::WipeGuard guard{digest};
     std::memcpy(out.data(), digest.data(), DIGEST128_BYTES);
-    secure_zero(digest);
   } else {
     Digest64 digest{};
+    detail::WipeGuard guard{digest};
     store_le64(digest, hash64(key, in));
     std::memcpy(out.data(), digest.data(), std::min(out.size(), DIGEST64_BYTES));
-    secure_zero(digest);
   }
 }
 

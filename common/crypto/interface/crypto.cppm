@@ -6,3 +6,4 @@ export import :blake3;
 export import :chacha20;
 export import :siphash;
 export import :aead;
+export import :aes_gcm_siv;

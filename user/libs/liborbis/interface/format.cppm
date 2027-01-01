@@ -42,8 +42,8 @@ inline constexpr std::uint64_t DEFAULT_SEGMENT_BYTES = 16 * 1024 * 1024;
 inline constexpr std::uint64_t MIN_SEGMENT_BYTES = 4 * 1024 * 1024;
 inline constexpr std::uint64_t MAX_SEGMENT_BYTES = 64 * 1024 * 1024;
 inline constexpr std::uint32_t MAX_EXTENT_BLOCKS = 16;  // 64 KiB max multi-block extent
-inline constexpr std::uint32_t MAX_STORED_EXTENT_BLOCKS =
-    MAX_EXTENT_BLOCKS * 3;  // Mirror3 worst case
+// Mirror3 worst case
+inline constexpr std::uint32_t MAX_STORED_EXTENT_BLOCKS = MAX_EXTENT_BLOCKS * 3;
 inline constexpr std::uint64_t MAX_EXTENT_BYTES = MAX_EXTENT_BLOCKS * BLOCK_SIZE;
 inline constexpr std::size_t MAX_INLINE_DATA_BYTES = 2048;
 inline constexpr std::size_t MAX_NAME_LEN = 255;
@@ -81,6 +81,7 @@ inline constexpr std::uint8_t TREE_PTR_FLAG_CROSS_DEV_DUP = 1u << 1;
 // 64 KiB directory-grouped read-ahead slab
 inline constexpr std::uint32_t SMALL_FILE_SLAB_BLOCKS = 16;
 inline constexpr std::uint64_t SMALL_FILE_SLAB_BYTES = SMALL_FILE_SLAB_BLOCKS * BLOCK_SIZE;
+
 // 2..16 KiB files coalesce into 64 KiB slabs
 inline constexpr std::uint32_t SMALL_FILE_MAX_BLOCKS = 4;
 inline constexpr std::size_t ALLOC_STREAM_COUNT = 3;
@@ -134,6 +135,62 @@ enum class EncAlgo : std::uint16_t {
   Aes256GcmSiv = 1,
   XChaCha20Poly1305 = 2,
 };
+
+[[nodiscard]] constexpr bool is_encrypted_enc_algo(EncAlgo algo) noexcept {
+  return algo == EncAlgo::XChaCha20Poly1305 || algo == EncAlgo::Aes256GcmSiv;
+}
+
+[[nodiscard]] constexpr bool is_supported_enc_algo(EncAlgo algo) noexcept {
+  return algo == EncAlgo::None || is_encrypted_enc_algo(algo);
+}
+
+[[nodiscard]] inline bool aead_seal_in_place(EncAlgo algo, VolumeKeyView key,
+                                             std::span<const std::byte, 24> nonce24,
+                                             std::span<const std::byte> aad,
+                                             std::span<std::byte> data,
+                                             std::span<std::byte, 16> tag_out) noexcept {
+  switch (algo) {
+    case EncAlgo::Aes256GcmSiv:
+      ulib::crypto::aes256_gcm_siv::seal_in_place(key, nonce24.first<12>(), aad, data, tag_out);
+      return true;
+    case EncAlgo::XChaCha20Poly1305:
+      ulib::crypto::xchacha20_poly1305::seal_in_place(key, nonce24, aad, data, tag_out);
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] inline bool aead_verify_tag(EncAlgo algo, VolumeKeyView key,
+                                          std::span<const std::byte, 24> nonce24,
+                                          std::span<const std::byte> aad,
+                                          std::span<const std::byte> ct,
+                                          std::span<const std::byte, 16> tag) noexcept {
+  switch (algo) {
+    case EncAlgo::Aes256GcmSiv:
+      return ulib::crypto::aes256_gcm_siv::verify_tag(key, nonce24.first<12>(), aad, ct, tag);
+    case EncAlgo::XChaCha20Poly1305:
+      return ulib::crypto::xchacha20_poly1305::verify_tag(key, nonce24, aad, ct, tag);
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] inline bool aead_open_in_place(EncAlgo algo, VolumeKeyView key,
+                                             std::span<const std::byte, 24> nonce24,
+                                             std::span<const std::byte> aad,
+                                             std::span<std::byte> data,
+                                             std::span<const std::byte, 16> tag) noexcept {
+  switch (algo) {
+    case EncAlgo::Aes256GcmSiv:
+      return ulib::crypto::aes256_gcm_siv::open_in_place(key, nonce24.first<12>(), aad, data, tag);
+    case EncAlgo::XChaCha20Poly1305:
+      return ulib::crypto::xchacha20_poly1305::open_in_place(key, nonce24, aad, data, tag);
+    default:
+      ulib::crypto::secure_zero(data);
+      return false;
+  }
+}
 
 enum class CompressionCodec : std::uint8_t {
   None = 0,
@@ -374,7 +431,7 @@ static_assert(std::has_unique_object_representations_v<TreePtr>);
 
 // 96-byte KEK-wrapped Subvolume Master Key (SMK) and volume transform policy.
 struct VolumeCryptoHeader {
-  std::uint32_t version{0};  // 0 = unencrypted, 1 = XChaCha20-Poly1305 wrapped SMK
+  std::uint32_t version{0};  // 0 = unencrypted, 1 = AEAD-wrapped SMK (default_enc_algo)
   std::uint32_t key_epoch{0};
   CompressionCodec default_compression{CompressionCodec::None};
   std::uint8_t reserved0{};

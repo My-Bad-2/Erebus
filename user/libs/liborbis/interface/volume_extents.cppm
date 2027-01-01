@@ -1871,7 +1871,7 @@ Result<std::pair<DecodedExtent, ValFlags>> Volume<Dev, Cache, Rt>::write_transfo
 
   bool encrypt = (m_sb.default_enc_algo != EncAlgo::None);
   if (encrypt) {
-    if (m_sb.default_enc_algo != EncAlgo::XChaCha20Poly1305) [[unlikely]] {
+    if (!is_encrypted_enc_algo(m_sb.default_enc_algo)) [[unlikely]] {
       return std::unexpected(FsError::Unsupported);
     }
 
@@ -2005,7 +2005,7 @@ Result<std::pair<DecodedExtent, ValFlags>> Volume<Dev, Cache, Rt>::write_transfo
   ext.logical_len = plaintext.size();
   ext.generation = m_sb.next_extent_gen++;
   ext.codec_and_crypto =
-      pack_codec_and_crypto(used_codec, encrypt ? EncAlgo::XChaCha20Poly1305 : EncAlgo::None);
+      pack_codec_and_crypto(used_codec, encrypt ? m_sb.default_enc_algo : EncAlgo::None);
 
   if (encrypt) {
     if (!staged.valid()) {
@@ -2021,8 +2021,14 @@ Result<std::pair<DecodedExtent, ValFlags>> Volume<Dev, Cache, Rt>::write_transfo
     VolumeKey inode_key = derive_inode_key(ino);
     auto nonce = derive_extent_nonce(ino, logical_offset, ext.generation);
     auto aad = build_extent_aad(ino, logical_offset, ext, val_flags);
-    ulib::crypto::xchacha20_poly1305::seal_in_place(inode_key, nonce, aad, phys_rw, ext.checksum);
+    bool sealed =
+        aead_seal_in_place(m_sb.default_enc_algo, inode_key, nonce, aad, phys_rw, ext.checksum);
     ulib::crypto::secure_zero(inode_key);
+    if (!sealed) [[unlikely]] {
+      wipe_staged();
+      return std::unexpected(FsError::Unsupported);
+    }
+
     phys_ro = phys_rw;
   } else {
     ext.checksum = ulib::crypto::Blake3::hash<16>(phys_ro);
@@ -2256,7 +2262,7 @@ Result<void> Volume<Dev, Cache, Rt>::read_and_verify_extent_range(
   }
 
   if (is_enc) {
-    if (enc != EncAlgo::XChaCha20Poly1305) [[unlikely]] {
+    if (!is_encrypted_enc_algo(enc)) [[unlikely]] {
       return std::unexpected(FsError::Unsupported);
     }
 
@@ -2439,9 +2445,16 @@ Result<void> Volume<Dev, Cache, Rt>::read_and_heal_extent_raw(
   const ExtentPtr& ext = de.ext;
   std::uint32_t phys_blocks = ext.physical_len / BLOCK_SIZE;
   bool is_enc = erebus::has_flag(flags, ValFlags::Encrypted);
+  EncAlgo enc = extent_encryption(ext);
 
-  if (is_enc && !m_unlocked) [[unlikely]] {
-    return std::unexpected(FsError::Locked);
+  if (is_enc) {
+    if (!is_encrypted_enc_algo(enc)) [[unlikely]] {
+      return std::unexpected(FsError::Unsupported);
+    }
+
+    if (!m_unlocked) [[unlikely]] {
+      return std::unexpected(FsError::Locked);
+    }
   }
 
   VolumeKey inode_key{};
@@ -2468,13 +2481,12 @@ Result<void> Volume<Dev, Cache, Rt>::read_and_heal_extent_raw(
       return ulib::crypto::Blake3::hash<16>(cand) == ext.checksum;
     }
 
-    return ulib::crypto::xchacha20_poly1305::verify_tag(inode_key, nonce, aad, cand, ext.checksum);
+    return aead_verify_tag(enc, inode_key, nonce, aad, cand, ext.checksum);
   };
 
   auto finish_healed = [&]() noexcept -> Result<void> {
     if (is_enc && decrypt_output) {
-      if (!ulib::crypto::xchacha20_poly1305::open_in_place(inode_key, nonce, aad, out_raw,
-                                                           ext.checksum)) [[unlikely]] {
+      if (!aead_open_in_place(enc, inode_key, nonce, aad, out_raw, ext.checksum)) [[unlikely]] {
         ulib::crypto::secure_zero(out_raw);
         return std::unexpected(FsError::AuthFailed);
       }
@@ -2511,9 +2523,10 @@ Result<void> Volume<Dev, Cache, Rt>::read_and_heal_extent_raw(
   Result<void> rd =
       primary_online ? read_copy(ext.physical_lba, out_raw) : std::unexpected(FsError::NotFound);
   if (rd) {
-    bool ok = (is_enc && decrypt_output) ? ulib::crypto::xchacha20_poly1305::open_in_place(
-                                               inode_key, nonce, aad, out_raw, ext.checksum)
-                                         : verify_raw(out_raw);
+    bool ok = (is_enc && decrypt_output)
+                  ? aead_open_in_place(enc, inode_key, nonce, aad, out_raw, ext.checksum)
+                  : verify_raw(out_raw);
+
     if (ok) {
       return {};
     }
@@ -2526,11 +2539,21 @@ Result<void> Volume<Dev, Cache, Rt>::read_and_heal_extent_raw(
       return finish_healed();
     }
   } else if (red == RedundancyProfile::EcRs) {
+    // aes256_gcm_siv::open_in_place wipes out_raw on auth failure; re-read raw ciphertext
+    // so EC parity reconstruction has intact peer blocks to XOR against.
+    if (is_enc && decrypt_output && rd.has_value()) {
+      rd = read_copy(ext.physical_lba, out_raw);
+    }
+
     auto healed =
         recover_ecrs_extent(de, phys_blocks, rd.has_value(), primary_online, out_raw, verify_raw);
     if (healed && *healed) {
       return finish_healed();
     }
+  }
+
+  if (is_enc) {
+    ulib::crypto::secure_zero(out_raw);
   }
 
   return std::unexpected(is_enc ? FsError::AuthFailed : FsError::ChecksumMismatch);

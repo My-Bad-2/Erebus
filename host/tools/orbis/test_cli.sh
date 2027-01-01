@@ -94,6 +94,56 @@ expect_rc 0 "${ORBIS}" cat "${TMP}/enc.img:/hello.txt" --key-file "${TMP}/key2.h
 expect_json "${ORBIS}" scrub "${TMP}/enc.img" --key-file "${TMP}/key2.hex" --json
 grep -q '"checksum_errors":0' "${TMP}/out" || fail "encrypted scrub had errors"
 
+echo "=== 4b. AES-256-GCM-SIV encryption, wrong key (rc=3), rotate-kek, tamper ==="
+expect_rc 1 "${ORBIS}" mkfs "${TMP}/bad_cipher.img" --size 8M --encrypt --cipher none --key-file "${TMP}/key1.hex"
+expect_json "${ORBIS}" mkfs "${TMP}/siv.img" --size 8M --label test-siv --cipher aes-256-gcm-siv --key-file "${TMP}/key1.hex" --populate "${TMP}/src" --json
+grep -q '"enc_algo":"aes-256-gcm-siv"' "${TMP}/out" || fail "mkfs did not report aes-256-gcm-siv"
+expect_json "${ORBIS}" info "${TMP}/siv.img" --json
+grep -q '"enc_algo":"aes-256-gcm-siv"' "${TMP}/out" || fail "info did not report aes-256-gcm-siv"
+expect_json "${ORBIS}" fsck "${TMP}/siv.img" --json
+expect_json "${ORBIS}" scrub "${TMP}/siv.img" --json
+expect_rc 3 "${ORBIS}" cat "${TMP}/siv.img:/hello.txt" --key-file "${TMP}/bad.hex"
+expect_rc 0 "${ORBIS}" cat "${TMP}/siv.img:/hello.txt" --key-file "${TMP}/key1.hex"
+grep -q '^hello orbis world$' "${TMP}/out" || fail "aes-gcm-siv cat mismatch"
+expect_rc 0 "${ORBIS}" extract "${TMP}/siv.img" "${TMP}/siv_ext" --key-file "${TMP}/key1.hex"
+diff -r --no-dereference "${TMP}/src" "${TMP}/siv_ext" || fail "aes-gcm-siv extract diff mismatch"
+expect_json "${ORBIS}" rotate-kek "${TMP}/siv.img" --old-key-file "${TMP}/key1.hex" --new-key-file "${TMP}/key2.hex" --json
+expect_rc 3 "${ORBIS}" cat "${TMP}/siv.img:/hello.txt" --key-file "${TMP}/key1.hex"
+expect_rc 0 "${ORBIS}" cat "${TMP}/siv.img:/hello.txt" --key-file "${TMP}/key2.hex"
+expect_json "${ORBIS}" scrub "${TMP}/siv.img" --key-file "${TMP}/key2.hex" --json
+grep -q '"checksum_errors":0' "${TMP}/out" || fail "aes-gcm-siv scrub had errors"
+expect_json "${ORBIS}" mkfs "${TMP}/siv_alias.img" --size 8M --cipher aes-gcm-siv --key-file "${TMP}/key1.hex" --json
+grep -q '"enc_algo":"aes-256-gcm-siv"' "${TMP}/out" || fail "aes-gcm-siv alias failed"
+
+# Flip one byte in encrypted big.bin ciphertext (largest non-metadata data block run).
+expect_rc 0 "${ORBIS}" cat "${TMP}/siv.img:/big.bin" --key-file "${TMP}/key2.hex"
+python3 -c '
+import struct
+p = "'"${TMP}"'/siv.img"
+data = bytearray(open(p, "rb").read())
+best_off = -1
+best_run = 0
+cur_off = -1
+cur_run = 0
+for off in range(20 * 4096, len(data) - 16 * 4096, 4096):
+    blk = data[off:off + 4096]
+    magic = struct.unpack_from("<I", blk, 0)[0]
+    if any(blk) and magic != 0x4E42524F:  # skip ORBN metadata nodes
+        if cur_run == 0:
+            cur_off = off
+        cur_run += 1
+        if cur_run > best_run:
+            best_run = cur_run
+            best_off = cur_off
+    else:
+        cur_run = 0
+assert best_off >= 0, "no encrypted data block found"
+data[best_off + 2048] ^= 0x55
+open(p, "wb").write(data)
+'
+expect_rc 2 "${ORBIS}" scrub "${TMP}/siv.img" --key-file "${TMP}/key2.hex" --json
+expect_rc 3 "${ORBIS}" cat "${TMP}/siv.img:/big.bin" --key-file "${TMP}/key2.hex"
+
 echo "=== 5. Snapshots ==="
 expect_json "${ORBIS}" snap create "${TMP}/basic.img" s1 --json
 expect_json "${ORBIS}" snap list "${TMP}/basic.img" --json

@@ -6,22 +6,15 @@ module erebus.crypto;
 
 import std;
 import erebus.libc;
+import erebus.simd;
+import :bytes;
+import :internal_wipe;
+import :internal_blake2b;
 
 namespace KLIB_NAMESPACE::crypto {
 namespace {
-// Only the 10 unique rows (RFC 7693 2.7); rounds 10-11 wrap via Round % 10.
-constexpr std::array<std::array<std::uint8_t, 16>, 10> SIGMA = {{
-    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
-    {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
-    {11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4},
-    {7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8},
-    {9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13},
-    {2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9},
-    {12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11},
-    {13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10},
-    {6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5},
-    {10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0},
-}};
+namespace simd = KLIB_NAMESPACE::simd;
+namespace b2 = detail::blake2b;
 
 [[gnu::always_inline]] void mix(std::uint64_t& a, std::uint64_t& b, std::uint64_t& c,
                                 std::uint64_t& d, std::uint64_t x, std::uint64_t y) noexcept {
@@ -37,7 +30,7 @@ constexpr std::array<std::array<std::uint8_t, 16>, 10> SIGMA = {{
 
 template <std::size_t Round>
 void run_round(std::array<std::uint64_t, 16>& v, const std::array<std::uint64_t, 16>& m) noexcept {
-  constexpr auto s = SIGMA[Round % 10];
+  constexpr auto s = b2::SIGMA[Round % 10];
   mix(v[0], v[4], v[8], v[12], m[s[0]], m[s[1]]);
   mix(v[1], v[5], v[9], v[13], m[s[2]], m[s[3]]);
   mix(v[2], v[6], v[10], v[14], m[s[4]], m[s[5]]);
@@ -46,6 +39,13 @@ void run_round(std::array<std::uint64_t, 16>& v, const std::array<std::uint64_t,
   mix(v[1], v[6], v[11], v[12], m[s[10]], m[s[11]]);
   mix(v[2], v[7], v[8], v[13], m[s[12]], m[s[13]]);
   mix(v[3], v[4], v[9], v[14], m[s[14]], m[s[15]]);
+}
+
+template <std::size_t... R>
+[[gnu::always_inline]] void run_rounds(std::array<std::uint64_t, 16>& v,
+                                       const std::array<std::uint64_t, 16>& m,
+                                       std::index_sequence<R...>) noexcept {
+  (run_round<R>(v, m), ...);
 }
 }  // namespace
 
@@ -86,12 +86,25 @@ Blake2b& Blake2b::operator=(Blake2b&& other) noexcept {
 }
 
 void Blake2b::compress(std::span<const std::byte, BLOCK_BYTES> block, bool last) noexcept {
+#if defined(__SSE2__) && !defined(EREBUS_CRYPTO_SCALAR_ONLY)
+  if (simd::isa::has_runtime(simd::isa::FeatureBit::Avx2)) {
+    b2::compress_avx2(m_h, IV, block, m_total, last);
+    return;
+  }
+
+  if (simd::isa::has_runtime(simd::isa::FeatureBit::Sse2)) {
+    b2::compress_sse(m_h, IV, block, m_total, last);
+    return;
+  }
+#endif
   std::array<std::uint64_t, 16> m{};
+  std::array<std::uint64_t, 16> v{};
+  detail::WipeGuard guard{m, v};
+
   for (std::size_t i = 0; i < 16; ++i) {
     m[i] = load_le64(block.subspan(8 * i).template first<8>());
   }
 
-  std::array<std::uint64_t, 16> v{};
   for (std::size_t i = 0; i < 8; ++i) {
     v[i] = m_h[i];
     v[i + 8] = IV[i];
@@ -103,16 +116,11 @@ void Blake2b::compress(std::span<const std::byte, BLOCK_BYTES> block, bool last)
     v[14] = ~v[14];
   }
 
-  [&]<std::size_t... R>(std::index_sequence<R...>) {
-    (run_round<R>(v, m), ...);
-  }(std::make_index_sequence<12>{});
+  run_rounds(v, m, std::make_index_sequence<12>{});
 
   for (std::size_t i = 0; i < 8; ++i) {
     m_h[i] ^= v[i] ^ v[i + 8];
   }
-
-  secure_zero(m);
-  secure_zero(v);
 }
 
 void Blake2b::update(std::span<const std::byte> data) noexcept {
@@ -120,7 +128,7 @@ void Blake2b::update(std::span<const std::byte> data) noexcept {
     return;
   }
 
-  // If the buffer is already full, more input proves it is not the final block.
+  // A full buffer plus more input proves the buffered block is not final.
   if (m_buf_len == BLOCK_BYTES) {
     m_total += BLOCK_BYTES;
     compress(m_buf, false);
@@ -142,7 +150,7 @@ void Blake2b::update(std::span<const std::byte> data) noexcept {
     m_buf_len = 0;
   }
 
-  // Compress full blocks directly from input, keeping at least 1 byte buffered for finalize().
+  // Keep at least 1 byte buffered so finalize() can set the last-block flag.
   while (data.size() > BLOCK_BYTES) {
     m_total += BLOCK_BYTES;
     compress(data.first<BLOCK_BYTES>(), false);
@@ -162,6 +170,7 @@ void Blake2b::finalize(std::span<std::byte> out) noexcept {
   compress(m_buf, true);
 
   std::array<std::byte, MAX_DIGEST_BYTES> digest{};
+  detail::WipeGuard guard{digest};
   for (std::size_t i = 0; i < 8; ++i) {
     store_le64(std::span{digest}.subspan(8 * i).first<8>(), m_h[i]);
   }
@@ -171,7 +180,6 @@ void Blake2b::finalize(std::span<std::byte> out) noexcept {
     std::memcpy(out.data(), digest.data(), n);
   }
 
-  secure_zero(digest);
   wipe();
 }
 

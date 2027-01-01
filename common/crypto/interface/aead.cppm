@@ -20,17 +20,19 @@ class Mac {
   std::uint64_t m_r0{0};
   std::uint64_t m_r1{0};
   std::uint64_t m_r2{0};
-  std::uint64_t m_s1{0};
-  std::uint64_t m_s2{0};
   std::uint64_t m_h0{0};
   std::uint64_t m_h1{0};
   std::uint64_t m_h2{0};
   std::uint64_t m_pad0{0};
   std::uint64_t m_pad1{0};
+  std::array<std::array<std::uint32_t, 5>, 4> m_rpow{};
+  bool m_rpow_ready{false};
   std::array<std::byte, 16> m_buf{};
   std::size_t m_buf_len{0};
 
   void process_block(std::span<const std::byte, 16> block, bool is_final) noexcept;
+  void ensure_rpow() noexcept;
+  void process_4blocks_avx2(std::span<const std::byte> data) noexcept;
 
  public:
   explicit Mac(KeyView key) noexcept;

@@ -4750,4 +4750,203 @@ KTEST(Orbis, cross_dev_dup_meta_fsck_scrub_and_evacuate_remove) {
   KEXPECT_EQ(std::memcmp(s_out.data(), payload.data(), payload.size()), 0);
   KEXPECT(vol.fsck().has_value());
 }
+
+KTEST(Orbis, aes256_gcm_siv_end_to_end_aad_scrub_ecrs_and_kek_rotation) {
+  MultiDevTestDisk pool{1024, 1024};
+  TrackingCache cache{};
+  TestRuntime rt{};
+
+  VolumeKey kek1{};
+  VolumeKey kek2{};
+  VolumeKey wrong_kek{};
+  for (std::size_t i = 0; i < kek1.size(); ++i) {
+    kek1[i] = static_cast<std::byte>(0x11u + i);
+    kek2[i] = static_cast<std::byte>(0x77u + i);
+    wrong_kek[i] = static_cast<std::byte>(0xE0u + i);
+  }
+
+  constexpr std::size_t kDataLen = 16 * 1024;
+  std::unique_ptr<std::byte[]> data{new std::byte[kDataLen]};
+  for (std::size_t i = 0; i < kDataLen; ++i) {
+    data[i] = static_cast<std::byte>((i * 53u + 19u) & 0xFFu);
+  }
+
+  std::uint64_t secret_ino = 0;
+  std::uint64_t ec_ino = 0;
+  std::uint32_t snap_id = 0;
+  std::uint64_t secret_lba = 0;
+  std::uint64_t ec_lba = 0;
+
+  auto is_data_block = [](TestDisk& disk, std::uint64_t lba) noexcept -> bool {
+    std::uint32_t spb = BLOCK_SIZE / disk.sector_size();
+    std::array<std::byte, BLOCK_SIZE> blk{};
+    if (!disk.read_sectors(lba * spb, spb, blk)) {
+      return false;
+    }
+
+    std::uint32_t magic = 0;
+    std::memcpy(&magic, blk.data(), sizeof(magic));
+    if (magic == NODE_MAGIC) {
+      return false;
+    }
+
+    for (std::byte b : blk) {
+      if (b != std::byte{0}) {
+        return true;
+      }
+    }
+
+    return false;
+  };
+
+  {
+    Volume<MultiDevTestDisk, TrackingCache, TestRuntime> vol{pool, cache, rt};
+    FormatOptions opts{
+        .label = "siv-vol",
+        .enc_algo = EncAlgo::Aes256GcmSiv,
+        .compression = CompressionCodec::Lz4,
+        .policy_flags = VolumePolicyFlags::StrictConfidential,
+        .kek = kek1,
+    };
+    KREQUIRE(vol.format(opts).has_value());
+    KEXPECT(vol.is_encrypted());
+    KEXPECT(vol.is_unlocked());
+    KEXPECT_EQ(vol.superblock().default_enc_algo, EncAlgo::Aes256GcmSiv);
+
+    DeviceDescriptor d1{};
+    d1.device_id = 1;
+    d1.tier = DeviceTier::NvmeFast;
+    d1.state = DeviceState::Online;
+    d1.sector_size = 512;
+    d1.total_blocks = 1024;
+    KREQUIRE(vol.register_device(d1).has_value());
+
+    auto f = vol.create_file(ROOT_INODE_ID, "secret.bin");
+    KREQUIRE(f.has_value());
+    secret_ino = *f;
+    KREQUIRE_EQ(*vol.write(*f, 0, {data.get(), kDataLen}), kDataLen);
+    KREQUIRE(vol.sync().has_value());
+    const std::uint64_t dstart =
+        first_data_lba(vol.superblock().wal_ring_start_lba, vol.superblock().wal_ring_blocks);
+    const std::uint64_t secret_end = vol.superblock().next_alloc_lba;
+    std::array<bool, 1024> was_data{};
+    for (std::uint64_t lba = dstart; lba < secret_end && lba < was_data.size(); ++lba) {
+      if (is_data_block(pool.dev0, lba)) {
+        was_data[lba] = true;
+        if (secret_lba == 0) {
+          secret_lba = lba;
+        }
+      }
+    }
+
+    KREQUIRE(secret_lba != 0);
+
+    auto ec_f = vol.create_file(ROOT_INODE_ID, "ec.bin");
+    KREQUIRE(ec_f.has_value());
+    ec_ino = *ec_f;
+    StoragePolicyVal pol{};
+    pol.mask = PolicyFieldMask::Redundancy;
+    pol.redundancy = RedundancyProfile::EcRs;
+    KREQUIRE(vol.set_storage_policy(*ec_f, pol).has_value());
+    KREQUIRE_EQ(*vol.write(*ec_f, 0, {data.get(), kDataLen}), kDataLen);
+    KREQUIRE(vol.sync().has_value());
+    for (std::uint64_t lba = dstart; lba < vol.superblock().next_alloc_lba; ++lba) {
+      const bool prev = (lba < was_data.size()) && was_data[lba];
+      if (!prev && is_data_block(pool.dev0, lba)) {
+        ec_lba = lba;
+        break;
+      }
+    }
+
+    KREQUIRE(ec_lba != 0);
+
+    auto sid = vol.create_snapshot("s1");
+    KREQUIRE(sid.has_value());
+    snap_id = *sid;
+
+    KREQUIRE(vol.sync().has_value());
+    std::uint64_t gen_before = vol.superblock().next_extent_gen;
+    pool.dev0.io_fail_after = pool.dev0.write_ops;
+    (void)vol.write(*f, 0, {data.get(), 4096});
+    pool.dev0.clear_fault();
+    KEXPECT(vol.superblock().next_extent_gen >= gen_before);
+  }
+
+  // Locked remount checks, zero-knowledge fsck/delete_snapshot/scrub, KEK rotation, EcRs heal.
+  {
+    Volume<MultiDevTestDisk, TrackingCache, TestRuntime> vol{pool, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KEXPECT(vol.is_encrypted());
+    KEXPECT(!vol.is_unlocked());
+
+    KEXPECT_EQ(vol.unlock_volume(wrong_kek).error(), FsError::AuthFailed);
+    KEXPECT(!vol.is_unlocked());
+
+    std::array<std::byte, 64> tmp{};
+    KEXPECT_EQ(vol.read(secret_ino, 0, tmp).error(), FsError::Locked);
+    KEXPECT_EQ(vol.write(secret_ino, 0, tmp).error(), FsError::Locked);
+    KEXPECT(vol.fsck().has_value());
+    auto locked_sc = vol.scrub({});
+    KREQUIRE(locked_sc.has_value());
+    KEXPECT(locked_sc->encrypted_extents_skipped_locked >= 2u);
+    KEXPECT(vol.delete_snapshot(snap_id).has_value());
+    KEXPECT(vol.fsck().has_value());
+
+    KREQUIRE(vol.unlock_volume(kek1).has_value());
+    std::unique_ptr<std::byte[]> out{new std::byte[kDataLen]};
+    KREQUIRE_EQ(*vol.read(secret_ino, 0, {out.get(), kDataLen}), kDataLen);
+    KEXPECT_EQ(std::memcmp(data.get(), out.get(), kDataLen), 0);
+
+    // Reflink re-seals under dst_ino with distinct AAD.
+    auto f2 = vol.create_file(ROOT_INODE_ID, "copy.bin");
+    KREQUIRE(f2.has_value());
+    KREQUIRE(vol.reflink(secret_ino, *f2).has_value());
+    std::memset(out.get(), 0, kDataLen);
+    KREQUIRE_EQ(*vol.read(*f2, 0, {out.get(), kDataLen}), kDataLen);
+    KEXPECT_EQ(std::memcmp(data.get(), out.get(), kDataLen), 0);
+
+    // Unlocked scrub passes cleanly before fault injection.
+    auto ok_sc = vol.scrub({});
+    KREQUIRE(ok_sc.has_value());
+    KEXPECT_EQ(ok_sc->checksum_errors, 0u);
+    KEXPECT(ok_sc->encrypted_extents_checked >= 2u);
+
+    // Rotate KEK and confirm old KEK fails while new KEK unlocks and reads cleanly.
+    KEXPECT_EQ(vol.rotate_kek(wrong_kek, kek2).error(), FsError::AuthFailed);
+    KREQUIRE(vol.rotate_kek(kek1, kek2).has_value());
+    KEXPECT_EQ(vol.superblock().crypto.kek_epoch, 1u);
+    vol.lock_volume();
+    KEXPECT_EQ(vol.unlock_volume(kek1).error(), FsError::AuthFailed);
+    KREQUIRE(vol.unlock_volume(kek2).has_value());
+    std::memset(out.get(), 0, kDataLen);
+    KREQUIRE_EQ(*vol.read(secret_ino, 0, {out.get(), kDataLen}), kDataLen);
+    KEXPECT_EQ(std::memcmp(data.get(), out.get(), kDataLen), 0);
+  }
+
+  // Deterministically corrupt one ec.bin ciphertext block and confirm EcRs heals it.
+  pool.dev0.flip_bit(ec_lba, 17, 0xFF);
+  {
+    Volume<MultiDevTestDisk, TrackingCache, TestRuntime> vol{pool, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KREQUIRE(vol.unlock_volume(kek2).has_value());
+    std::unique_ptr<std::byte[]> out{new std::byte[kDataLen]};
+    KREQUIRE_EQ(*vol.read(ec_ino, 0, {out.get(), kDataLen}), kDataLen);
+    KEXPECT_EQ(std::memcmp(data.get(), out.get(), kDataLen), 0);
+    KEXPECT(vol.data_self_heal_count() >= 1u);
+  }
+
+  // Deterministically corrupt one single-copy secret.bin ciphertext block and confirm AuthFailed.
+  pool.dev0.flip_bit(secret_lba, 5, 0x01);
+  {
+    Volume<MultiDevTestDisk, TrackingCache, TestRuntime> vol{pool, cache, rt};
+    KREQUIRE(vol.mount().has_value());
+    KREQUIRE(vol.unlock_volume(kek2).has_value());
+    std::unique_ptr<std::byte[]> out{new std::byte[kDataLen]};
+    std::memset(out.get(), 0xCC, kDataLen);
+    KEXPECT_EQ(vol.read(secret_ino, 0, {out.get(), kDataLen}).error(), FsError::AuthFailed);
+  }
+
+  KEXPECT_EQ(cache.live_allocs, 0u);
+  KEXPECT_EQ(cache.live_bytes, 0u);
+}
 }  // namespace user::testing

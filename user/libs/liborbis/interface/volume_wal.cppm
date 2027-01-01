@@ -3,6 +3,7 @@ export module erebus.orbis:volume_wal;
 import std;
 import erebus.libc;
 export import :volume_decl;
+import :format;
 
 namespace orbis {
 template <BlockTransport Dev, PageCacheBackend Cache, PlatformRuntime Rt>
@@ -437,7 +438,7 @@ Result<void> Volume<Dev, Cache, Rt>::format(const FormatOptions& opts) noexcept 
 
   lock_volume();
 
-  if (opts.enc_algo != EncAlgo::None && opts.enc_algo != EncAlgo::XChaCha20Poly1305) [[unlikely]] {
+  if (!is_supported_enc_algo(opts.enc_algo)) [[unlikely]] {
     return std::unexpected(FsError::Unsupported);
   }
 
@@ -522,7 +523,7 @@ Result<void> Volume<Dev, Cache, Rt>::format(const FormatOptions& opts) noexcept 
     }
   } format_key_guard{*this};
 
-  if (opts.enc_algo == EncAlgo::XChaCha20Poly1305) {
+  if (opts.enc_algo != EncAlgo::None) {
     m_sb.incompat_flags |= std::to_underlying(IncompatFlags::Encryption);
     m_sb.crypto.version = CRYPTO_HEADER_VERSION;
     m_sb.crypto.key_epoch = 1;
@@ -534,9 +535,12 @@ Result<void> Volume<Dev, Cache, Rt>::format(const FormatOptions& opts) noexcept 
     m_sb.crypto.wrapped_smk = smk;
     auto wrap_aad =
         build_smk_wrap_aad(m_sb.crypto.version, m_sb.crypto.key_epoch, m_sb.crypto.kek_epoch);
-    ulib::crypto::xchacha20_poly1305::seal_in_place(*opts.kek, m_sb.crypto.smk_wrap_nonce, wrap_aad,
-                                                    m_sb.crypto.wrapped_smk,
-                                                    m_sb.crypto.smk_wrap_tag);
+    if (!aead_seal_in_place(opts.enc_algo, *opts.kek, m_sb.crypto.smk_wrap_nonce, wrap_aad,
+                            m_sb.crypto.wrapped_smk, m_sb.crypto.smk_wrap_tag)) [[unlikely]] {
+      ulib::crypto::secure_zero(smk);
+      ulib::crypto::secure_zero(m_sb.crypto.wrapped_smk);
+      return std::unexpected(FsError::Unsupported);
+    }
 
     m_smk = smk;
     m_unlocked = true;
@@ -1981,17 +1985,17 @@ Result<ScrubStats> Volume<Dev, Cache, Rt>::scrub(const ScrubOptions& opts) noexc
             }
 
             EncAlgo enc = extent_encryption(ext);
-            if (enc != EncAlgo::None && enc != EncAlgo::XChaCha20Poly1305) {
+            if (!is_supported_enc_algo(enc)) {
               ++stats.checksum_errors;
               return true;
             }
 
-            if (enc == EncAlgo::XChaCha20Poly1305 && !m_unlocked) {
+            if (enc != EncAlgo::None && !m_unlocked) {
               ++stats.encrypted_extents_skipped_locked;
               return true;
             }
 
-            if (enc == EncAlgo::XChaCha20Poly1305) {
+            if (enc != EncAlgo::None) {
               ++stats.encrypted_extents_checked;
             }
 
@@ -2016,7 +2020,7 @@ Result<ScrubStats> Volume<Dev, Cache, Rt>::scrub(const ScrubOptions& opts) noexc
             // there is caught and healed before the primary fails.
             RedundancyProfile red = extent_redundancy(ext);
             std::uint32_t phys_blocks = ext.physical_len / BLOCK_SIZE;
-            bool is_enc = enc == EncAlgo::XChaCha20Poly1305;
+            bool is_enc = enc != EncAlgo::None;
             if (red == RedundancyProfile::Mirror2 || red == RedundancyProfile::Mirror3) {
               AlignedPage<Cache> sec_buf{m_cache, ext.physical_len};
               if (!sec_buf.valid()) [[unlikely]] {
@@ -2165,16 +2169,16 @@ Result<void> Volume<Dev, Cache, Rt>::unlock_volume(VolumeKeyView kek) noexcept {
     return {};
   }
 
-  if (m_sb.default_enc_algo != EncAlgo::XChaCha20Poly1305 ||
-      m_sb.crypto.version != CRYPTO_HEADER_VERSION) [[unlikely]] {
+  if (!is_encrypted_enc_algo(m_sb.default_enc_algo) || m_sb.crypto.version != CRYPTO_HEADER_VERSION)
+      [[unlikely]] {
     return std::unexpected(FsError::Unsupported);
   }
 
   VolumeKey candidate = m_sb.crypto.wrapped_smk;
   auto wrap_aad =
       build_smk_wrap_aad(m_sb.crypto.version, m_sb.crypto.key_epoch, m_sb.crypto.kek_epoch);
-  bool ok = ulib::crypto::xchacha20_poly1305::open_in_place(
-      kek, m_sb.crypto.smk_wrap_nonce, wrap_aad, candidate, m_sb.crypto.smk_wrap_tag);
+  bool ok = aead_open_in_place(m_sb.default_enc_algo, kek, m_sb.crypto.smk_wrap_nonce, wrap_aad,
+                               candidate, m_sb.crypto.smk_wrap_tag);
   if (!ok) [[unlikely]] {
     ulib::crypto::secure_zero(candidate);
     return std::unexpected(FsError::AuthFailed);
@@ -2207,8 +2211,8 @@ Result<void> Volume<Dev, Cache, Rt>::rotate_kek(VolumeKeyView old_kek,
     return std::unexpected(FsError::Locked);
   }
 
-  if (m_sb.default_enc_algo != EncAlgo::XChaCha20Poly1305 ||
-      m_sb.crypto.version != CRYPTO_HEADER_VERSION) [[unlikely]] {
+  if (!is_encrypted_enc_algo(m_sb.default_enc_algo) || m_sb.crypto.version != CRYPTO_HEADER_VERSION)
+      [[unlikely]] {
     return std::unexpected(FsError::Unsupported);
   }
 
@@ -2219,14 +2223,11 @@ Result<void> Volume<Dev, Cache, Rt>::rotate_kek(VolumeKeyView old_kek,
   VolumeKey candidate = m_sb.crypto.wrapped_smk;
   auto old_aad =
       build_smk_wrap_aad(m_sb.crypto.version, m_sb.crypto.key_epoch, m_sb.crypto.kek_epoch);
-  bool ok = ulib::crypto::xchacha20_poly1305::open_in_place(
-      old_kek, m_sb.crypto.smk_wrap_nonce, old_aad, candidate, m_sb.crypto.smk_wrap_tag);
-  std::uint8_t diff = 0;
-  for (std::size_t i = 0; i < candidate.size(); ++i) {
-    diff |= static_cast<std::uint8_t>(candidate[i] ^ m_smk[i]);
-  }
+  bool ok = aead_open_in_place(m_sb.default_enc_algo, old_kek, m_sb.crypto.smk_wrap_nonce, old_aad,
+                               candidate, m_sb.crypto.smk_wrap_tag);
+  bool same_smk = ulib::crypto::equal_constant_time(candidate, m_smk);
   ulib::crypto::secure_zero(candidate);
-  if (!ok || diff != 0) [[unlikely]] {
+  if (!ok || !same_smk) [[unlikely]] {
     return std::unexpected(FsError::AuthFailed);
   }
 
@@ -2242,7 +2243,11 @@ Result<void> Volume<Dev, Cache, Rt>::rotate_kek(VolumeKeyView old_kek,
   VolumeKey wrapped = m_smk;
   Checksum128 new_tag{};
   auto new_aad = build_smk_wrap_aad(m_sb.crypto.version, m_sb.crypto.key_epoch, new_kek_epoch);
-  ulib::crypto::xchacha20_poly1305::seal_in_place(new_kek, new_nonce, new_aad, wrapped, new_tag);
+  if (!aead_seal_in_place(m_sb.default_enc_algo, new_kek, new_nonce, new_aad, wrapped, new_tag))
+      [[unlikely]] {
+    ulib::crypto::secure_zero(wrapped);
+    return std::unexpected(FsError::Unsupported);
+  }
 
   m_sb.crypto.kek_epoch = new_kek_epoch;
   m_sb.crypto.smk_wrap_nonce = new_nonce;
