@@ -92,7 +92,7 @@ A run should look like this:
 ktest: running 706 tests on 4 CPUs
 ktest: pass CSpace.a_capability_is_found_until_it_is_removed_and_never_again (2 ms)
 ...
-ktest: 713 passed, 0 failed, 18 skipped
+ktest: 725 passed, 0 failed, 19 skipped
 ktest: ALL PASSED
 ```
 

@@ -50,212 +50,29 @@ enum class ExitCode : int {
   }
 }
 
-[[nodiscard]] constexpr std::string_view fs_error_name(orbis::FsError err) noexcept {
-  switch (err) {
-    case orbis::FsError::Ok:
-      return "ok";
-    case orbis::FsError::IoError:
-      return "io_error";
-    case orbis::FsError::CorruptSuperblock:
-      return "corrupt_superblock";
-    case orbis::FsError::CorruptNode:
-      return "corrupt_node";
-    case orbis::FsError::CorruptWal:
-      return "corrupt_wal";
-    case orbis::FsError::ChecksumMismatch:
-      return "checksum_mismatch";
-    case orbis::FsError::IncompatibleFeature:
-      return "incompatible_feature";
-    case orbis::FsError::ReadOnlyVolume:
-      return "read_only_volume";
-    case orbis::FsError::Immutable:
-      return "immutable";
-    case orbis::FsError::NotFound:
-      return "not_found";
-    case orbis::FsError::AlreadyExists:
-      return "already_exists";
-    case orbis::FsError::NotDirectory:
-      return "not_directory";
-    case orbis::FsError::IsDirectory:
-      return "is_directory";
-    case orbis::FsError::DirectoryNotEmpty:
-      return "directory_not_empty";
-    case orbis::FsError::NoSpace:
-      return "no_space";
-    case orbis::FsError::OutOfMemory:
-      return "out_of_memory";
-    case orbis::FsError::InvalidArgument:
-      return "invalid_argument";
-    case orbis::FsError::NameTooLong:
-      return "name_too_long";
-    case orbis::FsError::OutOfBounds:
-      return "out_of_bounds";
-    case orbis::FsError::Unsupported:
-      return "unsupported";
-    case orbis::FsError::Locked:
-      return "locked";
-    case orbis::FsError::AuthFailed:
-      return "auth_failed";
-    case orbis::FsError::QuotaExceeded:
-      return "quota_exceeded";
-  }
+using orbis::acl_tag_name;
+using orbis::acl_type_name;
+using orbis::csum_algo_name;
+using orbis::device_state_name;
+using orbis::enc_algo_name;
+using orbis::file_type_name;
+using orbis::fs_error_name;
+using orbis::redundancy_name;
 
-  return "unknown_error";
-}
-
-[[nodiscard]] constexpr std::string_view file_type_name(orbis::FileType ft) noexcept {
-  switch (ft) {
-    case orbis::FileType::Regular:
-      return "file";
-    case orbis::FileType::Directory:
-      return "dir";
-    case orbis::FileType::Symlink:
-      return "symlink";
-    case orbis::FileType::Unknown:
-      return "unknown";
-  }
-
-  return "unknown";
-}
-
-[[nodiscard]] constexpr std::string_view csum_algo_name(orbis::CsumAlgo a) noexcept {
-  switch (a) {
-    case orbis::CsumAlgo::Crc32c:
-      return "crc32c";
-    case orbis::CsumAlgo::XxHash3_128:
-      return "xxhash3-128";
-    case orbis::CsumAlgo::Blake3:
-      return "blake3";
-  }
-
-  return "unknown";
-}
-
-[[nodiscard]] constexpr std::string_view enc_algo_name(orbis::EncAlgo a) noexcept {
-  switch (a) {
-    case orbis::EncAlgo::None:
-      return "none";
-    case orbis::EncAlgo::Aes256GcmSiv:
-      return "aes-256-gcm-siv";
-    case orbis::EncAlgo::XChaCha20Poly1305:
-      return "xchacha20-poly1305";
-  }
-
-  return "unknown";
-}
-
-[[nodiscard]] constexpr std::string_view compression_name(orbis::CompressionCodec c) noexcept {
-  switch (c) {
-    case orbis::CompressionCodec::None:
-      return "none";
-    case orbis::CompressionCodec::Lz4:
-      return "lz4";
-  }
-
-  return "unknown";
+[[nodiscard]] inline std::string_view compression_name(orbis::CompressionCodec c) noexcept {
+  return orbis::compression_codec_name(c);
 }
 
 [[nodiscard]] constexpr std::string_view stream_name(orbis::AllocStream s) noexcept {
-  switch (s) {
-    case orbis::AllocStream::Hot:
-      return "hot";
-    case orbis::AllocStream::Warm:
-      return "warm";
-    case orbis::AllocStream::Cold:
-      return "cold";
-  }
-
-  return "unknown";
+  return orbis::alloc_stream_name(s);
 }
 
 [[nodiscard]] constexpr std::string_view tier_name(orbis::DeviceTier t) noexcept {
-  switch (t) {
-    case orbis::DeviceTier::NvmeFast:
-      return "nvme";
-    case orbis::DeviceTier::ZnsZone:
-      return "zns";
-    case orbis::DeviceTier::CapacityHdd:
-      return "hdd";
-    case orbis::DeviceTier::ObjectS3:
-      return "s3";
-  }
-
-  return "unknown";
-}
-
-[[nodiscard]] constexpr std::string_view device_state_name(orbis::DeviceState s) noexcept {
-  switch (s) {
-    case orbis::DeviceState::Online:
-      return "online";
-    case orbis::DeviceState::Degraded:
-      return "degraded";
-    case orbis::DeviceState::Draining:
-      return "draining";
-    case orbis::DeviceState::Offline:
-      return "offline";
-  }
-
-  return "unknown";
-}
-
-[[nodiscard]] constexpr std::string_view redundancy_name(orbis::RedundancyProfile r) noexcept {
-  switch (r) {
-    case orbis::RedundancyProfile::Single:
-      return "single";
-    case orbis::RedundancyProfile::DupMeta:
-      return "dup-meta";
-    case orbis::RedundancyProfile::Mirror2:
-      return "mirror2";
-    case orbis::RedundancyProfile::Mirror3:
-      return "mirror3";
-    case orbis::RedundancyProfile::EcRs:
-      return "ec-rs";
-  }
-
-  return "unknown";
+  return orbis::device_tier_name(t);
 }
 
 [[nodiscard]] constexpr std::string_view profile_name(orbis::WorkloadProfile p) noexcept {
-  switch (p) {
-    case orbis::WorkloadProfile::DefaultBalanced:
-      return "balanced";
-    case orbis::WorkloadProfile::LowLatencyOltp:
-      return "oltp";
-    case orbis::WorkloadProfile::SequentialBulk:
-      return "bulk";
-    case orbis::WorkloadProfile::ArchiveImmutable:
-      return "archive";
-  }
-
-  return "unknown";
-}
-
-[[nodiscard]] constexpr std::string_view acl_tag_name(orbis::AclTag t) noexcept {
-  switch (t) {
-    case orbis::AclTag::Owner:
-      return "owner";
-    case orbis::AclTag::Group:
-      return "group";
-    case orbis::AclTag::Everyone:
-      return "everyone";
-    case orbis::AclTag::User:
-      return "user";
-    case orbis::AclTag::GroupId:
-      return "group_id";
-  }
-
-  return "unknown";
-}
-
-[[nodiscard]] constexpr std::string_view acl_type_name(orbis::AclType t) noexcept {
-  switch (t) {
-    case orbis::AclType::Allow:
-      return "allow";
-    case orbis::AclType::Deny:
-      return "deny";
-  }
-
-  return "unknown";
+  return orbis::workload_profile_name(p);
 }
 
 class PosixPageCache {

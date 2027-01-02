@@ -13,6 +13,12 @@ export namespace KLIB_NAMESPACE::endian {
                                     (static_cast<std::uint16_t>(p[1]) << 8));
 }
 
+[[nodiscard, gnu::always_inline]] constexpr std::uint32_t load_le24(
+    std::span<const std::byte, 3> p) noexcept {
+  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+         (static_cast<std::uint32_t>(p[2]) << 16);
+}
+
 [[nodiscard, gnu::always_inline]] constexpr std::uint32_t load_le32(
     std::span<const std::byte, 4> p) noexcept {
   return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
@@ -30,6 +36,13 @@ export namespace KLIB_NAMESPACE::endian {
                                                  std::uint16_t v) noexcept {
   p[0] = static_cast<std::byte>(v & 0xFFu);
   p[1] = static_cast<std::byte>((v >> 8) & 0xFFu);
+}
+
+[[gnu::always_inline]] constexpr void store_le24(std::span<std::byte, 3> p,
+                                                 std::uint32_t v) noexcept {
+  for (int i = 0; i < 3; ++i) {
+    p[i] = static_cast<std::byte>((v >> (8 * i)) & 0xFFu);
+  }
 }
 
 [[gnu::always_inline]] constexpr void store_le32(std::span<std::byte, 4> p,

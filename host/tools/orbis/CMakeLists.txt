@@ -47,6 +47,30 @@ if(BUILD_TESTING)
   erebus_code_quality(host_crypto_tests)
   add_test(NAME host_crypto_tests COMMAND host_crypto_tests)
 
+  add_executable(host_hash_tests "${CMAKE_CURRENT_SOURCE_DIR}/test_hash.cpp")
+  target_link_libraries(
+    host_hash_tests
+    PRIVATE host_compile_flags host_strict_warnings host_hash host_simd
+  )
+  erebus_code_quality(host_hash_tests)
+  add_test(NAME host_hash_tests COMMAND host_hash_tests)
+
+  add_executable(host_entropy_tests "${CMAKE_CURRENT_SOURCE_DIR}/test_entropy.cpp")
+  target_link_libraries(
+    host_entropy_tests
+    PRIVATE host_compile_flags host_strict_warnings host_entropy host_simd
+  )
+  erebus_code_quality(host_entropy_tests)
+  add_test(NAME host_entropy_tests COMMAND host_entropy_tests)
+
+  add_executable(host_zstd_tests "${CMAKE_CURRENT_SOURCE_DIR}/test_zstd.cpp")
+  target_link_libraries(
+    host_zstd_tests
+    PRIVATE host_compile_flags host_strict_warnings host_shims host_liborbis
+  )
+  erebus_code_quality(host_zstd_tests)
+  add_test(NAME host_zstd_tests COMMAND host_zstd_tests)
+
   add_test(
     NAME orbis_cli_tests
     COMMAND

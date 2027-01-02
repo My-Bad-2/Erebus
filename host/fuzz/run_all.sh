@@ -16,7 +16,9 @@ export UBSAN_OPTIONS="${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}"
 
 TARGETS=(
   "fuzz_crypto:4096:"
+  "fuzz_entropy:4096:"
   "fuzz_orbis_lz4:16384:host/fuzz/dict/orbis_disk.dict"
+  "fuzz_orbis_zstd:16384:host/fuzz/dict/orbis_disk.dict"
   "fuzz_orbis_btree:8192:host/fuzz/dict/orbis_disk.dict"
   "fuzz_orbis_disk:16384:host/fuzz/dict/orbis_disk.dict"
   "fuzz_orbis_verity:8192:host/fuzz/dict/orbis_disk.dict"

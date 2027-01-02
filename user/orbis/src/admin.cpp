@@ -13,19 +13,7 @@ using rt::rpc::Reply;
 
 namespace {
 [[nodiscard]] constexpr bool is_valid_compression(orbis::CompressionCodec codec) noexcept {
-  return codec == orbis::CompressionCodec::None || codec == orbis::CompressionCodec::Lz4;
-}
-
-[[nodiscard]] constexpr bool is_valid_device_state(orbis::DeviceState state) noexcept {
-  return std::to_underlying(state) <= std::to_underlying(orbis::DeviceState::Offline);
-}
-
-[[nodiscard]] constexpr bool is_valid_memory_pressure(orbis::MemoryPressure level) noexcept {
-  return std::to_underlying(level) <= std::to_underlying(orbis::MemoryPressure::Critical);
-}
-
-[[nodiscard]] constexpr bool is_valid_alloc_stream(orbis::AllocStream stream) noexcept {
-  return std::to_underlying(stream) < orbis::ALLOC_STREAM_COUNT;
+  return orbis::is_supported_compression_codec(codec);
 }
 }  // namespace
 

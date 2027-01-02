@@ -196,6 +196,10 @@ add_doxygen_docs(
     "${PROJECT_SOURCE_DIR}/common/containers/interface"
     "${PROJECT_SOURCE_DIR}/common/crypto/interface"
     "${PROJECT_SOURCE_DIR}/common/crypto/src"
+    "${PROJECT_SOURCE_DIR}/common/hash/interface"
+    "${PROJECT_SOURCE_DIR}/common/hash/src"
+    "${PROJECT_SOURCE_DIR}/common/entropy/interface"
+    "${PROJECT_SOURCE_DIR}/common/entropy/src"
     "${PROJECT_SOURCE_DIR}/common/format/interface"
     "${PROJECT_SOURCE_DIR}/tests/framework"
   EXCLUDE

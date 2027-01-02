@@ -4949,4 +4949,297 @@ KTEST(Orbis, aes256_gcm_siv_end_to_end_aad_scrub_ecrs_and_kek_rotation) {
   KEXPECT_EQ(cache.live_allocs, 0u);
   KEXPECT_EQ(cache.live_bytes, 0u);
 }
+
+KTEST(Orbis, zstd_roundtrip_edge_cases_and_differential_vectors) {
+  auto check_rt = [](std::span<const std::byte> src, bool emit_csum) {
+    std::size_t comp_cap = src.size() + (src.size() / 64) + 128;
+    std::unique_ptr<std::byte[]> comp{new std::byte[comp_cap]};
+    auto csz = zstd::compress_block(src, {comp.get(), comp_cap}, emit_csum);
+    KREQUIRE(csz.has_value());
+    KEXPECT(*csz <= comp_cap);
+
+    std::size_t dec_cap = src.size() + 16;
+    std::unique_ptr<std::byte[]> dec{new std::byte[dec_cap]};
+    std::memset(dec.get(), 0xCC, dec_cap);
+    auto dsz = zstd::decompress_block({comp.get(), *csz}, {dec.get(), dec_cap});
+    KREQUIRE(dsz.has_value());
+    KEXPECT_EQ(*dsz, src.size());
+    if (!src.empty()) {
+      KEXPECT_EQ(std::memcmp(src.data(), dec.get(), src.size()), 0);
+    }
+
+    for (std::size_t i = src.size(); i < dec_cap; ++i) {
+      KEXPECT_EQ(dec[i], std::byte{0xCC});
+    }
+
+    if (emit_csum && *csz >= 4) {
+      comp[*csz - 1] ^= std::byte{0x01};
+      KEXPECT(!zstd::decompress_block({comp.get(), *csz}, {dec.get(), dec_cap}).has_value());
+    }
+  };
+
+  // Empty and tiny inputs (1..16 B).
+  check_rt({}, false);
+  check_rt({}, true);
+  std::array<std::byte, 16> tiny{};
+  for (std::size_t n = 1; n <= 16; ++n) {
+    tiny[n - 1] = static_cast<std::byte>('A' + ((n - 1) % 7));
+    check_rt(std::span{tiny}.first(n), false);
+    check_rt(std::span{tiny}.first(n), true);
+  }
+
+  // RLE, skewed Huffman 1-stream & 4-stream, multi-block, and 64 KiB chunk boundary.
+  {
+    constexpr std::size_t N = zstd::CHUNK_BYTES;
+    std::unique_ptr<std::byte[]> src{new std::byte[N]};
+    std::memset(src.get(), 0x5A, N);
+    check_rt({src.get(), 32}, true);
+    check_rt({src.get(), 4096}, true);
+    check_rt({src.get(), N}, false);
+    check_rt({src.get(), N}, true);
+
+    for (std::size_t i = 0; i < N; ++i) {
+      src[i] = static_cast<std::byte>((i / 64) & 0x0Fu);
+    }
+
+    KEXPECT(zstd::passes_incompressibility_gate({src.get(), N}));
+    check_rt({src.get(), N}, false);
+    check_rt({src.get(), N}, true);
+
+    // Skewed ASCII exercising 1-stream and 4-stream Huffman encoding.
+    for (std::size_t i = 0; i < 2048; ++i) {
+      src[i] = static_cast<std::byte>((i % 16 < 8) ? 'A' : (i % 16 < 12 ? 'B' : 'C' + (i % 4)));
+    }
+
+    check_rt({src.get(), 512}, true);
+    check_rt({src.get(), 2048}, true);
+
+    // Exact MAX_BLK_LITS (4096) boundary regression followed by uncompressible literal.
+    std::uint32_t rng = 0x12345678u;
+    for (std::size_t i = 0; i < 5000; ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      src[i] = static_cast<std::byte>((rng >> 24) & 0xFFu);
+    }
+
+    std::memcpy(src.get() + 4092, src.get() + 100, 4);
+    check_rt({src.get(), 5000}, false);
+    check_rt({src.get(), 5000}, true);
+
+    // Incompressible random data fails the 4 KiB gate.
+    TestRuntime rt{};
+    rt.fill_random({src.get(), 16384});
+    KEXPECT(!zstd::passes_incompressibility_gate({src.get(), 16384}));
+  }
+
+  // RFC 8878 reference vectors from Python 3.14 compression.zstd (libzstd 1.6.0).
+  auto as_b = [](const std::uint8_t* p, std::size_t n) noexcept {
+    return std::as_bytes(std::span<const std::uint8_t>{p, n});
+  };
+  std::unique_ptr<std::byte[]> out{new std::byte[2048]};
+
+  static constexpr std::uint8_t VEC_EMPTY_NO_CSUM[] = {
+      0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x01, 0x00, 0x00,
+  };
+  auto r =
+      zstd::decompress_block(as_b(VEC_EMPTY_NO_CSUM, sizeof(VEC_EMPTY_NO_CSUM)), {out.get(), 2048});
+  KREQUIRE(r.has_value());
+  KEXPECT_EQ(*r, 0u);
+
+  static constexpr std::uint8_t VEC_EMPTY_CSUM[] = {
+      0x28, 0xB5, 0x2F, 0xFD, 0x24, 0x00, 0x01, 0x00, 0x00, 0x99, 0xE9, 0xD8, 0x51,
+  };
+  r = zstd::decompress_block(as_b(VEC_EMPTY_CSUM, sizeof(VEC_EMPTY_CSUM)), {out.get(), 2048});
+  KREQUIRE(r.has_value());
+  KEXPECT_EQ(*r, 0u);
+
+  static constexpr std::uint8_t VEC_RAW[] = {
+      0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x14, 0xA1, 0x00, 0x00, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35,
+      0x36, 0x37, 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x58, 0x59, 0x5A, 0x21,
+  };
+  r = zstd::decompress_block(as_b(VEC_RAW, sizeof(VEC_RAW)), {out.get(), 2048});
+  KREQUIRE(r.has_value());
+  KEXPECT_EQ(*r, 20u);
+  KEXPECT_EQ(std::memcmp(out.get(), "0123456789abcdefXYZ!", 20), 0);
+
+  static constexpr std::uint8_t VEC_RLE[] = {
+      0x28, 0xB5, 0x2F, 0xFD, 0x24, 0x80, 0x45, 0x00, 0x00, 0x10, 0x5A,
+      0x5A, 0x01, 0x00, 0x3B, 0x05, 0x58, 0x86, 0x17, 0x36, 0x0C,
+  };
+  r = zstd::decompress_block(as_b(VEC_RLE, sizeof(VEC_RLE)), {out.get(), 2048});
+  KREQUIRE(r.has_value());
+  KEXPECT_EQ(*r, 128u);
+  for (std::size_t i = 0; i < 128; ++i) {
+    KEXPECT_EQ(out[i], std::byte{'Z'});
+  }
+
+  static constexpr std::uint8_t VEC_REPEAT[] = {
+      0x28, 0xB5, 0x2F, 0xFD, 0x64, 0xD4, 0x02, 0x35, 0x03, 0x00, 0x44, 0x04, 0x41, 0x4C, 0x50,
+      0x48, 0x41, 0x5F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x42, 0x45,
+      0x54, 0x41, 0x5F, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x47,
+      0x41, 0x4D, 0x4D, 0x41, 0x5F, 0x21, 0x40, 0x23, 0x24, 0x25, 0x5E, 0x26, 0x2A, 0x28, 0x29,
+      0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F,
+      0x50, 0x51, 0x52, 0x53, 0x54, 0x13, 0x04, 0x25, 0x01, 0x09, 0x5C, 0x80, 0x05, 0x24, 0x70,
+      0x01, 0x16, 0x90, 0xC0, 0x05, 0x58, 0x40, 0x02, 0x17, 0x60, 0x01, 0x09, 0x5C, 0x80, 0x05,
+      0x24, 0x70, 0x01, 0x16, 0x51, 0xB5, 0x07, 0xDB, 0x3B, 0xC8, 0x85,
+  };
+  r = zstd::decompress_block(as_b(VEC_REPEAT, sizeof(VEC_REPEAT)), {out.get(), 2048});
+  KREQUIRE(r.has_value());
+  KEXPECT_EQ(*r, 980u);
+}
+
+KTEST(Orbis, zstd_adversarial_decompression_hardening) {
+  std::unique_ptr<std::byte[]> out{new std::byte[256]};
+  std::memset(out.get(), 0xAA, 256);
+
+  auto reject = [&](std::initializer_list<std::uint8_t> bytes) {
+    std::array<std::byte, 64> in{};
+    std::size_t n = 0;
+    for (std::uint8_t b : bytes) {
+      KREQUIRE(n < in.size());
+      in[n++] = static_cast<std::byte>(b);
+    }
+
+    KEXPECT(!zstd::decompress_block(std::span{in}.first(n), {out.get(), 256}).has_value());
+  };
+
+  // Wrong magic, truncated header, reserved FHD bits, non-zero dict ID, window bomb, btype 3,
+  // trailing garbage.
+  reject({0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x01, 0x00, 0x00});
+  reject({0x28, 0xB5, 0x2F, 0xFD});
+  reject({0x28, 0xB5, 0x2F, 0xFD, 0x28, 0x00, 0x01, 0x00, 0x00});
+  reject({0x28, 0xB5, 0x2F, 0xFD, 0x30, 0x00, 0x01, 0x00, 0x00});
+  reject({0x28, 0xB5, 0x2F, 0xFD, 0x21, 0x01, 0x00, 0x01, 0x00, 0x00});
+  reject({0x28, 0xB5, 0x2F, 0xFD, 0x00, 0xA0, 0x01, 0x00, 0x00});
+  reject({0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x07, 0x00, 0x00});
+  reject({0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x01, 0x00, 0x00, 0xFF});
+  // Treeless literals without prior Huffman table.
+  reject({0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x10, 0x1D, 0x00, 0x00, 0x03, 0x00, 0x00});
+  // Header rejections must leave caller buffer untouched.
+  for (std::size_t i = 0; i < 256; ++i) {
+    KEXPECT_EQ(out[i], std::byte{0xAA});
+  }
+
+  // Bad XXH64 checksum must fail and wipe the written prefix.
+  std::uint8_t bad_csum[] = {
+      0x28, 0xB5, 0x2F, 0xFD, 0x24, 0x80, 0x45, 0x00, 0x00, 0x10, 0x5A,
+      0x5A, 0x01, 0x00, 0x3B, 0x05, 0x58, 0x86, 0x17, 0x36, 0x0D,
+  };
+  KEXPECT(
+      !zstd::decompress_block(std::as_bytes(std::span{bad_csum}), {out.get(), 256}).has_value());
+  for (std::size_t i = 0; i < 128; ++i) {
+    KEXPECT_EQ(out[i], std::byte{0});
+  }
+}
+
+KTEST(Orbis, zstd_volume_e2e_crypto_snapshots_verity_rollback_and_fallback) {
+  TrackingCache cache{};
+  TestRuntime rt{};
+  VolumeKey kek{};
+  for (std::size_t i = 0; i < kek.size(); ++i) {
+    kek[i] = static_cast<std::byte>(0x70u + i);
+  }
+
+  constexpr std::size_t N = 16 * 1024;
+  std::unique_ptr<std::byte[]> comp_data{new std::byte[N]};
+  std::unique_ptr<std::byte[]> rand_data{new std::byte[N]};
+  std::unique_ptr<std::byte[]> read_buf{new std::byte[N]};
+  for (std::size_t i = 0; i < N; ++i) {
+    comp_data[i] = static_cast<std::byte>('A' + ((i / 64) % 26));
+  }
+
+  rt.fill_random({rand_data.get(), N});
+
+  // 1. Plain Zstd volume: compression, incompressible fallback, snapshot, verity, rollback.
+  {
+    TestDisk disk{512};
+    std::uint64_t f_comp = 0;
+    std::uint64_t f_rand = 0;
+    std::uint32_t sid = 0;
+    {
+      TestVol vol{disk, cache, rt};
+      KREQUIRE(
+          vol.format({.label = "zstd-plain", .compression = CompressionCodec::Zstd}).has_value());
+      KEXPECT_EQ(vol.set_volume_compression(static_cast<CompressionCodec>(9)).error(),
+                 FsError::Unsupported);
+
+      auto fc = vol.create_file(ROOT_INODE_ID, "comp.bin");
+      auto fr = vol.create_file(ROOT_INODE_ID, "rand.bin");
+      KREQUIRE(fc.has_value() && fr.has_value());
+      f_comp = *fc;
+      f_rand = *fr;
+
+      KREQUIRE_EQ(*vol.write(f_comp, 0, {comp_data.get(), N}), N);
+      KREQUIRE_EQ(*vol.write(f_rand, 0, {rand_data.get(), N}), N);
+
+      auto vhash = vol.enable_verity(f_comp);
+      KREQUIRE(vhash.has_value());
+      KEXPECT(vol.verify_verity(f_comp).has_value());
+
+      auto snap = vol.create_snapshot("snap1");
+      KREQUIRE(snap.has_value());
+      sid = *snap;
+
+      KREQUIRE(vol.sync().has_value());
+
+      // Overwrite rand.bin with fresh incompressible data (4 blocks, bypasses 1-block cache
+      // writeback) while injecting an I/O fault to deterministically exercise TxGuard rollback.
+      std::unique_ptr<std::byte[]> rand_data2{new std::byte[N]};
+      rt.fill_random({rand_data2.get(), N});
+      disk.io_fail_after = disk.write_ops;
+      auto fault_wr = vol.write(f_rand, 0, {rand_data2.get(), N});
+      disk.clear_fault();
+      KEXPECT(!fault_wr.has_value());
+
+      KREQUIRE_EQ(*vol.read(f_rand, 0, {read_buf.get(), N}), N);
+      KEXPECT_EQ(std::memcmp(rand_data.get(), read_buf.get(), N), 0);
+
+      // Verify snapshot read matches sealed compressed file.
+      std::memset(read_buf.get(), 0, N);
+      KREQUIRE_EQ(*vol.read_in_snapshot(sid, f_comp, 0, {read_buf.get(), N}), N);
+      KEXPECT_EQ(std::memcmp(comp_data.get(), read_buf.get(), N), 0);
+      KREQUIRE(vol.fsck().has_value());
+    }
+
+    // Remount and verify persistence & partial unaligned read.
+    {
+      TestVol vol{disk, cache, rt};
+      KREQUIRE(vol.mount().has_value());
+      std::memset(read_buf.get(), 0, N);
+      KREQUIRE_EQ(*vol.read(f_comp, 137, {read_buf.get(), 5000}), 5000u);
+      KEXPECT_EQ(std::memcmp(comp_data.get() + 137, read_buf.get(), 5000), 0);
+      KEXPECT(vol.verify_verity(f_comp).has_value());
+      KREQUIRE(vol.delete_snapshot(sid).has_value());
+      KREQUIRE(vol.fsck().has_value());
+    }
+  }
+
+  // 2. Zstd + Encryption (XChaCha20Poly1305 and Aes256GcmSiv) + locked zero-knowledge fsck.
+  for (EncAlgo algo : {EncAlgo::XChaCha20Poly1305, EncAlgo::Aes256GcmSiv}) {
+    TestDisk disk{512};
+    TestVol vol{disk, cache, rt};
+    KREQUIRE(vol.format({.label = "zstd-enc",
+                         .enc_algo = algo,
+                         .compression = CompressionCodec::Zstd,
+                         .kek = kek})
+                 .has_value());
+
+    auto f = vol.create_file(ROOT_INODE_ID, "secret.bin");
+    KREQUIRE(f.has_value());
+    KREQUIRE_EQ(*vol.write(*f, 0, {comp_data.get(), N}), N);
+    KREQUIRE(vol.enable_verity(*f).has_value());
+    KREQUIRE(vol.verify_verity(*f).has_value());
+    KREQUIRE(vol.sync().has_value());
+
+    std::memset(read_buf.get(), 0, N);
+    KREQUIRE_EQ(*vol.read(*f, 0, {read_buf.get(), N}), N);
+    KEXPECT_EQ(std::memcmp(comp_data.get(), read_buf.get(), N), 0);
+
+    vol.lock_volume();
+    KREQUIRE(vol.fsck().has_value());
+    KREQUIRE(vol.unlock_volume(kek).has_value());
+  }
+
+  KEXPECT_EQ(cache.live_allocs, 0u);
+  KEXPECT_EQ(cache.live_bytes, 0u);
+}
 }  // namespace user::testing

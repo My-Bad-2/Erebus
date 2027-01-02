@@ -7,13 +7,20 @@
 import std;
 import erebus.base;
 import erebus.containers;
+import erebus.entropy;
 import erebus.format;
+import erebus.hash;
 import erebus.ktest;
 
 namespace ktest {
 namespace {
 alignas(64) std::byte g_dst[4096];
 alignas(64) std::byte g_src[4096];
+alignas(64) std::byte g_ent_src[4096];
+alignas(64) std::byte g_ent_comp[8192];
+alignas(64) std::byte g_ent_out[4096];
+KLIB_NAMESPACE::entropy::huffman::EncodeTable g_ent_huf_enc{};
+KLIB_NAMESPACE::entropy::huffman::DecodeTable g_ent_huf_dec{};
 alignas(64) char g_str_a[520];
 alignas(64) char g_str_b[520];
 alignas(64) char g_fmt_buf[256];
@@ -232,6 +239,93 @@ KTEST(BenchKlib, stdlib_kformat_and_containers) {
   bench::report("klib.bmi_acquire_specific_miss", 32, 2048, [&] {
     bool ok = busy.acquire_specific(3);
     bench::do_not_optimize(ok);
+  });
+
+  bench::report("klib.xxh32_256", 32, 1024, [] {
+    std::uint32_t v = KLIB_NAMESPACE::hash::xxh32(std::span{g_src}.first(256));
+    bench::do_not_optimize(v);
+  });
+  bench::report("klib.xxh64_256", 32, 1024, [] {
+    std::uint64_t v = KLIB_NAMESPACE::hash::xxh64(std::span{g_src}.first(256));
+    bench::do_not_optimize(v);
+  });
+  bench::report("klib.xxh3_64_4096", 32, 512, [] {
+    std::uint64_t v = KLIB_NAMESPACE::hash::xxh3_64(std::span{g_src});
+    bench::do_not_optimize(v);
+  });
+  bench::report("klib.xxh3_128_4096", 32, 512, [] {
+    auto v = KLIB_NAMESPACE::hash::xxh3_128(std::span{g_src});
+    bench::do_not_optimize(v.low64);
+  });
+}
+
+KTEST(BenchKlib, entropy_ops) {
+  namespace ent = KLIB_NAMESPACE::entropy;
+
+  std::uint32_t rng = 0xCAFEBABEu;
+  for (std::size_t i = 0; i < sizeof(g_ent_src); ++i) {
+    if ((i & 31u) == 0) {
+      g_ent_src[i] = static_cast<std::byte>((i / 32u) & 0xFFu);
+    } else {
+      rng ^= rng << 13;
+      rng ^= rng >> 17;
+      rng ^= rng << 5;
+      std::uint32_t r = rng & 15u;
+      g_ent_src[i] = static_cast<std::byte>(r < 6u ? r : (240u + (r - 6u)));
+    }
+  }
+
+  std::memset(g_ent_out, 0x5A, sizeof(g_ent_out));
+  bench::report("klib.entropy.is_uniform_4096", 32, 512, [] {
+    bool u = ent::histogram::is_uniform_bytes(std::span{g_ent_out});
+    bench::do_not_optimize(u);
+  });
+  bench::report("klib.entropy.histogram_4096", 32, 512, [] {
+    auto s = ent::histogram::count_bytes(std::span{g_ent_src});
+    bench::do_not_optimize(s.max_count);
+  });
+
+  KREQUIRE(g_ent_huf_enc.build_from_data(std::span{g_ent_src}));
+  std::array<std::byte, 256> hhdr{};
+  auto hlen = g_ent_huf_enc.write_header(hhdr);
+  KREQUIRE(hlen.has_value());
+  KREQUIRE(g_ent_huf_dec.read_header(std::span<const std::byte>{hhdr.data(), *hlen}).has_value());
+
+  bench::report("klib.entropy.huf_encode_1x_4096", 16, 256, [] {
+    auto r = g_ent_huf_enc.encode_1x(std::span{g_ent_src}, std::span{g_ent_comp});
+    bench::do_not_optimize(r);
+  });
+  auto hc1_len = g_ent_huf_enc.encode_1x(std::span{g_ent_src}, std::span{g_ent_comp});
+  KREQUIRE(hc1_len.has_value());
+  bench::report("klib.entropy.huf_decode_1x_4096", 16, 256, [&] {
+    bool ok = g_ent_huf_dec.decode_1x(std::span<const std::byte>{g_ent_comp, *hc1_len},
+                                      std::span{g_ent_out});
+    bench::do_not_optimize(ok);
+  });
+
+  bench::report("klib.entropy.huf_encode_4x_4096", 16, 256, [] {
+    auto r = g_ent_huf_enc.encode_4x(std::span{g_ent_src}, std::span{g_ent_comp});
+    bench::do_not_optimize(r);
+  });
+  auto hc4_len = g_ent_huf_enc.encode_4x(std::span{g_ent_src}, std::span{g_ent_comp});
+  KREQUIRE(hc4_len.has_value());
+  bench::report("klib.entropy.huf_decode_4x_4096", 16, 256, [&] {
+    bool ok = g_ent_huf_dec.decode_4x(std::span<const std::byte>{g_ent_comp, *hc4_len},
+                                      std::span{g_ent_out});
+    bench::do_not_optimize(ok);
+  });
+
+  std::span<const std::byte> fsrc{g_ent_src, 1024};
+  std::span<std::byte> fout{g_ent_out, 1024};
+  bench::report("klib.entropy.fse_compress_2x_1024", 16, 128, [&] {
+    auto r = ent::fse::compress_2x(fsrc, std::span{g_ent_comp}, 9);
+    bench::do_not_optimize(r);
+  });
+  auto fc2_len = ent::fse::compress_2x(fsrc, std::span{g_ent_comp}, 9);
+  KREQUIRE(fc2_len.has_value());
+  bench::report("klib.entropy.fse_decompress_2x_1024", 16, 256, [&] {
+    auto r = ent::fse::decompress_2x(std::span<const std::byte>{g_ent_comp, *fc2_len}, fout, 9);
+    bench::do_not_optimize(r);
   });
 }
 }  // namespace ktest

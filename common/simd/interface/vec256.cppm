@@ -108,13 +108,24 @@ export namespace KLIB_NAMESPACE::simd {
 #ifdef __SSE2__
 // Callers must runtime-gate on AVX2 via CPUID/XCR0 and wrap calls in [[gnu::target("avx2")]].
 struct Vec256 {
-  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static __m256i load(
+  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static inline __m256i load(
       const void* p) noexcept {
     return _mm256_loadu_si256(static_cast<const __m256i*>(p));
   }
 
-  [[gnu::always_inline, gnu::target("avx2")]] static void store(void* p, __m256i v) noexcept {
+  [[gnu::always_inline, gnu::target("avx2")]] static inline void store(void* p,
+                                                                       __m256i v) noexcept {
     _mm256_storeu_si256(static_cast<__m256i*>(p), v);
+  }
+
+  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static inline __m256i load_aligned(
+      const void* p) noexcept {
+    return _mm256_load_si256(std::assume_aligned<32>(static_cast<const __m256i*>(p)));
+  }
+
+  [[gnu::always_inline, gnu::target("avx2")]] static inline void store_aligned(void* p,
+                                                                               __m256i v) noexcept {
+    _mm256_store_si256(std::assume_aligned<32>(static_cast<__m256i*>(p)), v);
   }
 
   [[gnu::always_inline, gnu::target("avx2")]] static void xor_store(void* p, __m256i v) noexcept {
@@ -126,27 +137,56 @@ struct Vec256 {
     return _mm256_setzero_si256();
   }
 
-  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static __m256i broadcast_u32(
+  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static inline __m256i broadcast_u32(
       std::uint32_t v) noexcept {
     return _mm256_set1_epi32(static_cast<int>(v));
   }
 
-  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static __m256i broadcast_u64(
+  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static inline __m256i broadcast_u64(
       std::uint64_t v) noexcept {
     return _mm256_set1_epi64x(static_cast<long long>(v));
   }
 
-  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static __m256i add_u32(
+  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static inline __m256i add_u32(
       __m256i a, __m256i b) noexcept {
     return _mm256_add_epi32(a, b);
   }
 
-  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static __m256i add_u64(
+  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static inline __m256i add_u64(
       __m256i a, __m256i b) noexcept {
     return _mm256_add_epi64(a, b);
   }
 
-  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static __m256i bit_xor(
+  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static inline __m256i mul_epu32(
+      __m256i a, __m256i b) noexcept {
+    return _mm256_mul_epu32(a, b);
+  }
+
+  template <int N>
+  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static __m256i shl_u64(
+      __m256i v) noexcept {
+    return _mm256_slli_epi64(v, N);
+  }
+
+  template <int N>
+  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static __m256i shr_u64(
+      __m256i v) noexcept {
+    return _mm256_srli_epi64(v, N);
+  }
+
+  template <int I0, int I1, int I2, int I3>
+  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static __m256i shuffle_u32(
+      __m256i v) noexcept {
+    static_assert(I0 >= 0 && I0 < 4 && I1 >= 0 && I1 < 4 && I2 >= 0 && I2 < 4 && I3 >= 0 && I3 < 4,
+                  "Shuffle lane indices must be in [0, 3]");
+    return _mm256_shuffle_epi32(v, _MM_SHUFFLE(I3, I2, I1, I0));
+  }
+
+  [[gnu::always_inline, gnu::target("avx2")]] static inline void zeroupper() noexcept {
+    _mm256_zeroupper();
+  }
+
+  [[nodiscard, gnu::always_inline, gnu::target("avx2")]] static inline __m256i bit_xor(
       __m256i a, __m256i b) noexcept {
     return _mm256_xor_si256(a, b);
   }

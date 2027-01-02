@@ -86,6 +86,36 @@ int main(int argc, char** argv) {
     write_bytes(d, "vol_framing", {3, 0, 1, 0, 0, 0x20, 0, 0, 0, 0x10, 0, 0, 0});
   }
 
+  // fuzz_orbis_zstd: valid RFC 8878 frames, RLE, Huffman, checksums, bombs, framing, dispatch.
+  {
+    fs::path d = base / "fuzz_orbis_zstd";
+    // Empty frame (no checksum & with checksum).
+    write_bytes(d, "empty_no_csum", {0, 0, 0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x01, 0x00, 0x00});
+    write_bytes(
+        d, "empty_csum",
+        {0, 0, 0x28, 0xB5, 0x2F, 0xFD, 0x24, 0x00, 0x01, 0x00, 0x00, 0x99, 0xE9, 0xD8, 0x51});
+    // RLE block with checksum.
+    write_bytes(d, "rle_block",
+                {0,    4,    0x28, 0xB5, 0x2F, 0xFD, 0x24, 0x80, 0x45, 0x00, 0x00, 0x10,
+                 0x5A, 0x5A, 0x01, 0x00, 0x3B, 0x05, 0x58, 0x86, 0x17, 0x36, 0x0C});
+    // Window bomb (exponent 20 = 1 GiB > 8 MiB decoder cap).
+    write_bytes(d, "win_bomb", {0, 5, 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0xA0, 0x01, 0x00, 0x00});
+    // Round-trip compressible 4 KiB input with checksum enabled.
+    std::vector<std::byte> comp_in(3 + 4096, std::byte{'A'});
+    comp_in[0] = std::byte{1};
+    comp_in[1] = std::byte{1};
+    comp_in[2] = std::byte{0};
+    write_seed(d, "roundtrip_4k_csum", comp_in);
+    // 4 KiB gate boundary.
+    std::vector<std::byte> gate_in(1 + 8192, std::byte{'Q'});
+    gate_in[0] = std::byte{2};
+    write_seed(d, "gate_8k", gate_in);
+    // Volume compressed extent framing + codec mutation.
+    write_bytes(d, "vol_framing", {3, 0, 1, 1, 9, 0, 0, 0x20, 0, 0, 0, 0x10, 0, 0, 0});
+    // Central codec dispatch across unknown codec ID.
+    write_bytes(d, "dispatch_unknown", {4, 9, 0x40, 0x00, 0x28, 0xB5, 0x2F, 0xFD});
+  }
+
   // fuzz_crypto: empty, misaligned, 4 KiB fast path, AEAD + counter wraparound.
   {
     fs::path d = base / "fuzz_crypto";
@@ -97,6 +127,24 @@ int main(int argc, char** argv) {
     b3_4k[0] = std::byte{0};
     b3_4k[40] = std::byte{1};  // force_4k hint
     write_seed(d, "blake3_4k", b3_4k);
+  }
+
+  // fuzz_entropy: adversarial FSE/Huffman, roundtrips, and SIMD differential checks.
+  {
+    fs::path d = base / "fuzz_entropy";
+    write_bytes(d, "fse_adv", {0, 4, 0x04, 0x10, 0x00, 0x01});
+    write_bytes(d, "fse_rt", {1, 'a', 'a', 'b', 'b', 'c', 'd', 'a', 'a', 'a', 'b', 'e'});
+    write_bytes(d, "huf_adv", {2, 4, 0x82, 0x11, 0x20, 0x55, 0x01});
+    std::vector<std::byte> huf_256(1 + 512);
+    huf_256[0] = std::byte{3};
+    for (std::size_t i = 0; i < 512; ++i) {
+      huf_256[1 + i] = static_cast<std::byte>(i < 256 ? i : (i & 7u));
+    }
+
+    write_seed(d, "huf_rt_256", huf_256);
+    std::vector<std::byte> hist(1 + 128, std::byte{0x42});
+    hist[0] = std::byte{4};
+    write_seed(d, "hist_uniform", hist);
   }
 
   // fuzz_orbis_verity: empty, inline, exact 4 KiB, partial final block, encrypted, compressed.

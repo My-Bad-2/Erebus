@@ -28,31 +28,19 @@ using erebus::cli::FlagSpec;
 
 [[nodiscard]] std::expected<orbis::CompressionCodec, ExitCode> parse_compression(
     std::string_view s) noexcept {
-  if (s == "none") {
-    return orbis::CompressionCodec::None;
+  if (auto codec = orbis::parse_compression_codec(s)) {
+    return *codec;
   }
 
-  if (s == "lz4") {
-    return orbis::CompressionCodec::Lz4;
-  }
-
-  print_err("orbis: unknown compression codec (expected none or lz4): ");
+  print_err("orbis: unknown compression codec (expected none, lz4, or zstd): ");
   print_err(s);
   print_err("\n");
   return std::unexpected(ExitCode::Error);
 }
 
 [[nodiscard]] std::expected<orbis::EncAlgo, ExitCode> parse_cipher(std::string_view s) noexcept {
-  if (s == "none") {
-    return orbis::EncAlgo::None;
-  }
-
-  if (s == "xchacha20-poly1305" || s == "xchacha20") {
-    return orbis::EncAlgo::XChaCha20Poly1305;
-  }
-
-  if (s == "aes-256-gcm-siv" || s == "aes-gcm-siv") {
-    return orbis::EncAlgo::Aes256GcmSiv;
+  if (auto algo = orbis::parse_enc_algo(s)) {
+    return *algo;
   }
 
   print_err("orbis: unknown cipher (expected none, xchacha20-poly1305, or aes-256-gcm-siv): ");
@@ -202,7 +190,7 @@ ExitCode cmd_mkfs(CmdArgs args) noexcept {
        "Encryption cipher (none|xchacha20-poly1305|aes-256-gcm-siv)"},
       {"key-file", '\0', FlagKind::Value, "PATH", "Read 32-byte or 64-hex KEK from file"},
       {"key-fd", '\0', FlagKind::Value, "FD", "Read KEK from file descriptor"},
-      {"compress", 'c', FlagKind::Value, "CODEC", "Default compression (none|lz4)"},
+      {"compress", 'c', FlagKind::Value, "CODEC", "Default compression (none|lz4|zstd)"},
       {"dup-meta", '\0', FlagKind::Bool, "", "Enable 2x metadata replication"},
       {"strict-confidential", '\0', FlagKind::Bool, "", "Disable compression when encrypted"},
       {"populate", 'p', FlagKind::Value, "DIR", "Populate root directory from host directory"},

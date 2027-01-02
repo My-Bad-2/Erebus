@@ -6,7 +6,9 @@ Sanitizer and libFuzzer flags are scoped strictly to `host/fuzz/` and never leak
 ## Targets
 
 - `fuzz_crypto`: `hchacha20`, `chacha20`, `ChaChaRng`, `poly1305`, `chacha20_poly1305`, `xchacha20_poly1305`, `Blake3` (including 4 KiB fast path), `Blake2b`, `SipHash24`, plus SIMD vs scalar differential checks.
+- `fuzz_entropy`: RFC 8878 FSE (NCount header, 1x/2x codecs), Canonical Huffman (direct & FSE weight headers, 1x/4x lockstep decode, 0..255 alphabet), and histogram/uniform SIMD vs scalar differential checks.
 - `fuzz_orbis_lz4`: LZ4 block decompression, round-trip checks, 4 KiB incompressibility gate boundary, and hostile `CompressedExtentHeader` framing inside `orbis::Volume`.
+- `fuzz_orbis_zstd`: RFC 8878 Zstd frame decompression, round-trip checks (with/without XXH64 checksum), 4 KiB incompressibility gate boundary, central codec dispatch, and hostile `CompressedExtentHeader` / `codec_and_crypto` framing inside `orbis::Volume`.
 - `fuzz_orbis_btree`: hostile `TreePtr` / `NodeHeader` / slot decoding (`DUP_META` included) and stateful `CowBTree` differential fuzzing against `std::map`.
 - `fuzz_orbis_disk`: superblock validation, `DUP_META` mirror corruption, all metadata record types, locked zero-knowledge `fsck`, `scrub`, and `delete_snapshot` on corrupted images.
 - `fuzz_orbis_verity`: `InodeFlags::FsVerity` sealing, immutability checks, and adversarial tampering across plain, LZ4, and encrypted volumes.

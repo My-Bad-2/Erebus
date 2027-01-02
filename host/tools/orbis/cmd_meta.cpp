@@ -207,7 +207,7 @@ ExitCode cmd_policy(CmdArgs args) noexcept {
   static constexpr FlagSpec kFlags[] = {
       {"dev", 'd', FlagKind::RepeatValue, "PATH", "Additional pool device"},
       {"profile", '\0', FlagKind::Value, "P", "balanced|oltp|bulk|archive"},
-      {"compress", '\0', FlagKind::Value, "C", "none|lz4"},
+      {"compress", '\0', FlagKind::Value, "C", "none|lz4|zstd"},
       {"stream", '\0', FlagKind::Value, "S", "hot|warm|cold"},
       {"tier", '\0', FlagKind::Value, "T", "nvme|zns|hdd|s3"},
       {"redundancy", '\0', FlagKind::Value, "R", "single|dup-meta|mirror2|mirror3|ec-rs"},
@@ -363,79 +363,58 @@ ExitCode cmd_policy(CmdArgs args) noexcept {
     auto existing = sess->vol().get_storage_policy(*ino);
     orbis::StoragePolicyVal p = (existing && *existing) ? **existing : orbis::StoragePolicyVal{};
     if (prof_s) {
-      p.mask = p.mask | orbis::PolicyFieldMask::Profile;
-      if (*prof_s == "balanced") {
-        p.profile = orbis::WorkloadProfile::DefaultBalanced;
-      } else if (*prof_s == "oltp") {
-        p.profile = orbis::WorkloadProfile::LowLatencyOltp;
-      } else if (*prof_s == "bulk") {
-        p.profile = orbis::WorkloadProfile::SequentialBulk;
-      } else if (*prof_s == "archive") {
-        p.profile = orbis::WorkloadProfile::ArchiveImmutable;
-      } else {
+      auto parsed = orbis::parse_workload_profile(*prof_s);
+      if (!parsed) {
         print_err("orbis: invalid profile\n");
         return ExitCode::Error;
       }
+
+      p.mask = p.mask | orbis::PolicyFieldMask::Profile;
+      p.profile = *parsed;
     }
 
     if (comp_s) {
-      p.mask = p.mask | orbis::PolicyFieldMask::Compression;
-      if (*comp_s == "none") {
-        p.compression = orbis::CompressionCodec::None;
-      } else if (*comp_s == "lz4") {
-        p.compression = orbis::CompressionCodec::Lz4;
-      } else {
+      auto parsed = orbis::parse_compression_codec(*comp_s);
+      if (!parsed) {
         print_err("orbis: invalid compression codec\n");
         return ExitCode::Error;
       }
+
+      p.mask = p.mask | orbis::PolicyFieldMask::Compression;
+      p.compression = *parsed;
     }
 
     if (strm_s) {
-      p.mask = p.mask | orbis::PolicyFieldMask::Stream;
-      if (*strm_s == "hot") {
-        p.preferred_stream = orbis::AllocStream::Hot;
-      } else if (*strm_s == "warm") {
-        p.preferred_stream = orbis::AllocStream::Warm;
-      } else if (*strm_s == "cold") {
-        p.preferred_stream = orbis::AllocStream::Cold;
-      } else {
+      auto parsed = orbis::parse_alloc_stream(*strm_s);
+      if (!parsed) {
         print_err("orbis: invalid stream\n");
         return ExitCode::Error;
       }
+
+      p.mask = p.mask | orbis::PolicyFieldMask::Stream;
+      p.preferred_stream = *parsed;
     }
 
     if (tier_s) {
-      p.mask = p.mask | orbis::PolicyFieldMask::Tier;
-      if (*tier_s == "nvme") {
-        p.target_tier = orbis::DeviceTier::NvmeFast;
-      } else if (*tier_s == "zns") {
-        p.target_tier = orbis::DeviceTier::ZnsZone;
-      } else if (*tier_s == "hdd") {
-        p.target_tier = orbis::DeviceTier::CapacityHdd;
-      } else if (*tier_s == "s3") {
-        p.target_tier = orbis::DeviceTier::ObjectS3;
-      } else {
+      auto parsed = orbis::parse_device_tier(*tier_s);
+      if (!parsed) {
         print_err("orbis: invalid tier\n");
         return ExitCode::Error;
       }
+
+      p.mask = p.mask | orbis::PolicyFieldMask::Tier;
+      p.target_tier = *parsed;
     }
 
     if (red_s) {
-      p.mask = p.mask | orbis::PolicyFieldMask::Redundancy;
-      if (*red_s == "single") {
-        p.redundancy = orbis::RedundancyProfile::Single;
-      } else if (*red_s == "dup-meta") {
-        p.redundancy = orbis::RedundancyProfile::DupMeta;
-      } else if (*red_s == "mirror2") {
-        p.redundancy = orbis::RedundancyProfile::Mirror2;
-      } else if (*red_s == "mirror3") {
-        p.redundancy = orbis::RedundancyProfile::Mirror3;
-      } else if (*red_s == "ec-rs") {
-        p.redundancy = orbis::RedundancyProfile::EcRs;
-      } else {
+      auto parsed = orbis::parse_redundancy_profile(*red_s);
+      if (!parsed) {
         print_err("orbis: invalid redundancy profile\n");
         return ExitCode::Error;
       }
+
+      p.mask = p.mask | orbis::PolicyFieldMask::Redundancy;
+      p.redundancy = *parsed;
     }
 
     if (dedup_s) {

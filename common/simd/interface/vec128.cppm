@@ -8,6 +8,9 @@ export module erebus.simd:vec128;
 import std;
 import erebus.base;
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-WTU-local-entity-exposure"
+
 export namespace KLIB_NAMESPACE::simd::detail {
 template <std::size_t N>
 struct Ops;
@@ -18,11 +21,11 @@ struct Ops<16> {
   using Vec = __m128i;
   using Mask = std::uint32_t;
 
-  [[nodiscard, gnu::always_inline]] static Vec load(const void* p) noexcept {
+  [[nodiscard, gnu::always_inline]] static inline Vec load(const void* p) noexcept {
     return _mm_loadu_si128(static_cast<const Vec*>(p));
   }
 
-  [[gnu::always_inline]] static void store(void* p, Vec v) noexcept {
+  [[gnu::always_inline]] static inline void store(void* p, Vec v) noexcept {
     _mm_storeu_si128(static_cast<Vec*>(p), v);
   }
 
@@ -47,7 +50,8 @@ struct Ops<16> {
     return _mm_set1_epi8(static_cast<char>(b));
   }
 
-  [[nodiscard, gnu::const, gnu::always_inline]] static Vec broadcast_u32(std::uint32_t v) noexcept {
+  [[nodiscard, gnu::const, gnu::always_inline]] static inline Vec broadcast_u32(
+      std::uint32_t v) noexcept {
     return _mm_set1_epi32(static_cast<int>(v));
   }
 
@@ -63,16 +67,21 @@ struct Ops<16> {
     return _mm_add_epi32(a, b);
   }
 
-  [[nodiscard, gnu::const, gnu::always_inline]] static Vec add_u64(Vec a, Vec b) noexcept {
+  [[nodiscard, gnu::const, gnu::always_inline]] static inline Vec add_u64(Vec a, Vec b) noexcept {
     return _mm_add_epi64(a, b);
   }
 
-  [[nodiscard, gnu::const, gnu::always_inline]] static Vec broadcast_u64(std::uint64_t v) noexcept {
+  [[nodiscard, gnu::const, gnu::always_inline]] static inline Vec mul_epu32(Vec a, Vec b) noexcept {
+    return _mm_mul_epu32(a, b);
+  }
+
+  [[nodiscard, gnu::const, gnu::always_inline]] static inline Vec broadcast_u64(
+      std::uint64_t v) noexcept {
     return _mm_set1_epi64x(static_cast<long long>(v));
   }
 
-  [[nodiscard, gnu::const, gnu::always_inline]] static Vec make_u64(std::uint64_t lo,
-                                                                    std::uint64_t hi) noexcept {
+  [[nodiscard, gnu::const, gnu::always_inline]] static inline Vec make_u64(
+      std::uint64_t lo, std::uint64_t hi) noexcept {
     return _mm_set_epi64x(static_cast<long long>(hi), static_cast<long long>(lo));
   }
 
@@ -88,7 +97,7 @@ struct Ops<16> {
     return _mm_andnot_si128(a, b);
   }
 
-  [[nodiscard, gnu::const, gnu::always_inline]] static Vec bit_xor(Vec a, Vec b) noexcept {
+  [[nodiscard, gnu::const, gnu::always_inline]] static inline Vec bit_xor(Vec a, Vec b) noexcept {
     return _mm_xor_si128(a, b);
   }
 
@@ -273,3 +282,5 @@ struct Ops<16> {
 };
 #endif
 }  // namespace KLIB_NAMESPACE::simd::detail
+
+#pragma clang diagnostic pop

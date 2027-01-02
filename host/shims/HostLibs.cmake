@@ -175,6 +175,62 @@ function(erebus_add_host_libs)
     PUBLIC host_libc
   )
 
+  file(GLOB_RECURSE _hash_sources CONFIGURE_DEPENDS "${_root}/common/hash/src/*.cpp")
+  set(_hash_internal_modules "${_root}/common/hash/src/internal/xxh3_simd.cppm")
+  set(_hash_modules
+      "${_root}/common/hash/interface/xxh_common.cppm"
+      "${_root}/common/hash/interface/xxh32.cppm"
+      "${_root}/common/hash/interface/xxh64.cppm"
+      "${_root}/common/hash/interface/xxh3.cppm"
+      "${_root}/common/hash/interface/xxh.cppm"
+      "${_root}/common/hash/interface/hash.cppm"
+  )
+  add_library(host_hash STATIC)
+  target_sources(
+    host_hash
+    PRIVATE ${_hash_sources}
+    PRIVATE
+      FILE_SET internal_modules
+        TYPE CXX_MODULES
+        BASE_DIRS "${_root}/common/hash/src"
+        FILES ${_hash_internal_modules}
+    PUBLIC FILE_SET CXX_MODULES BASE_DIRS "${_root}/common/hash/interface" FILES ${_hash_modules}
+  )
+  target_link_libraries(
+    host_hash
+    PRIVATE ${_extra} host_erebus_warnings host_simd
+    PUBLIC host_libc
+  )
+
+  file(GLOB_RECURSE _entropy_sources CONFIGURE_DEPENDS "${_root}/common/entropy/src/*.cpp")
+  set(_entropy_internal_modules "${_root}/common/entropy/src/internal/simd_dispatch.cppm")
+  set(_entropy_modules
+      "${_root}/common/entropy/interface/bitstream.cppm"
+      "${_root}/common/entropy/interface/histogram.cppm"
+      "${_root}/common/entropy/interface/fse.cppm"
+      "${_root}/common/entropy/interface/huffman.cppm"
+      "${_root}/common/entropy/interface/entropy.cppm"
+  )
+  add_library(host_entropy STATIC)
+  target_sources(
+    host_entropy
+    PRIVATE ${_entropy_sources}
+    PRIVATE
+      FILE_SET internal_modules
+        TYPE CXX_MODULES
+        BASE_DIRS "${_root}/common/entropy/src"
+        FILES ${_entropy_internal_modules}
+    PUBLIC
+      FILE_SET CXX_MODULES
+        BASE_DIRS "${_root}/common/entropy/interface"
+        FILES ${_entropy_modules}
+  )
+  target_link_libraries(
+    host_entropy
+    PRIVATE ${_extra} host_erebus_warnings host_simd
+    PUBLIC host_libc
+  )
+
   set(_format_modules
       "${_root}/common/format/interface/fixed_point.cppm"
       "${_root}/common/format/interface/format_string.cppm"
@@ -201,10 +257,21 @@ function(erebus_add_host_libs)
   )
   target_link_libraries(host_cli PRIVATE ${_extra} host_strict_warnings)
 
-  file(GLOB _orbis_modules CONFIGURE_DEPENDS "${_root}/user/libs/liborbis/interface/*.cppm")
+  file(GLOB_RECURSE _orbis_modules CONFIGURE_DEPENDS "${_root}/user/libs/liborbis/interface/*.cppm")
+  file(GLOB_RECURSE _orbis_sources CONFIGURE_DEPENDS "${_root}/user/libs/liborbis/src/*.cpp")
+  file(
+    GLOB_RECURSE _orbis_internal_modules
+    CONFIGURE_DEPENDS "${_root}/user/libs/liborbis/src/internal/*.cppm"
+  )
   add_library(host_liborbis STATIC)
   target_sources(
     host_liborbis
+    PRIVATE ${_orbis_sources}
+    PRIVATE
+      FILE_SET internal_modules
+        TYPE CXX_MODULES
+        BASE_DIRS "${_root}/user/libs/liborbis/src"
+        FILES ${_orbis_internal_modules}
     PUBLIC
       FILE_SET CXX_MODULES
         BASE_DIRS "${_root}/user/libs/liborbis/interface"
@@ -212,7 +279,7 @@ function(erebus_add_host_libs)
   )
   target_link_libraries(
     host_liborbis
-    PRIVATE ${_extra} host_erebus_warnings
+    PRIVATE ${_extra} host_erebus_warnings host_hash host_entropy
     PUBLIC host_base host_containers host_crypto
   )
 

@@ -1,6 +1,8 @@
 module;
 
+#ifdef __SSE2__
 #include <immintrin.h>
+#endif
 #include <macros/compiler.h>
 
 export module erebus.simd:vec512;
@@ -8,6 +10,9 @@ export module erebus.simd:vec512;
 import std;
 import :vec128;
 import erebus.base;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-WTU-local-entity-exposure"
 
 export namespace KLIB_NAMESPACE::simd::detail {
 #if defined(__AVX512F__) && defined(__AVX512BW__)
@@ -91,3 +96,82 @@ struct Ops<64> {
 };
 #endif
 }  // namespace KLIB_NAMESPACE::simd::detail
+
+export namespace KLIB_NAMESPACE::simd {
+#ifdef __SSE2__
+// Callers must runtime-gate on AVX-512F via CPUID/XCR0 and wrap calls in
+// [[gnu::target("avx512f")]].
+struct Vec512 {
+  [[nodiscard, gnu::always_inline, gnu::target("avx512f")]] static inline __m512i load(
+      const void* p) noexcept {
+    return _mm512_loadu_si512(p);
+  }
+
+  [[gnu::always_inline, gnu::target("avx512f")]] static inline void store(void* p,
+                                                                          __m512i v) noexcept {
+    _mm512_storeu_si512(p, v);
+  }
+
+  [[nodiscard, gnu::always_inline, gnu::target("avx512f")]] static inline __m512i load_aligned(
+      const void* p) noexcept {
+    return _mm512_load_si512(std::assume_aligned<64>(p));
+  }
+
+  [[gnu::always_inline, gnu::target("avx512f")]] static inline void store_aligned(
+      void* p, __m512i v) noexcept {
+    _mm512_store_si512(std::assume_aligned<64>(p), v);
+  }
+
+  [[nodiscard, gnu::always_inline, gnu::target("avx512f")]] static inline __m512i broadcast_u32(
+      std::uint32_t v) noexcept {
+    return _mm512_set1_epi32(static_cast<int>(v));
+  }
+
+  [[nodiscard, gnu::always_inline, gnu::target("avx512f")]] static inline __m512i broadcast_u64(
+      std::uint64_t v) noexcept {
+    return _mm512_set1_epi64(static_cast<long long>(v));
+  }
+
+  [[nodiscard, gnu::always_inline, gnu::target("avx512f")]] static inline __m512i add_u64(
+      __m512i a, __m512i b) noexcept {
+    return _mm512_add_epi64(a, b);
+  }
+
+  [[nodiscard, gnu::always_inline, gnu::target("avx512f")]] static inline __m512i bit_xor(
+      __m512i a, __m512i b) noexcept {
+    return _mm512_xor_si512(a, b);
+  }
+
+  [[nodiscard, gnu::always_inline, gnu::target("avx512f")]] static inline __m512i mul_epu32(
+      __m512i a, __m512i b) noexcept {
+    return _mm512_mul_epu32(a, b);
+  }
+
+  template <int N>
+  [[nodiscard, gnu::always_inline, gnu::target("avx512f")]] static __m512i shl_u64(
+      __m512i v) noexcept {
+    return _mm512_slli_epi64(v, N);
+  }
+
+  template <int N>
+  [[nodiscard, gnu::always_inline, gnu::target("avx512f")]] static __m512i shr_u64(
+      __m512i v) noexcept {
+    return _mm512_srli_epi64(v, N);
+  }
+
+  template <int I0, int I1, int I2, int I3>
+  [[nodiscard, gnu::always_inline, gnu::target("avx512f")]] static __m512i shuffle_u32(
+      __m512i v) noexcept {
+    static_assert(I0 >= 0 && I0 < 4 && I1 >= 0 && I1 < 4 && I2 >= 0 && I2 < 4 && I3 >= 0 && I3 < 4,
+                  "Shuffle lane indices must be in [0, 3]");
+    return _mm512_shuffle_epi32(v, static_cast<_MM_PERM_ENUM>(_MM_SHUFFLE(I3, I2, I1, I0)));
+  }
+
+  [[gnu::always_inline, gnu::target("avx512f")]] static inline void zeroupper() noexcept {
+    _mm256_zeroupper();
+  }
+};
+#endif
+}  // namespace KLIB_NAMESPACE::simd
+
+#pragma clang diagnostic pop

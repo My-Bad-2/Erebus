@@ -64,6 +64,8 @@ target_link_libraries(
     erebus::kcontainers
     erebus::kformat
     erebus::kcrypto
+    erebus::khash
+    erebus::kentropy
     uacpi::uacpi
     Zydis
     lgrt

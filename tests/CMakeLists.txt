@@ -113,6 +113,8 @@ target_link_libraries(
     erebus::dma
     erebus::liborbis
     erebus::ucrypto
+    erebus::uhash
+    erebus::uentropy
     erebus::ucli
 )
 target_compile_definitions(user_test PRIVATE EREBUS_USER_TESTS)
